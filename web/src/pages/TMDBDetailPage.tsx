@@ -127,8 +127,17 @@ export function TMDBDetailPage() {
     new Map(),
   );
   const requestedSetRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const batchSessionRef = useRef(0);
   const [detailCacheVersion, setDetailCacheVersion] = useState(0);
   const [loadingDetailBatches, setLoadingDetailBatches] = useState(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // 选中的片源与线路
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
@@ -154,6 +163,8 @@ export function TMDBDetailPage() {
     savedEntryRef.current = null;
     detailCacheRef.current.clear();
     requestedSetRef.current.clear();
+    batchSessionRef.current += 1;
+    setLoadingDetailBatches(0);
 
     void api
       .getSourceCache(mediaType, tmdbId)
@@ -304,6 +315,7 @@ export function TMDBDetailPage() {
     return () => {
       cancelled = true;
       unsubscribe();
+      setSearchingSites(false);
     };
   }, [cacheHydrated, activeKeyword, matchTarget, hasSearchedSites, searchEpoch]);
 
@@ -348,7 +360,7 @@ export function TMDBDetailPage() {
     const queue = [...surePending, ...possiblePending];
     if (queue.length === 0) return;
 
-    let cancelled = false;
+    const sessionId = batchSessionRef.current;
     const batches: Array<typeof queue> = [];
     for (let i = 0; i < queue.length; i += 10) {
       batches.push(queue.slice(i, i + 10));
@@ -358,16 +370,18 @@ export function TMDBDetailPage() {
       requestedSetRef.current.add(`${item.movie.sourceKey}|${item.movie.vod_id}`);
     }
 
+    const isStale = () => !mountedRef.current || batchSessionRef.current !== sessionId;
+
     const runBatches = async () => {
       setLoadingDetailBatches(c => c + 1);
       try {
         for (const batch of batches) {
-          if (cancelled) return;
+          if (isStale()) return;
           try {
             const res = await api.batchSpiderDetails(
               batch.map(({ movie }) => ({ siteKey: movie.sourceKey!, vodId: movie.vod_id })),
             );
-            if (cancelled) return;
+            if (isStale()) return;
             for (const r of res.results) {
               detailCacheRef.current.set(`${r.siteKey}|${r.vodId}`, {
                 siteKey: r.siteKey,
@@ -381,16 +395,13 @@ export function TMDBDetailPage() {
           }
         }
       } finally {
-        if (!cancelled) {
+        if (!isStale()) {
           setLoadingDetailBatches(c => Math.max(0, c - 1));
         }
       }
     };
 
     void runBatches();
-    return () => {
-      cancelled = true;
-    };
   }, [cacheHydrated, seasonCandidates]);
 
   const loadingDetails = loadingDetailBatches > 0;
@@ -543,6 +554,8 @@ export function TMDBDetailPage() {
     savedEntryRef.current = null;
     detailCacheRef.current.clear();
     requestedSetRef.current.clear();
+    batchSessionRef.current += 1;
+    setLoadingDetailBatches(0);
     lastSavedSignatureRef.current = '';
     setAllCandidates([]);
     setSelectedSourceId(null);
