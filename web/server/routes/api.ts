@@ -1,0 +1,772 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { aiMatcherService } from '../services/aiMatcher.js';
+import {
+  clearAuthCookie,
+  isAuthenticated,
+  isPasswordEnabled,
+  setAuthCookie,
+  verifyPassword,
+} from '../services/auth.js';
+import { catNodeRuntime } from '../services/catnode.js';
+import { configService } from '../services/config.js';
+import { fetchDoubanCategory, getDoubanCategories } from '../services/douban.js';
+import { proxyService } from '../services/proxy.js';
+import { sourceStore, type SourceStoreEntry } from '../services/sourceStore.js';
+import { spiderService } from '../services/spider.js';
+import { store } from '../services/store.js';
+import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
+import { transcodeService, type TranscodeMode } from '../services/transcode.js';
+import type { TMDBMediaType } from '../types.js';
+
+function getLanAddresses(port: number): string[] {
+  const interfaces = os.networkInterfaces();
+  const urls: string[] = [];
+  for (const entries of Object.values(interfaces)) {
+    for (const item of entries ?? []) {
+      if (item.family === 'IPv4' && !item.internal) {
+        urls.push(`http://${item.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
+
+export async function registerApiRoutes(app: FastifyInstance, port: number): Promise<void> {
+  // 健康检查（供 Docker HEALTHCHECK / 反向代理探活，无需鉴权）
+  app.get('/api/health', async () => ({ ok: true }));
+
+  // 鉴权接口（公开）
+  app.get('/api/auth/status', async req => ({
+    passwordEnabled: isPasswordEnabled(),
+    authenticated: isAuthenticated(req),
+  }));
+
+  app.post('/api/auth/login', async (req, reply) => {
+    if (!isPasswordEnabled()) {
+      return { ok: true };
+    }
+    const body = (req.body ?? {}) as { password?: string };
+    if (!verifyPassword(body.password)) {
+      reply.code(401).send({ error: '密码错误' });
+      return;
+    }
+    setAuthCookie(reply);
+    return { ok: true };
+  });
+
+  app.post('/api/auth/logout', async (_req, reply) => {
+    clearAuthCookie(reply);
+    return { ok: true };
+  });
+
+  // 保护其余 /api/* 路由（视频流与转码切片本身使用 96-bit 随机 sessionId/jobId，方便外部播放器 IINA/Infuse/VLC 免 Cookie 直接播放）
+  app.addHook('preHandler', async (req, reply) => {
+    if (!req.url.startsWith('/api/')) return;
+    if (
+      req.url === '/api/health' ||
+      req.url.startsWith('/api/auth/') ||
+      req.url.startsWith('/api/proxy/stream/') ||
+      req.url.startsWith('/api/proxy/subtitle/') ||
+      req.url.startsWith('/api/proxy/image') ||
+      req.url.startsWith('/api/transcode/')
+    ) {
+      return;
+    }
+    if (!isAuthenticated(req)) {
+      reply.code(401).send({ error: '请先登录' });
+    }
+  });
+
+  // 系统信息
+  app.get('/api/system/info', async () => {
+    const caps = await transcodeService.checkCapabilities();
+    return {
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      ffmpeg: caps.ffmpeg,
+      videoToolbox: caps.videoToolbox,
+      passwordEnabled: isPasswordEnabled(),
+      catNodeRunning: catNodeRuntime.isRunning,
+      catNodePort: catNodeRuntime.port,
+      lanUrls: getLanAddresses(port),
+    };
+  });
+
+  // 配置管理
+  app.get('/api/config', async () => ({
+    ...configService.getSnapshot(),
+    apiHistory: store.getState().apiHistory,
+  }));
+
+  app.post('/api/config/load', async (req, reply) => {
+    const body = (req.body ?? {}) as { url?: string };
+    if (!body.url?.trim()) {
+      reply.code(400).send({ error: '请提供配置源 URL' });
+      return;
+    }
+    try {
+      spiderService.resetCache();
+      const snapshot = await configService.loadConfig(body.url);
+      return {
+        ...snapshot,
+        apiHistory: store.getState().apiHistory,
+      };
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/config/site', async req => {
+    const body = (req.body ?? {}) as { siteKey?: string | null };
+    return configService.setCurrentSiteKey(body.siteKey ?? null);
+  });
+
+  app.delete('/api/config/history', async req => {
+    const query = req.query as { url?: string };
+    if (query.url) {
+      store.removeApiHistory(query.url);
+    }
+    return { apiHistory: store.getState().apiHistory };
+  });
+
+  // 豆瓣热门
+  app.get('/api/douban/categories', async () => ({
+    categories: getDoubanCategories().map(({ id, name }) => ({ id, name })),
+  }));
+
+  app.get('/api/douban/list', async (req, reply) => {
+    const query = req.query as { category?: string; page?: string };
+    try {
+      const items = await fetchDoubanCategory(query.category || 'hot', Number(query.page || 1));
+      return { items };
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Spider 接口
+  app.get('/api/spider/home', async (req, reply) => {
+    const query = req.query as { siteKey?: string };
+    if (!query.siteKey) {
+      reply.code(400).send({ error: '缺少 siteKey' });
+      return;
+    }
+    try {
+      return await spiderService.home(query.siteKey, true);
+    } catch (err) {
+      reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/spider/category', async (req, reply) => {
+    const query = req.query as { siteKey?: string; tid?: string; page?: string; extend?: string };
+    if (!query.siteKey || !query.tid) {
+      reply.code(400).send({ error: '缺少 siteKey 或 tid' });
+      return;
+    }
+    let extend: Record<string, string> = {};
+    if (query.extend) {
+      try {
+        extend = JSON.parse(query.extend) as Record<string, string>;
+      } catch {
+        // ignore invalid extend
+      }
+    }
+    try {
+      return await spiderService.category(
+        query.siteKey,
+        query.tid,
+        Math.max(1, Number(query.page || 1)),
+        Object.keys(extend).length > 0,
+        extend,
+      );
+    } catch (err) {
+      reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/spider/detail', async (req, reply) => {
+    const query = req.query as { siteKey?: string; id?: string };
+    if (!query.siteKey || !query.id) {
+      reply.code(400).send({ error: '缺少 siteKey 或 id' });
+      return;
+    }
+    try {
+      const info = await spiderService.detail(query.siteKey, query.id);
+      return {
+        info,
+        favorited: store.isFavorite(query.siteKey, query.id),
+        history: store.getWatchHistoryItem(query.siteKey, query.id) ?? null,
+      };
+    } catch (err) {
+      reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/spider/search', async (req, reply) => {
+    const query = req.query as { keyword?: string; siteKey?: string; page?: string };
+    const keyword = (query.keyword || '').trim();
+    if (!keyword) {
+      reply.code(400).send({ error: '请输入搜索关键词' });
+      return;
+    }
+    store.addSearchHistory(keyword);
+
+    try {
+      if (query.siteKey) {
+        const items = await spiderService.search(query.siteKey, keyword, false, Number(query.page || 1));
+        const site = configService.getSite(query.siteKey);
+        return {
+          groups: items.length > 0 ? [{ siteKey: query.siteKey, siteName: site?.name ?? query.siteKey, items }] : [],
+        };
+      }
+      const groups = await spiderService.aggregateSearch(keyword);
+      return { groups };
+    } catch (err) {
+      reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/search/history', async () => ({
+    items: store.getState().searchHistory,
+  }));
+
+  app.delete('/api/search/history', async () => {
+    store.clearSearchHistory();
+    return { items: [] };
+  });
+
+  // SSE 流式并发搜索全部站点，每完成一个站点立刻推送结果（供 TMDB 搜索页和详情页找源实时展示进度）
+  app.get('/api/spider/search/stream', async (req, reply) => {
+    const query = req.query as { keyword?: string };
+    const keyword = (query.keyword || '').trim();
+    if (!keyword) {
+      reply.code(400).send({ error: '请输入搜索关键词' });
+      return;
+    }
+    store.addSearchHistory(keyword);
+
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    let closed = false;
+    req.raw.on('close', () => {
+      closed = true;
+    });
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (closed || raw.writableEnded) return;
+      raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const sites = spiderService.getSearchableSites();
+    const total = sites.length;
+    sendEvent({ type: 'start', total });
+
+    if (total === 0) {
+      sendEvent({ type: 'done', finished: 0, total: 0 });
+      raw.end();
+      return;
+    }
+
+    let finished = 0;
+    let cursor = 0;
+    const concurrency = Math.min(8, total);
+
+    const worker = async () => {
+      while (!closed) {
+        const idx = cursor++;
+        if (idx >= total) return;
+        const site = sites[idx];
+        let items: Awaited<ReturnType<typeof spiderService.search>> = [];
+        let error: string | undefined;
+        try {
+          items = await Promise.race([
+            spiderService.search(site.key, keyword, true, 1),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000)),
+          ]);
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err);
+        }
+        finished += 1;
+        sendEvent({
+          type: 'site',
+          finished,
+          total,
+          siteKey: site.key,
+          siteName: site.name,
+          items,
+          error,
+        });
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    sendEvent({ type: 'done', finished, total });
+    if (!raw.writableEnded) {
+      raw.end();
+    }
+  });
+
+  // 批量并发拉取候选站点详情（供 TMDB 详情页 SourceFinder 使用）
+  app.post('/api/spider/details/batch', async req => {
+    const body = (req.body ?? {}) as {
+      targets?: Array<{ siteKey: string; vodId: string }>;
+    };
+    const targets = Array.isArray(body.targets) ? body.targets.slice(0, 30) : [];
+    const results: Array<{ siteKey: string; siteName: string; vodId: string; info: Awaited<ReturnType<typeof spiderService.detail>> }> = [];
+
+    let cursor = 0;
+    const concurrency = Math.min(4, Math.max(1, targets.length));
+
+    const worker = async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= targets.length) return;
+        const target = targets[idx];
+        if (!target?.siteKey || !target?.vodId) continue;
+        try {
+          const info = await Promise.race([
+            spiderService.detail(target.siteKey, target.vodId),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000)),
+          ]);
+          if (info.sources.length > 0) {
+            const site = configService.getSite(target.siteKey);
+            results.push({
+              siteKey: target.siteKey,
+              siteName: site?.name ?? target.siteKey,
+              vodId: target.vodId,
+              info,
+            });
+          }
+        } catch {
+          // 单站失败跳过
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    return { results };
+  });
+
+  // 解析播放地址并签发代理会话
+  app.post('/api/spider/play', async (req, reply) => {
+    const body = (req.body ?? {}) as { siteKey?: string; flag?: string; id?: string; probe?: boolean };
+    if (!body.siteKey || !body.id) {
+      reply.code(400).send({ error: '缺少 siteKey 或播放 id' });
+      return;
+    }
+    try {
+      const content = await spiderService.play(body.siteKey, body.flag ?? '', body.id);
+      if (!content.url) {
+        reply.code(404).send({ error: '该剧集未能解析出有效播放地址' });
+        return;
+      }
+
+      const session = proxyService.createSession({
+        url: content.url,
+        headers: content.header,
+        format: content.format,
+        subs: content.subs,
+      });
+
+      const subs = content.subs.map((s, idx) => ({
+        ...s,
+        proxyUrl: `/api/proxy/subtitle/${session.id}/${idx}`,
+      }));
+
+      // 默认给直连代理 URL，并按需做快速 ffprobe 检测
+      const probe = body.probe ? await transcodeService.probe(session) : null;
+
+      return {
+        sessionId: session.id,
+        proxyUrl: `/api/proxy/stream/${session.id}`,
+        rawUrl: content.url,
+        hasCustomHeaders: Boolean(content.header && Object.keys(content.header).length > 0),
+        parse: content.parse,
+        format: content.format,
+        danmaku: content.danmaku,
+        subs,
+        probe,
+      };
+    } catch (err) {
+      reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // 对已有播放会话按需做 ffprobe 探测
+  app.get('/api/play/:sessionId/probe', async (req, reply) => {
+    const { sessionId } = req.params as { sessionId: string };
+    const session = proxyService.getSession(sessionId);
+    if (!session) {
+      reply.code(404).send({ error: '播放会话已过期' });
+      return;
+    }
+    return transcodeService.probe(session);
+  });
+
+  // 启动 FFmpeg Remux / VideoToolbox HLS
+  app.post('/api/play/:sessionId/transcode', async (req, reply) => {
+    const { sessionId } = req.params as { sessionId: string };
+    const body = (req.body ?? {}) as { mode?: TranscodeMode; startTime?: number; audioTrack?: number };
+    const session = proxyService.getSession(sessionId);
+    if (!session) {
+      reply.code(404).send({ error: '播放会话已过期' });
+      return;
+    }
+    try {
+      return await transcodeService.startJob(session, {
+        mode: body.mode || 'remux',
+        startTime: body.startTime,
+        audioTrack: body.audioTrack,
+      });
+    } catch (err) {
+      reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/transcode/:jobId', async req => {
+    const { jobId } = req.params as { jobId: string };
+    transcodeService.stopJob(jobId);
+    return { ok: true };
+  });
+
+  app.get('/api/transcode/:jobId/:filename', async (req, reply) => {
+    const { jobId, filename } = req.params as { jobId: string; filename: string };
+    const filePath = transcodeService.getJobFile(jobId, filename);
+    if (!filePath) {
+      reply.code(404).send({ error: '切片尚未就绪或任务已结束' });
+      return;
+    }
+    if (filename.endsWith('.m3u8')) {
+      reply.header('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      reply.header('Cache-Control', 'no-cache');
+    } else if (filename.endsWith('.ts')) {
+      reply.header('Content-Type', 'video/mp2t');
+      reply.header('Cache-Control', 'private, max-age=3600');
+    }
+    return reply.send(fs.createReadStream(filePath));
+  });
+
+  // 代理路由：流媒体、字幕、图片
+  app.route({
+    method: ['GET', 'HEAD'],
+    url: '/api/proxy/stream/:sessionId',
+    handler: (req, reply) =>
+      proxyService.proxyStream(
+        req as FastifyRequest<{ Params: { sessionId: string }; Querystring: { u?: string } }>,
+        reply as FastifyReply,
+      ),
+  });
+
+  app.get('/api/proxy/subtitle/:sessionId/:index', (req, reply) =>
+    proxyService.proxySubtitle(
+      req as FastifyRequest<{ Params: { sessionId: string; index: string } }>,
+      reply as FastifyReply,
+    ),
+  );
+
+  app.get('/api/proxy/image', (req, reply) =>
+    proxyService.proxyImage(
+      req as FastifyRequest<{ Querystring: { url?: string } }>,
+      reply as FastifyReply,
+    ),
+  );
+
+  // 观看历史
+  app.get('/api/history', async () => ({
+    items: store.getWatchHistory(),
+  }));
+
+  app.post('/api/history', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      siteKey?: string;
+      siteName?: string;
+      vodId?: string;
+      vodName?: string;
+      vodPic?: string;
+      sourceIndex?: number;
+      episodeIndex?: number;
+      playFlag?: string;
+      episodeName?: string;
+      progress?: number;
+      duration?: number;
+    };
+    if (!body.siteKey || !body.vodId || !body.vodName) {
+      reply.code(400).send({ error: '缺少历史记录必填字段' });
+      return;
+    }
+    const item = store.upsertWatchHistory({
+      siteKey: body.siteKey,
+      siteName: body.siteName,
+      vodId: body.vodId,
+      vodName: body.vodName,
+      vodPic: body.vodPic,
+      sourceIndex: Number(body.sourceIndex ?? 0),
+      episodeIndex: Number(body.episodeIndex ?? 0),
+      playFlag: body.playFlag,
+      episodeName: body.episodeName,
+      progress: Number(body.progress ?? 0),
+      duration: Number(body.duration ?? 0),
+    });
+    return { item };
+  });
+
+  app.delete('/api/history/:id', async req => {
+    const { id } = req.params as { id: string };
+    store.deleteWatchHistory(decodeURIComponent(id));
+    return { ok: true };
+  });
+
+  app.delete('/api/history', async () => {
+    store.clearWatchHistory();
+    return { ok: true };
+  });
+
+  // 收藏
+  app.get('/api/favorites', async () => ({
+    items: store.getFavorites(),
+  }));
+
+  app.post('/api/favorites/toggle', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      siteKey?: string;
+      siteName?: string;
+      vodId?: string;
+      vodName?: string;
+      vodPic?: string;
+      vodRemarks?: string;
+    };
+    if (!body.siteKey || !body.vodId || !body.vodName) {
+      reply.code(400).send({ error: '缺少收藏必填字段' });
+      return;
+    }
+    return store.toggleFavorite({
+      siteKey: body.siteKey,
+      siteName: body.siteName,
+      vodId: body.vodId,
+      vodName: body.vodName,
+      vodPic: body.vodPic,
+      vodRemarks: body.vodRemarks,
+    });
+  });
+
+  app.delete('/api/favorites/:id', async req => {
+    const { id } = req.params as { id: string };
+    store.removeFavorite(decodeURIComponent(id));
+    return { ok: true };
+  });
+
+  // TMDB 刮削设置与元数据接口
+  app.get('/api/tmdb/settings', async () => {
+    const s = store.getTmdbSettings();
+    return {
+      enabled: s.enabled,
+      apiKey: s.apiKey,
+      proxy: s.proxy,
+      language: s.language,
+      cachedCount: tmdbService.cachedCount(),
+      usingBuiltInKey: !s.apiKey,
+    };
+  });
+
+  app.post('/api/tmdb/settings', async req => {
+    const body = (req.body ?? {}) as {
+      enabled?: boolean;
+      apiKey?: string;
+      proxy?: string;
+      language?: 'zh-CN' | 'zh-TW' | 'en-US';
+    };
+    const updated = store.updateTmdbSettings(body);
+    return {
+      enabled: updated.enabled,
+      apiKey: updated.apiKey,
+      proxy: updated.proxy,
+      language: updated.language,
+      cachedCount: tmdbService.cachedCount(),
+      usingBuiltInKey: !updated.apiKey,
+    };
+  });
+
+  app.post('/api/tmdb/test', async (_req, reply) => {
+    try {
+      return await tmdbService.testConnection();
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/tmdb/cache', async () => {
+    tmdbService.clearCache();
+    sourceStore.clearAll();
+    return { ok: true, cachedCount: 0 };
+  });
+
+  // TMDB 作品片源缓存（对应 iOS SourceStore）
+  app.get('/api/tmdb/sources/cache', async (req, reply) => {
+    const query = req.query as { type?: string; id?: string };
+    const mediaType: TMDBMediaType | null =
+      query.type === 'movie' || query.type === 'tv' ? query.type : null;
+    const id = Number.parseInt(query.id || '', 10);
+    if (!mediaType || !Number.isFinite(id)) {
+      reply.code(400).send({ error: '缺少有效的 type 或 id' });
+      return;
+    }
+    return { entry: sourceStore.get(mediaType, id) };
+  });
+
+  app.post('/api/tmdb/sources/cache', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      type?: TMDBMediaType;
+      id?: number;
+      entry?: SourceStoreEntry;
+    };
+    if ((body.type !== 'movie' && body.type !== 'tv') || !Number.isFinite(body.id) || !body.entry) {
+      reply.code(400).send({ error: '参数无效' });
+      return;
+    }
+    const saved = sourceStore.save(body.type, body.id!, body.entry);
+    return { entry: saved };
+  });
+
+  app.get('/api/tmdb/search', async (req, reply) => {
+    const query = req.query as { q?: string };
+    const q = (query.q || '').trim();
+    if (!q) {
+      return { items: [], parsedQuery: '', season: null };
+    }
+    try {
+      const parsed = parseTitle(q);
+      const searchWord = parsed.query || q;
+      const items = await tmdbService.search(searchWord);
+      return { items, parsedQuery: searchWord, season: parsed.season };
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/tmdb/detail', async (req, reply) => {
+    const query = req.query as { type?: string; id?: string; season?: string };
+    const mediaType: TMDBMediaType | null =
+      query.type === 'movie' || query.type === 'tv' ? query.type : null;
+    const id = Number.parseInt(query.id || '', 10);
+    const season = Number.parseInt(query.season || '1', 10) || 1;
+    if (!mediaType || !Number.isFinite(id)) {
+      reply.code(400).send({ error: '缺少有效的 TMDB mediaType 或 id' });
+      return;
+    }
+    const metadata = await tmdbService.loadById(mediaType, id, season);
+    if (!metadata) {
+      reply.code(404).send({ error: '无法获取 TMDB 作品资料' });
+      return;
+    }
+    return { metadata };
+  });
+
+  app.post('/api/tmdb/match', async req => {
+    const body = (req.body ?? {}) as {
+      siteKey?: string;
+      vodName?: string;
+      year?: string;
+      episodeCount?: number;
+      episodeNames?: string[];
+      season?: number;
+    };
+    if (!body.siteKey || !body.vodName) {
+      return { metadata: null, matchedEpisodes: [] };
+    }
+    const metadata = await tmdbService.metadataForSite({
+      siteKey: body.siteKey,
+      vodName: body.vodName,
+      year: body.year,
+      episodeCount: Number(body.episodeCount ?? 1),
+      seasonOverride: typeof body.season === 'number' ? body.season : undefined,
+    });
+    const matchedEpisodes =
+      metadata && Array.isArray(body.episodeNames) && body.episodeNames.length > 0
+        ? matchEpisodesBatch(body.episodeNames, metadata)
+        : [];
+    return { metadata, matchedEpisodes };
+  });
+
+  app.post('/api/tmdb/override', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      siteKey?: string;
+      vodName?: string;
+      mediaType?: TMDBMediaType | null;
+      tmdbID?: number | null;
+    };
+    if (!body.siteKey || !body.vodName) {
+      reply.code(400).send({ error: '缺少 siteKey 或 vodName' });
+      return;
+    }
+    tmdbService.setOverride(body.siteKey, body.vodName, body.mediaType ?? null, body.tmdbID ?? null);
+    return { ok: true };
+  });
+
+  // 单集手动对应 TMDB 分集（与 iOS episodeOverrides 一致）
+  app.get('/api/tmdb/episodes/overrides', async req => {
+    const query = req.query as { key?: string };
+    if (!query.key) return { overrides: {} };
+    return { overrides: store.getEpisodeOverrides(query.key) };
+  });
+
+  app.post('/api/tmdb/episodes/override', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      groupKey?: string;
+      episodeName?: string;
+      ref?: string | null;
+    };
+    if (!body.groupKey || !body.episodeName) {
+      reply.code(400).send({ error: '缺少 groupKey 或 episodeName' });
+      return;
+    }
+    const overrides = store.setEpisodeOverride(body.groupKey, body.episodeName, body.ref ?? null);
+    return { overrides };
+  });
+
+  // AI 辅助分集匹配设置与执行
+  app.get('/api/tmdb/ai/settings', async () => store.getAiMatchSettings());
+
+  app.post('/api/tmdb/ai/settings', async req => {
+    const body = (req.body ?? {}) as {
+      enabled?: boolean;
+      baseURL?: string;
+      apiKey?: string;
+      model?: string;
+    };
+    return store.updateAiMatchSettings(body);
+  });
+
+  app.post('/api/tmdb/ai/match', async req => {
+    const body = (req.body ?? {}) as {
+      groupKey?: string;
+      title?: string;
+      names?: string[];
+      tmdbType?: TMDBMediaType;
+      tmdbID?: number;
+      season?: number;
+    };
+    if (!aiMatcherService.isConfigured() || !body.groupKey || !body.names?.length || !body.tmdbID) {
+      return { matches: {} };
+    }
+    const metadata = await tmdbService.loadById(body.tmdbType || 'tv', body.tmdbID, body.season || 1);
+    if (!metadata) return { matches: {} };
+    const matches = await aiMatcherService.matchPending({
+      groupKey: body.groupKey,
+      title: body.title || metadata.title,
+      names: body.names,
+      metadata,
+    });
+    return { matches };
+  });
+}

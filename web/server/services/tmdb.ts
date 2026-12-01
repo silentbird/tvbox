@@ -1,0 +1,775 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  TMDBEpisode,
+  TMDBMediaType,
+  TMDBPerson,
+  TMDBSearchItem,
+  TMDBSeason,
+  VodMetadata,
+} from '../types.js';
+import { store } from './store.js';
+
+const BUILT_IN_API_KEY = '18ecaade61d81dcfbcfd19966163bd7b';
+const MATCHED_TTL_MS = 7 * 24 * 3600 * 1000;
+const UNMATCHED_TTL_MS = 24 * 3600 * 1000;
+
+interface CacheEntry {
+  metadata: VodMetadata | null;
+  date: number;
+}
+
+const CN_DIGITS: Record<string, number> = {
+  一: 1,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+
+function chineseNumber(text: string): number | null {
+  if (text === '十') return 10;
+  const tenIdx = text.indexOf('十');
+  if (tenIdx >= 0) {
+    const tens = tenIdx > 0 ? CN_DIGITS[text[0]] ?? 1 : 1;
+    const ones = tenIdx + 1 < text.length ? CN_DIGITS[text[tenIdx + 1]] ?? 0 : 0;
+    return tens * 10 + ones;
+  }
+  return text.length > 0 ? CN_DIGITS[text[0]] ?? null : null;
+}
+
+export function parseTitle(name: string): { query: string; season: number | null } {
+  let query = name.replace(/[\[【(（][^\]】)）]*[\]】)）]/g, ' ');
+  let season: number | null = null;
+  const patterns: RegExp[] = [
+    /第\s*([0-9一二三四五六七八九十]+)\s*季/,
+    /season\s*([0-9]+)/i,
+    /\bS([0-9]{1,2})$/i,
+  ];
+  for (const regex of patterns) {
+    const match = query.match(regex);
+    if (match && match[1]) {
+      const parsed = Number.parseInt(match[1], 10);
+      season = Number.isFinite(parsed) ? parsed : chineseNumber(match[1]);
+      query = query.replace(match[0], ' ');
+      break;
+    }
+  }
+  return { query: query.replace(/\s+/g, ' ').trim(), season };
+}
+
+function normalizeText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+function isPlaceholderEpisodeName(name?: string): boolean {
+  if (!name || !name.trim()) return true;
+  return /^(第\s*\d+\s*[集話话]|Episode\s*\d+)$/i.test(name.trim());
+}
+
+function shiftDate(dateStr: string, days: number): string {
+  const m = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return dateStr;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days));
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function parseOverride(value: string): { type: TMDBMediaType; id: number } | null {
+  const parts = value.split(':');
+  if (parts.length !== 2) return null;
+  const type = parts[0] === 'movie' || parts[0] === 'tv' ? parts[0] : null;
+  const id = Number.parseInt(parts[1], 10);
+  if (!type || !Number.isFinite(id)) return null;
+  return { type, id };
+}
+
+// MARK: - EpisodeMatcher (对应 iOS EpisodeMatcher.swift)
+
+function cleanEpisodeName(name: string): string {
+  return name
+    .replace(/[\[【(（][^\]】)）]*[\]】)）]/g, ' ')
+    .replace(/\.(mkv|mp4|avi|ts|flv|rmvb|mov|m4v|webm|iso)\s*$/i, '')
+    .trim();
+}
+
+function varietyKey(name: string): { airDate: string | null; title: string; isPart: boolean } {
+  let title = cleanEpisodeName(name);
+  let airDate: string | null = null;
+  const dateMatch = title.match(/(20\d{2})[.-]?(0[1-9]|1[0-2])[.-]?(0[1-9]|[12]\d|3[01])(?!\d)/);
+  if (dateMatch) {
+    airDate = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}`;
+    title = title.replace(dateMatch[0], ' ').replace(/\s+/g, ' ').trim();
+  }
+  const isPart = /[上中下]$|加更|彩蛋|先导|花絮|纯享|特辑|特别篇/.test(title);
+  return { airDate, title, isPart };
+}
+
+function extractEpisodeNumber(name: string): number | null {
+  const cleaned = cleanEpisodeName(name);
+  const patterns: RegExp[] = [
+    /第?\s*(\d{1,4})\s*[集话話]/,
+    /episode\s*(\d{1,4})/i,
+    /(?<![a-z])(?:s\d{1,2}\s*)?ep?\s*(\d{1,4})(?!\d)/i,
+    /^\s*(\d{1,4})\s*$/,
+    /^(\d{1,3})(?=[\s._-])/,
+  ];
+  for (const regex of patterns) {
+    const m = cleaned.match(regex);
+    if (m && m[1]) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+function normalizeVariety(text: string): string {
+  return text
+    .toLowerCase()
+    .replaceAll('期', '集')
+    .replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+export function matchEpisodeForSite(
+  episodeName: string,
+  index: number,
+  numberByOrder: boolean,
+  metadata: VodMetadata,
+): TMDBEpisode | null {
+  const parsedNumber = extractEpisodeNumber(episodeName);
+  const variety = varietyKey(episodeName);
+
+  if (variety.isPart || variety.airDate !== null || parsedNumber === null) {
+    const all = [...metadata.episodes, ...metadata.specials];
+    const candidates = variety.airDate
+      ? all.filter(ep => ep.airDate === variety.airDate)
+      : all;
+    const key = normalizeVariety(variety.title);
+    if (key) {
+      const hit = candidates.find(ep => {
+        const epKey = normalizeVariety(ep.name ?? '');
+        return (
+          epKey.length > 0 &&
+          (epKey.includes(key) || (key.includes(epKey) && /\d/.test(epKey)))
+        );
+      });
+      if (hit) return hit;
+    }
+    if (variety.airDate && candidates.length === 1) {
+      return candidates[0];
+    }
+  }
+
+  const num = (variety.isPart ? null : parsedNumber) ?? (numberByOrder ? index + 1 : null);
+  if (num !== null) {
+    return metadata.episodes.find(ep => ep.number === num) ?? null;
+  }
+  return null;
+}
+
+export function matchEpisodesBatch(
+  episodeNames: string[],
+  metadata: VodMetadata,
+): Array<TMDBEpisode | null> {
+  const numberByOrder = !episodeNames.some(n => /\d/.test(n));
+  return episodeNames.map((name, idx) => matchEpisodeForSite(name, idx, numberByOrder, metadata));
+}
+
+// MARK: - TMDB Service
+
+class TMDBService {
+  private memoryCache = new Map<string, CacheEntry>();
+  private readonly cacheDir: string;
+
+  constructor() {
+    this.cacheDir = path.join(store.dataDir, 'tmdb-cache');
+  }
+
+  getEffectiveSettings() {
+    const s = store.getTmdbSettings();
+    const proxy = s.proxy.replace(/\/+$/, '');
+    return {
+      enabled: s.enabled,
+      hasCustomKey: Boolean(s.apiKey),
+      apiKey: s.apiKey || BUILT_IN_API_KEY,
+      proxy,
+      language: s.language,
+      apiBase: proxy || 'https://api.tmdb.org',
+      imageBase: proxy || 'https://image.tmdb.org',
+    };
+  }
+
+  isConfigured(): boolean {
+    const s = this.getEffectiveSettings();
+    return s.enabled && Boolean(s.apiKey);
+  }
+
+  cacheKey(siteKey: string, vodName: string): string {
+    return `${siteKey}|${vodName}`;
+  }
+
+  private cacheFile(key: string): string {
+    const encoded = Buffer.from(key, 'utf8')
+      .toString('base64')
+      .replaceAll('/', '_')
+      .replaceAll('+', '-')
+      .replaceAll('=', '');
+    return path.join(this.cacheDir, `${encoded}.json`);
+  }
+
+  private readCache(key: string): CacheEntry | null {
+    const mem = this.memoryCache.get(key);
+    if (mem) return mem;
+    const file = this.cacheFile(key);
+    if (!fs.existsSync(file)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as CacheEntry;
+      this.memoryCache.set(key, parsed);
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeCache(key: string, entry: CacheEntry): void {
+    this.memoryCache.set(key, entry);
+    try {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      fs.writeFileSync(this.cacheFile(key), JSON.stringify(entry), 'utf8');
+    } catch {
+      // ignore disk cache write failure
+    }
+  }
+
+  private removeCache(key: string): void {
+    this.memoryCache.delete(key);
+    try {
+      fs.unlinkSync(this.cacheFile(key));
+    } catch {
+      // ignore
+    }
+  }
+
+  cachedCount(): number {
+    try {
+      if (!fs.existsSync(this.cacheDir)) return 0;
+      return fs.readdirSync(this.cacheDir).filter(f => f.endsWith('.json')).length;
+    } catch {
+      return 0;
+    }
+  }
+
+  clearCache(): void {
+    this.memoryCache.clear();
+    try {
+      fs.rmSync(this.cacheDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+
+  private async getJson<T>(
+    apiPath: string,
+    query: Record<string, string> = {},
+    languageOverride?: string,
+  ): Promise<T> {
+    const settings = this.getEffectiveSettings();
+    if (!settings.apiKey) {
+      throw new Error('未填写 TMDB API Key');
+    }
+
+    const url = new URL(`${settings.apiBase}/3${apiPath}`);
+    for (const [k, v] of Object.entries(query)) {
+      url.searchParams.set(k, v);
+    }
+    url.searchParams.set('language', languageOverride ?? settings.language);
+
+    const isBearer = settings.apiKey.startsWith('eyJ');
+    if (!isBearer) {
+      url.searchParams.set('api_key', settings.apiKey);
+    }
+
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (isBearer) {
+      headers.Authorization = `Bearer ${settings.apiKey}`;
+    }
+
+    const res = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (res.status === 401) {
+      throw new Error('TMDB API Key 无效');
+    }
+    if (!res.ok) {
+      throw new Error(`TMDB 接口返回错误 (${res.status})`);
+    }
+    return (await res.json()) as T;
+  }
+
+  async testConnection(): Promise<{ ok: boolean; imageBase: string }> {
+    await this.getJson('/configuration');
+    return { ok: true, imageBase: this.getEffectiveSettings().imageBase };
+  }
+
+  async search(query: string): Promise<TMDBSearchItem[]> {
+    const settings = this.getEffectiveSettings();
+    const res = await this.getJson<{
+      results?: Array<{
+        id: number;
+        media_type?: string;
+        title?: string;
+        name?: string;
+        original_title?: string;
+        original_name?: string;
+        release_date?: string;
+        first_air_date?: string;
+        poster_path?: string | null;
+        overview?: string;
+      }>;
+    }>('/search/multi', { query });
+
+    const out: TMDBSearchItem[] = [];
+    for (const item of res.results ?? []) {
+      if (item.media_type !== 'movie' && item.media_type !== 'tv') continue;
+      const title = item.title || item.name;
+      if (!title) continue;
+      const date = item.release_date || item.first_air_date || '';
+      out.push({
+        tmdbID: item.id,
+        mediaType: item.media_type,
+        title,
+        originalTitle: item.original_title || item.original_name || undefined,
+        year: date.length >= 4 ? date.slice(0, 4) : undefined,
+        posterPath: item.poster_path || undefined,
+        overview: item.overview || undefined,
+        imageBase: settings.imageBase,
+      });
+    }
+    return out;
+  }
+
+  private async matchAuto(
+    query: string,
+    year: string | undefined,
+    preferTV: boolean,
+  ): Promise<{ type: TMDBMediaType; id: number } | null> {
+    if (!query) return null;
+    const items = await this.search(query);
+    const normalizedQuery = normalizeText(query);
+    const targetYear = year ? Number.parseInt(year.slice(0, 4), 10) : NaN;
+
+    let best: { score: number; item: TMDBSearchItem } | null = null;
+    for (const item of items) {
+      const names = [item.title, item.originalTitle]
+        .filter((x): x is string => Boolean(x))
+        .map(normalizeText);
+      const isExact = names.includes(normalizedQuery);
+      const isPartial = names.some(
+        n => n.length > 0 && (n.includes(normalizedQuery) || normalizedQuery.includes(n)),
+      );
+      if (!isExact && !isPartial) continue;
+
+      let score = isExact ? 4 : 1;
+      let yearMatches = false;
+      const itemYear = item.year ? Number.parseInt(item.year, 10) : NaN;
+      if (Number.isFinite(targetYear) && Number.isFinite(itemYear)) {
+        const diff = Math.abs(itemYear - targetYear);
+        score += diff === 0 ? 3 : diff === 1 ? 1 : -3;
+        yearMatches = diff <= 1;
+      }
+      if (!isExact && !yearMatches) continue;
+      if ((item.mediaType === 'tv') === preferTV) score += 2;
+      if (!best || score > best.score) {
+        best = { score, item };
+      }
+    }
+    return best ? { type: best.item.mediaType, id: best.item.tmdbID } : null;
+  }
+
+  private pickLogo(
+    logos: Array<{ file_path: string; iso_639_1?: string | null }> | undefined,
+    originalLanguage?: string,
+  ): string | undefined {
+    if (!logos || logos.length === 0) return undefined;
+    const langPrefix = this.getEffectiveSettings().language.slice(0, 2);
+    const order: Array<string | null | undefined> = [langPrefix, 'en', originalLanguage, null];
+    for (const target of order) {
+      const found = logos.find(l => (l.iso_639_1 ?? null) === (target ?? null));
+      if (found) return found.file_path;
+    }
+    return logos[0]?.file_path;
+  }
+
+  private pickCertification(ratings: Array<[string | undefined, string | undefined]>): string | undefined {
+    const valid = ratings.filter(([, r]) => Boolean(r && r.trim()));
+    for (const region of ['CN', 'US', 'JP']) {
+      const hit = valid.find(([iso]) => iso === region);
+      if (hit?.[1]) return hit[1];
+    }
+    return valid[0]?.[1];
+  }
+
+  private makeEpisode(raw: {
+    episode_number: number;
+    name?: string;
+    overview?: string;
+    still_path?: string | null;
+    runtime?: number | null;
+    air_date?: string | null;
+  }): TMDBEpisode {
+    return {
+      number: raw.episode_number,
+      name: isPlaceholderEpisodeName(raw.name) ? undefined : raw.name,
+      overview: raw.overview?.trim() ? raw.overview : undefined,
+      stillPath: raw.still_path || undefined,
+      runtime: raw.runtime && raw.runtime > 0 ? raw.runtime : undefined,
+      airDate: raw.air_date || undefined,
+    };
+  }
+
+  private async loadTV(id: number, season: number): Promise<VodMetadata> {
+    const settings = this.getEffectiveSettings();
+    const imageLanguages = `${settings.language.slice(0, 2)},en,ja,null`;
+
+    const detail = await this.getJson<{
+      name: string;
+      original_name?: string;
+      overview?: string;
+      backdrop_path?: string | null;
+      poster_path?: string | null;
+      vote_average?: number;
+      genres?: Array<{ name: string }>;
+      first_air_date?: string;
+      episode_run_time?: number[];
+      number_of_episodes?: number;
+      original_language?: string;
+      seasons?: Array<{
+        season_number: number;
+        name?: string;
+        episode_count?: number;
+        air_date?: string;
+      }>;
+      aggregate_credits?: {
+        cast?: Array<{
+          name: string;
+          profile_path?: string | null;
+          roles?: Array<{ character?: string }>;
+        }>;
+        crew?: Array<{
+          name: string;
+          profile_path?: string | null;
+          jobs?: Array<{ job?: string }>;
+        }>;
+      };
+      content_ratings?: {
+        results?: Array<{ iso_3166_1?: string; rating?: string }>;
+      };
+      images?: {
+        logos?: Array<{ file_path: string; iso_639_1?: string | null }>;
+      };
+    }>(`/tv/${id}`, {
+      append_to_response: 'aggregate_credits,content_ratings,images',
+      include_image_language: imageLanguages,
+    });
+
+    type RawEp = {
+      episode_number: number;
+      name?: string;
+      overview?: string;
+      still_path?: string | null;
+      runtime?: number | null;
+      air_date?: string | null;
+    };
+
+    let episodes: TMDBEpisode[] = [];
+    let episodeCount = detail.number_of_episodes;
+
+    const allSeasons = detail.seasons ?? [];
+    if (allSeasons.some(s => s.season_number === season)) {
+      const seasonDetail = await this.getJson<{ episodes?: RawEp[] }>(`/tv/${id}/season/${season}`);
+      let rawEpisodes = seasonDetail.episodes ?? [];
+
+      const origLang = detail.original_language || '';
+      if (
+        origLang &&
+        !settings.language.startsWith(origLang) &&
+        rawEpisodes.some(ep => !ep.overview || isPlaceholderEpisodeName(ep.name))
+      ) {
+        try {
+          const origSeason = await this.getJson<{ episodes?: RawEp[] }>(
+            `/tv/${id}/season/${season}`,
+            {},
+            origLang,
+          );
+          const fallbackMap = new Map<number, RawEp>();
+          for (const ep of origSeason.episodes ?? []) {
+            if (!fallbackMap.has(ep.episode_number)) fallbackMap.set(ep.episode_number, ep);
+          }
+          rawEpisodes = rawEpisodes.map(ep => {
+            const other = fallbackMap.get(ep.episode_number);
+            if (!other) return ep;
+            return {
+              ...ep,
+              overview: ep.overview || other.overview,
+              name:
+                isPlaceholderEpisodeName(ep.name) && !isPlaceholderEpisodeName(other.name)
+                  ? other.name
+                  : ep.name,
+            };
+          });
+        } catch {
+          // ignore fallback error
+        }
+      }
+
+      episodes = rawEpisodes.map(ep => this.makeEpisode(ep));
+      episodeCount = rawEpisodes.length;
+    }
+
+    let specials: TMDBEpisode[] = [];
+    if (season !== 0 && allSeasons.some(s => s.season_number === 0)) {
+      const start = allSeasons.find(s => s.season_number === season)?.air_date;
+      if (start) {
+        try {
+          const specialSeason = await this.getJson<{ episodes?: RawEp[] }>(`/tv/${id}/season/0`);
+          const from = shiftDate(start, -30);
+          const nextDates = allSeasons
+            .filter(s => s.season_number > season && s.air_date)
+            .map(s => s.air_date!)
+            .sort();
+          const end = nextDates[0];
+          specials = (specialSeason.episodes ?? [])
+            .filter(ep => {
+              if (!ep.air_date) return false;
+              return ep.air_date >= from && (!end || ep.air_date < end);
+            })
+            .map(ep => this.makeEpisode(ep));
+        } catch {
+          // ignore specials error
+        }
+      }
+    }
+
+    const directors: TMDBPerson[] = (detail.aggregate_credits?.crew ?? [])
+      .filter(c => c.jobs?.some(j => j.job === 'Director' || j.job === 'Series Director'))
+      .slice(0, 2)
+      .map(c => ({
+        name: c.name,
+        profilePath: c.profile_path || undefined,
+        isDirector: true,
+      }));
+
+    const actors: TMDBPerson[] = (detail.aggregate_credits?.cast ?? []).slice(0, 20).map(c => ({
+      name: c.name,
+      character: c.roles?.[0]?.character || undefined,
+      profilePath: c.profile_path || undefined,
+      isDirector: false,
+    }));
+
+    const seasons: TMDBSeason[] = allSeasons
+      .filter(s => s.season_number > 0)
+      .map(s => ({
+        number: s.season_number,
+        name: s.name || undefined,
+        episodeCount: s.episode_count,
+        airDate: s.air_date || undefined,
+      }));
+
+    const ratings: Array<[string | undefined, string | undefined]> = (
+      detail.content_ratings?.results ?? []
+    ).map(r => [r.iso_3166_1, r.rating]);
+
+    return {
+      tmdbID: id,
+      mediaType: 'tv',
+      title: detail.name,
+      originalTitle: detail.original_name || undefined,
+      overview: detail.overview?.trim() ? detail.overview : undefined,
+      backdropPath: detail.backdrop_path || undefined,
+      posterPath: detail.poster_path || undefined,
+      logoPath: this.pickLogo(detail.images?.logos, detail.original_language),
+      rating: detail.vote_average && detail.vote_average > 0 ? detail.vote_average : undefined,
+      certification: this.pickCertification(ratings),
+      genres: (detail.genres ?? []).map(g => g.name),
+      releaseDate: seasons.find(s => s.number === season)?.airDate || detail.first_air_date || undefined,
+      runtime: detail.episode_run_time?.[0] ?? episodes[0]?.runtime,
+      episodeCount,
+      episodes,
+      specials,
+      cast: [...directors, ...actors],
+      seasons,
+      season,
+      imageBase: settings.imageBase,
+    };
+  }
+
+  private async loadMovie(id: number): Promise<VodMetadata> {
+    const settings = this.getEffectiveSettings();
+    const imageLanguages = `${settings.language.slice(0, 2)},en,ja,null`;
+
+    const detail = await this.getJson<{
+      title: string;
+      original_title?: string;
+      overview?: string;
+      backdrop_path?: string | null;
+      poster_path?: string | null;
+      vote_average?: number;
+      genres?: Array<{ name: string }>;
+      release_date?: string;
+      runtime?: number;
+      original_language?: string;
+      credits?: {
+        cast?: Array<{ name: string; character?: string; profile_path?: string | null }>;
+        crew?: Array<{ name: string; job?: string; profile_path?: string | null }>;
+      };
+      release_dates?: {
+        results?: Array<{
+          iso_3166_1?: string;
+          release_dates?: Array<{ certification?: string }>;
+        }>;
+      };
+      images?: {
+        logos?: Array<{ file_path: string; iso_639_1?: string | null }>;
+      };
+    }>(`/movie/${id}`, {
+      append_to_response: 'credits,release_dates,images',
+      include_image_language: imageLanguages,
+    });
+
+    const directors: TMDBPerson[] = (detail.credits?.crew ?? [])
+      .filter(c => c.job === 'Director')
+      .slice(0, 2)
+      .map(c => ({
+        name: c.name,
+        profilePath: c.profile_path || undefined,
+        isDirector: true,
+      }));
+
+    const actors: TMDBPerson[] = (detail.credits?.cast ?? []).slice(0, 20).map(c => ({
+      name: c.name,
+      character: c.character || undefined,
+      profilePath: c.profile_path || undefined,
+      isDirector: false,
+    }));
+
+    const ratings: Array<[string | undefined, string | undefined]> = (
+      detail.release_dates?.results ?? []
+    ).map(r => [r.iso_3166_1, r.release_dates?.find(x => x.certification?.trim())?.certification]);
+
+    return {
+      tmdbID: id,
+      mediaType: 'movie',
+      title: detail.title,
+      originalTitle: detail.original_title || undefined,
+      overview: detail.overview?.trim() ? detail.overview : undefined,
+      backdropPath: detail.backdrop_path || undefined,
+      posterPath: detail.poster_path || undefined,
+      logoPath: this.pickLogo(detail.images?.logos, detail.original_language),
+      rating: detail.vote_average && detail.vote_average > 0 ? detail.vote_average : undefined,
+      certification: this.pickCertification(ratings),
+      genres: (detail.genres ?? []).map(g => g.name),
+      releaseDate: detail.release_date || undefined,
+      runtime: detail.runtime && detail.runtime > 0 ? detail.runtime : undefined,
+      episodes: [],
+      specials: [],
+      cast: [...directors, ...actors],
+      seasons: [],
+      imageBase: settings.imageBase,
+    };
+  }
+
+  async loadById(type: TMDBMediaType, id: number, season = 1): Promise<VodMetadata | null> {
+    if (!this.isConfigured()) return null;
+    const key = `tmdb|${type}:${id}|${type === 'tv' ? season : 0}|${this.getEffectiveSettings().language}`;
+    const cached = this.readCache(key);
+    if (cached?.metadata && Date.now() - cached.date < MATCHED_TTL_MS) {
+      return { ...cached.metadata, imageBase: this.getEffectiveSettings().imageBase };
+    }
+    try {
+      const metadata = type === 'tv' ? await this.loadTV(id, season) : await this.loadMovie(id);
+      this.writeCache(key, { metadata, date: Date.now() });
+      return metadata;
+    } catch {
+      return cached?.metadata ?? null;
+    }
+  }
+
+  async metadataForSite(input: {
+    siteKey: string;
+    vodName: string;
+    year?: string;
+    episodeCount: number;
+    seasonOverride?: number;
+  }): Promise<VodMetadata | null> {
+    if (!this.isConfigured()) return null;
+
+    const baseKey = this.cacheKey(input.siteKey, input.vodName);
+    const cacheKeyWithSeason =
+      input.seasonOverride != null
+        ? `${baseKey}|S${input.seasonOverride}|${this.getEffectiveSettings().language}`
+        : `${baseKey}|${this.getEffectiveSettings().language}`;
+
+    const cached = this.readCache(cacheKeyWithSeason);
+    if (cached) {
+      const ttl = cached.metadata ? MATCHED_TTL_MS : UNMATCHED_TTL_MS;
+      if (Date.now() - cached.date < ttl) {
+        return cached.metadata
+          ? { ...cached.metadata, imageBase: this.getEffectiveSettings().imageBase }
+          : null;
+      }
+    }
+
+    const parsed = parseTitle(input.vodName);
+    const override = store.getTmdbSettings().overrides[baseKey];
+
+    try {
+      let target: { type: TMDBMediaType; id: number } | null = null;
+      if (override === 'none') {
+        target = null;
+      } else if (override) {
+        target = parseOverride(override);
+      } else {
+        target = await this.matchAuto(
+          parsed.query,
+          input.year,
+          input.episodeCount > 1 || parsed.season !== null,
+        );
+      }
+
+      let metadata: VodMetadata | null = null;
+      if (target) {
+        const season = input.seasonOverride ?? parsed.season ?? 1;
+        metadata = target.type === 'tv' ? await this.loadTV(target.id, season) : await this.loadMovie(target.id);
+      }
+
+      this.writeCache(cacheKeyWithSeason, { metadata, date: Date.now() });
+      return metadata;
+    } catch (err) {
+      console.warn(`[tmdb] 刮削失败 (${input.vodName}):`, err);
+      return cached?.metadata ?? null;
+    }
+  }
+
+  setOverride(siteKey: string, vodName: string, type: TMDBMediaType | null, id: number | null): void {
+    const baseKey = this.cacheKey(siteKey, vodName);
+    const value = type && id ? `${type}:${id}` : 'none';
+    store.setTmdbOverride(baseKey, value);
+    // 清除当前语言下的缓存
+    for (const lang of ['zh-CN', 'zh-TW', 'en-US']) {
+      this.removeCache(`${baseKey}|${lang}`);
+    }
+  }
+}
+
+export const tmdbService = new TMDBService();

@@ -1,0 +1,19 @@
+services:
+  tvbox:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tvbox-web
+    restart: unless-stopped
+    ports:
+      - "${PORT:-7979}:${PORT:-7979}"
+    environment:
+      - PORT=${PORT:-7979}
+      - HOST=0.0.0.0
+      - TVBOX_DATA_DIR=/app/data
+      # 对外暴露域名时务必在 .env 中设置强密码，保护 /api 与 /website 配置中心
+      - TVBOX_PASSWORD=${TVBOX_PASSWORD:-}
+      - LOG_LEVEL=${LOG_LEVEL:-warn}
+    volumes:
+      # 持久化配置、历史、收藏、CatNode 网盘 db.json、TMDB 元数据与片源缓存
+      - ./data:/app/data

@@ -1,0 +1,13 @@
+# VPS 上用 Caddy 反代到 Mac mini 的 TVBox Web（等域名审核通过后替换为你的域名）
+# 配合 Tailscale 或 FRP 打通 VPS -> Mac mini:7979 后，把上游地址改为 Mac mini 的 Tailscale IP 或 127.0.0.1:7979
+
+tv.example.com {
+    reverse_proxy 127.0.0.1:7979 {
+        # 必须关闭缓冲，保证 SSE 实时全站搜索进度和视频流式代理秒级响应
+        flush_interval -1
+        transport http {
+            read_timeout 3600s
+            write_timeout 3600s
+        }
+    }
+}

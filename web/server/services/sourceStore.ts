@@ -1,0 +1,116 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { TMDBMediaType, VodInfo } from '../types.js';
+import { configService } from './config.js';
+import { store } from './store.js';
+
+export interface StoredSourceHit {
+  siteKey: string;
+  siteName?: string;
+  vodId: string;
+  vodName: string;
+  vodYear?: string;
+}
+
+export interface StoredResolvedSource {
+  id: string;
+  siteKey: string;
+  siteName: string;
+  vodInfo: VodInfo;
+  confidence: 'sure' | 'possible';
+  reason: string | null;
+}
+
+export interface SourceStoreEntry {
+  keyword: string;
+  customKeyword?: string | null;
+  date: number;
+  siteCount: number;
+  hits: StoredSourceHit[];
+  /** key 为季数字符串（如 "1"、"2"，电影用 "0"） */
+  seasons: Record<string, StoredResolvedSource[]>;
+  /** 记住用户在每一季主动选过的站点与线路 */
+  selectedBySeason?: Record<string, { sourceId: string; flagIdx: number }>;
+}
+
+/** 对应 iOS SourceStore.swift：按 TMDB 作品持久化各站点检索结果，重启与刷新页面后秒开，点「重新检索」才覆盖 */
+class SourceStoreService {
+  private memoryCache = new Map<string, SourceStoreEntry>();
+  private readonly dir: string;
+
+  constructor() {
+    this.dir = path.join(store.dataDir, 'tmdb-sources');
+  }
+
+  private key(type: TMDBMediaType, id: number): string {
+    return `${type}_${id}`;
+  }
+
+  private filePath(cacheKey: string): string {
+    return path.join(this.dir, `${cacheKey}.json`);
+  }
+
+  get(type: TMDBMediaType, id: number): SourceStoreEntry | null {
+    const cacheKey = this.key(type, id);
+    let entry = this.memoryCache.get(cacheKey) ?? null;
+
+    if (!entry) {
+      const file = this.filePath(cacheKey);
+      if (!fs.existsSync(file)) return null;
+      try {
+        entry = JSON.parse(fs.readFileSync(file, 'utf8')) as SourceStoreEntry;
+        this.memoryCache.set(cacheKey, entry);
+      } catch {
+        return null;
+      }
+    }
+
+    // 过滤掉已不在当前配置里的站点（与 iOS restore(sites:) 一致）
+    const activeSites = new Map(configService.getSites().map(s => [s.key, s.name]));
+    if (activeSites.size === 0) return entry;
+
+    const filteredSeasons: Record<string, StoredResolvedSource[]> = {};
+    for (const [seasonKey, list] of Object.entries(entry.seasons ?? {})) {
+      filteredSeasons[seasonKey] = list
+        .filter(src => activeSites.has(src.siteKey))
+        .map(src => ({
+          ...src,
+          siteName: activeSites.get(src.siteKey) ?? src.siteName,
+        }));
+    }
+
+    return {
+      ...entry,
+      hits: (entry.hits ?? [])
+        .filter(h => activeSites.has(h.siteKey))
+        .map(h => ({ ...h, siteName: activeSites.get(h.siteKey) ?? h.siteName })),
+      seasons: filteredSeasons,
+    };
+  }
+
+  save(type: TMDBMediaType, id: number, entry: SourceStoreEntry): SourceStoreEntry {
+    const cacheKey = this.key(type, id);
+    this.memoryCache.set(cacheKey, entry);
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+      const file = this.filePath(cacheKey);
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(entry), 'utf8');
+      fs.renameSync(tmp, file);
+    } catch (err) {
+      console.warn('[source-store] 保存片源缓存失败:', err);
+    }
+    return entry;
+  }
+
+  clearAll(): void {
+    this.memoryCache.clear();
+    try {
+      fs.rmSync(this.dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export const sourceStore = new SourceStoreService();

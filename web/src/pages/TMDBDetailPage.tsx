@@ -1,0 +1,1262 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  ArrowLeft,
+  Check,
+  Clock,
+  Heart,
+  Layers,
+  Loader2,
+  Play,
+  RefreshCw,
+  Search,
+  Star,
+  User,
+  X,
+} from 'lucide-react';
+import { api, subscribeSiteSearch, tmdbImageUrl } from '../lib/api';
+import {
+  checkEpisodeMismatch,
+  matchEpisodeRef,
+  matchSource,
+  shouldNumberByOrder,
+  type SourceMatchResult,
+  type SourceMatchTarget,
+} from '../lib/tmdbMatcher';
+import { EpisodeShelf, TMDBPlaceholderShelf } from '../components/EpisodeShelf';
+import type {
+  MovieItem,
+  SourceStoreEntry,
+  StoredResolvedSource,
+  StoredSourceHit,
+  TMDBMediaType,
+  TMDBSearchItem,
+  VodInfo,
+} from '../lib/types';
+
+interface RouterState {
+  searchItem?: TMDBSearchItem;
+  candidates?: MovieItem[];
+  searchedAllSites?: boolean;
+}
+
+interface ResolvedVodSource {
+  id: string;
+  siteKey: string;
+  siteName: string;
+  vodInfo: VodInfo;
+  match: SourceMatchResult;
+}
+
+function formatRelativeTime(ts: number | null): string {
+  if (!ts) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86400)} 天前`;
+}
+
+function hitToMovie(h: StoredSourceHit): MovieItem {
+  return {
+    vod_id: h.vodId,
+    vod_name: h.vodName,
+    vod_year: h.vodYear,
+    sourceKey: h.siteKey,
+    sourceName: h.siteName,
+  };
+}
+
+function movieToHit(m: MovieItem): StoredSourceHit {
+  return {
+    siteKey: m.sourceKey || '',
+    siteName: m.sourceName,
+    vodId: m.vod_id,
+    vodName: m.vod_name,
+    vodYear: m.vod_year,
+  };
+}
+
+export function TMDBDetailPage() {
+  const { mediaType: rawType = 'tv', id: rawId = '' } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+
+  const mediaType: TMDBMediaType = rawType === 'movie' ? 'movie' : 'tv';
+  const tmdbId = Number.parseInt(rawId, 10);
+  const season =
+    mediaType === 'tv' ? Math.max(1, Number.parseInt(searchParams.get('season') || '1', 10) || 1) : 1;
+  const seasonKey = mediaType === 'tv' ? String(season) : '0';
+
+  const state = (location.state ?? {}) as RouterState;
+
+  const {
+    data: tmdbRes,
+    isLoading: tmdbLoading,
+    error: tmdbError,
+  } = useQuery({
+    queryKey: ['tmdb', 'detail', mediaType, tmdbId, season],
+    queryFn: () => api.tmdbDetail(mediaType, tmdbId, season),
+    enabled: Number.isFinite(tmdbId),
+    staleTime: 10 * 60_000,
+  });
+
+  const meta = tmdbRes?.metadata ?? null;
+
+  // 服务端持久化缓存（对应 iOS SourceStore）
+  const savedEntryRef = useRef<SourceStoreEntry | null>(null);
+  const [cacheHydrated, setCacheHydrated] = useState(false);
+  const [lastSearchDate, setLastSearchDate] = useState<number | null>(null);
+  const [cachedSiteCount, setCachedSiteCount] = useState<number>(0);
+
+  // 全季候选池 & 检索状态
+  const [allCandidates, setAllCandidates] = useState<MovieItem[]>(() => state.candidates ?? []);
+  const [hasSearchedSites, setHasSearchedSites] = useState<boolean>(false);
+  const [searchingSites, setSearchingSites] = useState(false);
+  const [searchProgress, setSearchProgress] = useState({ finished: 0, total: 0 });
+  const [customSearchQuery, setCustomSearchQuery] = useState<string | null>(null);
+  const [searchEpoch, setSearchEpoch] = useState(0);
+
+  // 已拉回详情的片源池（按 `${siteKey}|${vodId}` 缓存）
+  const detailCacheRef = useRef<Map<string, { siteKey: string; siteName: string; info: VodInfo }>>(
+    new Map(),
+  );
+  const requestedSetRef = useRef<Set<string>>(new Set());
+  const [detailCacheVersion, setDetailCacheVersion] = useState(0);
+  const [loadingDetailBatches, setLoadingDetailBatches] = useState(0);
+
+  // 选中的片源与线路
+  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+  const [selectedFlagIdx, setSelectedFlagIdx] = useState(0);
+
+  // 弹窗状态
+  const [showSourcePicker, setShowSourcePicker] = useState(false);
+  const [showKeywordModal, setShowKeywordModal] = useState(false);
+  const [keywordDraft, setKeywordDraft] = useState('');
+  const [togglingFav, setTogglingFav] = useState(false);
+
+  // 单集手动对应 & AI 匹配
+  const [episodeOverrides, setEpisodeOverrides] = useState<Record<string, string>>({});
+  const [aiMatches, setAiMatches] = useState<Record<string, string>>({});
+  const [isAiMatching, setIsAiMatching] = useState(false);
+
+  // 第一步：进入作品时先从服务端读取持久化片源缓存（刷新页面秒开，不重搜 90+ 站点！）
+  useEffect(() => {
+    if (!Number.isFinite(tmdbId)) return;
+    let cancelled = false;
+
+    setCacheHydrated(false);
+    savedEntryRef.current = null;
+    detailCacheRef.current.clear();
+    requestedSetRef.current.clear();
+
+    void api
+      .getSourceCache(mediaType, tmdbId)
+      .then(({ entry }) => {
+        if (cancelled) return;
+        savedEntryRef.current = entry;
+
+        if (entry) {
+          // 恢复全季 hits 和已缓存各季的详情
+          for (const seasonList of Object.values(entry.seasons ?? {})) {
+            for (const src of seasonList) {
+              const key = `${src.siteKey}|${src.vodInfo.vod_id}`;
+              detailCacheRef.current.set(key, {
+                siteKey: src.siteKey,
+                siteName: src.siteName,
+                info: src.vodInfo,
+              });
+              requestedSetRef.current.add(key);
+            }
+          }
+
+          // 合并路由带来的新候选与缓存 hits
+          const mergedHits = [...entry.hits.map(hitToMovie)];
+          const seen = new Set(mergedHits.map(m => `${m.sourceKey}|${m.vod_id}`));
+          for (const c of state.candidates ?? []) {
+            const k = `${c.sourceKey}|${c.vod_id}`;
+            if (!seen.has(k)) {
+              seen.add(k);
+              mergedHits.push(c);
+            }
+          }
+
+          setAllCandidates(mergedHits);
+          setLastSearchDate(entry.date);
+          setCachedSiteCount(entry.siteCount);
+          if (entry.customKeyword) {
+            setCustomSearchQuery(entry.customKeyword);
+          }
+          setHasSearchedSites(true);
+          setDetailCacheVersion(v => v + 1);
+        } else if (state.searchedAllSites && (state.candidates?.length ?? 0) > 0) {
+          // 搜索页已经扫完所有站点并把候选带过来了
+          setAllCandidates(state.candidates ?? []);
+          setLastSearchDate(Date.now());
+          setHasSearchedSites(true);
+        } else {
+          setAllCandidates(state.candidates ?? []);
+          setHasSearchedSites(false);
+        }
+        setCacheHydrated(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setHasSearchedSites(Boolean(state.searchedAllSites && (state.candidates?.length ?? 0) > 0));
+        setCacheHydrated(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mediaType, tmdbId]);
+
+  // 切季时恢复该季上次选中的站点和线路
+  useEffect(() => {
+    const savedSel = savedEntryRef.current?.selectedBySeason?.[seasonKey];
+    if (savedSel) {
+      setSelectedSourceId(savedSel.sourceId);
+      setSelectedFlagIdx(savedSel.flagIdx);
+    } else {
+      setSelectedSourceId(null);
+      setSelectedFlagIdx(0);
+    }
+  }, [seasonKey, cacheHydrated]);
+
+  const matchTarget = useMemo<SourceMatchTarget | null>(() => {
+    if (!meta) return null;
+    const titles = [meta.title, meta.originalTitle, customSearchQuery].filter((x): x is string =>
+      Boolean(x && x.trim()),
+    );
+    const yearNum = meta.releaseDate ? Number.parseInt(meta.releaseDate.slice(0, 4), 10) : null;
+    return {
+      mediaType: meta.mediaType,
+      titles,
+      season: meta.mediaType === 'tv' ? season : null,
+      year: yearNum && Number.isFinite(yearNum) ? yearNum : null,
+      episodeCount: meta.episodeCount ?? (meta.episodes.length > 0 ? meta.episodes.length : null),
+    };
+  }, [meta, season, customSearchQuery]);
+
+  const activeKeyword = customSearchQuery ?? meta?.title ?? state.searchItem?.title ?? '';
+
+  // 第二步：只有在服务端无缓存（或用户主动点“重新检索”/“换个片名”）时才流式扫全部站点
+  useEffect(() => {
+    if (!cacheHydrated || !activeKeyword || !matchTarget || hasSearchedSites) return;
+    let cancelled = false;
+
+    setSearchingSites(true);
+    setSearchProgress({ finished: 0, total: 0 });
+    const anySeasonTarget: SourceMatchTarget = { ...matchTarget, season: null };
+
+    const unsubscribe = subscribeSiteSearch(
+      activeKeyword,
+      evt => {
+        if (cancelled) return;
+        if (evt.type === 'start') {
+          setSearchProgress({ finished: 0, total: evt.total });
+          setCachedSiteCount(evt.total);
+        } else if (evt.type === 'site') {
+          setSearchProgress({ finished: evt.finished, total: evt.total });
+          setCachedSiteCount(evt.total);
+          if (evt.items.length > 0) {
+            const hits = evt.items.filter(
+              item => matchSource(item.vod_name, item.vod_year, anySeasonTarget) !== null,
+            );
+            if (hits.length > 0) {
+              setAllCandidates(prev => {
+                const seen = new Set(prev.map(p => `${p.sourceKey}|${p.vod_id}`));
+                const merged = [...prev];
+                for (const h of hits) {
+                  const key = `${h.sourceKey}|${h.vod_id}`;
+                  if (!seen.has(key)) {
+                    seen.add(key);
+                    merged.push(h);
+                  }
+                }
+                return merged;
+              });
+            }
+          }
+        } else if (evt.type === 'done') {
+          setSearchProgress({ finished: evt.finished, total: evt.total });
+          setCachedSiteCount(evt.total);
+          setLastSearchDate(Date.now());
+          setSearchingSites(false);
+          setHasSearchedSites(true);
+        }
+      },
+      () => {
+        if (!cancelled) {
+          setLastSearchDate(Date.now());
+          setSearchingSites(false);
+          setHasSearchedSites(true);
+        }
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [cacheHydrated, activeKeyword, matchTarget, hasSearchedSites, searchEpoch]);
+
+  // 过滤匹配当前季的候选站点（精准匹配排最前）
+  const seasonCandidates = useMemo(() => {
+    if (!matchTarget) return [] as Array<{ movie: MovieItem; match: SourceMatchResult }>;
+    const list: Array<{ movie: MovieItem; match: SourceMatchResult }> = [];
+    const seen = new Set<string>();
+    for (const movie of allCandidates) {
+      if (!movie.sourceKey) continue;
+      const key = `${movie.sourceKey}|${movie.vod_id}`;
+      if (seen.has(key)) continue;
+      const m = matchSource(movie.vod_name, movie.vod_year, matchTarget);
+      if (!m) continue;
+      seen.add(key);
+      list.push({ movie, match: m });
+    }
+    return list.sort(
+      (a, b) => (a.match.confidence === 'sure' ? -1 : 1) - (b.match.confidence === 'sure' ? -1 : 1),
+    );
+  }, [allCandidates, matchTarget]);
+
+  // 分批并发拉取尚未缓存详情的候选片源（如果该季已在 SourceStore 里恢复则 0 请求！）
+  useEffect(() => {
+    if (!cacheHydrated) return;
+
+    const surePending = seasonCandidates.filter(
+      ({ movie, match }) =>
+        match.confidence === 'sure' &&
+        !detailCacheRef.current.has(`${movie.sourceKey}|${movie.vod_id}`) &&
+        !requestedSetRef.current.has(`${movie.sourceKey}|${movie.vod_id}`),
+    );
+    const possiblePending = seasonCandidates
+      .filter(
+        ({ movie, match }) =>
+          match.confidence === 'possible' &&
+          !detailCacheRef.current.has(`${movie.sourceKey}|${movie.vod_id}`) &&
+          !requestedSetRef.current.has(`${movie.sourceKey}|${movie.vod_id}`),
+      )
+      .slice(0, 12);
+
+    const queue = [...surePending, ...possiblePending];
+    if (queue.length === 0) return;
+
+    let cancelled = false;
+    const batches: Array<typeof queue> = [];
+    for (let i = 0; i < queue.length; i += 10) {
+      batches.push(queue.slice(i, i + 10));
+    }
+
+    for (const item of queue) {
+      requestedSetRef.current.add(`${item.movie.sourceKey}|${item.movie.vod_id}`);
+    }
+
+    const runBatches = async () => {
+      setLoadingDetailBatches(c => c + 1);
+      try {
+        for (const batch of batches) {
+          if (cancelled) return;
+          try {
+            const res = await api.batchSpiderDetails(
+              batch.map(({ movie }) => ({ siteKey: movie.sourceKey!, vodId: movie.vod_id })),
+            );
+            if (cancelled) return;
+            for (const r of res.results) {
+              detailCacheRef.current.set(`${r.siteKey}|${r.vodId}`, {
+                siteKey: r.siteKey,
+                siteName: r.siteName,
+                info: r.info,
+              });
+            }
+            setDetailCacheVersion(v => v + 1);
+          } catch {
+            // 忽略单批异常
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingDetailBatches(c => Math.max(0, c - 1));
+        }
+      }
+    };
+
+    void runBatches();
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheHydrated, seasonCandidates]);
+
+  const loadingDetails = loadingDetailBatches > 0;
+
+  // 当前季全部可用片源（含集数复查）
+  const resolvedSources = useMemo<ResolvedVodSource[]>(() => {
+    void detailCacheVersion;
+    if (!matchTarget) return [];
+    const list: ResolvedVodSource[] = [];
+    for (const { movie, match } of seasonCandidates) {
+      const id = `${movie.sourceKey}|${movie.vod_id}`;
+      const cached = detailCacheRef.current.get(id);
+      if (!cached || cached.info.sources.length === 0) continue;
+
+      const maxEp = Math.max(0, ...cached.info.sources.map(s => s.episodes.length));
+      const mismatch = checkEpisodeMismatch(maxEp, matchTarget);
+      const finalMatch: SourceMatchResult = mismatch
+        ? {
+            confidence: 'possible',
+            reason: [match.reason, mismatch].filter(Boolean).join(' · '),
+          }
+        : match;
+
+      list.push({
+        id,
+        siteKey: cached.siteKey,
+        siteName: cached.siteName,
+        vodInfo: cached.info,
+        match: finalMatch,
+      });
+    }
+
+    return list.sort((a, b) => {
+      if (a.match.confidence !== b.match.confidence) {
+        return a.match.confidence === 'sure' ? -1 : 1;
+      }
+      const epA = Math.max(0, ...a.vodInfo.sources.map(s => s.episodes.length));
+      const epB = Math.max(0, ...b.vodInfo.sources.map(s => s.episodes.length));
+      return epB - epA;
+    });
+  }, [seasonCandidates, matchTarget, detailCacheVersion]);
+
+  const sureSources = useMemo(
+    () => resolvedSources.filter(s => s.match.confidence === 'sure'),
+    [resolvedSources],
+  );
+  const possibleSources = useMemo(
+    () => resolvedSources.filter(s => s.match.confidence === 'possible'),
+    [resolvedSources],
+  );
+
+  const isFindingSources = !cacheHydrated || searchingSites || loadingDetails;
+
+  // 持久化当前检索结果到服务端 SourceStore（搜索与拉详情均完成后写盘）
+  const persistCache = useCallback(
+    (overrideSelection?: { sourceId: string; flagIdx: number }) => {
+      if (!meta || !Number.isFinite(tmdbId)) return;
+      const existing = savedEntryRef.current;
+      const storedSources: StoredResolvedSource[] = resolvedSources.map(s => ({
+        id: s.id,
+        siteKey: s.siteKey,
+        siteName: s.siteName,
+        vodInfo: s.vodInfo,
+        confidence: s.match.confidence,
+        reason: s.match.reason,
+      }));
+      const selectedBySeason = { ...(existing?.selectedBySeason ?? {}) };
+      if (overrideSelection) {
+        selectedBySeason[seasonKey] = overrideSelection;
+      }
+
+      const nextEntry: SourceStoreEntry = {
+        keyword: activeKeyword || meta.title,
+        customKeyword: customSearchQuery,
+        date: lastSearchDate || Date.now(),
+        siteCount: cachedSiteCount || existing?.siteCount || 0,
+        hits: allCandidates.filter(m => m.sourceKey).map(movieToHit),
+        seasons: {
+          ...(existing?.seasons ?? {}),
+          [seasonKey]: storedSources,
+        },
+        selectedBySeason,
+      };
+      savedEntryRef.current = nextEntry;
+      void api.saveSourceCache(mediaType, tmdbId, nextEntry).catch(() => {
+        // ignore save error
+      });
+    },
+    [
+      meta,
+      tmdbId,
+      resolvedSources,
+      seasonKey,
+      activeKeyword,
+      customSearchQuery,
+      lastSearchDate,
+      cachedSiteCount,
+      allCandidates,
+      mediaType,
+    ],
+  );
+
+  const lastSavedSignatureRef = useRef<string>('');
+  useEffect(() => {
+    if (!cacheHydrated || !hasSearchedSites || searchingSites || loadingDetails || !meta) return;
+    const sig = `${mediaType}_${tmdbId}_${seasonKey}_${allCandidates.length}_${resolvedSources.map(s => s.id).join(',')}`;
+    if (lastSavedSignatureRef.current === sig) return;
+    lastSavedSignatureRef.current = sig;
+    persistCache();
+  }, [
+    cacheHydrated,
+    hasSearchedSites,
+    searchingSites,
+    loadingDetails,
+    meta,
+    mediaType,
+    tmdbId,
+    seasonKey,
+    allCandidates.length,
+    resolvedSources,
+    persistCache,
+  ]);
+
+  // 自动选用最佳片源
+  const activeVodSource = useMemo(() => {
+    if (selectedSourceId) {
+      const hit = resolvedSources.find(s => s.id === selectedSourceId);
+      if (hit) return hit;
+    }
+    if (sureSources.length > 0) return sureSources[0];
+    if (!isFindingSources && resolvedSources.length > 0) return resolvedSources[0];
+    return null;
+  }, [selectedSourceId, resolvedSources, sureSources, isFindingSources]);
+
+  const activeFlag =
+    activeVodSource?.vodInfo.sources[selectedFlagIdx] ?? activeVodSource?.vodInfo.sources[0] ?? null;
+
+  const handlePickSource = (sourceId: string, flagIdx: number) => {
+    setSelectedSourceId(sourceId);
+    setSelectedFlagIdx(flagIdx);
+    setShowSourcePicker(false);
+    persistCache({ sourceId, flagIdx });
+  };
+
+  // 手动触发「重新检索」：清空旧缓存并重新扫全部站点
+  const triggerFullRescan = (newCustomKeyword?: string) => {
+    if (newCustomKeyword !== undefined) {
+      setCustomSearchQuery(newCustomKeyword);
+    }
+    savedEntryRef.current = null;
+    detailCacheRef.current.clear();
+    requestedSetRef.current.clear();
+    lastSavedSignatureRef.current = '';
+    setAllCandidates([]);
+    setSelectedSourceId(null);
+    setSelectedFlagIdx(0);
+    setDetailCacheVersion(v => v + 1);
+    setHasSearchedSites(false);
+    setSearchEpoch(e => e + 1);
+  };
+
+  // 加载手动分集覆盖 & 按需触发 AI 匹配
+  const episodeGroupKey =
+    activeVodSource && meta
+      ? `${activeVodSource.siteKey}|${activeVodSource.vodInfo.vod_name}|${meta.tmdbID}|S${season}`
+      : '';
+
+  useEffect(() => {
+    if (!episodeGroupKey) {
+      setEpisodeOverrides({});
+      setAiMatches({});
+      return;
+    }
+    let cancelled = false;
+    setAiMatches({});
+    void api
+      .getEpisodeOverrides(episodeGroupKey)
+      .then(res => {
+        if (!cancelled) setEpisodeOverrides(res.overrides);
+      })
+      .catch(() => {
+        if (!cancelled) setEpisodeOverrides({});
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [episodeGroupKey]);
+
+  useEffect(() => {
+    if (!meta || meta.mediaType !== 'tv' || !activeFlag || !episodeGroupKey) return;
+    const names = activeFlag.episodes.map(e => e.name);
+    if (names.length <= 1) return;
+    const byOrder = shouldNumberByOrder(names);
+    const pending = names.filter(
+      (name, idx) =>
+        episodeOverrides[name] === undefined && matchEpisodeRef(name, idx, byOrder, meta) === null,
+    );
+    if (pending.length === 0) return;
+
+    let cancelled = false;
+    setIsAiMatching(true);
+    void api
+      .matchEpisodesWithAi({
+        groupKey: episodeGroupKey,
+        title: activeVodSource?.vodInfo.vod_name || meta.title,
+        names: pending,
+        tmdbType: meta.mediaType,
+        tmdbID: meta.tmdbID,
+        season,
+      })
+      .then(res => {
+        if (!cancelled && Object.keys(res.matches).length > 0) {
+          setAiMatches(prev => ({ ...prev, ...res.matches }));
+        }
+      })
+      .catch(() => {
+        // ignore
+      })
+      .finally(() => {
+        if (!cancelled) setIsAiMatching(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [meta, activeFlag, episodeGroupKey, episodeOverrides, activeVodSource, season]);
+
+  const handleSetEpisodeOverride = async (episodeName: string, ref: string | null) => {
+    if (!episodeGroupKey) return;
+    const res = await api.setEpisodeOverride(episodeGroupKey, episodeName, ref);
+    setEpisodeOverrides(res.overrides);
+  };
+
+  // 收藏与历史状态
+  const { data: favData } = useQuery({ queryKey: ['favorites'], queryFn: api.getFavorites });
+  const { data: historyData } = useQuery({ queryKey: ['history'], queryFn: api.getHistory });
+
+  const isFavorited = Boolean(
+    activeVodSource &&
+      favData?.items.some(
+        f => f.siteKey === activeVodSource.siteKey && f.vodId === activeVodSource.vodInfo.vod_id,
+      ),
+  );
+
+  const activeHistory = useMemo(() => {
+    if (!activeVodSource) return null;
+    return (
+      historyData?.items.find(
+        h => h.siteKey === activeVodSource.siteKey && h.vodId === activeVodSource.vodInfo.vod_id,
+      ) ?? null
+    );
+  }, [historyData, activeVodSource]);
+
+  const handleToggleFavorite = async () => {
+    if (!activeVodSource || !meta) return;
+    setTogglingFav(true);
+    try {
+      await api.toggleFavorite({
+        siteKey: activeVodSource.siteKey,
+        siteName: activeVodSource.siteName,
+        vodId: activeVodSource.vodInfo.vod_id,
+        vodName: meta.title,
+        vodPic: meta.posterPath
+          ? `${(meta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${meta.posterPath}`
+          : activeVodSource.vodInfo.vod_pic,
+        vodRemarks: activeVodSource.vodInfo.vod_remarks,
+      });
+      await queryClient.invalidateQueries({ queryKey: ['favorites'] });
+    } finally {
+      setTogglingFav(false);
+    }
+  };
+
+  const handleCustomKeywordSearch = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = keywordDraft.trim();
+    if (!trimmed) return;
+    setShowKeywordModal(false);
+    triggerFullRescan(trimmed);
+  };
+
+  const openPlay = (eIdx: number) => {
+    if (!activeVodSource || !activeFlag) return;
+    const sIdx = Math.max(0, activeVodSource.vodInfo.sources.indexOf(activeFlag));
+    navigate(
+      `/play/${encodeURIComponent(activeVodSource.siteKey)}/${encodeURIComponent(activeVodSource.vodInfo.vod_id)}?source=${sIdx}&ep=${eIdx}`,
+    );
+  };
+
+  if (tmdbLoading) {
+    return (
+      <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 text-zinc-400">
+        <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
+        <p className="text-sm">正在加载 TMDB 作品资料...</p>
+      </div>
+    );
+  }
+
+  if (tmdbError || !meta) {
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-16 text-center">
+        <p className="text-sm text-rose-300">
+          {tmdbError instanceof Error ? tmdbError.message : '加载 TMDB 详情失败'}
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate(-1)}
+          className="mt-4 rounded-xl bg-white/10 px-4 py-2 text-xs text-white hover:bg-white/15"
+        >
+          返回上一页
+        </button>
+      </div>
+    );
+  }
+
+  const backdropUrl = tmdbImageUrl(meta.imageBase, meta.backdropPath, 'w1280');
+  const posterUrl = tmdbImageUrl(meta.imageBase, meta.posterPath, 'w500');
+  const logoUrl = tmdbImageUrl(meta.imageBase, meta.logoPath, 'w500');
+  const relativeDateText = formatRelativeTime(lastSearchDate);
+
+  return (
+    <div className="relative pb-20">
+      {backdropUrl && (
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-[480px] overflow-hidden">
+          <img
+            src={backdropUrl}
+            alt=""
+            className="h-full w-full object-cover object-top opacity-45"
+          />
+          <div className="absolute inset-0 bg-gradient-to-b from-[#0b0c10]/35 via-[#0b0c10]/75 to-[#0b0c10]" />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#0b0c10]/90 via-[#0b0c10]/30 to-transparent" />
+        </div>
+      )}
+
+      <div className="relative mx-auto max-w-[1320px] px-4 pt-6 sm:px-6">
+        <div className="mb-6 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => navigate(-1)}
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-black/45 px-3.5 py-1.5 text-xs font-medium text-zinc-200 backdrop-blur-md hover:bg-white/12 hover:text-white"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            返回
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setKeywordDraft(customSearchQuery || meta.title);
+              setShowKeywordModal(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-black/45 px-3.5 py-1.5 text-xs font-medium text-zinc-300 backdrop-blur-md transition hover:border-amber-400/40 hover:text-amber-200"
+          >
+            <Search className="h-3.5 w-3.5 text-amber-400" />
+            换个片名找源
+          </button>
+        </div>
+
+        {/* 头部信息区 */}
+        <div className="flex flex-col gap-6 md:flex-row md:gap-8">
+          <div className="w-44 shrink-0 overflow-hidden rounded-2xl bg-zinc-900 shadow-2xl ring-1 ring-white/15 sm:w-52">
+            {posterUrl ? (
+              <img src={posterUrl} alt={meta.title} className="aspect-[2/3] w-full object-cover" />
+            ) : (
+              <div className="flex aspect-[2/3] items-center justify-center text-sm text-zinc-600">
+                暂无海报
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-1 flex-col justify-between">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-md bg-sky-400/15 px-2 py-0.5 text-xs font-medium text-sky-300 ring-1 ring-sky-400/25">
+                  TMDB · {meta.mediaType === 'tv' ? '剧集' : '电影'}
+                </span>
+                {meta.rating && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-emerald-400/15 px-2 py-0.5 text-xs font-semibold text-emerald-300">
+                    <Star className="h-3 w-3 fill-current" />
+                    {meta.rating.toFixed(1)}
+                  </span>
+                )}
+                {meta.certification && (
+                  <span className="rounded-md border border-white/20 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200">
+                    {meta.certification}
+                  </span>
+                )}
+                {meta.releaseDate && (
+                  <span className="rounded-md bg-white/8 px-2 py-0.5 text-xs text-zinc-300">
+                    {meta.releaseDate}
+                  </span>
+                )}
+                {meta.runtime && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-white/8 px-2 py-0.5 text-xs text-zinc-300">
+                    <Clock className="h-3 w-3 text-zinc-400" />
+                    {meta.runtime} 分钟
+                  </span>
+                )}
+              </div>
+
+              {logoUrl ? (
+                <div className="mt-4">
+                  <img
+                    src={logoUrl}
+                    alt={meta.title}
+                    className="max-h-20 max-w-xs object-contain drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)] sm:max-w-md"
+                  />
+                  <p className="mt-2 text-xs text-zinc-400">
+                    {meta.title}
+                    {meta.originalTitle && meta.originalTitle !== meta.title
+                      ? ` · ${meta.originalTitle}`
+                      : ''}
+                  </p>
+                </div>
+              ) : (
+                <div className="mt-3">
+                  <h1 className="text-2xl font-bold tracking-tight text-white sm:text-4xl">
+                    {meta.title}
+                  </h1>
+                  {meta.originalTitle && meta.originalTitle !== meta.title && (
+                    <p className="mt-1 text-sm text-zinc-400">{meta.originalTitle}</p>
+                  )}
+                </div>
+              )}
+
+              {meta.genres.length > 0 && (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {meta.genres.map(g => (
+                    <span
+                      key={g}
+                      className="rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-0.5 text-xs text-zinc-300"
+                    >
+                      {g}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {meta.overview && (
+                <p className="mt-4 max-w-3xl text-sm leading-6 text-zinc-200/90">{meta.overview}</p>
+              )}
+
+              {/* 多季选择器 */}
+              {meta.seasons.length > 1 && (
+                <div className="no-scrollbar mt-5 flex items-center gap-2 overflow-x-auto pb-1">
+                  {meta.seasons.map(s => {
+                    const active = s.number === season;
+                    return (
+                      <button
+                        key={s.number}
+                        type="button"
+                        onClick={() => setSearchParams({ season: String(s.number) }, { replace: true })}
+                        className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                          active
+                            ? 'bg-white text-zinc-950 shadow'
+                            : 'border border-white/10 bg-white/[0.05] text-zinc-300 hover:bg-white/10 hover:text-white'
+                        }`}
+                      >
+                        {s.name || `第 ${s.number} 季`}
+                        {s.episodeCount ? ` (${s.episodeCount})` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* 操作按钮栏 */}
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              {activeVodSource && activeFlag && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openPlay(
+                      activeHistory && activeHistory.sourceIndex === selectedFlagIdx
+                        ? activeHistory.episodeIndex
+                        : 0,
+                    )
+                  }
+                  className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-6 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-amber-400/20 transition hover:bg-amber-300"
+                >
+                  <Play className="h-4 w-4 fill-current" />
+                  立即播放 · {activeVodSource.siteName}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowSourcePicker(true)}
+                className="inline-flex items-center gap-2 rounded-xl border border-white/12 bg-white/[0.06] px-4 py-2.5 text-sm font-medium text-zinc-100 transition hover:bg-white/12"
+              >
+                <Layers className="h-4 w-4 text-amber-400" />
+                切换片源 ({resolvedSources.length})
+                {isFindingSources && <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />}
+              </button>
+
+              {activeVodSource && (
+                <button
+                  type="button"
+                  disabled={togglingFav}
+                  onClick={() => void handleToggleFavorite()}
+                  className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-medium transition ${
+                    isFavorited
+                      ? 'border-rose-400/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                      : 'border-white/12 bg-white/[0.06] text-zinc-200 hover:bg-white/12'
+                  }`}
+                >
+                  <Heart className={`h-4 w-4 ${isFavorited ? 'fill-current text-rose-400' : ''}`} />
+                  {isFavorited ? '已收藏' : '收藏'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* 线路与分集画廊区 */}
+        <section className="mt-10 rounded-2xl border border-white/8 bg-white/[0.025] p-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-white/8 pb-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-white">线路</h2>
+
+              {activeVodSource && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowSourcePicker(true)}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-amber-400/15 px-3 py-1 text-xs font-semibold text-amber-300 ring-1 ring-amber-400/30 hover:bg-amber-400/25"
+                  >
+                    <span>{activeVodSource.siteName}</span>
+                    {activeVodSource.match.reason && (
+                      <span className="text-[10px] text-amber-200/80">
+                        · {activeVodSource.match.reason}
+                      </span>
+                    )}
+                  </button>
+
+                  <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
+                    {activeVodSource.vodInfo.sources.map((src, idx) => (
+                      <button
+                        key={`${src.flag}_${idx}`}
+                        type="button"
+                        onClick={() => handlePickSource(activeVodSource.id, idx)}
+                        className={`shrink-0 rounded-full px-3.5 py-1 text-xs font-medium transition ${
+                          idx === selectedFlagIdx
+                            ? 'bg-amber-400 text-zinc-950'
+                            : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12 hover:text-white'
+                        }`}
+                      >
+                        {src.flag} ({src.episodes.length})
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              {isFindingSources ? (
+                <span className="inline-flex items-center gap-1.5 tabular-nums">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                  {searchingSites
+                    ? `检索站点 ${searchProgress.finished}/${searchProgress.total || '...'}`
+                    : '正在加载线路...'}
+                </span>
+              ) : (
+                <>
+                  <span>
+                    {[
+                      resolvedSources.length > 0 ? `${resolvedSources.length} 个片源` : '暂无片源',
+                      relativeDateText ? `已缓存 · ${relativeDateText}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => triggerFullRescan()}
+                    title="重新检索全部站点（覆盖当前缓存）"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-zinc-300 hover:bg-white/12 hover:text-white"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {!activeVodSource ? (
+            <div>
+              {!isFindingSources && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.03] px-4 py-3 text-xs text-zinc-300">
+                  <span>
+                    未在已配置站点找到「{meta.title}
+                    {meta.mediaType === 'tv' && meta.seasons.length > 1 ? ` 第 ${season} 季` : ''}
+                    」的精准资源，可换个片名再搜或查看原始站点结果。
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setKeywordDraft(meta.title);
+                        setShowKeywordModal(true);
+                      }}
+                      className="rounded-lg bg-white/10 px-3 py-1.5 text-white hover:bg-white/15"
+                    >
+                      换个片名搜索
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate(`/search?q=${encodeURIComponent(meta.title)}&mode=sites`)
+                      }
+                      className="rounded-lg bg-amber-400/15 px-3 py-1.5 text-amber-300 hover:bg-amber-400/25"
+                    >
+                      查看原始站点结果
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <TMDBPlaceholderShelf
+                episodes={meta.episodes}
+                imageBase={meta.imageBase}
+                posterUrl={posterUrl}
+              />
+            </div>
+          ) : activeFlag && activeFlag.episodes.length > 0 ? (
+            <EpisodeShelf
+              episodes={activeFlag.episodes}
+              metadata={meta}
+              posterUrl={posterUrl}
+              activeIndex={
+                activeHistory && activeHistory.sourceIndex === selectedFlagIdx
+                  ? activeHistory.episodeIndex
+                  : undefined
+              }
+              activeProgress={
+                activeHistory && activeHistory.sourceIndex === selectedFlagIdx
+                  ? { progress: activeHistory.progress, duration: activeHistory.duration }
+                  : null
+              }
+              episodeOverrides={episodeOverrides}
+              aiMatches={aiMatches}
+              isAiMatching={isAiMatching}
+              onPlay={openPlay}
+              onSetEpisodeOverride={handleSetEpisodeOverride}
+            />
+          ) : null}
+        </section>
+
+        {/* 演职员画廊 */}
+        {meta.cast.length > 0 && (
+          <section className="mt-10">
+            <h2 className="mb-4 text-base font-semibold text-white">演职员</h2>
+            <div className="no-scrollbar flex gap-3.5 overflow-x-auto pb-2">
+              {meta.cast.map((person, idx) => {
+                const avatar = tmdbImageUrl(meta.imageBase, person.profilePath, 'w185');
+                return (
+                  <div
+                    key={`${person.name}_${idx}`}
+                    className="w-28 shrink-0 rounded-2xl border border-white/6 bg-white/[0.025] p-2.5 text-center"
+                  >
+                    <div className="mx-auto h-20 w-20 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10">
+                      {avatar ? (
+                        <img
+                          src={avatar}
+                          alt={person.name}
+                          loading="lazy"
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                          <User className="h-7 w-7" />
+                        </div>
+                      )}
+                    </div>
+                    <p className="mt-2.5 line-clamp-1 text-xs font-medium text-zinc-100">
+                      {person.name}
+                    </p>
+                    <p className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500">
+                      {person.isDirector ? '导演' : person.character || '演员'}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+      </div>
+
+      {/* 切换片源弹窗 */}
+      {showSourcePicker && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+          onClick={() => setShowSourcePicker(false)}
+        >
+          <div
+            className="flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#12141a] shadow-2xl"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/8 px-5 py-4">
+              <div>
+                <h2 className="text-base font-semibold text-white">选择站点与线路</h2>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  已找到 {sureSources.length} 个精准匹配，{possibleSources.length} 个可能相关
+                  {cachedSiteCount > 0 && relativeDateText
+                    ? ` · 上次检索 ${relativeDateText} (${cachedSiteCount} 站)`
+                    : ''}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSourcePicker(false);
+                    triggerFullRescan();
+                  }}
+                  title="重新检索全部站点"
+                  className="rounded-lg border border-white/10 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-white/10 hover:text-white"
+                >
+                  重新检索
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSourcePicker(false)}
+                  className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 space-y-5 overflow-y-auto p-4">
+              {resolvedSources.length === 0 ? (
+                <p className="py-10 text-center text-xs text-zinc-400">
+                  {isFindingSources ? '正在加载更多片源...' : '暂无可用片源'}
+                </p>
+              ) : (
+                <>
+                  {sureSources.length > 0 && (
+                    <div>
+                      <h3 className="mb-2 text-xs font-medium text-emerald-300">精准匹配</h3>
+                      <div className="space-y-2">
+                        {sureSources.map(src => {
+                          const isCurrent = activeVodSource?.id === src.id;
+                          return (
+                            <div
+                              key={src.id}
+                              className={`rounded-xl border p-3 ${
+                                isCurrent
+                                  ? 'border-amber-400/50 bg-amber-400/10'
+                                  : 'border-white/8 bg-white/[0.03]'
+                              }`}
+                            >
+                              <div className="mb-2 flex items-center justify-between gap-2">
+                                <span className="text-sm font-medium text-white">
+                                  {src.siteName}
+                                  <span className="ml-2 text-xs font-normal text-zinc-400">
+                                    {src.vodInfo.vod_name}
+                                  </span>
+                                </span>
+                                {isCurrent && <Check className="h-4 w-4 text-amber-400" />}
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {src.vodInfo.sources.map((flag, fIdx) => (
+                                  <button
+                                    key={`${flag.flag}_${fIdx}`}
+                                    type="button"
+                                    onClick={() => handlePickSource(src.id, fIdx)}
+                                    className="rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 text-xs text-zinc-200 hover:border-amber-400/50 hover:text-amber-200"
+                                  >
+                                    {flag.flag} ({flag.episodes.length})
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {possibleSources.length > 0 && (
+                    <div>
+                      <h3 className="mb-2 text-xs font-medium text-zinc-400">可能相关</h3>
+                      <div className="space-y-2">
+                        {possibleSources.map(src => (
+                          <div
+                            key={src.id}
+                            className="rounded-xl border border-white/8 bg-white/[0.02] p-3"
+                          >
+                            <div className="mb-2 flex items-center justify-between gap-2">
+                              <span className="text-sm font-medium text-zinc-200">
+                                {src.siteName}
+                                <span className="ml-2 text-xs font-normal text-zinc-400">
+                                  {src.vodInfo.vod_name}
+                                </span>
+                              </span>
+                              {src.match.reason && (
+                                <span className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                  {src.match.reason}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {src.vodInfo.sources.map((flag, fIdx) => (
+                                <button
+                                  key={`${flag.flag}_${fIdx}`}
+                                  type="button"
+                                  onClick={() => handlePickSource(src.id, fIdx)}
+                                  className="rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 text-xs text-zinc-300 hover:border-amber-400/50 hover:text-amber-200"
+                                >
+                                  {flag.flag} ({flag.episodes.length})
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 换个片名找源弹窗 */}
+      {showKeywordModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+          onClick={() => setShowKeywordModal(false)}
+        >
+          <form
+            onSubmit={handleCustomKeywordSearch}
+            onClick={e => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-white/12 bg-[#12141a] p-5 shadow-2xl"
+          >
+            <h2 className="text-base font-semibold text-white">换个片名搜索片源</h2>
+            <p className="mt-1 text-xs text-zinc-400">
+              用别名、原名或更短的关键词在所有已配置站点重新匹配
+            </p>
+            <input
+              type="text"
+              autoFocus
+              value={keywordDraft}
+              onChange={e => setKeywordDraft(e.target.value)}
+              className="mt-4 w-full rounded-xl border border-white/10 bg-black/30 px-3.5 py-2.5 text-sm text-white focus:border-amber-400/60 focus:outline-none"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowKeywordModal(false)}
+                className="rounded-xl border border-white/10 px-4 py-2 text-xs text-zinc-300 hover:bg-white/10"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300"
+              >
+                重新查找
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

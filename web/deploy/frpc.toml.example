@@ -1,0 +1,12 @@
+# Mac mini 本地运行 frpc，把本地 7979 穿透到你的 VPS（仅监听 VPS 本机 127.0.0.1:7979，由 VPS 的 Caddy/Nginx 接管 HTTPS）
+serverAddr = "你的VPS公网IP"
+serverPort = 7000
+auth.method = "token"
+auth.token = "替换为和VPS端frps一致的强随机Token"
+
+[[proxies]]
+name = "tvbox-web"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 7979
+remotePort = 7979

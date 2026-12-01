@@ -1,0 +1,432 @@
+import type {
+  CategoryContent,
+  HomeContent,
+  MovieCategory,
+  MovieFilter,
+  MovieItem,
+  PlayerContent,
+  SiteBean,
+  SubtitleInfo,
+  VodInfo,
+  VodPlayItem,
+  VodPlaySource,
+} from '../types.js';
+import { catNodeRuntime } from './catnode.js';
+import { configService } from './config.js';
+
+const DYNAMIC_HOST_PREFIX = 'js2p://_WEB_';
+const DEFAULT_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function normalizeMovieItem(raw: Record<string, unknown>, site?: SiteBean): MovieItem {
+  return {
+    vod_id: String(raw.vod_id ?? ''),
+    vod_name: String(raw.vod_name ?? '未知片名'),
+    vod_pic: typeof raw.vod_pic === 'string' ? raw.vod_pic : undefined,
+    vod_remarks: typeof raw.vod_remarks === 'string' ? raw.vod_remarks : undefined,
+    vod_year: raw.vod_year != null ? String(raw.vod_year) : undefined,
+    vod_area: typeof raw.vod_area === 'string' ? raw.vod_area : undefined,
+    vod_actor: typeof raw.vod_actor === 'string' ? raw.vod_actor : undefined,
+    vod_director: typeof raw.vod_director === 'string' ? raw.vod_director : undefined,
+    vod_content: typeof raw.vod_content === 'string' ? raw.vod_content : undefined,
+    vod_play_from: typeof raw.vod_play_from === 'string' ? raw.vod_play_from : undefined,
+    vod_play_url: typeof raw.vod_play_url === 'string' ? raw.vod_play_url : undefined,
+    vod_tag: typeof raw.vod_tag === 'string' ? raw.vod_tag : undefined,
+    type_name: typeof raw.type_name === 'string' ? raw.type_name : undefined,
+    sourceKey: site?.key,
+    sourceName: site?.name,
+  };
+}
+
+function parseSources(playFrom: string, playUrl: string): VodPlaySource[] {
+  if (!playUrl.trim()) return [];
+  const flags = playFrom ? playFrom.split('$$$') : [];
+  const groups = playUrl.split('$$$');
+
+  return groups
+    .map((group, idx) => {
+      const episodes: VodPlayItem[] = group
+        .split('#')
+        .map(item => item.trim())
+        .filter(Boolean)
+        .map(item => {
+          const dollarIdx = item.indexOf('$');
+          if (dollarIdx < 0) {
+            return { name: item, url: item };
+          }
+          return {
+            name: item.slice(0, dollarIdx).trim() || '正片',
+            url: item.slice(dollarIdx + 1).trim(),
+          };
+        })
+        .filter(ep => ep.url.length > 0);
+      return {
+        flag: (flags[idx] || `线路 ${idx + 1}`).trim(),
+        episodes,
+      };
+    })
+    .filter(s => s.episodes.length > 0);
+}
+
+function normalizeVodInfo(raw: Record<string, unknown>, siteKey: string): VodInfo {
+  const playFrom = typeof raw.vod_play_from === 'string' ? raw.vod_play_from : '';
+  const playUrl = typeof raw.vod_play_url === 'string' ? raw.vod_play_url : '';
+  const rawScore = Number(raw.vod_douban_score ?? raw.vod_score ?? 0);
+  return {
+    vod_id: String(raw.vod_id ?? ''),
+    vod_name: String(raw.vod_name ?? '未知片名'),
+    vod_pic: typeof raw.vod_pic === 'string' ? raw.vod_pic : undefined,
+    vod_year: raw.vod_year != null ? String(raw.vod_year) : undefined,
+    vod_area: typeof raw.vod_area === 'string' ? raw.vod_area : undefined,
+    vod_actor: typeof raw.vod_actor === 'string' ? raw.vod_actor : undefined,
+    vod_director: typeof raw.vod_director === 'string' ? raw.vod_director : undefined,
+    vod_content: typeof raw.vod_content === 'string' ? raw.vod_content : undefined,
+    vod_remarks: typeof raw.vod_remarks === 'string' ? raw.vod_remarks : undefined,
+    type_name: typeof raw.type_name === 'string' ? raw.type_name : undefined,
+    vod_pic_slide:
+      typeof raw.vod_pic_slide === 'string' && raw.vod_pic_slide ? raw.vod_pic_slide : undefined,
+    vod_score: Number.isFinite(rawScore) && rawScore > 0 ? rawScore : undefined,
+    sources: parseSources(playFrom, playUrl),
+    siteKey,
+  };
+}
+
+function normalizeCategories(raw: unknown): MovieCategory[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map(item => ({
+      type_id: String(item.type_id ?? ''),
+      type_name: String(item.type_name ?? ''),
+      type_flag: typeof item.type_flag === 'string' ? item.type_flag : undefined,
+    }))
+    .filter(c => c.type_id.length > 0 && c.type_name.length > 0);
+}
+
+function normalizeFilters(raw: unknown): Record<string, MovieFilter[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, MovieFilter[]> = {};
+  for (const [tid, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(list)) continue;
+    const filters: MovieFilter[] = list
+      .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+      .map(f => ({
+        key: String(f.key ?? ''),
+        name: String(f.name ?? ''),
+        value: Array.isArray(f.value)
+          ? f.value
+              .filter((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
+              .map(v => ({ n: String(v.n ?? ''), v: String(v.v ?? '') }))
+          : [],
+      }))
+      .filter(f => f.key.length > 0 && f.value.length > 0);
+    if (filters.length > 0) {
+      result[tid] = filters;
+    }
+  }
+  return result;
+}
+
+function extractPlayUrl(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    const strs = value.map(String);
+    return strs.length >= 2 ? strs[1] : strs[0] ?? '';
+  }
+  return '';
+}
+
+function extractCatNodeErrorMessage(err: unknown): string | null {
+  if (!(err instanceof Error)) return null;
+  const body = (err as Error & { responseBody?: string }).responseBody;
+  if (!body) return null;
+  try {
+    const obj = JSON.parse(body) as { code?: unknown; message?: string };
+    if (obj.code == null && typeof obj.message === 'string' && obj.message.trim()) {
+      return obj.message.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+class SpiderService {
+  private initializedCatSites = new Set<string>();
+
+  private requireSite(siteKey: string): SiteBean {
+    const site = configService.getSite(siteKey);
+    if (!site) {
+      throw new Error(`未找到站点: ${siteKey}`);
+    }
+    return site;
+  }
+
+  resetCache(): void {
+    this.initializedCatSites.clear();
+  }
+
+  private async callCatNode(
+    site: SiteBean,
+    method: string,
+    body: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (!site.catNodeApi) {
+      throw new Error(`站点 ${site.name} 缺少 catNodeApi`);
+    }
+    if (!this.initializedCatSites.has(site.key) && method !== 'init') {
+      try {
+        await catNodeRuntime.request(`${site.catNodeApi}/init`, {});
+      } catch {
+        // 部分站点 init 可能为空或已初始化
+      }
+      this.initializedCatSites.add(site.key);
+    }
+
+    try {
+      const text = await catNodeRuntime.requestText(`${site.catNodeApi}/${method}`, body);
+      return JSON.parse(text) as Record<string, unknown>;
+    } catch (err) {
+      const friendly = extractCatNodeErrorMessage(err);
+      if (friendly) {
+        throw new Error(friendly);
+      }
+      throw err;
+    }
+  }
+
+  private async fetchJsonApi(baseUrl: string, params?: Record<string, string>): Promise<Record<string, unknown>> {
+    const url = new URL(baseUrl);
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        url.searchParams.set(k, v);
+      }
+    }
+    const res = await fetch(url, {
+      headers: { 'User-Agent': DEFAULT_UA },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) {
+      throw new Error(`站点接口请求失败 (HTTP ${res.status})`);
+    }
+    const text = await res.text();
+    return JSON.parse(text) as Record<string, unknown>;
+  }
+
+  async home(siteKey: string, filter = true): Promise<HomeContent> {
+    const site = this.requireSite(siteKey);
+
+    if (site.type === 8 && site.catNodeApi) {
+      const data = await this.callCatNode(site, 'home', { filter });
+      return {
+        categories: normalizeCategories(data.class),
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        filters: normalizeFilters(data.filters),
+      };
+    }
+
+    if (site.type === 1) {
+      const data = await this.fetchJsonApi(site.api);
+      return {
+        categories: normalizeCategories(data.class),
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        filters: normalizeFilters(data.filters),
+      };
+    }
+
+    throw new Error(`站点 "${site.name}" (type=${site.type}) 暂不支持，当前支持 CatNode(type=8) 与 JSON(type=1) 站点`);
+  }
+
+  async category(
+    siteKey: string,
+    tid: string,
+    page = 1,
+    filter = false,
+    extend: Record<string, string> = {},
+  ): Promise<CategoryContent> {
+    const site = this.requireSite(siteKey);
+
+    if (site.type === 8 && site.catNodeApi) {
+      const data = await this.callCatNode(site, 'category', {
+        id: tid,
+        page,
+        filter,
+        filters: extend,
+      });
+      return {
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        page: Number(data.page ?? page),
+        pageCount: Number(data.pagecount ?? 1),
+        total: Number(data.total ?? 0),
+      };
+    }
+
+    if (site.type === 1) {
+      const params: Record<string, string> = {
+        ac: 'videolist',
+        t: tid,
+        pg: String(page),
+        ...extend,
+      };
+      const data = await this.fetchJsonApi(site.api, params);
+      return {
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        page: Number(data.page ?? page),
+        pageCount: Number(data.pagecount ?? 1),
+        total: Number(data.total ?? 0),
+      };
+    }
+
+    throw new Error(`站点 "${site.name}" (type=${site.type}) 暂不支持分类查询`);
+  }
+
+  async detail(siteKey: string, id: string): Promise<VodInfo> {
+    const site = this.requireSite(siteKey);
+
+    let list: Array<Record<string, unknown>> = [];
+    if (site.type === 8 && site.catNodeApi) {
+      const data = await this.callCatNode(site, 'detail', { id });
+      list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
+    } else if (site.type === 1) {
+      const data = await this.fetchJsonApi(site.api, { ac: 'detail', ids: id });
+      list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
+    } else {
+      throw new Error(`站点 "${site.name}" (type=${site.type}) 暂不支持详情查询`);
+    }
+
+    if (list.length === 0) {
+      throw new Error('未找到该影片详情');
+    }
+    return normalizeVodInfo(list[0], site.key);
+  }
+
+  async search(siteKey: string, keyword: string, quick = false, page = 1): Promise<MovieItem[]> {
+    const site = this.requireSite(siteKey);
+
+    if (site.type === 8 && site.catNodeApi) {
+      const data = await this.callCatNode(site, 'search', { wd: keyword, quick, page });
+      return Array.isArray(data.list)
+        ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+        : [];
+    }
+
+    if (site.type === 1) {
+      const data = await this.fetchJsonApi(site.api, { ac: 'videolist', wd: keyword, pg: String(page) });
+      return Array.isArray(data.list)
+        ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+        : [];
+    }
+
+    return [];
+  }
+
+  getSearchableSites(): SiteBean[] {
+    return configService
+      .getSites()
+      .filter(
+        s =>
+          s.searchable === 1 &&
+          (s.type === 1 || (s.type === 8 && Boolean(s.catNodeApi))) &&
+          s.websiteBundleType !== 4,
+      );
+  }
+
+  async aggregateSearch(keyword: string, limitPerSite = 12): Promise<Array<{ siteKey: string; siteName: string; items: MovieItem[]; error?: string }>> {
+    const searchable = this.getSearchableSites();
+
+    const results = await Promise.all(
+      searchable.map(async site => {
+        try {
+          const items = await Promise.race([
+            this.search(site.key, keyword, true, 1),
+            new Promise<MovieItem[]>((_, reject) =>
+              setTimeout(() => reject(new Error('搜索超时')), 12_000),
+            ),
+          ]);
+          return {
+            siteKey: site.key,
+            siteName: site.name,
+            items: items.slice(0, limitPerSite),
+          };
+        } catch (err) {
+          return {
+            siteKey: site.key,
+            siteName: site.name,
+            items: [],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }),
+    );
+
+    return results.filter(r => r.items.length > 0);
+  }
+
+  async play(siteKey: string, flag: string, id: string): Promise<PlayerContent> {
+    const site = this.requireSite(siteKey);
+
+    if (site.type === 8 && site.catNodeApi) {
+      const data = await this.callCatNode(site, 'play', { flag, id });
+      const baseURL = catNodeRuntime.baseURL ?? '';
+      const replaceHost = (u: string) => u.replaceAll(DYNAMIC_HOST_PREFIX, baseURL);
+
+      let header: Record<string, string> | undefined;
+      if (data.header && typeof data.header === 'object' && !Array.isArray(data.header)) {
+        header = {};
+        for (const [k, v] of Object.entries(data.header as Record<string, unknown>)) {
+          header[k] = String(v);
+        }
+      }
+
+      const subs: SubtitleInfo[] = [];
+      if (typeof data.subt === 'string' && data.subt.trim()) {
+        subs.push({ name: '默认字幕', url: replaceHost(data.subt.trim()) });
+      }
+      if (Array.isArray(data.subs)) {
+        for (const rawSub of data.subs as Array<Record<string, unknown>>) {
+          if (typeof rawSub?.url === 'string' && rawSub.url.trim()) {
+            subs.push({
+              name: typeof rawSub.name === 'string' && rawSub.name ? rawSub.name : '外挂字幕',
+              url: replaceHost(rawSub.url.trim()),
+              lang: typeof rawSub.lang === 'string' ? rawSub.lang : undefined,
+              format: typeof rawSub.format === 'string' ? rawSub.format : undefined,
+            });
+          }
+        }
+      }
+
+      const rawUrl = extractPlayUrl(data.url);
+      return {
+        url: replaceHost(rawUrl),
+        header,
+        parse: Number(data.parse ?? 0),
+        flag,
+        danmaku: typeof data.danmaku === 'string' ? data.danmaku : undefined,
+        format: typeof data.format === 'string' ? data.format : undefined,
+        subs,
+      };
+    }
+
+    if (site.type === 1) {
+      return {
+        url: id,
+        parse: site.playerUrl ? 1 : 0,
+        playUrl: site.playerUrl,
+        flag,
+        subs: [],
+      };
+    }
+
+    throw new Error(`站点 "${site.name}" (type=${site.type}) 暂不支持解析播放地址`);
+  }
+}
+
+export const spiderService = new SpiderService();

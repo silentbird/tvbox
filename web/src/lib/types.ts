@@ -1,0 +1,280 @@
+export interface SiteBean {
+  key: string;
+  name: string;
+  type: number;
+  api: string;
+  searchable: number;
+  quickSearch: number;
+  filterable: number;
+  playerUrl?: string;
+  ext?: string;
+  jar?: string;
+  categories?: string[];
+  catNodeApi?: string;
+  websiteBundleType?: number;
+}
+
+export interface ConfigResponse {
+  apiUrl: string;
+  currentSiteKey: string | null;
+  sites: SiteBean[];
+  catNodeRunning: boolean;
+  catNodeConfigCenterPath: string | null;
+  loadedAt: number | null;
+  sourceType: 'none' | 'catnode' | 'json' | 'config-center';
+  apiHistory: string[];
+}
+
+export interface SystemInfo {
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+  ffmpeg: boolean;
+  videoToolbox: boolean;
+  passwordEnabled: boolean;
+  catNodeRunning: boolean;
+  catNodePort: number;
+  lanUrls: string[];
+}
+
+export interface MovieFilterValue {
+  n: string;
+  v: string;
+}
+
+export interface MovieFilter {
+  key: string;
+  name: string;
+  value: MovieFilterValue[];
+}
+
+export interface MovieCategory {
+  type_id: string;
+  type_name: string;
+  type_flag?: string;
+}
+
+export interface MovieItem {
+  vod_id: string;
+  vod_name: string;
+  vod_pic?: string;
+  vod_remarks?: string;
+  vod_year?: string;
+  vod_area?: string;
+  vod_actor?: string;
+  vod_director?: string;
+  vod_content?: string;
+  type_name?: string;
+  sourceKey?: string;
+  sourceName?: string;
+}
+
+export interface VodPlayItem {
+  name: string;
+  url: string;
+}
+
+export interface VodPlaySource {
+  flag: string;
+  episodes: VodPlayItem[];
+}
+
+export interface VodInfo {
+  vod_id: string;
+  vod_name: string;
+  vod_pic?: string;
+  vod_year?: string;
+  vod_area?: string;
+  vod_actor?: string;
+  vod_director?: string;
+  vod_content?: string;
+  vod_remarks?: string;
+  type_name?: string;
+  vod_pic_slide?: string;
+  vod_score?: number;
+  sources: VodPlaySource[];
+  siteKey: string;
+}
+
+export interface HomeContent {
+  categories: MovieCategory[];
+  videos: MovieItem[];
+  filters: Record<string, MovieFilter[]>;
+}
+
+export interface CategoryContent {
+  videos: MovieItem[];
+  page: number;
+  pageCount: number;
+  total: number;
+}
+
+export interface SearchGroup {
+  siteKey: string;
+  siteName: string;
+  items: MovieItem[];
+  error?: string;
+}
+
+export interface SubtitleTrack {
+  name: string;
+  url: string;
+  proxyUrl: string;
+  lang?: string;
+  format?: string;
+}
+
+export interface MediaProbeInfo {
+  available: boolean;
+  container?: string;
+  duration?: number;
+  videoCodec?: string;
+  audioCodec?: string;
+  width?: number;
+  height?: number;
+  audioTracks: Array<{ index: number; codec: string; language?: string; title?: string }>;
+  subtitleTracks: Array<{ index: number; codec: string; language?: string; title?: string }>;
+  recommendedMode: 'direct' | 'remux' | 'videotoolbox';
+  reason?: string;
+}
+
+export interface PlayResolveResponse {
+  sessionId: string;
+  proxyUrl: string;
+  rawUrl: string;
+  hasCustomHeaders?: boolean;
+  parse: number;
+  format?: string;
+  danmaku?: string;
+  subs: SubtitleTrack[];
+  probe: MediaProbeInfo | null;
+}
+
+export interface WatchHistoryItem {
+  id: string;
+  siteKey: string;
+  siteName?: string;
+  vodId: string;
+  vodName: string;
+  vodPic?: string;
+  sourceIndex: number;
+  episodeIndex: number;
+  playFlag?: string;
+  episodeName?: string;
+  progress: number;
+  duration: number;
+  updatedAt: number;
+}
+
+export interface FavoriteItem {
+  id: string;
+  siteKey: string;
+  siteName?: string;
+  vodId: string;
+  vodName: string;
+  vodPic?: string;
+  vodRemarks?: string;
+  createdAt: number;
+}
+
+export type TMDBMediaType = 'movie' | 'tv';
+
+export interface TMDBSettingsResponse {
+  enabled: boolean;
+  apiKey: string;
+  proxy: string;
+  language: 'zh-CN' | 'zh-TW' | 'en-US';
+  cachedCount: number;
+  usingBuiltInKey: boolean;
+}
+
+export interface TMDBSeason {
+  number: number;
+  name?: string;
+  episodeCount?: number;
+  airDate?: string;
+}
+
+export interface TMDBEpisode {
+  number: number;
+  name?: string;
+  overview?: string;
+  stillPath?: string;
+  runtime?: number;
+  airDate?: string;
+}
+
+export interface TMDBPerson {
+  name: string;
+  character?: string;
+  profilePath?: string;
+  isDirector: boolean;
+}
+
+export interface VodMetadata {
+  tmdbID: number;
+  mediaType: TMDBMediaType;
+  title: string;
+  originalTitle?: string;
+  overview?: string;
+  backdropPath?: string;
+  posterPath?: string;
+  logoPath?: string;
+  rating?: number;
+  certification?: string;
+  genres: string[];
+  releaseDate?: string;
+  runtime?: number;
+  episodeCount?: number;
+  episodes: TMDBEpisode[];
+  specials: TMDBEpisode[];
+  cast: TMDBPerson[];
+  seasons: TMDBSeason[];
+  season?: number;
+  imageBase: string;
+}
+
+export interface TMDBSearchItem {
+  tmdbID: number;
+  mediaType: TMDBMediaType;
+  title: string;
+  originalTitle?: string;
+  year?: string;
+  posterPath?: string;
+  overview?: string;
+  imageBase: string;
+}
+
+export interface AIMatchSettings {
+  enabled: boolean;
+  baseURL: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface StoredSourceHit {
+  siteKey: string;
+  siteName?: string;
+  vodId: string;
+  vodName: string;
+  vodYear?: string;
+}
+
+export interface StoredResolvedSource {
+  id: string;
+  siteKey: string;
+  siteName: string;
+  vodInfo: VodInfo;
+  confidence: 'sure' | 'possible';
+  reason: string | null;
+}
+
+export interface SourceStoreEntry {
+  keyword: string;
+  customKeyword?: string | null;
+  date: number;
+  siteCount: number;
+  hits: StoredSourceHit[];
+  seasons: Record<string, StoredResolvedSource[]>;
+  selectedBySeason?: Record<string, { sourceId: string; flagIdx: number }>;
+}

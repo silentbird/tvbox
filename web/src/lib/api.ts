@@ -1,0 +1,300 @@
+import type {
+  AIMatchSettings,
+  CategoryContent,
+  ConfigResponse,
+  FavoriteItem,
+  HomeContent,
+  MediaProbeInfo,
+  MovieItem,
+  PlayResolveResponse,
+  SearchGroup,
+  SourceStoreEntry,
+  SystemInfo,
+  TMDBEpisode,
+  TMDBMediaType,
+  TMDBSearchItem,
+  TMDBSettingsResponse,
+  VodInfo,
+  VodMetadata,
+  WatchHistoryItem,
+} from './types';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers: {
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...init?.headers,
+    },
+    ...init,
+  });
+
+  if (!res.ok) {
+    let message = `请求失败 (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) message = data.error;
+    } catch {
+      // ignore
+    }
+    const err = new Error(message) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+
+  return res.json() as Promise<T>;
+}
+
+export function proxyImageUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  if (url.startsWith('/')) return url;
+  return `/api/proxy/image?url=${encodeURIComponent(url)}`;
+}
+
+export function tmdbImageUrl(
+  imageBase: string | undefined,
+  imgPath: string | undefined,
+  size: 'w154' | 'w185' | 'w300' | 'w342' | 'w500' | 'w780' | 'w1280' | 'original' = 'w500',
+): string | undefined {
+  if (!imgPath) return undefined;
+  const base = (imageBase || 'https://image.tmdb.org').replace(/\/+$/, '');
+  return proxyImageUrl(`${base}/t/p/${size}${imgPath}`);
+}
+
+export const api = {
+  // Auth
+  authStatus: () => request<{ passwordEnabled: boolean; authenticated: boolean }>('/api/auth/status'),
+  login: (password: string) =>
+    request<{ ok: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  // System & Config
+  systemInfo: () => request<SystemInfo>('/api/system/info'),
+  getConfig: () => request<ConfigResponse>('/api/config'),
+  loadConfig: (url: string) =>
+    request<ConfigResponse>('/api/config/load', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  setCurrentSite: (siteKey: string | null) =>
+    request<ConfigResponse>('/api/config/site', {
+      method: 'POST',
+      body: JSON.stringify({ siteKey }),
+    }),
+  removeApiHistory: (url: string) =>
+    request<{ apiHistory: string[] }>(`/api/config/history?url=${encodeURIComponent(url)}`, {
+      method: 'DELETE',
+    }),
+
+  // Douban
+  doubanCategories: () => request<{ categories: Array<{ id: string; name: string }> }>('/api/douban/categories'),
+  doubanList: (category: string, page = 1) =>
+    request<{ items: MovieItem[] }>(
+      `/api/douban/list?category=${encodeURIComponent(category)}&page=${page}`,
+    ),
+
+  // Spider
+  spiderHome: (siteKey: string) =>
+    request<HomeContent>(`/api/spider/home?siteKey=${encodeURIComponent(siteKey)}`),
+  spiderCategory: (siteKey: string, tid: string, page = 1, extend: Record<string, string> = {}) => {
+    const params = new URLSearchParams({
+      siteKey,
+      tid,
+      page: String(page),
+    });
+    if (Object.keys(extend).length > 0) {
+      params.set('extend', JSON.stringify(extend));
+    }
+    return request<CategoryContent>(`/api/spider/category?${params.toString()}`);
+  },
+  spiderDetail: (siteKey: string, id: string) =>
+    request<{ info: VodInfo; favorited: boolean; history: WatchHistoryItem | null }>(
+      `/api/spider/detail?siteKey=${encodeURIComponent(siteKey)}&id=${encodeURIComponent(id)}`,
+    ),
+  spiderSearch: (keyword: string, siteKey?: string, page = 1) => {
+    const params = new URLSearchParams({ keyword, page: String(page) });
+    if (siteKey) params.set('siteKey', siteKey);
+    return request<{ groups: SearchGroup[] }>(`/api/spider/search?${params.toString()}`);
+  },
+  searchHistory: () => request<{ items: string[] }>('/api/search/history'),
+  clearSearchHistory: () => request<{ items: string[] }>('/api/search/history', { method: 'DELETE' }),
+
+  // Play & Transcode
+  resolvePlay: (siteKey: string, flag: string, id: string, probe = false) =>
+    request<PlayResolveResponse>('/api/spider/play', {
+      method: 'POST',
+      body: JSON.stringify({ siteKey, flag, id, probe }),
+    }),
+  probePlay: (sessionId: string) =>
+    request<MediaProbeInfo>(`/api/play/${encodeURIComponent(sessionId)}/probe`),
+  startTranscode: (
+    sessionId: string,
+    mode: 'remux' | 'videotoolbox' | 'software',
+    startTime = 0,
+    audioTrack?: number,
+  ) =>
+    request<{ jobId: string; playlistUrl: string; mode: string }>(
+      `/api/play/${encodeURIComponent(sessionId)}/transcode`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ mode, startTime, audioTrack }),
+      },
+    ),
+  stopTranscode: (jobId: string) =>
+    request<{ ok: boolean }>(`/api/transcode/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
+
+  // History & Favorites
+  getHistory: () => request<{ items: WatchHistoryItem[] }>('/api/history'),
+  saveHistory: (payload: Omit<WatchHistoryItem, 'id' | 'updatedAt'>) =>
+    request<{ item: WatchHistoryItem }>('/api/history', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteHistory: (id: string) =>
+    request<{ ok: boolean }>(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  clearHistory: () => request<{ ok: boolean }>('/api/history', { method: 'DELETE' }),
+
+  getFavorites: () => request<{ items: FavoriteItem[] }>('/api/favorites'),
+  toggleFavorite: (payload: Omit<FavoriteItem, 'id' | 'createdAt'>) =>
+    request<{ favorited: boolean; item?: FavoriteItem }>('/api/favorites/toggle', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteFavorite: (id: string) =>
+    request<{ ok: boolean }>(`/api/favorites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // TMDB
+  getTmdbSettings: () => request<TMDBSettingsResponse>('/api/tmdb/settings'),
+  updateTmdbSettings: (
+    patch: Partial<{ enabled: boolean; apiKey: string; proxy: string; language: 'zh-CN' | 'zh-TW' | 'en-US' }>,
+  ) =>
+    request<TMDBSettingsResponse>('/api/tmdb/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  testTmdb: () => request<{ ok: boolean; imageBase: string }>('/api/tmdb/test', { method: 'POST' }),
+  clearTmdbCache: () => request<{ ok: boolean; cachedCount: number }>('/api/tmdb/cache', { method: 'DELETE' }),
+  searchTmdb: (q: string) =>
+    request<{ items: TMDBSearchItem[]; parsedQuery: string; season: number | null }>(
+      `/api/tmdb/search?q=${encodeURIComponent(q)}`,
+    ),
+  tmdbDetail: (type: TMDBMediaType, id: number, season = 1) =>
+    request<{ metadata: VodMetadata }>(
+      `/api/tmdb/detail?type=${encodeURIComponent(type)}&id=${id}&season=${season}`,
+    ),
+  batchSpiderDetails: (targets: Array<{ siteKey: string; vodId: string }>) =>
+    request<{
+      results: Array<{ siteKey: string; siteName: string; vodId: string; info: VodInfo }>;
+    }>('/api/spider/details/batch', {
+      method: 'POST',
+      body: JSON.stringify({ targets }),
+    }),
+  matchTmdb: (payload: {
+    siteKey: string;
+    vodName: string;
+    year?: string;
+    episodeCount: number;
+    episodeNames: string[];
+    season?: number;
+  }) =>
+    request<{ metadata: VodMetadata | null; matchedEpisodes: Array<TMDBEpisode | null> }>(
+      '/api/tmdb/match',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  overrideTmdb: (payload: {
+    siteKey: string;
+    vodName: string;
+    mediaType: TMDBMediaType | null;
+    tmdbID: number | null;
+  }) =>
+    request<{ ok: boolean }>('/api/tmdb/override', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getEpisodeOverrides: (groupKey: string) =>
+    request<{ overrides: Record<string, string> }>(
+      `/api/tmdb/episodes/overrides?key=${encodeURIComponent(groupKey)}`,
+    ),
+  setEpisodeOverride: (groupKey: string, episodeName: string, ref: string | null) =>
+    request<{ overrides: Record<string, string> }>('/api/tmdb/episodes/override', {
+      method: 'POST',
+      body: JSON.stringify({ groupKey, episodeName, ref }),
+    }),
+
+  getAiMatchSettings: () => request<AIMatchSettings>('/api/tmdb/ai/settings'),
+  updateAiMatchSettings: (patch: Partial<AIMatchSettings>) =>
+    request<AIMatchSettings>('/api/tmdb/ai/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  matchEpisodesWithAi: (payload: {
+    groupKey: string;
+    title: string;
+    names: string[];
+    tmdbType: TMDBMediaType;
+    tmdbID: number;
+    season: number;
+  }) =>
+    request<{ matches: Record<string, string> }>('/api/tmdb/ai/match', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getSourceCache: (type: TMDBMediaType, id: number) =>
+    request<{ entry: SourceStoreEntry | null }>(
+      `/api/tmdb/sources/cache?type=${encodeURIComponent(type)}&id=${id}`,
+    ),
+  saveSourceCache: (type: TMDBMediaType, id: number, entry: SourceStoreEntry) =>
+    request<{ entry: SourceStoreEntry }>('/api/tmdb/sources/cache', {
+      method: 'POST',
+      body: JSON.stringify({ type, id, entry }),
+    }),
+};
+
+export type SiteSearchStreamEvent =
+  | { type: 'start'; total: number }
+  | {
+      type: 'site';
+      finished: number;
+      total: number;
+      siteKey: string;
+      siteName: string;
+      items: MovieItem[];
+      error?: string;
+    }
+  | { type: 'done'; finished: number; total: number };
+
+export function subscribeSiteSearch(
+  keyword: string,
+  onEvent: (event: SiteSearchStreamEvent) => void,
+  onError?: () => void,
+): () => void {
+  const es = new EventSource(`/api/spider/search/stream?keyword=${encodeURIComponent(keyword)}`, {
+    withCredentials: true,
+  });
+  es.onmessage = evt => {
+    try {
+      const data = JSON.parse(evt.data) as SiteSearchStreamEvent;
+      onEvent(data);
+      if (data.type === 'done') {
+        es.close();
+      }
+    } catch {
+      // ignore parse errors
+    }
+  };
+  es.onerror = () => {
+    es.close();
+    onError?.();
+  };
+  return () => {
+    es.close();
+  };
+}
