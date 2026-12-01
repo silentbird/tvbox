@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -8,20 +8,39 @@ import {
   Copy,
   Cpu,
   ExternalLink,
+  FastForward,
   Globe,
+  Layers,
   Loader2,
   MessageSquareText,
   Play,
   RefreshCw,
+  SkipBack,
   SkipForward,
   Sparkles,
   Wrench,
+  X,
 } from 'lucide-react';
-import { api, proxyImageUrl } from '../lib/api';
-import { buildAbsoluteUrl, getExternalPlayerLinks } from '../lib/player';
+import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
+import { buildAbsoluteUrl, formatDuration, getExternalPlayerLinks } from '../lib/player';
+import {
+  formatEpisodeCardTitle,
+  matchEpisodeRef,
+  resolveEpisodeByRef,
+  shouldNumberByOrder,
+} from '../lib/tmdbMatcher';
 import { ArtPlayerView } from '../components/ArtPlayerView';
 import { DanmakuModal } from '../components/DanmakuModal';
-import type { DanmakuItem, DanmakuSettings, MediaProbeInfo, PlayResolveResponse } from '../lib/types';
+import { SkipConfigModal } from '../components/SkipConfigModal';
+import type {
+  DanmakuItem,
+  DanmakuSettings,
+  MediaProbeInfo,
+  PlayResolveResponse,
+  SkipConfig,
+  StoredResolvedSource,
+  TMDBMediaType,
+} from '../lib/types';
 
 type PlaybackMode = 'direct' | 'browser' | 'remux' | 'videotoolbox';
 
@@ -42,6 +61,7 @@ function canUseBrowserDirect(res: PlayResolveResponse | null): boolean {
 export function PlayPage() {
   const { siteKey = '', vodId = '' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const decodedSiteKey = decodeURIComponent(siteKey);
@@ -50,11 +70,80 @@ export function PlayPage() {
   const sourceIdx = Math.max(0, Number(searchParams.get('source') ?? 0));
   const epIdx = Math.max(0, Number(searchParams.get('ep') ?? 0));
 
+  // 可选 TMDB 上下文（从 TMDB 详情页 / 历史 / 详情页透传，刷新不丢）
+  const rawTmdbType = searchParams.get('tmdbType');
+  const tmdbType: TMDBMediaType | null =
+    rawTmdbType === 'movie' || rawTmdbType === 'tv' ? rawTmdbType : null;
+  const parsedTmdbId = Number.parseInt(searchParams.get('tmdbId') || '', 10);
+  const tmdbId = tmdbType && Number.isFinite(parsedTmdbId) ? parsedTmdbId : null;
+  const tmdbSeason =
+    tmdbType === 'tv' ? Math.max(1, Number.parseInt(searchParams.get('season') || '1', 10) || 1) : 1;
+  const seasonKey = tmdbType === 'tv' ? String(tmdbSeason) : '0';
+
+  const backUrl =
+    tmdbType && tmdbId
+      ? `/tmdb/${tmdbType}/${tmdbId}${tmdbType === 'tv' ? `?season=${tmdbSeason}` : ''}`
+      : `/detail/${encodeURIComponent(decodedSiteKey)}/${encodeURIComponent(decodedVodId)}`;
+
+  const skipKey =
+    tmdbType && tmdbId ? `tmdb:${tmdbType}:${tmdbId}:S${tmdbSeason}` : `${decodedSiteKey}_${decodedVodId}`;
+
   const { data: detailData, isLoading: detailLoading } = useQuery({
     queryKey: ['spider', 'detail', decodedSiteKey, decodedVodId],
     queryFn: () => api.spiderDetail(decodedSiteKey, decodedVodId),
     enabled: Boolean(decodedSiteKey && decodedVodId),
   });
+
+  const { data: tmdbRes } = useQuery({
+    queryKey: ['tmdb', 'detail', tmdbType, tmdbId, tmdbSeason],
+    queryFn: () => api.tmdbDetail(tmdbType!, tmdbId!, tmdbSeason),
+    enabled: Boolean(tmdbType && tmdbId),
+    staleTime: 10 * 60_000,
+  });
+
+  const { data: sourceCacheRes } = useQuery({
+    queryKey: ['tmdb', 'sources', 'cache', tmdbType, tmdbId],
+    queryFn: () => api.getSourceCache(tmdbType!, tmdbId!),
+    enabled: Boolean(tmdbType && tmdbId),
+    staleTime: 60_000,
+  });
+
+  const { data: serverSkipConfig } = useQuery({
+    queryKey: ['player', 'skip', skipKey],
+    queryFn: () => api.getSkipConfig(skipKey),
+    enabled: Boolean(skipKey),
+    staleTime: 60_000,
+  });
+
+  const tmdbMeta = tmdbRes?.metadata ?? null;
+  const crossSiteSources: StoredResolvedSource[] = useMemo(() => {
+    return sourceCacheRes?.entry?.seasons?.[seasonKey] ?? [];
+  }, [sourceCacheRes?.entry, seasonKey]);
+
+  const [skipConfig, setSkipConfig] = useState<SkipConfig>({
+    introSec: 0,
+    outroSec: 0,
+    autoNext: true,
+  });
+  const [showSkipModal, setShowSkipModal] = useState(false);
+  const [showSiteSwitcher, setShowSiteSwitcher] = useState(false);
+  const [nextCountdown, setNextCountdown] = useState<number | null>(null);
+  const outroTriggeredRef = useRef(false);
+
+  useEffect(() => {
+    if (serverSkipConfig) {
+      setSkipConfig(serverSkipConfig);
+    }
+  }, [serverSkipConfig]);
+
+  const handleSaveSkipConfig = useCallback(
+    async (patch: Partial<SkipConfig>) => {
+      const updated = await api.saveSkipConfig(skipKey, patch);
+      setSkipConfig(updated);
+      await queryClient.invalidateQueries({ queryKey: ['player', 'skip', skipKey] });
+    },
+    [skipKey, queryClient],
+  );
 
   const { data: config } = useQuery({
     queryKey: ['config'],
@@ -181,14 +270,17 @@ export function PlayPage() {
           siteKey: decodedSiteKey,
           siteName,
           vodId: info.vod_id,
-          vodName: info.vod_name,
-          vodPic: info.vod_pic,
+          vodName: tmdbMeta?.title || info.vod_name,
+          vodPic: tmdbMeta?.posterPath
+            ? `${(tmdbMeta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${tmdbMeta.posterPath}`
+            : info.vod_pic,
           sourceIndex: sourceIdx,
           episodeIndex: epIdx,
           playFlag: currentSourceFlag,
           episodeName: currentEpisodeName,
           progress: currentProgressRef.current,
           duration: knownDurationRef.current,
+          ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
         };
         navigator.sendBeacon?.(
           '/api/history',
@@ -204,6 +296,10 @@ export function PlayPage() {
   }, [
     stopCurrentTranscode,
     info,
+    tmdbMeta,
+    tmdbType,
+    tmdbId,
+    tmdbSeason,
     decodedSiteKey,
     siteName,
     sourceIdx,
@@ -231,6 +327,8 @@ export function PlayPage() {
       knownDurationRef.current = 0;
       setDanmakuItems([]);
       setDanmakuSourceLabel(null);
+      setNextCountdown(null);
+      outroTriggeredRef.current = false;
       setMode('browser');
       setActiveUrl('');
 
@@ -390,14 +488,17 @@ export function PlayPage() {
           siteKey: decodedSiteKey,
           siteName,
           vodId: info.vod_id,
-          vodName: info.vod_name,
-          vodPic: info.vod_pic,
+          vodName: tmdbMeta?.title || info.vod_name,
+          vodPic: tmdbMeta?.posterPath
+            ? `${(tmdbMeta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${tmdbMeta.posterPath}`
+            : info.vod_pic,
           sourceIndex: sourceIdx,
           episodeIndex: epIdx,
           playFlag: currentSourceFlag,
           episodeName: currentEpisodeName,
           progress: effectiveTime,
           duration: effectiveDuration,
+          ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
         })
         .then(() => {
           void queryClient.invalidateQueries({ queryKey: ['history'] });
@@ -406,17 +507,62 @@ export function PlayPage() {
           // ignore
         });
     },
-    [info, currentSourceFlag, currentEpisodeName, decodedSiteKey, siteName, sourceIdx, epIdx, queryClient],
+    [
+      info,
+      tmdbMeta,
+      tmdbType,
+      tmdbId,
+      tmdbSeason,
+      currentSourceFlag,
+      currentEpisodeName,
+      decodedSiteKey,
+      siteName,
+      sourceIdx,
+      epIdx,
+      queryClient,
+    ],
   );
 
+  const hasPrev = epIdx > 0;
   const hasNext = Boolean(currentSource && epIdx + 1 < currentSource.episodes.length);
 
   const goToEpisode = useCallback(
     (sIdx: number, eIdx: number) => {
       setSelectedParseName('');
-      setSearchParams({ source: String(sIdx), ep: String(eIdx) }, { replace: true });
+      setNextCountdown(null);
+      outroTriggeredRef.current = false;
+      const next = new URLSearchParams(searchParams);
+      next.set('source', String(sIdx));
+      next.set('ep', String(eIdx));
+      setSearchParams(next, { replace: true });
     },
-    [setSearchParams],
+    [searchParams, setSearchParams],
+  );
+
+  const switchToCrossSite = useCallback(
+    (target: StoredResolvedSource, targetFlagIdx: number) => {
+      const targetEps = target.vodInfo.sources[targetFlagIdx]?.episodes ?? [];
+      const sameNameIdx = currentEpisodeName
+        ? targetEps.findIndex(e => e.name === currentEpisodeName)
+        : -1;
+      const nextEpIdx =
+        sameNameIdx >= 0 ? sameNameIdx : Math.min(epIdx, Math.max(0, targetEps.length - 1));
+      const q = new URLSearchParams({
+        source: String(targetFlagIdx),
+        ep: String(nextEpIdx),
+      });
+      if (tmdbType && tmdbId) {
+        q.set('tmdbType', tmdbType);
+        q.set('tmdbId', String(tmdbId));
+        if (tmdbType === 'tv') q.set('season', String(tmdbSeason));
+      }
+      setShowSiteSwitcher(false);
+      navigate(
+        `/play/${encodeURIComponent(target.siteKey)}/${encodeURIComponent(target.vodInfo.vod_id)}?${q.toString()}`,
+        { replace: true },
+      );
+    },
+    [currentEpisodeName, epIdx, tmdbType, tmdbId, tmdbSeason, navigate],
   );
 
   const switchToSourceIndex = useCallback(
@@ -439,11 +585,84 @@ export function PlayPage() {
     switchToSourceIndex(nextIdx);
   }, [info, sourceIdx, switchToSourceIndex]);
 
+  // 1 秒心跳：检测进入片尾区间时启动 5 秒自动连播倒计时
+  const handleTimeTick = useCallback(
+    (time: number, duration: number) => {
+      const isTranscode = modeRef.current === 'remux' || modeRef.current === 'videotoolbox';
+      const offset = isTranscode ? transcodeOffsetRef.current : 0;
+      const effectiveTime = offset + time;
+      const effectiveDuration = Math.max(duration > 0 ? offset + duration : 0, knownDurationRef.current);
+      currentProgressRef.current = effectiveTime;
+      if (effectiveDuration > 0) {
+        knownDurationRef.current = effectiveDuration;
+      }
+
+      if (
+        skipConfig.autoNext &&
+        skipConfig.outroSec > 0 &&
+        hasNext &&
+        !outroTriggeredRef.current &&
+        effectiveDuration > skipConfig.outroSec + 15 &&
+        effectiveDuration - effectiveTime <= skipConfig.outroSec
+      ) {
+        outroTriggeredRef.current = true;
+        setNextCountdown(5);
+      }
+    },
+    [skipConfig.autoNext, skipConfig.outroSec, hasNext],
+  );
+
   const handleEnded = useCallback(() => {
-    if (hasNext) {
-      goToEpisode(sourceIdx, epIdx + 1);
+    if (!hasNext || !skipConfig.autoNext) return;
+    outroTriggeredRef.current = true;
+    setNextCountdown(prev => (prev !== null ? prev : 5));
+  }, [hasNext, skipConfig.autoNext]);
+
+  // 5 秒倒计时自动切下一集
+  useEffect(() => {
+    if (nextCountdown === null) return;
+    if (nextCountdown <= 0) {
+      setNextCountdown(null);
+      if (hasNext) {
+        goToEpisode(sourceIdx, epIdx + 1);
+      }
+      return;
     }
-  }, [hasNext, goToEpisode, sourceIdx, epIdx]);
+    const timer = window.setTimeout(() => {
+      setNextCountdown(c => (c !== null ? c - 1 : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [nextCountdown, hasNext, goToEpisode, sourceIdx, epIdx]);
+
+  // TMDB 分集匹配与标题/剧照格式化（用于右侧选集面板）
+  const episodeGroupKey =
+    info && tmdbMeta
+      ? `${decodedSiteKey}|${info.vod_name}|${tmdbMeta.tmdbID}|S${tmdbSeason}`
+      : '';
+  const { data: epOverridesRes } = useQuery({
+    queryKey: ['tmdb', 'episode-overrides', episodeGroupKey],
+    queryFn: () => api.getEpisodeOverrides(episodeGroupKey),
+    enabled: Boolean(episodeGroupKey),
+    staleTime: 60_000,
+  });
+
+  const formattedEpisodes = useMemo(() => {
+    const eps = currentSource?.episodes ?? [];
+    const overrides = epOverridesRes?.overrides ?? {};
+    const byOrder = shouldNumberByOrder(eps.map(e => e.name));
+    return eps.map((ep, idx) => {
+      const ref =
+        overrides[ep.name] !== undefined
+          ? overrides[ep.name]
+          : matchEpisodeRef(ep.name, idx, byOrder, tmdbMeta);
+      const tmdbEp = resolveEpisodeByRef(tmdbMeta, ref);
+      const label = formatEpisodeCardTitle(ep.name, ref, tmdbEp);
+      const still = tmdbImageUrl(tmdbMeta?.imageBase, tmdbEp?.stillPath, 'w185');
+      return { ep, idx, label, tmdbEp, still };
+    });
+  }, [currentSource?.episodes, epOverridesRes?.overrides, tmdbMeta]);
+
+  const currentEpisodeDisplay = formattedEpisodes[epIdx]?.label || currentEpisode?.name || '';
 
   const externalLinks = useMemo(
     () => (resolved ? getExternalPlayerLinks(resolved.proxyUrl) : []),
@@ -478,17 +697,18 @@ export function PlayPage() {
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
           <Link
-            to={`/detail/${encodeURIComponent(decodedSiteKey)}/${encodeURIComponent(decodedVodId)}`}
+            to={backUrl}
+            title={tmdbType && tmdbId ? '返回 TMDB 作品详情' : '返回影片详情'}
             className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.05] text-zinc-300 hover:bg-white/10 hover:text-white"
           >
             <ArrowLeft className="h-4 w-4" />
           </Link>
           <div className="min-w-0">
             <h1 className="truncate text-base font-semibold text-white sm:text-lg">
-              {info.vod_name}
-              {currentEpisode && (
+              {tmdbMeta?.title || info.vod_name}
+              {currentEpisodeDisplay && (
                 <span className="ml-2 text-sm font-normal text-amber-300">
-                  {currentEpisode.name}
+                  {currentEpisodeDisplay}
                 </span>
               )}
             </h1>
@@ -505,7 +725,17 @@ export function PlayPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {crossSiteSources.length > 1 && (
+            <button
+              type="button"
+              onClick={() => setShowSiteSwitcher(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/20"
+            >
+              <Layers className="h-3.5 w-3.5 text-amber-400" />
+              切换站点 ({crossSiteSources.length})
+            </button>
+          )}
           {info.sources.length > 1 && (
             <button
               type="button"
@@ -516,11 +746,23 @@ export function PlayPage() {
               换下一条线路
             </button>
           )}
+          {hasPrev && (
+            <button
+              type="button"
+              onClick={() => goToEpisode(sourceIdx, epIdx - 1)}
+              className="inline-flex items-center gap-1 rounded-xl border border-white/12 bg-white/[0.06] px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/12"
+              title="上一集 (快捷键 P)"
+            >
+              <SkipBack className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">上一集</span>
+            </button>
+          )}
           {hasNext && (
             <button
               type="button"
               onClick={() => goToEpisode(sourceIdx, epIdx + 1)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-zinc-100 hover:bg-white/12"
+              title="下一集 (快捷键 N)"
             >
               <SkipForward className="h-3.5 w-3.5" />
               下一集
@@ -561,23 +803,57 @@ export function PlayPage() {
                 key={`${activeUrl}_${mode}`}
                 url={activeUrl}
                 streamKind={streamKind}
-                title={`${info.vod_name} - ${currentEpisode?.name || ''}`}
+                title={`${tmdbMeta?.title || info.vod_name} - ${currentEpisodeDisplay}`}
                 poster={proxyImageUrl(info.vod_pic)}
                 initialTime={
                   mode === 'direct' || mode === 'browser'
                     ? Math.floor(currentProgressRef.current || initialTime)
                     : 0
                 }
+                introSkipSec={skipConfig.introSec}
                 timeOffset={mode === 'remux' || mode === 'videotoolbox' ? transcodeOffset : 0}
                 subs={resolved?.subs ?? []}
                 danmaku={danmakuItems}
                 danmakuSettings={danmakuSettings}
                 onReady={() => setFatalError(null)}
+                onTimeTick={handleTimeTick}
                 onProgress={handleProgress}
                 onEnded={handleEnded}
+                onNextEpisode={hasNext ? () => goToEpisode(sourceIdx, epIdx + 1) : undefined}
+                onPrevEpisode={hasPrev ? () => goToEpisode(sourceIdx, epIdx - 1) : undefined}
                 onFatalError={handleFatalError}
               />
             ) : null}
+
+            {/* 片尾 / 播完 5 秒倒计时自动下一集浮层 */}
+            {nextCountdown !== null && hasNext && !fatalError && (
+              <div className="absolute bottom-16 right-4 z-30 flex items-center gap-3 rounded-2xl border border-amber-400/35 bg-black/85 px-4 py-3 text-xs text-white shadow-2xl backdrop-blur-md">
+                <div>
+                  <p className="font-semibold text-amber-200 tabular-nums">
+                    {nextCountdown} 秒后自动播放下一集
+                  </p>
+                  <p className="mt-0.5 max-w-[200px] truncate text-[11px] text-zinc-400">
+                    {formattedEpisodes[epIdx + 1]?.label || currentSource?.episodes[epIdx + 1]?.name}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => goToEpisode(sourceIdx, epIdx + 1)}
+                    className="rounded-lg bg-amber-400 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-300"
+                  >
+                    立即播放
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNextCountdown(null)}
+                    className="rounded-lg border border-white/15 px-2.5 py-1.5 text-zinc-300 hover:bg-white/10"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* 播放失败可视化浮层：绝不让用户对着黑屏发呆 */}
             {fatalError && !resolving && !switchingMode && (
@@ -722,6 +998,26 @@ export function PlayPage() {
                     <span className="text-[11px] text-zinc-500">(0)</span>
                   )}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSkipModal(true)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    skipConfig.introSec > 0 || skipConfig.outroSec > 0
+                      ? 'border border-amber-400/40 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+                      : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
+                  }`}
+                  title="设置本剧自动跳过片头/片尾与自动连播"
+                >
+                  <FastForward className="h-3 w-3" />
+                  片头/片尾
+                  {(skipConfig.introSec > 0 || skipConfig.outroSec > 0) && (
+                    <span className="tabular-nums text-[10px] opacity-85">
+                      {skipConfig.introSec > 0 ? formatDuration(skipConfig.introSec) : '0'}
+                      /
+                      {skipConfig.outroSec > 0 ? formatDuration(skipConfig.outroSec) : '0'}
+                    </span>
+                  )}
+                </button>
                 {(resolved.availableParses?.length ?? 0) > 0 && (
                   <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 text-xs text-zinc-300">
                     <Sparkles className="h-3 w-3 text-amber-400" />
@@ -773,6 +1069,17 @@ export function PlayPage() {
               </div>
             </div>
           )}
+
+          {/* 桌面快捷键提示 */}
+          <p className="hidden text-[11px] text-zinc-500 sm:block">
+            快捷键：<span className="text-zinc-400">空格</span> 播放/暂停 ·{' '}
+            <span className="text-zinc-400">← / →</span> 快退/快进 ·{' '}
+            <span className="text-zinc-400">长按 →</span> 2x 倍速 ·{' '}
+            <span className="text-zinc-400">[ / ]</span> 调倍速 ·{' '}
+            <span className="text-zinc-400">F</span> 全屏 ·{' '}
+            <span className="text-zinc-400">M</span> 静音 ·{' '}
+            <span className="text-zinc-400">P / N</span> 上下集
+          </p>
         </div>
 
         {/* 右侧选集 & 线路面板 */}
@@ -801,32 +1108,148 @@ export function PlayPage() {
             ))}
           </div>
 
-          <div className="grid flex-1 auto-rows-max content-start grid-cols-3 gap-2 overflow-y-auto pr-1 sm:grid-cols-4 lg:grid-cols-3">
-            {currentSource?.episodes.map((ep, idx) => {
-              const active = idx === epIdx;
-              return (
-                <button
-                  key={`${ep.name}_${idx}`}
-                  type="button"
-                  onClick={() => goToEpisode(sourceIdx, idx)}
-                  title={ep.name}
-                  className={`truncate rounded-xl border px-2.5 py-2 text-center text-xs font-medium transition ${
-                    active
-                      ? 'border-amber-400 bg-amber-400/20 text-amber-200'
-                      : 'border-white/8 bg-white/[0.04] text-zinc-300 hover:border-white/20 hover:bg-white/10 hover:text-white'
-                  }`}
-                >
-                  {ep.name}
-                </button>
-              );
-            })}
-          </div>
+          {tmdbMeta && formattedEpisodes.some(f => Boolean(f.tmdbEp)) ? (
+            <div className="flex-1 space-y-1.5 overflow-y-auto pr-1">
+              {formattedEpisodes.map(({ ep, idx, label, still }) => {
+                const active = idx === epIdx;
+                return (
+                  <button
+                    key={`${ep.name}_${idx}`}
+                    type="button"
+                    onClick={() => goToEpisode(sourceIdx, idx)}
+                    title={ep.name}
+                    className={`flex w-full items-center gap-2.5 rounded-xl border p-1.5 text-left transition ${
+                      active
+                        ? 'border-amber-400 bg-amber-400/15 text-amber-200'
+                        : 'border-white/8 bg-white/[0.03] text-zinc-300 hover:border-white/20 hover:bg-white/8 hover:text-white'
+                    }`}
+                  >
+                    {still && (
+                      <img
+                        src={still}
+                        alt=""
+                        loading="lazy"
+                        className="h-10 w-16 shrink-0 rounded-lg bg-zinc-900 object-cover"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-medium">{label}</p>
+                      {label !== ep.name && (
+                        <p className="mt-0.5 truncate text-[10px] text-zinc-500">{ep.name}</p>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="grid flex-1 auto-rows-max content-start grid-cols-3 gap-2 overflow-y-auto pr-1 sm:grid-cols-4 lg:grid-cols-3">
+              {formattedEpisodes.map(({ ep, idx, label }) => {
+                const active = idx === epIdx;
+                return (
+                  <button
+                    key={`${ep.name}_${idx}`}
+                    type="button"
+                    onClick={() => goToEpisode(sourceIdx, idx)}
+                    title={ep.name}
+                    className={`truncate rounded-xl border px-2.5 py-2 text-center text-xs font-medium transition ${
+                      active
+                        ? 'border-amber-400 bg-amber-400/20 text-amber-200'
+                        : 'border-white/8 bg-white/[0.04] text-zinc-300 hover:border-white/20 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </aside>
       </div>
 
+      {/* 播放页内跨站切换片源弹窗 */}
+      {showSiteSwitcher && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+          onClick={() => setShowSiteSwitcher(false)}
+        >
+          <div
+            className="flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#12141a] shadow-2xl"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/8 px-5 py-4">
+              <div>
+                <h2 className="text-base font-semibold text-white">切换其他站点片源</h2>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  自动对齐当前集数，无需退回详情页
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSiteSwitcher(false)}
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
+              {crossSiteSources.map(src => {
+                const isCurrentSite =
+                  src.siteKey === decodedSiteKey && src.vodInfo.vod_id === decodedVodId;
+                return (
+                  <div
+                    key={src.id}
+                    className={`rounded-xl border p-3 ${
+                      isCurrentSite
+                        ? 'border-amber-400/50 bg-amber-400/10'
+                        : 'border-white/8 bg-white/[0.03]'
+                    }`}
+                  >
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-medium text-white">
+                        {src.siteName}
+                        <span className="ml-2 text-xs font-normal text-zinc-400">
+                          {src.vodInfo.vod_name}
+                        </span>
+                      </span>
+                      {isCurrentSite && <Check className="h-4 w-4 shrink-0 text-amber-400" />}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {src.vodInfo.sources.map((flag, fIdx) => (
+                        <button
+                          key={`${flag.flag}_${fIdx}`}
+                          type="button"
+                          onClick={() => switchToCrossSite(src, fIdx)}
+                          className={`rounded-lg border px-2.5 py-1 text-xs transition ${
+                            isCurrentSite && fIdx === sourceIdx
+                              ? 'border-amber-400 bg-amber-400 font-semibold text-zinc-950'
+                              : 'border-white/10 bg-black/30 text-zinc-200 hover:border-amber-400/50 hover:text-amber-200'
+                          }`}
+                        >
+                          {flag.flag} ({flag.episodes.length})
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <SkipConfigModal
+        open={showSkipModal}
+        config={skipConfig}
+        currentTime={currentProgressRef.current}
+        duration={knownDurationRef.current}
+        onClose={() => setShowSkipModal(false)}
+        onSave={handleSaveSkipConfig}
+      />
+
       <DanmakuModal
         open={showDanmakuModal}
-        defaultQuery={info.vod_name}
+        defaultQuery={tmdbMeta?.title || info.vod_name}
         defaultUrl={resolved?.danmaku || ''}
         loadedCount={danmakuItems.length}
         sourceLabel={danmakuSourceLabel}

@@ -40,29 +40,34 @@ export function FavoritesPage() {
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-          {items.map(item => (
-            <div key={item.id} className="relative">
-              <MovieCard
-                title={item.vodName}
-                pic={item.vodPic}
-                remarks={item.vodRemarks}
-                badge={item.siteName || item.siteKey}
-                onClick={() =>
-                  navigate(
-                    `/detail/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}`,
-                  )
-                }
-              />
-              <button
-                type="button"
-                onClick={() => void handleRemove(item.id)}
-                title="取消收藏"
-                className="absolute right-2 top-2 rounded-lg bg-black/70 p-1.5 text-zinc-300 backdrop-blur-md transition hover:bg-rose-500/80 hover:text-white"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ))}
+          {items.map(item => {
+            const targetUrl =
+              item.tmdbType && item.tmdbId
+                ? `/tmdb/${item.tmdbType}/${item.tmdbId}${
+                    item.tmdbType === 'tv' && item.tmdbSeason ? `?season=${item.tmdbSeason}` : ''
+                  }`
+                : `/detail/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}`;
+            return (
+              <div key={item.id} className="relative">
+                <MovieCard
+                  title={item.vodName}
+                  pic={item.vodPic}
+                  remarks={item.vodRemarks}
+                  badge={item.tmdbId ? 'TMDB' : item.siteName || item.siteKey}
+                  subtitle={item.tmdbId ? `上次源 · ${item.siteName || item.siteKey}` : undefined}
+                  onClick={() => navigate(targetUrl)}
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleRemove(item.id)}
+                  title="取消收藏"
+                  className="absolute right-2 top-2 rounded-lg bg-black/70 p-1.5 text-zinc-300 backdrop-blur-md transition hover:bg-rose-500/80 hover:text-white"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

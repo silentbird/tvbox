@@ -1,10 +1,24 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useMemo } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Compass, Loader2, RefreshCw, Settings2, Sparkles } from 'lucide-react';
-import { api } from '../lib/api';
+import {
+  ChevronRight,
+  Clock,
+  Compass,
+  Film,
+  Flame,
+  Loader2,
+  Play,
+  RefreshCw,
+  Settings2,
+  Sparkles,
+  Star,
+  X,
+} from 'lucide-react';
+import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
+import { formatDuration } from '../lib/player';
 import { MovieCard } from '../components/MovieCard';
-import type { SiteBean } from '../lib/types';
+import type { SiteBean, TMDBDiscoverCategory, WatchHistoryItem } from '../lib/types';
 
 function isContentSite(site: SiteBean): boolean {
   if (site.type === 8) {
@@ -13,42 +27,114 @@ function isContentSite(site: SiteBean): boolean {
   return site.type === 1;
 }
 
+const TMDB_DISCOVER_TABS: Array<{ id: TMDBDiscoverCategory; label: string }> = [
+  { id: 'trending', label: '本周趋势' },
+  { id: 'movie_popular', label: '热门电影' },
+  { id: 'tv_popular', label: '热门剧集' },
+  { id: 'movie_top', label: '高分电影' },
+  { id: 'tv_top', label: '高分剧集' },
+];
+
+function buildPlayUrl(item: WatchHistoryItem): string {
+  const params = new URLSearchParams({
+    source: String(item.sourceIndex),
+    ep: String(item.episodeIndex),
+  });
+  if (item.tmdbType && item.tmdbId) {
+    params.set('tmdbType', item.tmdbType);
+    params.set('tmdbId', String(item.tmdbId));
+    if (item.tmdbSeason) params.set('season', String(item.tmdbSeason));
+  }
+  return `/play/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}?${params.toString()}`;
+}
+
 export function HomePage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const { data: config, isLoading: configLoading } = useQuery({
     queryKey: ['config'],
     queryFn: api.getConfig,
   });
 
+  const { data: historyData } = useQuery({
+    queryKey: ['history'],
+    queryFn: api.getHistory,
+    staleTime: 15_000,
+  });
+
+  const continueWatching = useMemo(() => {
+    const items = historyData?.items ?? [];
+    return items.slice(0, 12);
+  }, [historyData?.items]);
+
   const contentSites = useMemo(() => {
     const disabled = new Set(config?.disabledSiteKeys ?? []);
     return (config?.sites ?? []).filter(s => isContentSite(s) && !disabled.has(s.key));
   }, [config?.sites, config?.disabledSiteKeys]);
 
-  const activeSiteKey = config?.currentSiteKey ?? null;
-  const activeSite = contentSites.find(s => s.key === activeSiteKey) ?? null;
+  // 浏览状态全部同步在 URL query 中，点进详情返回可精准保留分类/筛选/页码
+  const viewParam = searchParams.get('view');
+  const activeView: 'tmdb' | 'douban' | string = useMemo(() => {
+    if (viewParam === 'tmdb' || viewParam === 'douban') return viewParam;
+    if (viewParam && contentSites.some(s => s.key === viewParam)) return viewParam;
+    if (config?.currentSiteKey && contentSites.some(s => s.key === config.currentSiteKey)) {
+      return config.currentSiteKey;
+    }
+    return 'douban';
+  }, [viewParam, contentSites, config?.currentSiteKey]);
 
-  // 豆瓣状态
-  const [doubanCat, setDoubanCat] = useState('hot');
-  const [doubanPage, setDoubanPage] = useState(1);
+  const isTmdbView = activeView === 'tmdb';
+  const isDoubanView = activeView === 'douban';
+  const activeSite =
+    !isTmdbView && !isDoubanView ? contentSites.find(s => s.key === activeView) ?? null : null;
 
-  // 站点分类与筛选状态
-  const [selectedTid, setSelectedTid] = useState<string>('');
-  const [catPage, setCatPage] = useState(1);
-  const [extendFilters, setExtendFilters] = useState<Record<string, string>>({});
+  const tmdbCatParam = searchParams.get('tcat') as TMDBDiscoverCategory | null;
+  const tmdbCat: TMDBDiscoverCategory = TMDB_DISCOVER_TABS.some(t => t.id === tmdbCatParam)
+    ? tmdbCatParam!
+    : 'trending';
 
-  useEffect(() => {
-    setSelectedTid('');
-    setCatPage(1);
-    setExtendFilters({});
-  }, [activeSiteKey]);
+  const doubanCat = searchParams.get('dcat') || 'hot';
+  const selectedTid = searchParams.get('tid') || '';
+  const page = Math.max(1, Number.parseInt(searchParams.get('page') || '1', 10) || 1);
+
+  const extendFilters = useMemo<Record<string, string>>(() => {
+    const raw = searchParams.get('ext');
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as Record<string, string>;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }, [searchParams]);
+
+  const updateUrlParams = (patch: Record<string, string | null>, replace = false) => {
+    const next = new URLSearchParams(searchParams);
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === null || v === '') next.delete(k);
+      else next.set(k, v);
+    }
+    setSearchParams(next, { replace });
+  };
+
+  const {
+    data: tmdbDiscover,
+    isLoading: tmdbLoading,
+    error: tmdbError,
+    refetch: refetchTmdbDiscover,
+  } = useQuery({
+    queryKey: ['tmdb', 'discover', tmdbCat, page],
+    queryFn: () => api.discoverTmdb(tmdbCat, page),
+    enabled: isTmdbView,
+    staleTime: 10 * 60_000,
+  });
 
   const { data: doubanCats } = useQuery({
     queryKey: ['douban', 'categories'],
     queryFn: api.doubanCategories,
-    enabled: !activeSite,
+    enabled: isDoubanView,
     staleTime: 30 * 60_000,
   });
 
@@ -58,9 +144,9 @@ export function HomePage() {
     error: doubanError,
     refetch: refetchDouban,
   } = useQuery({
-    queryKey: ['douban', 'list', doubanCat, doubanPage],
-    queryFn: () => api.doubanList(doubanCat, doubanPage),
-    enabled: !activeSite,
+    queryKey: ['douban', 'list', doubanCat, page],
+    queryFn: () => api.doubanList(doubanCat, page),
+    enabled: isDoubanView,
     staleTime: 10 * 60_000,
   });
 
@@ -82,15 +168,31 @@ export function HomePage() {
     error: siteCatError,
     refetch: refetchSiteCategory,
   } = useQuery({
-    queryKey: ['spider', 'category', activeSite?.key, selectedTid, catPage, extendFilters],
-    queryFn: () => api.spiderCategory(activeSite!.key, selectedTid, catPage, extendFilters),
+    queryKey: ['spider', 'category', activeSite?.key, selectedTid, page, extendFilters],
+    queryFn: () => api.spiderCategory(activeSite!.key, selectedTid, page, extendFilters),
     enabled: Boolean(activeSite && selectedTid),
     staleTime: 3 * 60_000,
   });
 
-  const handleSelectSite = async (siteKey: string | null) => {
-    await api.setCurrentSite(siteKey);
-    await queryClient.invalidateQueries({ queryKey: ['config'] });
+  const handleSelectView = async (target: 'tmdb' | 'douban' | string) => {
+    const next = new URLSearchParams();
+    next.set('view', target);
+    setSearchParams(next);
+
+    if (target === 'douban' || target === 'tmdb') {
+      if (config?.currentSiteKey !== null) {
+        await api.setCurrentSite(null);
+        await queryClient.invalidateQueries({ queryKey: ['config'] });
+      }
+    } else if (config?.currentSiteKey !== target) {
+      await api.setCurrentSite(target);
+      await queryClient.invalidateQueries({ queryKey: ['config'] });
+    }
+  };
+
+  const handleRemoveHistory = async (id: string) => {
+    await api.deleteHistory(id);
+    await queryClient.invalidateQueries({ queryKey: ['history'] });
   };
 
   const activeFilters = selectedTid ? siteHome?.filters?.[selectedTid] ?? [] : [];
@@ -98,10 +200,27 @@ export function HomePage() {
     ? selectedTid
       ? siteCategory?.videos ?? []
       : siteHome?.videos ?? []
-    : doubanData?.items ?? [];
+    : isDoubanView
+      ? doubanData?.items ?? []
+      : [];
 
-  const isLoading = configLoading || (activeSite ? (selectedTid ? siteCatLoading : siteHomeLoading) : doubanLoading);
-  const activeError = activeSite ? (selectedTid ? siteCatError : siteHomeError) : doubanError;
+  const isLoading =
+    configLoading ||
+    (isTmdbView
+      ? tmdbLoading
+      : isDoubanView
+        ? doubanLoading
+        : selectedTid
+          ? siteCatLoading
+          : siteHomeLoading);
+
+  const activeError = isTmdbView
+    ? tmdbError
+    : isDoubanView
+      ? doubanError
+      : selectedTid
+        ? siteCatError
+        : siteHomeError;
 
   return (
     <div className="mx-auto max-w-[1440px] px-4 pb-16 pt-6 sm:px-6">
@@ -113,7 +232,7 @@ export function HomePage() {
             <div>
               <p className="text-sm font-medium text-amber-100">尚未导入 TVBox 视频源</p>
               <p className="mt-0.5 text-xs text-zinc-400">
-                当前正在浏览豆瓣热门榜单。导入你的 CatNode 配置包（index.js.md5）或 JSON 配置源后即可搜索并直接观看。
+                当前正在浏览推荐榜单。导入你的 CatNode 配置包（index.js.md5）或 JSON 配置源后即可搜索并直接观看。
               </p>
             </div>
           </div>
@@ -128,14 +247,123 @@ export function HomePage() {
         </div>
       )}
 
-      {/* 站点切换栏 */}
+      {/* 继续观看横栏 */}
+      {continueWatching.length > 0 && (
+        <section className="mb-6">
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Clock className="h-4 w-4 text-amber-400" />
+              <h2 className="text-sm font-semibold text-white">继续观看</h2>
+            </div>
+            <Link
+              to="/history"
+              className="inline-flex items-center gap-0.5 text-xs text-zinc-400 transition hover:text-amber-300"
+            >
+              全部记录
+              <ChevronRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+          <div className="no-scrollbar flex gap-3 overflow-x-auto pb-1">
+            {continueWatching.map(item => {
+              const isFinished =
+                item.duration > 0 && (item.progress <= 0 || item.progress >= item.duration * 0.95);
+              const pct = isFinished
+                ? 100
+                : item.duration > 0
+                  ? Math.min(100, Math.round((item.progress / item.duration) * 100))
+                  : 0;
+              const img = proxyImageUrl(item.vodPic);
+              return (
+                <div
+                  key={item.id}
+                  className="group relative flex w-[252px] shrink-0 gap-3 rounded-2xl border border-white/8 bg-white/[0.03] p-2.5 transition hover:border-amber-400/40 hover:bg-white/[0.06]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => navigate(buildPlayUrl(item))}
+                    className="relative h-20 w-14 shrink-0 overflow-hidden rounded-lg bg-zinc-900"
+                  >
+                    {img ? (
+                      <img src={img} alt={item.vodName} loading="lazy" className="h-full w-full object-cover" />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                        <Film className="h-5 w-5" />
+                      </div>
+                    )}
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition group-hover:opacity-100">
+                      <Play className="h-5 w-5 fill-white text-white" />
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => navigate(buildPlayUrl(item))}
+                    className="flex min-w-0 flex-1 flex-col justify-between py-0.5 text-left"
+                  >
+                    <div className="pr-5">
+                      <p className="truncate text-xs font-semibold text-white group-hover:text-amber-300">
+                        {item.vodName}
+                      </p>
+                      <p className="mt-0.5 truncate text-[11px] text-zinc-400">
+                        {item.episodeName || `第 ${item.episodeIndex + 1} 集`}
+                      </p>
+                    </div>
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-[10px] text-zinc-500">
+                        <span className="truncate">
+                          {isFinished
+                            ? '已看完'
+                            : item.progress > 0
+                              ? formatDuration(item.progress)
+                              : '刚开始'}
+                        </span>
+                        {pct > 0 && <span className="text-amber-300 tabular-nums">{pct}%</span>}
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
+                        <div className="h-full rounded-full bg-amber-400" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      void handleRemoveHistory(item.id);
+                    }}
+                    title="从继续观看移除"
+                    className="absolute right-2 top-2 rounded-md p-1 text-zinc-500 opacity-0 transition group-hover:opacity-100 hover:bg-white/10 hover:text-rose-300"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* 站点/发现切换栏 */}
       <section className="mb-5">
         <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
           <button
             type="button"
-            onClick={() => void handleSelectSite(null)}
+            onClick={() => void handleSelectView('tmdb')}
             className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-medium transition ${
-              !activeSite
+              isTmdbView
+                ? 'bg-amber-400 text-zinc-950 shadow-lg shadow-amber-400/15'
+                : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09] hover:text-white'
+            }`}
+          >
+            <Flame className="h-3.5 w-3.5" />
+            TMDB 发现
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleSelectView('douban')}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-medium transition ${
+              isDoubanView
                 ? 'bg-amber-400 text-zinc-950 shadow-lg shadow-amber-400/15'
                 : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09] hover:text-white'
             }`}
@@ -148,7 +376,7 @@ export function HomePage() {
             <button
               key={site.key}
               type="button"
-              onClick={() => void handleSelectSite(site.key)}
+              onClick={() => void handleSelectView(site.key)}
               className={`shrink-0 rounded-full px-4 py-1.5 text-sm font-medium transition ${
                 activeSite?.key === site.key
                   ? 'bg-white text-zinc-950 shadow-lg'
@@ -161,17 +389,31 @@ export function HomePage() {
         </div>
       </section>
 
-      {/* 二级分类栏：豆瓣频道 OR 站点分类 */}
-      {!activeSite ? (
+      {/* 二级分类栏：TMDB 发现 / 豆瓣频道 / 站点分类 */}
+      {isTmdbView ? (
+        <div className="no-scrollbar mb-6 flex items-center gap-2 overflow-x-auto pb-1">
+          {TMDB_DISCOVER_TABS.map(tab => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => updateUrlParams({ view: 'tmdb', tcat: tab.id, page: null })}
+              className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                tmdbCat === tab.id
+                  ? 'bg-white/15 text-white ring-1 ring-white/20'
+                  : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      ) : isDoubanView ? (
         <div className="no-scrollbar mb-6 flex items-center gap-2 overflow-x-auto pb-1">
           {(doubanCats?.categories ?? []).map(cat => (
             <button
               key={cat.id}
               type="button"
-              onClick={() => {
-                setDoubanCat(cat.id);
-                setDoubanPage(1);
-              }}
+              onClick={() => updateUrlParams({ view: 'douban', dcat: cat.id, page: null })}
               className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
                 doubanCat === cat.id
                   ? 'bg-white/15 text-white ring-1 ring-white/20'
@@ -183,16 +425,13 @@ export function HomePage() {
           ))}
         </div>
       ) : (
-        siteHome && siteHome.categories.length > 0 && (
+        siteHome &&
+        siteHome.categories.length > 0 && (
           <div className="mb-5 space-y-3">
             <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedTid('');
-                  setCatPage(1);
-                  setExtendFilters({});
-                }}
+                onClick={() => updateUrlParams({ tid: null, page: null, ext: null })}
                 className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
                   selectedTid === ''
                     ? 'bg-white/15 text-white ring-1 ring-white/20'
@@ -205,11 +444,7 @@ export function HomePage() {
                 <button
                   key={cat.type_id}
                   type="button"
-                  onClick={() => {
-                    setSelectedTid(cat.type_id);
-                    setCatPage(1);
-                    setExtendFilters({});
-                  }}
+                  onClick={() => updateUrlParams({ tid: cat.type_id, page: null, ext: null })}
                   className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
                     selectedTid === cat.type_id
                       ? 'bg-white/15 text-white ring-1 ring-white/20'
@@ -235,15 +470,15 @@ export function HomePage() {
                             key={`${filter.key}_${opt.v}`}
                             type="button"
                             onClick={() => {
-                              setCatPage(1);
-                              setExtendFilters(prev => {
-                                const next = { ...prev };
-                                if (!opt.v) {
-                                  delete next[filter.key];
-                                } else {
-                                  next[filter.key] = opt.v;
-                                }
-                                return next;
+                              const next = { ...extendFilters };
+                              if (!opt.v) {
+                                delete next[filter.key];
+                              } else {
+                                next[filter.key] = opt.v;
+                              }
+                              updateUrlParams({
+                                page: null,
+                                ext: Object.keys(next).length > 0 ? JSON.stringify(next) : null,
                               });
                             }}
                             className={`rounded-lg px-2.5 py-1 text-xs transition ${
@@ -279,7 +514,8 @@ export function HomePage() {
           <button
             type="button"
             onClick={() => {
-              if (!activeSite) void refetchDouban();
+              if (isTmdbView) void refetchTmdbDiscover();
+              else if (isDoubanView) void refetchDouban();
               else if (selectedTid) void refetchSiteCategory();
               else void refetchSiteHome();
             }}
@@ -289,6 +525,95 @@ export function HomePage() {
             重试
           </button>
         </div>
+      ) : isTmdbView ? (
+        (tmdbDiscover?.items.length ?? 0) === 0 ? (
+          <div className="flex min-h-[280px] flex-col items-center justify-center rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
+            暂无 TMDB 推荐内容，请检查设置页中的 TMDB 连接。
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+              {tmdbDiscover!.items.map(item => {
+                const poster = tmdbImageUrl(item.imageBase, item.posterPath, 'w342');
+                return (
+                  <button
+                    key={`${item.mediaType}_${item.tmdbID}`}
+                    type="button"
+                    onClick={() =>
+                      navigate(`/tmdb/${item.mediaType}/${item.tmdbID}`, {
+                        state: { searchItem: item },
+                      })
+                    }
+                    className="group flex flex-col text-left focus:outline-none"
+                  >
+                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/8 transition-all duration-200 group-hover:-translate-y-0.5 group-hover:ring-amber-400/45 group-hover:shadow-xl group-hover:shadow-black/50">
+                      {poster ? (
+                        <img
+                          src={poster}
+                          alt={item.title}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-zinc-600">
+                          <Film className="h-8 w-8" />
+                          <span className="max-w-[80%] truncate text-xs">{item.title}</span>
+                        </div>
+                      )}
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                      <span className="absolute left-2 top-2 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 backdrop-blur-md">
+                        {item.mediaType === 'tv' ? '剧集' : '电影'}
+                      </span>
+                      {item.rating && (
+                        <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300 backdrop-blur-md">
+                          <Star className="h-3 w-3 fill-current" />
+                          {item.rating.toFixed(1)}
+                        </span>
+                      )}
+                    </div>
+                    <h3 className="mt-2 line-clamp-1 text-sm font-medium text-zinc-100 transition-colors group-hover:text-amber-300">
+                      {item.title}
+                    </h3>
+                    <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500">
+                      {[item.year, '点击自动找源'].filter(Boolean).join(' · ')}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-8 flex items-center justify-center gap-3">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => {
+                  updateUrlParams({ page: page - 1 > 1 ? String(page - 1) : null });
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                上一页
+              </button>
+              <span className="text-xs text-zinc-400">
+                第 {page} 页
+                {tmdbDiscover?.totalPages && tmdbDiscover.totalPages > 1
+                  ? ` / ${tmdbDiscover.totalPages}`
+                  : ''}
+              </span>
+              <button
+                type="button"
+                disabled={Boolean(tmdbDiscover && page >= tmdbDiscover.totalPages)}
+                onClick={() => {
+                  updateUrlParams({ page: String(page + 1) });
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                下一页
+              </button>
+            </div>
+          </>
+        )
       ) : videos.length === 0 ? (
         <div className="flex min-h-[280px] flex-col items-center justify-center rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
           当前分类暂无内容，请切换其他分类或站点试试。
@@ -321,10 +646,9 @@ export function HomePage() {
             <div className="mt-8 flex items-center justify-center gap-3">
               <button
                 type="button"
-                disabled={activeSite ? catPage <= 1 : doubanPage <= 1}
+                disabled={page <= 1}
                 onClick={() => {
-                  if (activeSite) setCatPage(p => Math.max(1, p - 1));
-                  else setDoubanPage(p => Math.max(1, p - 1));
+                  updateUrlParams({ page: page - 1 > 1 ? String(page - 1) : null });
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"
@@ -332,17 +656,16 @@ export function HomePage() {
                 上一页
               </button>
               <span className="text-xs text-zinc-400">
-                第 {activeSite ? catPage : doubanPage} 页
+                第 {page} 页
                 {activeSite && siteCategory?.pageCount && siteCategory.pageCount > 1
                   ? ` / ${siteCategory.pageCount}`
                   : ''}
               </span>
               <button
                 type="button"
-                disabled={Boolean(activeSite && siteCategory && catPage >= siteCategory.pageCount)}
+                disabled={Boolean(activeSite && siteCategory && page >= siteCategory.pageCount)}
                 onClick={() => {
-                  if (activeSite) setCatPage(p => p + 1);
-                  else setDoubanPage(p => p + 1);
+                  updateUrlParams({ page: String(page + 1) });
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"

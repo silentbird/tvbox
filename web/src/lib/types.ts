@@ -177,6 +177,9 @@ export interface WatchHistoryItem {
   progress: number;
   duration: number;
   updatedAt: number;
+  tmdbType?: TMDBMediaType;
+  tmdbId?: number;
+  tmdbSeason?: number;
 }
 
 export interface FavoriteItem {
@@ -188,7 +191,23 @@ export interface FavoriteItem {
   vodPic?: string;
   vodRemarks?: string;
   createdAt: number;
+  tmdbType?: TMDBMediaType;
+  tmdbId?: number;
+  tmdbSeason?: number;
 }
+
+export interface SkipConfig {
+  introSec: number;
+  outroSec: number;
+  autoNext: boolean;
+}
+
+export type TMDBDiscoverCategory =
+  | 'trending'
+  | 'movie_popular'
+  | 'tv_popular'
+  | 'movie_top'
+  | 'tv_top';
 
 export type TMDBMediaType = 'movie' | 'tv';
 
@@ -255,6 +274,7 @@ export interface TMDBSearchItem {
   year?: string;
   posterPath?: string;
   overview?: string;
+  rating?: number;
   imageBase: string;
 }
 

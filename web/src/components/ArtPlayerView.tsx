@@ -11,14 +11,19 @@ export interface ArtPlayerViewProps {
   title?: string;
   poster?: string;
   initialTime?: number;
+  /** 自动跳过片头秒数（仅在无断点续播时触发） */
+  introSkipSec?: number;
   /** FFmpeg 从中间 -ss 起播时的时间偏移（秒），用于对齐 ASS 外挂字幕和弹幕时间轴 */
   timeOffset?: number;
   subs?: SubtitleTrack[];
   danmaku?: DanmakuItem[];
   danmakuSettings?: DanmakuSettings;
   onReady?: () => void;
+  onTimeTick?: (currentTime: number, duration: number) => void;
   onProgress?: (currentTime: number, duration: number) => void;
   onEnded?: () => void;
+  onNextEpisode?: () => void;
+  onPrevEpisode?: () => void;
   onFatalError?: (reason: string) => void;
 }
 
@@ -75,13 +80,17 @@ export function ArtPlayerView({
   title,
   poster,
   initialTime = 0,
+  introSkipSec = 0,
   timeOffset = 0,
   subs = [],
   danmaku = [],
   danmakuSettings,
   onReady,
+  onTimeTick,
   onProgress,
   onEnded,
+  onNextEpisode,
+  onPrevEpisode,
   onFatalError,
 }: ArtPlayerViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -89,16 +98,24 @@ export function ArtPlayerView({
   const danmukuPluginRef = useRef<DanmukuPluginResult | null>(null);
   const danmakuRef = useRef<DanmakuItem[]>(danmaku);
   const danmakuSettingsRef = useRef<DanmakuSettings | undefined>(danmakuSettings);
+  const introSkipSecRef = useRef(introSkipSec);
   const onReadyRef = useRef(onReady);
+  const onTimeTickRef = useRef(onTimeTick);
   const onProgressRef = useRef(onProgress);
   const onEndedRef = useRef(onEnded);
+  const onNextEpisodeRef = useRef(onNextEpisode);
+  const onPrevEpisodeRef = useRef(onPrevEpisode);
   const onFatalErrorRef = useRef(onFatalError);
 
   danmakuRef.current = danmaku;
   danmakuSettingsRef.current = danmakuSettings;
+  introSkipSecRef.current = introSkipSec;
   onReadyRef.current = onReady;
+  onTimeTickRef.current = onTimeTick;
   onProgressRef.current = onProgress;
   onEndedRef.current = onEnded;
+  onNextEpisodeRef.current = onNextEpisode;
+  onPrevEpisodeRef.current = onPrevEpisode;
   onFatalErrorRef.current = onFatalError;
 
   useEffect(() => {
@@ -110,6 +127,7 @@ export function ArtPlayerView({
     let jassubInstance: { destroy?: () => void } | null = null;
     let soughtInitial = false;
     let lastReportAt = 0;
+    let lastTickAt = 0;
 
     const cleanupMediaEngines = () => {
       if (hlsInstance) {
@@ -375,17 +393,31 @@ export function ArtPlayerView({
 
     art.on('ready', () => {
       onReadyRef.current?.();
-      if (title) {
-        art.notice.show = title;
-      }
-      if (!soughtInitial && initialTime > 3) {
+      if (!soughtInitial) {
         soughtInitial = true;
-        art.seek = initialTime;
+        const skipIntro = introSkipSecRef.current;
+        if (initialTime > 3) {
+          art.seek = initialTime;
+          if (title) art.notice.show = title;
+        } else if (timeOffset === 0 && skipIntro > 3) {
+          art.seek = skipIntro;
+          const m = Math.floor(skipIntro / 60);
+          const s = String(skipIntro % 60).padStart(2, '0');
+          art.notice.show = `已自动跳过片头 (${m}:${s})`;
+        } else if (title) {
+          art.notice.show = title;
+        }
+      } else if (title) {
+        art.notice.show = title;
       }
     });
 
     art.on('video:timeupdate', () => {
       const now = Date.now();
+      if (art.duration > 0 && art.currentTime > 0 && now - lastTickAt >= 1000) {
+        lastTickAt = now;
+        onTimeTickRef.current?.(art.currentTime, art.duration);
+      }
       if (now - lastReportAt < 5000) return;
       if (art.duration > 0 && art.currentTime > 0) {
         lastReportAt = now;
@@ -448,24 +480,57 @@ export function ArtPlayerView({
       }
     };
 
+    const SPEED_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'ArrowRight') return;
       if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (isEditableTarget(e.target)) return;
 
-      e.preventDefault();
-      if (rightKeyDown || e.repeat) return;
+      if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        if (rightKeyDown || e.repeat) return;
 
-      rightKeyDown = true;
-      isLongPressSpeed = false;
-      longPressTimer = window.setTimeout(() => {
-        longPressTimer = null;
-        if (!rightKeyDown) return;
-        isLongPressSpeed = true;
-        savedPlaybackRate = art.playbackRate || 1;
-        art.playbackRate = 2;
-        setSpeedBadgeVisible(true);
-      }, LONG_PRESS_MS);
+        rightKeyDown = true;
+        isLongPressSpeed = false;
+        longPressTimer = window.setTimeout(() => {
+          longPressTimer = null;
+          if (!rightKeyDown) return;
+          isLongPressSpeed = true;
+          savedPlaybackRate = art.playbackRate || 1;
+          art.playbackRate = 2;
+          setSpeedBadgeVisible(true);
+        }, LONG_PRESS_MS);
+        return;
+      }
+
+      if (e.repeat) return;
+
+      if (e.code === 'KeyF') {
+        e.preventDefault();
+        art.fullscreen = !art.fullscreen;
+      } else if (e.code === 'KeyM') {
+        e.preventDefault();
+        art.muted = !art.muted;
+        art.notice.show = art.muted ? '已静音' : '已取消静音';
+      } else if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+        e.preventDefault();
+        const cur = art.playbackRate || 1;
+        let idx = SPEED_STEPS.findIndex(v => Math.abs(v - cur) < 0.05);
+        if (idx < 0) idx = 2; // 1.0x
+        const nextIdx =
+          e.code === 'BracketRight'
+            ? Math.min(SPEED_STEPS.length - 1, idx + 1)
+            : Math.max(0, idx - 1);
+        const nextRate = SPEED_STEPS[nextIdx];
+        art.playbackRate = nextRate;
+        art.notice.show = `倍速 ${nextRate}x`;
+      } else if (e.code === 'KeyN') {
+        e.preventDefault();
+        onNextEpisodeRef.current?.();
+      } else if (e.code === 'KeyP') {
+        e.preventDefault();
+        onPrevEpisodeRef.current?.();
+      }
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {

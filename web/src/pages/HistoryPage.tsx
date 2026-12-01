@@ -76,11 +76,20 @@ export function HistoryPage() {
               >
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    const q = new URLSearchParams({
+                      source: String(item.sourceIndex),
+                      ep: String(item.episodeIndex),
+                    });
+                    if (item.tmdbType && item.tmdbId) {
+                      q.set('tmdbType', item.tmdbType);
+                      q.set('tmdbId', String(item.tmdbId));
+                      if (item.tmdbSeason) q.set('season', String(item.tmdbSeason));
+                    }
                     navigate(
-                      `/play/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}?source=${item.sourceIndex}&ep=${item.episodeIndex}`,
-                    )
-                  }
+                      `/play/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}?${q.toString()}`,
+                    );
+                  }}
                   className="relative h-28 w-20 shrink-0 overflow-hidden rounded-xl bg-zinc-900"
                 >
                   {img && <img src={img} alt={item.vodName} className="h-full w-full object-cover" />}
@@ -96,7 +105,13 @@ export function HistoryPage() {
                         type="button"
                         onClick={() =>
                           navigate(
-                            `/detail/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}`,
+                            item.tmdbType && item.tmdbId
+                              ? `/tmdb/${item.tmdbType}/${item.tmdbId}${
+                                  item.tmdbType === 'tv' && item.tmdbSeason
+                                    ? `?season=${item.tmdbSeason}`
+                                    : ''
+                                }`
+                              : `/detail/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}`,
                           )
                         }
                         className="truncate text-left text-sm font-semibold text-white hover:text-amber-300"

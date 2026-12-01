@@ -4,8 +4,11 @@ import path from 'node:path';
 import type {
   AIMatchSettings,
   DanmakuSettings,
+  DanmakuShowBinding,
+  DanmakuSourceConfig,
   FavoriteItem,
   SitePrefs,
+  SkipConfig,
   StoredState,
   TMDBSettings,
   WatchHistoryItem,
@@ -42,6 +45,15 @@ const DEFAULT_DANMAKU_SETTINGS: DanmakuSettings = {
   speed: 7,
   area: 50,
   apiBase: '',
+  activeSourceId: 'auto',
+  customSources: [],
+  bindings: {},
+};
+
+const DEFAULT_SKIP_CONFIG: SkipConfig = {
+  introSec: 0,
+  outroSec: 0,
+  autoNext: true,
 };
 
 const DEFAULT_STATE: StoredState = {
@@ -55,7 +67,26 @@ const DEFAULT_STATE: StoredState = {
   aiMatch: { ...DEFAULT_AI_SETTINGS },
   sitePrefs: { disabledKeys: [], pinnedKeys: [] },
   danmaku: { ...DEFAULT_DANMAKU_SETTINGS },
+  skipConfigs: {},
 };
+
+function normalizeSkipConfig(raw: Partial<SkipConfig> | undefined): SkipConfig {
+  return {
+    introSec: Math.round(clamp(Number(raw?.introSec ?? 0), 0, 1800, 0)),
+    outroSec: Math.round(clamp(Number(raw?.outroSec ?? 0), 0, 1800, 0)),
+    autoNext: typeof raw?.autoNext === 'boolean' ? raw.autoNext : true,
+  };
+}
+
+function sanitizeSkipConfigs(raw: unknown): Record<string, SkipConfig> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, SkipConfig> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    out[k] = normalizeSkipConfig(v as Partial<SkipConfig>);
+  }
+  return out;
+}
 
 function sanitizeStringList(raw: unknown, max = 500): string[] {
   if (!Array.isArray(raw)) return [];
@@ -77,17 +108,106 @@ function clamp(n: number, min: number, max: number, fallback: number): number {
   return Math.min(max, Math.max(min, n));
 }
 
+function sanitizeCustomSources(raw: unknown): DanmakuSourceConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DanmakuSourceConfig[] = [];
+  const seenIds = new Set<string>();
+  const seenUrls = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<DanmakuSourceConfig>;
+    const apiBase = typeof obj.apiBase === 'string' ? obj.apiBase.trim().replace(/\/+$/, '') : '';
+    if (!apiBase || !/^https?:\/\//i.test(apiBase)) continue;
+    const urlKey = apiBase.toLowerCase();
+    if (seenUrls.has(urlKey)) continue;
+    seenUrls.add(urlKey);
+    let id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim()
+        : `custom-${crypto.createHash('md5').update(urlKey).digest('hex').slice(0, 8)}`;
+    if (id === 'auto' || id === 'catnode' || id === 'public' || seenIds.has(id)) {
+      id = `custom-${crypto.createHash('md5').update(`${urlKey}:${out.length}`).digest('hex').slice(0, 8)}`;
+    }
+    seenIds.add(id);
+    const name =
+      typeof obj.name === 'string' && obj.name.trim()
+        ? obj.name.trim().slice(0, 40)
+        : `自定义源 ${out.length + 1}`;
+    out.push({
+      id,
+      name,
+      apiBase,
+      enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true,
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function sanitizeDanmakuBindings(raw: unknown): Record<string, DanmakuShowBinding> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries: Array<[string, DanmakuShowBinding]> = [];
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const obj = value as Partial<DanmakuShowBinding>;
+    if (
+      typeof obj.providerId !== 'string' ||
+      !obj.providerId.trim() ||
+      typeof obj.animeId !== 'string' ||
+      !obj.animeId.trim() ||
+      typeof obj.animeTitle !== 'string' ||
+      !obj.animeTitle.trim()
+    ) {
+      continue;
+    }
+    entries.push([
+      key,
+      {
+        providerId: obj.providerId.trim(),
+        providerLabel:
+          typeof obj.providerLabel === 'string' && obj.providerLabel.trim()
+            ? obj.providerLabel.trim()
+            : obj.providerId.trim(),
+        animeId: obj.animeId.trim(),
+        animeTitle: obj.animeTitle.trim(),
+        updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : Date.now(),
+      },
+    ]);
+  }
+  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  return Object.fromEntries(entries.slice(0, 200));
+}
+
 function normalizeDanmakuSettings(raw: Partial<DanmakuSettings> | undefined): DanmakuSettings {
   const areaCandidate = Number(raw?.area ?? DEFAULT_DANMAKU_SETTINGS.area);
   const allowedAreas = [25, 50, 75, 100];
   const area = allowedAreas.includes(areaCandidate) ? areaCandidate : DEFAULT_DANMAKU_SETTINGS.area;
+  const legacyApiBase = typeof raw?.apiBase === 'string' ? raw.apiBase.trim().replace(/\/+$/, '') : '';
+  let customSources = sanitizeCustomSources(raw?.customSources);
+  if (customSources.length === 0 && legacyApiBase && /^https?:\/\//i.test(legacyApiBase)) {
+    customSources = [
+      {
+        id: 'custom-default',
+        name: '自定义弹幕库',
+        apiBase: legacyApiBase,
+        enabled: true,
+      },
+    ];
+  }
+  const firstEnabledCustom = customSources.find(s => s.enabled)?.apiBase ?? '';
+  const rawActive = typeof raw?.activeSourceId === 'string' ? raw.activeSourceId.trim() : 'auto';
+  const validSourceIds = new Set(['auto', 'catnode', 'public', ...customSources.map(s => s.id)]);
+  const activeSourceId = validSourceIds.has(rawActive) ? rawActive : 'auto';
   return {
     enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : DEFAULT_DANMAKU_SETTINGS.enabled,
     opacity: Number(clamp(Number(raw?.opacity ?? DEFAULT_DANMAKU_SETTINGS.opacity), 0.1, 1, 0.85).toFixed(2)),
     fontSize: Math.round(clamp(Number(raw?.fontSize ?? DEFAULT_DANMAKU_SETTINGS.fontSize), 14, 36, 22)),
     speed: Math.round(clamp(Number(raw?.speed ?? DEFAULT_DANMAKU_SETTINGS.speed), 1, 10, 7)),
     area,
-    apiBase: typeof raw?.apiBase === 'string' ? raw.apiBase.trim().replace(/\/+$/, '') : '',
+    apiBase: firstEnabledCustom || legacyApiBase,
+    activeSourceId,
+    customSources,
+    bindings: sanitizeDanmakuBindings(raw?.bindings),
   };
 }
 
@@ -153,6 +273,7 @@ class StoreService {
           pinnedKeys: sanitizeStringList(rawSitePrefs.pinnedKeys),
         },
         danmaku: normalizeDanmakuSettings(rawDanmaku),
+        skipConfigs: sanitizeSkipConfigs(parsed.skipConfigs),
       };
     } catch (err) {
       console.warn('[store] 读取 state.json 失败，使用默认状态:', err);
@@ -299,9 +420,12 @@ class StoreService {
 
   toggleFavorite(item: Omit<FavoriteItem, 'id' | 'createdAt'>): { favorited: boolean; item?: FavoriteItem } {
     const id = `${item.siteKey}_${item.vodId}`;
-    const exists = this.state.favorites.some(f => f.id === id);
+    const matchesTarget = (f: FavoriteItem) =>
+      f.id === id ||
+      Boolean(item.tmdbType && item.tmdbId && f.tmdbType === item.tmdbType && f.tmdbId === item.tmdbId);
+    const exists = this.state.favorites.some(matchesTarget);
     if (exists) {
-      this.state.favorites = this.state.favorites.filter(f => f.id !== id);
+      this.state.favorites = this.state.favorites.filter(f => !matchesTarget(f));
       this.save();
       return { favorited: false };
     }
@@ -396,13 +520,80 @@ class StoreService {
 
   // Danmaku Settings
   getDanmakuSettings(): DanmakuSettings {
-    return { ...this.state.danmaku };
+    return {
+      ...this.state.danmaku,
+      customSources: this.state.danmaku.customSources.map(s => ({ ...s })),
+      bindings: { ...this.state.danmaku.bindings },
+    };
   }
 
   updateDanmakuSettings(patch: Partial<DanmakuSettings>): DanmakuSettings {
-    this.state.danmaku = normalizeDanmakuSettings({ ...this.state.danmaku, ...patch });
+    const merged: Partial<DanmakuSettings> = {
+      ...this.state.danmaku,
+      ...patch,
+    };
+    // 仅传旧版 apiBase 字段且未显式传 customSources 时，同步更新/清空 custom-default
+    if (patch.apiBase !== undefined && patch.customSources === undefined) {
+      const cleaned = patch.apiBase.trim().replace(/\/+$/, '');
+      const others = this.state.danmaku.customSources.filter(s => s.id !== 'custom-default');
+      if (cleaned && /^https?:\/\//i.test(cleaned)) {
+        merged.customSources = [
+          { id: 'custom-default', name: '自定义弹幕库', apiBase: cleaned, enabled: true },
+          ...others.filter(s => s.apiBase.toLowerCase() !== cleaned.toLowerCase()),
+        ];
+      } else {
+        merged.customSources = others;
+      }
+    }
+    this.state.danmaku = normalizeDanmakuSettings(merged);
     this.save();
     return this.getDanmakuSettings();
+  }
+
+  getDanmakuBinding(key: string): DanmakuShowBinding | null {
+    const hit = this.state.danmaku.bindings[key];
+    return hit ? { ...hit } : null;
+  }
+
+  setDanmakuBinding(key: string, binding: DanmakuShowBinding | null): Record<string, DanmakuShowBinding> {
+    const nextBindings = { ...this.state.danmaku.bindings };
+    if (binding === null) {
+      delete nextBindings[key];
+    } else {
+      nextBindings[key] = { ...binding, updatedAt: Date.now() };
+    }
+    this.state.danmaku = normalizeDanmakuSettings({
+      ...this.state.danmaku,
+      bindings: nextBindings,
+    });
+    this.save();
+    return { ...this.state.danmaku.bindings };
+  }
+
+  clearDanmakuBindings(): void {
+    this.state.danmaku = {
+      ...this.state.danmaku,
+      bindings: {},
+    };
+    this.save();
+  }
+
+  // Skip Intro / Outro per series
+  getSkipConfig(key: string): SkipConfig {
+    const hit = this.state.skipConfigs[key];
+    return hit ? { ...hit } : { ...DEFAULT_SKIP_CONFIG };
+  }
+
+  setSkipConfig(key: string, patch: Partial<SkipConfig>): SkipConfig {
+    const prev = this.state.skipConfigs[key] ?? DEFAULT_SKIP_CONFIG;
+    const next = normalizeSkipConfig({ ...prev, ...patch });
+    if (next.introSec === 0 && next.outroSec === 0 && next.autoNext === true) {
+      delete this.state.skipConfigs[key];
+    } else {
+      this.state.skipConfigs[key] = next;
+    }
+    this.save();
+    return next;
   }
 
   // Backup & Restore
@@ -480,6 +671,7 @@ class StoreService {
           pinnedKeys: sanitizeStringList(rawSitePrefs.pinnedKeys),
         },
         danmaku: normalizeDanmakuSettings(incomingRaw.danmaku),
+        skipConfigs: sanitizeSkipConfigs(incomingRaw.skipConfigs),
       };
     } else {
       // merge: 保留现有数据，按 ID 合并（保留更新时间较新的记录）
@@ -539,7 +731,26 @@ class StoreService {
         };
       }
       if (incomingRaw.danmaku) {
-        this.state.danmaku = normalizeDanmakuSettings({ ...this.state.danmaku, ...incomingRaw.danmaku });
+        const mergedSources = sanitizeCustomSources([
+          ...this.state.danmaku.customSources,
+          ...(incomingRaw.danmaku.customSources ?? []),
+        ]);
+        const mergedBindings = sanitizeDanmakuBindings({
+          ...(incomingRaw.danmaku.bindings ?? {}),
+          ...this.state.danmaku.bindings,
+        });
+        this.state.danmaku = normalizeDanmakuSettings({
+          ...this.state.danmaku,
+          ...incomingRaw.danmaku,
+          customSources: mergedSources,
+          bindings: mergedBindings,
+        });
+      }
+      if (incomingRaw.skipConfigs) {
+        this.state.skipConfigs = {
+          ...sanitizeSkipConfigs(incomingRaw.skipConfigs),
+          ...this.state.skipConfigs,
+        };
       }
     }
 

@@ -124,6 +124,9 @@ export interface WatchHistoryItem {
   progress: number;
   duration: number;
   updatedAt: number;
+  tmdbType?: TMDBMediaType;
+  tmdbId?: number;
+  tmdbSeason?: number;
 }
 
 export interface FavoriteItem {
@@ -135,6 +138,15 @@ export interface FavoriteItem {
   vodPic?: string;
   vodRemarks?: string;
   createdAt: number;
+  tmdbType?: TMDBMediaType;
+  tmdbId?: number;
+  tmdbSeason?: number;
+}
+
+export interface SkipConfig {
+  introSec: number;
+  outroSec: number;
+  autoNext: boolean;
 }
 
 export type TMDBMediaType = 'movie' | 'tv';
@@ -210,6 +222,7 @@ export interface TMDBSearchItem {
   year?: string;
   posterPath?: string;
   overview?: string;
+  rating?: number;
   imageBase: string;
 }
 
@@ -226,6 +239,22 @@ export interface SitePrefs {
   pinnedKeys: string[];
 }
 
+export interface DanmakuSourceConfig {
+  id: string;
+  name: string;
+  /** 兼容弹弹play / danmu_api 的基地址 */
+  apiBase: string;
+  enabled: boolean;
+}
+
+export interface DanmakuShowBinding {
+  providerId: string;
+  providerLabel: string;
+  animeId: string;
+  animeTitle: string;
+  updatedAt: number;
+}
+
 export interface DanmakuSettings {
   enabled: boolean;
   /** 透明度 0.1 ~ 1 */
@@ -236,8 +265,14 @@ export interface DanmakuSettings {
   speed: number;
   /** 显示区域百分比 (25 | 50 | 75 | 100) */
   area: number;
-  /** 可选自定义弹幕 API 基地址（兼容弹弹play / danmu_api） */
+  /** 兼容旧字段：首个已启用的自定义弹幕 API 基地址 */
   apiBase: string;
+  /** 当前选择的弹幕库策略：'auto' | 'catnode' | 'public' | 自定义源 id */
+  activeSourceId: string;
+  /** 自定义 / 备选弹幕 API 列表 */
+  customSources: DanmakuSourceConfig[];
+  /** 按作品记住的弹幕库绑定，切集时自动沿用 */
+  bindings: Record<string, DanmakuShowBinding>;
 }
 
 export interface DanmakuItem {
@@ -259,6 +294,7 @@ export interface StoredState {
   aiMatch: AIMatchSettings;
   sitePrefs: SitePrefs;
   danmaku: DanmakuSettings;
+  skipConfigs: Record<string, SkipConfig>;
 }
 
 export interface ConfigSnapshot {

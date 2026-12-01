@@ -201,6 +201,10 @@ export function matchEpisodesBatch(
 
 class TMDBService {
   private memoryCache = new Map<string, CacheEntry>();
+  private discoverCache = new Map<
+    string,
+    { items: TMDBSearchItem[]; page: number; totalPages: number; expiresAt: number }
+  >();
   private readonly cacheDir: string;
 
   constructor() {
@@ -283,6 +287,7 @@ class TMDBService {
 
   clearCache(): void {
     this.memoryCache.clear();
+    this.discoverCache.clear();
     try {
       fs.rmSync(this.cacheDir, { recursive: true, force: true });
     } catch {
@@ -333,6 +338,81 @@ class TMDBService {
   async testConnection(): Promise<{ ok: boolean; imageBase: string }> {
     await this.getJson('/configuration');
     return { ok: true, imageBase: this.getEffectiveSettings().imageBase };
+  }
+
+  async discover(
+    category: 'trending' | 'movie_popular' | 'tv_popular' | 'movie_top' | 'tv_top',
+    page = 1,
+  ): Promise<{ items: TMDBSearchItem[]; page: number; totalPages: number }> {
+    const settings = this.getEffectiveSettings();
+    const safePage = Math.max(1, Math.min(50, Math.floor(page)));
+    const cacheKey = `${category}|${safePage}|${settings.language}`;
+    const hit = this.discoverCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return {
+        items: hit.items.map(i => ({ ...i, imageBase: settings.imageBase })),
+        page: hit.page,
+        totalPages: hit.totalPages,
+      };
+    }
+
+    const endpointMap: Record<typeof category, { path: string; forcedType?: TMDBMediaType }> = {
+      trending: { path: '/trending/all/week' },
+      movie_popular: { path: '/movie/popular', forcedType: 'movie' },
+      tv_popular: { path: '/tv/popular', forcedType: 'tv' },
+      movie_top: { path: '/movie/top_rated', forcedType: 'movie' },
+      tv_top: { path: '/tv/top_rated', forcedType: 'tv' },
+    };
+    const def = endpointMap[category] ?? endpointMap.trending;
+    const res = await this.getJson<{
+      page?: number;
+      total_pages?: number;
+      results?: Array<{
+        id: number;
+        media_type?: string;
+        title?: string;
+        name?: string;
+        original_title?: string;
+        original_name?: string;
+        release_date?: string;
+        first_air_date?: string;
+        poster_path?: string | null;
+        overview?: string;
+        vote_average?: number;
+      }>;
+    }>(def.path, { page: String(safePage) });
+
+    const items: TMDBSearchItem[] = [];
+    for (const item of res.results ?? []) {
+      const mediaType: TMDBMediaType | null =
+        def.forcedType ?? (item.media_type === 'movie' || item.media_type === 'tv' ? item.media_type : null);
+      if (!mediaType) continue;
+      const title = item.title || item.name;
+      if (!title) continue;
+      const date = item.release_date || item.first_air_date || '';
+      items.push({
+        tmdbID: item.id,
+        mediaType,
+        title,
+        originalTitle: item.original_title || item.original_name || undefined,
+        year: date.length >= 4 ? date.slice(0, 4) : undefined,
+        posterPath: item.poster_path || undefined,
+        overview: item.overview || undefined,
+        rating: item.vote_average && item.vote_average > 0 ? Number(item.vote_average.toFixed(1)) : undefined,
+        imageBase: settings.imageBase,
+      });
+    }
+
+    const result = {
+      items,
+      page: res.page ?? safePage,
+      totalPages: Math.min(50, res.total_pages ?? 1),
+    };
+    this.discoverCache.set(cacheKey, {
+      ...result,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    });
+    return result;
   }
 
   async search(query: string): Promise<TMDBSearchItem[]> {

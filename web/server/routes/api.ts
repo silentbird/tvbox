@@ -616,11 +616,17 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       episodeName?: string;
       progress?: number;
       duration?: number;
+      tmdbType?: TMDBMediaType;
+      tmdbId?: number;
+      tmdbSeason?: number;
     };
     if (!body.siteKey || !body.vodId || !body.vodName) {
       reply.code(400).send({ error: '缺少历史记录必填字段' });
       return;
     }
+    const tmdbType = body.tmdbType === 'movie' || body.tmdbType === 'tv' ? body.tmdbType : undefined;
+    const tmdbId = Number.isFinite(body.tmdbId) ? Number(body.tmdbId) : undefined;
+    const tmdbSeason = Number.isFinite(body.tmdbSeason) ? Number(body.tmdbSeason) : undefined;
     const item = store.upsertWatchHistory({
       siteKey: body.siteKey,
       siteName: body.siteName,
@@ -633,6 +639,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       episodeName: body.episodeName,
       progress: Number(body.progress ?? 0),
       duration: Number(body.duration ?? 0),
+      ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
     });
     return { item };
   });
@@ -661,11 +668,17 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       vodName?: string;
       vodPic?: string;
       vodRemarks?: string;
+      tmdbType?: TMDBMediaType;
+      tmdbId?: number;
+      tmdbSeason?: number;
     };
     if (!body.siteKey || !body.vodId || !body.vodName) {
       reply.code(400).send({ error: '缺少收藏必填字段' });
       return;
     }
+    const tmdbType = body.tmdbType === 'movie' || body.tmdbType === 'tv' ? body.tmdbType : undefined;
+    const tmdbId = Number.isFinite(body.tmdbId) ? Number(body.tmdbId) : undefined;
+    const tmdbSeason = Number.isFinite(body.tmdbSeason) ? Number(body.tmdbSeason) : undefined;
     return store.toggleFavorite({
       siteKey: body.siteKey,
       siteName: body.siteName,
@@ -673,6 +686,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       vodName: body.vodName,
       vodPic: body.vodPic,
       vodRemarks: body.vodRemarks,
+      ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
     });
   });
 
@@ -753,6 +767,48 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     }
     const saved = sourceStore.save(body.type, body.id!, body.entry);
     return { entry: saved };
+  });
+
+  // TMDB 热门发现榜单（趋势 / 热门电影 / 热门剧集 / 高分电影 / 高分剧集）
+  app.get('/api/tmdb/discover', async (req, reply) => {
+    const query = req.query as { category?: string; page?: string };
+    const allowed = ['trending', 'movie_popular', 'tv_popular', 'movie_top', 'tv_top'] as const;
+    const cat = allowed.includes(query.category as (typeof allowed)[number])
+      ? (query.category as (typeof allowed)[number])
+      : 'trending';
+    const page = Math.max(1, Number.parseInt(query.page || '1', 10) || 1);
+    try {
+      return await tmdbService.discover(cat, page);
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // 按剧集保存的跳过片头/片尾配置
+  app.get('/api/player/skip', async req => {
+    const query = req.query as { key?: string };
+    if (!query.key?.trim()) {
+      return { introSec: 0, outroSec: 0, autoNext: true };
+    }
+    return store.getSkipConfig(query.key.trim());
+  });
+
+  app.post('/api/player/skip', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      key?: string;
+      introSec?: number;
+      outroSec?: number;
+      autoNext?: boolean;
+    };
+    if (!body.key?.trim()) {
+      reply.code(400).send({ error: '缺少剧集标识 key' });
+      return;
+    }
+    return store.setSkipConfig(body.key.trim(), {
+      introSec: body.introSec,
+      outroSec: body.outroSec,
+      autoNext: body.autoNext,
+    });
   });
 
   app.get('/api/tmdb/search', async (req, reply) => {

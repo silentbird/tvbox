@@ -13,8 +13,10 @@ import type {
   PlayResolveResponse,
   SearchGroup,
   SitePrefs,
+  SkipConfig,
   SourceStoreEntry,
   SystemInfo,
+  TMDBDiscoverCategory,
   TMDBEpisode,
   TMDBMediaType,
   TMDBSearchItem,
@@ -186,6 +188,17 @@ export const api = {
     request<{ items: TMDBSearchItem[]; parsedQuery: string; season: number | null }>(
       `/api/tmdb/search?q=${encodeURIComponent(q)}`,
     ),
+  discoverTmdb: (category: TMDBDiscoverCategory, page = 1) =>
+    request<{ items: TMDBSearchItem[]; page: number; totalPages: number }>(
+      `/api/tmdb/discover?category=${encodeURIComponent(category)}&page=${page}`,
+    ),
+  getSkipConfig: (key: string) =>
+    request<SkipConfig>(`/api/player/skip?key=${encodeURIComponent(key)}`),
+  saveSkipConfig: (key: string, patch: Partial<SkipConfig>) =>
+    request<SkipConfig>('/api/player/skip', {
+      method: 'POST',
+      body: JSON.stringify({ key, ...patch }),
+    }),
   tmdbDetail: (type: TMDBMediaType, id: number, season = 1) =>
     request<{ metadata: VodMetadata }>(
       `/api/tmdb/detail?type=${encodeURIComponent(type)}&id=${id}&season=${season}`,

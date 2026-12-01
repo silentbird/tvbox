@@ -627,10 +627,15 @@ export function TMDBDetailPage() {
   const { data: historyData } = useQuery({ queryKey: ['history'], queryFn: api.getHistory });
 
   const isFavorited = Boolean(
-    activeVodSource &&
-      favData?.items.some(
-        f => f.siteKey === activeVodSource.siteKey && f.vodId === activeVodSource.vodInfo.vod_id,
-      ),
+    favData?.items.some(
+      f =>
+        (f.tmdbType === mediaType && f.tmdbId === tmdbId) ||
+        Boolean(
+          activeVodSource &&
+            f.siteKey === activeVodSource.siteKey &&
+            f.vodId === activeVodSource.vodInfo.vod_id,
+        ),
+    ),
   );
 
   const activeHistory = useMemo(() => {
@@ -655,6 +660,9 @@ export function TMDBDetailPage() {
           ? `${(meta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${meta.posterPath}`
           : activeVodSource.vodInfo.vod_pic,
         vodRemarks: activeVodSource.vodInfo.vod_remarks,
+        tmdbType: meta.mediaType,
+        tmdbId: meta.tmdbID,
+        tmdbSeason: meta.mediaType === 'tv' ? season : undefined,
       });
       await queryClient.invalidateQueries({ queryKey: ['favorites'] });
     } finally {
@@ -673,8 +681,17 @@ export function TMDBDetailPage() {
   const openPlay = (eIdx: number) => {
     if (!activeVodSource || !activeFlag) return;
     const sIdx = Math.max(0, activeVodSource.vodInfo.sources.indexOf(activeFlag));
+    const q = new URLSearchParams({
+      source: String(sIdx),
+      ep: String(eIdx),
+      tmdbType: mediaType,
+      tmdbId: String(tmdbId),
+    });
+    if (mediaType === 'tv') {
+      q.set('season', String(season));
+    }
     navigate(
-      `/play/${encodeURIComponent(activeVodSource.siteKey)}/${encodeURIComponent(activeVodSource.vodInfo.vod_id)}?source=${sIdx}&ep=${eIdx}`,
+      `/play/${encodeURIComponent(activeVodSource.siteKey)}/${encodeURIComponent(activeVodSource.vodInfo.vod_id)}?${q.toString()}`,
     );
   };
 

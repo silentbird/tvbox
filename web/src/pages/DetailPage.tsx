@@ -196,8 +196,19 @@ export function DetailPage() {
   const displayDate = meta?.releaseDate || info.vod_year;
 
   const openPlay = (sIdx: number, eIdx: number) => {
+    const q = new URLSearchParams({
+      source: String(sIdx),
+      ep: String(eIdx),
+    });
+    if (meta) {
+      q.set('tmdbType', meta.mediaType);
+      q.set('tmdbId', String(meta.tmdbID));
+      if (meta.mediaType === 'tv') {
+        q.set('season', String(selectedSeason ?? meta.season ?? 1));
+      }
+    }
     navigate(
-      `/play/${encodeURIComponent(decodedSiteKey)}/${encodeURIComponent(decodedVodId)}?source=${sIdx}&ep=${eIdx}`,
+      `/play/${encodeURIComponent(decodedSiteKey)}/${encodeURIComponent(decodedVodId)}?${q.toString()}`,
     );
   };
 
@@ -208,11 +219,18 @@ export function DetailPage() {
         siteKey: decodedSiteKey,
         siteName,
         vodId: info.vod_id,
-        vodName: info.vod_name,
+        vodName: meta?.title || info.vod_name,
         vodPic: meta?.posterPath
           ? `${(meta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${meta.posterPath}`
           : info.vod_pic,
         vodRemarks: info.vod_remarks,
+        ...(meta
+          ? {
+              tmdbType: meta.mediaType,
+              tmdbId: meta.tmdbID,
+              tmdbSeason: meta.mediaType === 'tv' ? selectedSeason ?? meta.season ?? 1 : undefined,
+            }
+          : {}),
       });
       await queryClient.invalidateQueries({
         queryKey: ['spider', 'detail', decodedSiteKey, decodedVodId],
