@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  TMDBDiscoverSortBy,
   TMDBEpisode,
+  TMDBFilterParams,
   TMDBMediaType,
   TMDBPerson,
   TMDBSearchItem,
@@ -203,7 +205,13 @@ class TMDBService {
   private memoryCache = new Map<string, CacheEntry>();
   private discoverCache = new Map<
     string,
-    { items: TMDBSearchItem[]; page: number; totalPages: number; expiresAt: number }
+    {
+      items: TMDBSearchItem[];
+      page: number;
+      totalPages: number;
+      totalResults: number;
+      expiresAt: number;
+    }
   >();
   private readonly cacheDir: string;
 
@@ -340,10 +348,70 @@ class TMDBService {
     return { ok: true, imageBase: this.getEffectiveSettings().imageBase };
   }
 
+  private setDiscoverCache(
+    key: string,
+    value: { items: TMDBSearchItem[]; page: number; totalPages: number; totalResults: number },
+  ): void {
+    if (this.discoverCache.size >= 200) {
+      const oldestKey = this.discoverCache.keys().next().value;
+      if (oldestKey) this.discoverCache.delete(oldestKey);
+    }
+    this.discoverCache.set(key, {
+      ...value,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    });
+  }
+
+  private mapDiscoverResults(
+    results: Array<{
+      id: number;
+      media_type?: string;
+      title?: string;
+      name?: string;
+      original_title?: string;
+      original_name?: string;
+      release_date?: string;
+      first_air_date?: string;
+      poster_path?: string | null;
+      backdrop_path?: string | null;
+      overview?: string;
+      vote_average?: number;
+      vote_count?: number;
+      genre_ids?: number[];
+    }>,
+    forcedType: TMDBMediaType | undefined,
+    imageBase: string,
+  ): TMDBSearchItem[] {
+    const items: TMDBSearchItem[] = [];
+    for (const item of results) {
+      const mediaType: TMDBMediaType | null =
+        forcedType ?? (item.media_type === 'movie' || item.media_type === 'tv' ? item.media_type : null);
+      if (!mediaType) continue;
+      const title = item.title || item.name;
+      if (!title) continue;
+      const date = item.release_date || item.first_air_date || '';
+      items.push({
+        tmdbID: item.id,
+        mediaType,
+        title,
+        originalTitle: item.original_title || item.original_name || undefined,
+        year: date.length >= 4 ? date.slice(0, 4) : undefined,
+        posterPath: item.poster_path || undefined,
+        backdropPath: item.backdrop_path || undefined,
+        overview: item.overview || undefined,
+        rating: item.vote_average && item.vote_average > 0 ? Number(item.vote_average.toFixed(1)) : undefined,
+        voteCount: typeof item.vote_count === 'number' && item.vote_count > 0 ? item.vote_count : undefined,
+        genreIds: Array.isArray(item.genre_ids) && item.genre_ids.length > 0 ? item.genre_ids : undefined,
+        imageBase,
+      });
+    }
+    return items;
+  }
+
   async discover(
     category: 'trending' | 'movie_popular' | 'tv_popular' | 'movie_top' | 'tv_top',
     page = 1,
-  ): Promise<{ items: TMDBSearchItem[]; page: number; totalPages: number }> {
+  ): Promise<{ items: TMDBSearchItem[]; page: number; totalPages: number; totalResults: number }> {
     const settings = this.getEffectiveSettings();
     const safePage = Math.max(1, Math.min(50, Math.floor(page)));
     const cacheKey = `${category}|${safePage}|${settings.language}`;
@@ -353,6 +421,7 @@ class TMDBService {
         items: hit.items.map(i => ({ ...i, imageBase: settings.imageBase })),
         page: hit.page,
         totalPages: hit.totalPages,
+        totalResults: hit.totalResults,
       };
     }
 
@@ -367,6 +436,7 @@ class TMDBService {
     const res = await this.getJson<{
       page?: number;
       total_pages?: number;
+      total_results?: number;
       results?: Array<{
         id: number;
         media_type?: string;
@@ -377,41 +447,167 @@ class TMDBService {
         release_date?: string;
         first_air_date?: string;
         poster_path?: string | null;
+        backdrop_path?: string | null;
         overview?: string;
         vote_average?: number;
+        vote_count?: number;
+        genre_ids?: number[];
       }>;
     }>(def.path, { page: String(safePage) });
 
-    const items: TMDBSearchItem[] = [];
-    for (const item of res.results ?? []) {
-      const mediaType: TMDBMediaType | null =
-        def.forcedType ?? (item.media_type === 'movie' || item.media_type === 'tv' ? item.media_type : null);
-      if (!mediaType) continue;
-      const title = item.title || item.name;
-      if (!title) continue;
-      const date = item.release_date || item.first_air_date || '';
-      items.push({
-        tmdbID: item.id,
-        mediaType,
-        title,
-        originalTitle: item.original_title || item.original_name || undefined,
-        year: date.length >= 4 ? date.slice(0, 4) : undefined,
-        posterPath: item.poster_path || undefined,
-        overview: item.overview || undefined,
-        rating: item.vote_average && item.vote_average > 0 ? Number(item.vote_average.toFixed(1)) : undefined,
-        imageBase: settings.imageBase,
-      });
-    }
-
+    const items = this.mapDiscoverResults(res.results ?? [], def.forcedType, settings.imageBase);
     const result = {
       items,
       page: res.page ?? safePage,
       totalPages: Math.min(50, res.total_pages ?? 1),
+      totalResults: res.total_results ?? items.length,
     };
-    this.discoverCache.set(cacheKey, {
-      ...result,
-      expiresAt: Date.now() + 15 * 60 * 1000,
-    });
+    this.setDiscoverCache(cacheKey, result);
+    return result;
+  }
+
+  async filterDiscover(
+    params: TMDBFilterParams,
+  ): Promise<{ items: TMDBSearchItem[]; page: number; totalPages: number; totalResults: number }> {
+    const settings = this.getEffectiveSettings();
+    const mediaType: TMDBMediaType = params.mediaType === 'tv' ? 'tv' : 'movie';
+    const safePage = Math.max(1, Math.min(50, Math.floor(params.page || 1)));
+    const genres = Array.from(
+      new Set((params.genres ?? []).filter(n => Number.isInteger(n) && n > 0)),
+    ).sort((a, b) => a - b);
+    const region = (params.region ?? '').trim().toUpperCase();
+    const year = (params.year ?? '').trim();
+    const minRating =
+      typeof params.minRating === 'number' && Number.isFinite(params.minRating)
+        ? Math.max(0, Math.min(9.9, params.minRating))
+        : 0;
+    const allowedSorts: TMDBDiscoverSortBy[] = [
+      'popularity.desc',
+      'vote_average.desc',
+      'vote_count.desc',
+      'release_date.desc',
+    ];
+    const sortBy: TMDBDiscoverSortBy = allowedSorts.includes(params.sortBy as TMDBDiscoverSortBy)
+      ? (params.sortBy as TMDBDiscoverSortBy)
+      : 'popularity.desc';
+    const maxVotes =
+      typeof params.maxVotes === 'number' && Number.isFinite(params.maxVotes) && params.maxVotes > 0
+        ? Math.floor(params.maxVotes)
+        : 0;
+
+    const query: Record<string, string> = {
+      page: String(safePage),
+      include_adult: 'false',
+      sort_by:
+        sortBy === 'release_date.desc'
+          ? mediaType === 'movie'
+            ? 'primary_release_date.desc'
+            : 'first_air_date.desc'
+          : sortBy,
+    };
+
+    if (genres.length > 0) {
+      query.with_genres = genres.join(',');
+    }
+
+    if (region === 'ZH') {
+      query.with_original_language = 'zh';
+    } else if (/^[A-Z]{2}$/.test(region)) {
+      query.with_origin_country = region;
+    }
+
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const todayStr = `${currentYear}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const gteKey = mediaType === 'movie' ? 'primary_release_date.gte' : 'first_air_date.gte';
+    const lteKey = mediaType === 'movie' ? 'primary_release_date.lte' : 'first_air_date.lte';
+
+    if (year === 'recent') {
+      query[gteKey] = `${currentYear - 1}-01-01`;
+      query[lteKey] = todayStr;
+    } else if (/^\d{4}$/.test(year)) {
+      const y = Number(year);
+      query[gteKey] = `${y}-01-01`;
+      query[lteKey] = y >= currentYear ? todayStr : `${y}-12-31`;
+    } else {
+      const rangeMatch = year.match(/^(\d{4})-(\d{4})$/);
+      if (rangeMatch) {
+        const y1 = Number(rangeMatch[1]);
+        const y2 = Number(rangeMatch[2]);
+        query[gteKey] = `${y1}-01-01`;
+        query[lteKey] = y2 >= currentYear ? todayStr : `${y2}-12-31`;
+      }
+    }
+
+    if (sortBy === 'release_date.desc' && !query[lteKey]) {
+      query[lteKey] = todayStr;
+    }
+
+    if (minRating > 0) {
+      query['vote_average.gte'] = String(minRating);
+    }
+
+    const smallerPool =
+      mediaType === 'tv' ||
+      ['ZH', 'CN', 'HK', 'TW', 'TH', 'IN'].includes(region) ||
+      genres.length >= 2;
+
+    if (maxVotes > 0) {
+      query['vote_count.lte'] = String(maxVotes);
+      query['vote_count.gte'] = String(smallerPool ? 25 : 50);
+    } else if (sortBy === 'vote_average.desc') {
+      query['vote_count.gte'] = String(smallerPool ? 40 : 200);
+    } else if (minRating >= 7.5) {
+      query['vote_count.gte'] = String(smallerPool ? 25 : 80);
+    } else if (minRating > 0) {
+      query['vote_count.gte'] = String(smallerPool ? 15 : 30);
+    } else if (sortBy === 'release_date.desc') {
+      query['vote_count.gte'] = '5';
+    }
+
+    const cacheKey = `filter|${mediaType}|${settings.language}|${Object.entries(query)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${v}`)
+      .join('&')}`;
+    const hit = this.discoverCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return {
+        items: hit.items.map(i => ({ ...i, imageBase: settings.imageBase })),
+        page: hit.page,
+        totalPages: hit.totalPages,
+        totalResults: hit.totalResults,
+      };
+    }
+
+    const res = await this.getJson<{
+      page?: number;
+      total_pages?: number;
+      total_results?: number;
+      results?: Array<{
+        id: number;
+        title?: string;
+        name?: string;
+        original_title?: string;
+        original_name?: string;
+        release_date?: string;
+        first_air_date?: string;
+        poster_path?: string | null;
+        backdrop_path?: string | null;
+        overview?: string;
+        vote_average?: number;
+        vote_count?: number;
+        genre_ids?: number[];
+      }>;
+    }>(mediaType === 'movie' ? '/discover/movie' : '/discover/tv', query);
+
+    const items = this.mapDiscoverResults(res.results ?? [], mediaType, settings.imageBase);
+    const result = {
+      items,
+      page: res.page ?? safePage,
+      totalPages: Math.min(50, res.total_pages ?? 1),
+      totalResults: res.total_results ?? items.length,
+    };
+    this.setDiscoverCache(cacheKey, result);
     return result;
   }
 

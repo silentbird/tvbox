@@ -16,7 +16,11 @@ import {
 import { catNodeRuntime } from '../services/catnode.js';
 import { configService } from '../services/config.js';
 import { danmakuService } from '../services/danmaku.js';
-import { fetchDoubanCategory, getDoubanCategories } from '../services/douban.js';
+import {
+  fetchDoubanCategory,
+  fetchDoubanFilter,
+  getDoubanCategories,
+} from '../services/douban.js';
 import { parserService } from '../services/parser.js';
 import { proxyService, SsrfBlockedError } from '../services/proxy.js';
 import { sourceStore, type SourceStoreEntry } from '../services/sourceStore.js';
@@ -24,7 +28,14 @@ import { spiderService } from '../services/spider.js';
 import { store } from '../services/store.js';
 import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
 import { transcodeService, type TranscodeMode } from '../services/transcode.js';
-import type { DanmakuSettings, SitePrefs, StoredState, TMDBMediaType } from '../types.js';
+import type {
+  DanmakuSettings,
+  DoubanSortBy,
+  SitePrefs,
+  StoredState,
+  TMDBDiscoverSortBy,
+  TMDBMediaType,
+} from '../types.js';
 
 function getLanAddresses(port: number): string[] {
   const interfaces = os.networkInterfaces();
@@ -179,6 +190,39 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     try {
       const items = await fetchDoubanCategory(query.category || 'hot', Number(query.page || 1));
       return { items };
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/douban/filter', async (req, reply) => {
+    const query = req.query as {
+      form?: string;
+      genres?: string;
+      region?: string;
+      year?: string;
+      minRating?: string;
+      sortBy?: string;
+      page?: string;
+    };
+    try {
+      const genres = query.genres
+        ? query.genres
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean)
+        : [];
+      const minRating = query.minRating ? Number.parseFloat(query.minRating) : 0;
+      const page = Math.max(1, Number.parseInt(query.page || '1', 10) || 1);
+      return await fetchDoubanFilter({
+        form: query.form || '',
+        genres,
+        region: query.region || '',
+        year: query.year || '',
+        minRating: Number.isFinite(minRating) ? minRating : 0,
+        sortBy: (query.sortBy || 'U') as DoubanSortBy,
+        page,
+      });
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -786,6 +830,44 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     const page = Math.max(1, Number.parseInt(query.page || '1', 10) || 1);
     try {
       return await tmdbService.discover(cat, page);
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // TMDB 多维片库筛选（片型 / 多选题材 / 地区 / 年代 / 最低评分 / 排序）
+  app.get('/api/tmdb/discover/filter', async (req, reply) => {
+    const query = req.query as {
+      mediaType?: string;
+      genres?: string;
+      region?: string;
+      year?: string;
+      minRating?: string;
+      sortBy?: string;
+      maxVotes?: string;
+      page?: string;
+    };
+    const mediaType: TMDBMediaType = query.mediaType === 'tv' ? 'tv' : 'movie';
+    const genres = query.genres
+      ? query.genres
+          .split(',')
+          .map(s => Number.parseInt(s.trim(), 10))
+          .filter(n => Number.isInteger(n) && n > 0)
+      : [];
+    const minRating = query.minRating ? Number.parseFloat(query.minRating) : 0;
+    const maxVotes = query.maxVotes ? Number.parseInt(query.maxVotes, 10) : 0;
+    const page = Math.max(1, Number.parseInt(query.page || '1', 10) || 1);
+    try {
+      return await tmdbService.filterDiscover({
+        mediaType,
+        genres,
+        region: query.region || '',
+        year: query.year || '',
+        minRating: Number.isFinite(minRating) ? minRating : 0,
+        sortBy: (query.sortBy || 'popularity.desc') as TMDBDiscoverSortBy,
+        maxVotes: Number.isFinite(maxVotes) && maxVotes > 0 ? maxVotes : undefined,
+        page,
+      });
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
     }

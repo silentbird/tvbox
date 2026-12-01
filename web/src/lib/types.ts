@@ -273,9 +273,41 @@ export interface TMDBSearchItem {
   originalTitle?: string;
   year?: string;
   posterPath?: string;
+  backdropPath?: string;
   overview?: string;
   rating?: number;
+  voteCount?: number;
+  genreIds?: number[];
   imageBase: string;
+}
+
+export type TMDBDiscoverSortBy =
+  | 'popularity.desc'
+  | 'vote_average.desc'
+  | 'vote_count.desc'
+  | 'release_date.desc';
+
+export interface TMDBFilterParams {
+  mediaType: TMDBMediaType;
+  genres?: number[];
+  region?: string;
+  year?: string;
+  minRating?: number;
+  sortBy?: TMDBDiscoverSortBy;
+  maxVotes?: number;
+  page?: number;
+}
+
+export type DoubanSortBy = 'U' | 'T' | 'S' | 'R';
+
+export interface DoubanFilterParams {
+  form?: string;
+  genres?: string[];
+  region?: string;
+  year?: string;
+  minRating?: number;
+  sortBy?: DoubanSortBy;
+  page?: number;
 }
 
 export interface AIMatchSettings {

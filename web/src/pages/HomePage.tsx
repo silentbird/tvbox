@@ -1,25 +1,41 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ChevronRight,
   Clock,
   Compass,
+  Dices,
   Film,
   Flame,
   Loader2,
   Play,
   RefreshCw,
   Settings2,
+  SlidersHorizontal,
   Sparkles,
   Star,
   X,
 } from 'lucide-react';
 import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
+import {
+  countDoubanActiveFilters,
+  countTmdbActiveFilters,
+  doubanFilterToApiParams,
+  doubanFilterToUrlPatch,
+  parseDoubanFilterFromUrl,
+  parseTmdbFilterFromUrl,
+  tmdbFilterToApiParams,
+  tmdbFilterToUrlPatch,
+  type DoubanFilterState,
+  type TMDBFilterState,
+} from '../lib/discoverFilters';
 import { formatDuration } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { DiscoverFilterPanel } from '../components/DiscoverFilterPanel';
 import { MovieCard } from '../components/MovieCard';
-import type { SiteBean, TMDBDiscoverCategory, WatchHistoryItem } from '../lib/types';
+import { RandomPickCard, type RandomPickTarget } from '../components/RandomPickCard';
+import type { SiteBean, TMDBDiscoverCategory, TMDBSearchItem, WatchHistoryItem } from '../lib/types';
 
 function isContentSite(site: SiteBean): boolean {
   if (site.type === 8) {
@@ -93,12 +109,28 @@ export function HomePage() {
 
   useDocumentTitle(isTmdbView ? 'TMDB 发现' : activeSite ? activeSite.name : undefined);
 
-  const tmdbCatParam = searchParams.get('tcat') as TMDBDiscoverCategory | null;
-  const tmdbCat: TMDBDiscoverCategory = TMDB_DISCOVER_TABS.some(t => t.id === tmdbCatParam)
-    ? tmdbCatParam!
-    : 'trending';
+  const tmdbCatParam = searchParams.get('tcat');
+  const tmdbTab: TMDBDiscoverCategory | 'filter' =
+    tmdbCatParam === 'filter'
+      ? 'filter'
+      : TMDB_DISCOVER_TABS.some(t => t.id === tmdbCatParam)
+        ? (tmdbCatParam as TMDBDiscoverCategory)
+        : 'trending';
+  const isTmdbFilter = isTmdbView && tmdbTab === 'filter';
+  const tmdbFilter = useMemo<TMDBFilterState>(
+    () => parseTmdbFilterFromUrl(searchParams),
+    [searchParams],
+  );
+  const tmdbFilterCount = useMemo(() => countTmdbActiveFilters(tmdbFilter), [tmdbFilter]);
 
   const doubanCat = searchParams.get('dcat') || 'hot';
+  const isDoubanFilter = isDoubanView && doubanCat === 'filter';
+  const doubanFilter = useMemo<DoubanFilterState>(
+    () => parseDoubanFilterFromUrl(searchParams),
+    [searchParams],
+  );
+  const doubanFilterCount = useMemo(() => countDoubanActiveFilters(doubanFilter), [doubanFilter]);
+
   const selectedTid = searchParams.get('tid') || '';
   const page = Math.max(1, Number.parseInt(searchParams.get('page') || '1', 10) || 1);
 
@@ -128,11 +160,25 @@ export function HomePage() {
     error: tmdbError,
     refetch: refetchTmdbDiscover,
   } = useQuery({
-    queryKey: ['tmdb', 'discover', tmdbCat, page],
-    queryFn: () => api.discoverTmdb(tmdbCat, page),
-    enabled: isTmdbView,
+    queryKey: ['tmdb', 'discover', tmdbTab, page],
+    queryFn: () => api.discoverTmdb(tmdbTab as TMDBDiscoverCategory, page),
+    enabled: isTmdbView && !isTmdbFilter,
     staleTime: 10 * 60_000,
   });
+
+  const {
+    data: tmdbFiltered,
+    isLoading: tmdbFilterLoading,
+    error: tmdbFilterError,
+    refetch: refetchTmdbFilter,
+  } = useQuery({
+    queryKey: ['tmdb', 'filter', tmdbFilter, page],
+    queryFn: () => api.filterTmdb(tmdbFilterToApiParams(tmdbFilter, page)),
+    enabled: isTmdbFilter,
+    staleTime: 10 * 60_000,
+  });
+
+  const activeTmdbData = isTmdbFilter ? tmdbFiltered : tmdbDiscover;
 
   const { data: doubanCats } = useQuery({
     queryKey: ['douban', 'categories'],
@@ -149,7 +195,19 @@ export function HomePage() {
   } = useQuery({
     queryKey: ['douban', 'list', doubanCat, page],
     queryFn: () => api.doubanList(doubanCat, page),
-    enabled: isDoubanView,
+    enabled: isDoubanView && !isDoubanFilter,
+    staleTime: 10 * 60_000,
+  });
+
+  const {
+    data: doubanFiltered,
+    isLoading: doubanFilterLoading,
+    error: doubanFilterError,
+    refetch: refetchDoubanFilter,
+  } = useQuery({
+    queryKey: ['douban', 'filter', doubanFilter, page],
+    queryFn: () => api.filterDouban(doubanFilterToApiParams(doubanFilter, page)),
+    enabled: isDoubanFilter,
     staleTime: 10 * 60_000,
   });
 
@@ -176,6 +234,157 @@ export function HomePage() {
     enabled: Boolean(activeSite && selectedTid),
     staleTime: 3 * 60_000,
   });
+
+  // 「随便挑一部」随机抽签状态（切换视角或筛选条件自动重置）
+  const [randomPick, setRandomPick] = useState<RandomPickTarget | null>(null);
+  const [pickingRandom, setPickingRandom] = useState(false);
+  const [randomTip, setRandomTip] = useState<string | null>(null);
+  const seenPickKeysRef = useRef<Set<string>>(new Set());
+
+  const randomContextKey = useMemo(() => {
+    if (isTmdbView) {
+      return isTmdbFilter ? `tmdb:filter:${JSON.stringify(tmdbFilter)}` : `tmdb:${tmdbTab}`;
+    }
+    if (isDoubanView) {
+      return isDoubanFilter ? `douban:filter:${JSON.stringify(doubanFilter)}` : `douban:${doubanCat}`;
+    }
+    return `site:${activeSite?.key ?? ''}`;
+  }, [isTmdbView, isTmdbFilter, tmdbFilter, tmdbTab, isDoubanView, isDoubanFilter, doubanFilter, doubanCat, activeSite?.key]);
+
+  useEffect(() => {
+    setRandomPick(null);
+    setRandomTip(null);
+    seenPickKeysRef.current.clear();
+  }, [randomContextKey]);
+
+  const handlePickRandom = async () => {
+    if (pickingRandom) return;
+    setPickingRandom(true);
+    setRandomTip(null);
+
+    try {
+      if (isTmdbView) {
+        const currentItems = activeTmdbData?.items ?? [];
+        const maxSamplePages = Math.max(1, Math.min(8, activeTmdbData?.totalPages ?? 1));
+        const shouldExploreOtherPage =
+          maxSamplePages > 1 && (seenPickKeysRef.current.size >= 2 || currentItems.length === 0);
+
+        let pool: TMDBSearchItem[] = currentItems;
+        if (shouldExploreOtherPage) {
+          const candidatePages = Array.from({ length: maxSamplePages }, (_, i) => i + 1);
+          const randomPage = candidatePages[Math.floor(Math.random() * candidatePages.length)];
+          const fetched = isTmdbFilter
+            ? await queryClient.fetchQuery({
+                queryKey: ['tmdb', 'filter', tmdbFilter, randomPage],
+                queryFn: () => api.filterTmdb(tmdbFilterToApiParams(tmdbFilter, randomPage)),
+                staleTime: 10 * 60_000,
+              })
+            : await queryClient.fetchQuery({
+                queryKey: ['tmdb', 'discover', tmdbTab, randomPage],
+                queryFn: () => api.discoverTmdb(tmdbTab as TMDBDiscoverCategory, randomPage),
+                staleTime: 10 * 60_000,
+              });
+          if (fetched.items.length > 0) {
+            pool = fetched.items;
+          }
+        } else if (pool.length === 0) {
+          const fetched = isTmdbFilter
+            ? await queryClient.fetchQuery({
+                queryKey: ['tmdb', 'filter', tmdbFilter, 1],
+                queryFn: () => api.filterTmdb(tmdbFilterToApiParams(tmdbFilter, 1)),
+                staleTime: 10 * 60_000,
+              })
+            : await queryClient.fetchQuery({
+                queryKey: ['tmdb', 'discover', tmdbTab, 1],
+                queryFn: () => api.discoverTmdb(tmdbTab as TMDBDiscoverCategory, 1),
+                staleTime: 10 * 60_000,
+              });
+          pool = fetched.items;
+        }
+
+        if (pool.length === 0) {
+          setRandomTip('当前筛选条件下暂无可推荐作品，试试放宽评分或减少题材条件。');
+          return;
+        }
+
+        let unseen = pool.filter(
+          item => !seenPickKeysRef.current.has(`${item.mediaType}:${item.tmdbID}`),
+        );
+        if (unseen.length === 0) {
+          seenPickKeysRef.current.clear();
+          unseen = pool;
+        }
+        const chosen = unseen[Math.floor(Math.random() * unseen.length)];
+        seenPickKeysRef.current.add(`${chosen.mediaType}:${chosen.tmdbID}`);
+        setRandomPick({ source: 'tmdb', item: chosen });
+        return;
+      }
+
+      if (isDoubanView) {
+        // 豆瓣接口频率较敏感：优先从已加载列表抽签，抽完本页再请求下一页
+        let pool = isDoubanFilter ? doubanFiltered?.items ?? [] : doubanData?.items ?? [];
+        if (pool.length === 0) {
+          if (isDoubanFilter) {
+            const fetched = await queryClient.fetchQuery({
+              queryKey: ['douban', 'filter', doubanFilter, page],
+              queryFn: () => api.filterDouban(doubanFilterToApiParams(doubanFilter, page)),
+              staleTime: 10 * 60_000,
+            });
+            pool = fetched.items;
+          } else {
+            const fetched = await queryClient.fetchQuery({
+              queryKey: ['douban', 'list', doubanCat, page],
+              queryFn: () => api.doubanList(doubanCat, page),
+              staleTime: 10 * 60_000,
+            });
+            pool = fetched.items;
+          }
+        }
+
+        if (pool.length === 0) {
+          setRandomTip('当前筛选条件下暂无可推荐作品，试试放宽评分或减少标签条件。');
+          return;
+        }
+
+        let unseen = pool.filter(item => !seenPickKeysRef.current.has(item.vod_id || item.vod_name));
+        if (unseen.length === 0) {
+          const canFetchNext = isDoubanFilter ? Boolean(doubanFiltered?.hasMore) && page < 5 : page < 5;
+          if (canFetchNext) {
+            const nextPage = page + 1;
+            const fetched = isDoubanFilter
+              ? await queryClient.fetchQuery({
+                  queryKey: ['douban', 'filter', doubanFilter, nextPage],
+                  queryFn: () => api.filterDouban(doubanFilterToApiParams(doubanFilter, nextPage)),
+                  staleTime: 10 * 60_000,
+                })
+              : await queryClient.fetchQuery({
+                  queryKey: ['douban', 'list', doubanCat, nextPage],
+                  queryFn: () => api.doubanList(doubanCat, nextPage),
+                  staleTime: 10 * 60_000,
+                });
+            const nextUnseen = fetched.items.filter(
+              item => !seenPickKeysRef.current.has(item.vod_id || item.vod_name),
+            );
+            if (nextUnseen.length > 0) {
+              unseen = nextUnseen;
+            }
+          }
+          if (unseen.length === 0) {
+            seenPickKeysRef.current.clear();
+            unseen = pool;
+          }
+        }
+
+        const chosen = unseen[Math.floor(Math.random() * unseen.length)];
+        seenPickKeysRef.current.add(chosen.vod_id || chosen.vod_name);
+        setRandomPick({ source: 'douban', item: chosen });
+      }
+    } catch (err) {
+      setRandomTip(err instanceof Error ? err.message : '随机挑选失败，请稍后重试');
+    } finally {
+      setPickingRandom(false);
+    }
+  };
 
   const handleSelectView = async (target: 'tmdb' | 'douban' | string) => {
     const next = new URLSearchParams();
@@ -204,23 +413,33 @@ export function HomePage() {
       ? siteCategory?.videos ?? []
       : siteHome?.videos ?? []
     : isDoubanView
-      ? doubanData?.items ?? []
+      ? isDoubanFilter
+        ? doubanFiltered?.items ?? []
+        : doubanData?.items ?? []
       : [];
 
   const isLoading =
     configLoading ||
     (isTmdbView
-      ? tmdbLoading
+      ? isTmdbFilter
+        ? tmdbFilterLoading
+        : tmdbLoading
       : isDoubanView
-        ? doubanLoading
+        ? isDoubanFilter
+          ? doubanFilterLoading
+          : doubanLoading
         : selectedTid
           ? siteCatLoading
           : siteHomeLoading);
 
   const activeError = isTmdbView
-    ? tmdbError
+    ? isTmdbFilter
+      ? tmdbFilterError
+      : tmdbError
     : isDoubanView
-      ? doubanError
+      ? isDoubanFilter
+        ? doubanFilterError
+        : doubanError
       : selectedTid
         ? siteCatError
         : siteHomeError;
@@ -394,38 +613,125 @@ export function HomePage() {
 
       {/* 二级分类栏：TMDB 发现 / 豆瓣频道 / 站点分类 */}
       {isTmdbView ? (
-        <div className="no-scrollbar mb-6 flex items-center gap-2 overflow-x-auto pb-1">
-          {TMDB_DISCOVER_TABS.map(tab => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => updateUrlParams({ view: 'tmdb', tcat: tab.id, page: null })}
-              className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
-                tmdbCat === tab.id
-                  ? 'bg-white/15 text-white ring-1 ring-white/20'
-                  : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <div className="mb-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
+              {TMDB_DISCOVER_TABS.map(tab => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => updateUrlParams({ view: 'tmdb', tcat: tab.id, page: null })}
+                  className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                    tmdbTab === tab.id
+                      ? 'bg-white/15 text-white ring-1 ring-white/20'
+                      : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => updateUrlParams({ view: 'tmdb', tcat: 'filter', page: null })}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                  isTmdbFilter
+                    ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40'
+                    : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:text-amber-200'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                筛选找片
+                {tmdbFilterCount > 0 && (
+                  <span className="rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-zinc-950 tabular-nums">
+                    {tmdbFilterCount}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {!isTmdbFilter && (
+              <button
+                type="button"
+                disabled={pickingRandom}
+                onClick={() => void handlePickRandom()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-400/22 disabled:opacity-50"
+              >
+                <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} />
+                随便挑一部
+              </button>
+            )}
+          </div>
+
+          {isTmdbFilter && (
+            <DiscoverFilterPanel
+              mode="tmdb"
+              value={tmdbFilter}
+              onChange={next => updateUrlParams(tmdbFilterToUrlPatch(next))}
+              totalResults={tmdbFiltered?.totalResults}
+              pickingRandom={pickingRandom}
+              onPickRandom={() => void handlePickRandom()}
+            />
+          )}
         </div>
       ) : isDoubanView ? (
-        <div className="no-scrollbar mb-6 flex items-center gap-2 overflow-x-auto pb-1">
-          {(doubanCats?.categories ?? []).map(cat => (
-            <button
-              key={cat.id}
-              type="button"
-              onClick={() => updateUrlParams({ view: 'douban', dcat: cat.id, page: null })}
-              className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
-                doubanCat === cat.id
-                  ? 'bg-white/15 text-white ring-1 ring-white/20'
-                  : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
-              }`}
-            >
-              {cat.name}
-            </button>
-          ))}
+        <div className="mb-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
+              {(doubanCats?.categories ?? []).map(cat => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => updateUrlParams({ view: 'douban', dcat: cat.id, page: null })}
+                  className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                    doubanCat === cat.id
+                      ? 'bg-white/15 text-white ring-1 ring-white/20'
+                      : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
+                  }`}
+                >
+                  {cat.name}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => updateUrlParams({ view: 'douban', dcat: 'filter', page: null })}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                  isDoubanFilter
+                    ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40'
+                    : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:text-amber-200'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                筛选找片
+                {doubanFilterCount > 0 && (
+                  <span className="rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-zinc-950 tabular-nums">
+                    {doubanFilterCount}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {!isDoubanFilter && (
+              <button
+                type="button"
+                disabled={pickingRandom}
+                onClick={() => void handlePickRandom()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-400/22 disabled:opacity-50"
+              >
+                <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} />
+                随便挑一部
+              </button>
+            )}
+          </div>
+
+          {isDoubanFilter && (
+            <DiscoverFilterPanel
+              mode="douban"
+              value={doubanFilter}
+              onChange={next => updateUrlParams(doubanFilterToUrlPatch(next))}
+              pickingRandom={pickingRandom}
+              onPickRandom={() => void handlePickRandom()}
+            />
+          )}
         </div>
       ) : (
         siteHome &&
@@ -503,6 +809,38 @@ export function HomePage() {
         )
       )}
 
+      {/* 「随便挑一部」抽签提示或聚焦推荐卡 */}
+      {randomTip && (
+        <div className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-4 py-2.5 text-xs text-amber-200">
+          <span>{randomTip}</span>
+          <button
+            type="button"
+            onClick={() => setRandomTip(null)}
+            className="rounded-md p-1 text-amber-300/70 hover:bg-white/10 hover:text-amber-200"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {randomPick && (isTmdbView || isDoubanView) && (
+        <RandomPickCard
+          pick={randomPick}
+          loading={pickingRandom}
+          onReroll={() => void handlePickRandom()}
+          onClose={() => setRandomPick(null)}
+          onOpen={() => {
+            if (randomPick.source === 'tmdb') {
+              navigate(`/tmdb/${randomPick.item.mediaType}/${randomPick.item.tmdbID}`, {
+                state: { searchItem: randomPick.item },
+              });
+            } else {
+              navigate(`/search?q=${encodeURIComponent(randomPick.item.vod_name)}`);
+            }
+          }}
+        />
+      )}
+
       {/* 内容网格 */}
       {isLoading ? (
         <div className="flex min-h-[360px] flex-col items-center justify-center gap-3 text-zinc-400">
@@ -517,9 +855,13 @@ export function HomePage() {
           <button
             type="button"
             onClick={() => {
-              if (isTmdbView) void refetchTmdbDiscover();
-              else if (isDoubanView) void refetchDouban();
-              else if (selectedTid) void refetchSiteCategory();
+              if (isTmdbView) {
+                if (isTmdbFilter) void refetchTmdbFilter();
+                else void refetchTmdbDiscover();
+              } else if (isDoubanView) {
+                if (isDoubanFilter) void refetchDoubanFilter();
+                else void refetchDouban();
+              } else if (selectedTid) void refetchSiteCategory();
               else void refetchSiteHome();
             }}
             className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/8 px-4 py-2 text-xs font-medium text-white hover:bg-white/14"
@@ -529,14 +871,18 @@ export function HomePage() {
           </button>
         </div>
       ) : isTmdbView ? (
-        (tmdbDiscover?.items.length ?? 0) === 0 ? (
-          <div className="flex min-h-[280px] flex-col items-center justify-center rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
-            暂无 TMDB 推荐内容，请检查设置页中的 TMDB 连接。
+        (activeTmdbData?.items.length ?? 0) === 0 ? (
+          <div className="flex min-h-[280px] flex-col items-center justify-center gap-2 rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
+            <p>
+              {isTmdbFilter
+                ? '没有符合当前筛选条件的作品，试试减少题材组合或适当放宽评分/年代。'
+                : '暂无 TMDB 推荐内容，请检查设置页中的 TMDB 连接。'}
+            </p>
           </div>
         ) : (
           <>
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-              {tmdbDiscover!.items.map(item => {
+              {activeTmdbData!.items.map(item => {
                 const poster = tmdbImageUrl(item.imageBase, item.posterPath, 'w342');
                 return (
                   <button
@@ -577,9 +923,9 @@ export function HomePage() {
                     <h3 className="mt-2 line-clamp-1 text-sm font-medium text-zinc-100 transition-colors group-hover:text-amber-300">
                       {item.title}
                     </h3>
-                    <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500">
-                      {[item.year, '点击自动找源'].filter(Boolean).join(' · ')}
-                    </p>
+                    {item.year && (
+                      <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500">{item.year}</p>
+                    )}
                   </button>
                 );
               })}
@@ -599,13 +945,13 @@ export function HomePage() {
               </button>
               <span className="text-xs text-zinc-400">
                 第 {page} 页
-                {tmdbDiscover?.totalPages && tmdbDiscover.totalPages > 1
-                  ? ` / ${tmdbDiscover.totalPages}`
+                {activeTmdbData?.totalPages && activeTmdbData.totalPages > 1
+                  ? ` / ${activeTmdbData.totalPages}`
                   : ''}
               </span>
               <button
                 type="button"
-                disabled={Boolean(tmdbDiscover && page >= tmdbDiscover.totalPages)}
+                disabled={Boolean(activeTmdbData && page >= activeTmdbData.totalPages)}
                 onClick={() => {
                   updateUrlParams({ page: String(page + 1) });
                   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -619,7 +965,9 @@ export function HomePage() {
         )
       ) : videos.length === 0 ? (
         <div className="flex min-h-[280px] flex-col items-center justify-center rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
-          当前分类暂无内容，请切换其他分类或站点试试。
+          {isDoubanFilter
+            ? '没有符合当前筛选条件的豆瓣条目，试试减少标签组合或放宽评分/年代。'
+            : '当前分类暂无内容，请切换其他分类或站点试试。'}
         </div>
       ) : (
         <>
@@ -630,7 +978,7 @@ export function HomePage() {
                 title={item.vod_name}
                 pic={item.vod_pic}
                 remarks={item.vod_remarks}
-                subtitle={!activeSite ? '点击聚合搜索片源' : item.vod_year || item.type_name}
+                subtitle={activeSite ? item.vod_year || item.type_name : undefined}
                 onClick={() => {
                   if (!activeSite) {
                     navigate(`/search?q=${encodeURIComponent(item.vod_name)}`);
@@ -666,7 +1014,10 @@ export function HomePage() {
               </span>
               <button
                 type="button"
-                disabled={Boolean(activeSite && siteCategory && page >= siteCategory.pageCount)}
+                disabled={Boolean(
+                  (activeSite && siteCategory && page >= siteCategory.pageCount) ||
+                    (isDoubanFilter && doubanFiltered && !doubanFiltered.hasMore),
+                )}
                 onClick={() => {
                   updateUrlParams({ page: String(page + 1) });
                   window.scrollTo({ top: 0, behavior: 'smooth' });

@@ -7,6 +7,7 @@ import type {
   DanmakuItem,
   DanmakuSearchAnime,
   DanmakuSettings,
+  DoubanFilterParams,
   FavoriteItem,
   HomeContent,
   MediaProbeInfo,
@@ -19,6 +20,7 @@ import type {
   SystemInfo,
   TMDBDiscoverCategory,
   TMDBEpisode,
+  TMDBFilterParams,
   TMDBMediaType,
   TMDBSearchItem,
   TMDBSettingsResponse,
@@ -109,6 +111,19 @@ export const api = {
     request<{ items: MovieItem[] }>(
       `/api/douban/list?category=${encodeURIComponent(category)}&page=${page}`,
     ),
+  filterDouban: (params: DoubanFilterParams) => {
+    const sp = new URLSearchParams();
+    if (params.form) sp.set('form', params.form);
+    if (params.genres && params.genres.length > 0) sp.set('genres', params.genres.join(','));
+    if (params.region) sp.set('region', params.region);
+    if (params.year) sp.set('year', params.year);
+    if (params.minRating && params.minRating > 0) sp.set('minRating', String(params.minRating));
+    if (params.sortBy) sp.set('sortBy', params.sortBy);
+    if (params.page && params.page > 1) sp.set('page', String(params.page));
+    return request<{ items: MovieItem[]; page: number; hasMore: boolean }>(
+      `/api/douban/filter?${sp.toString()}`,
+    );
+  },
 
   // Spider
   spiderHome: (siteKey: string) =>
@@ -196,9 +211,23 @@ export const api = {
       `/api/tmdb/search?q=${encodeURIComponent(q)}`,
     ),
   discoverTmdb: (category: TMDBDiscoverCategory, page = 1) =>
-    request<{ items: TMDBSearchItem[]; page: number; totalPages: number }>(
+    request<{ items: TMDBSearchItem[]; page: number; totalPages: number; totalResults?: number }>(
       `/api/tmdb/discover?category=${encodeURIComponent(category)}&page=${page}`,
     ),
+  filterTmdb: (params: TMDBFilterParams) => {
+    const sp = new URLSearchParams();
+    sp.set('mediaType', params.mediaType);
+    if (params.genres && params.genres.length > 0) sp.set('genres', params.genres.join(','));
+    if (params.region) sp.set('region', params.region);
+    if (params.year) sp.set('year', params.year);
+    if (params.minRating && params.minRating > 0) sp.set('minRating', String(params.minRating));
+    if (params.sortBy) sp.set('sortBy', params.sortBy);
+    if (params.maxVotes && params.maxVotes > 0) sp.set('maxVotes', String(params.maxVotes));
+    if (params.page && params.page > 1) sp.set('page', String(params.page));
+    return request<{ items: TMDBSearchItem[]; page: number; totalPages: number; totalResults?: number }>(
+      `/api/tmdb/discover/filter?${sp.toString()}`,
+    );
+  },
   getSkipConfig: (key: string) =>
     request<SkipConfig>(`/api/player/skip?key=${encodeURIComponent(key)}`),
   saveSkipConfig: (key: string, patch: Partial<SkipConfig>) =>
