@@ -24,6 +24,14 @@ import {
   type SourceMatchResult,
   type SourceMatchTarget,
 } from '../lib/tmdbMatcher';
+import {
+  buildRankContext,
+  compareRankedSources,
+  evaluateSourceRank,
+  type RankedFlag,
+  type SourceRankMeta,
+  type SourceSortMode,
+} from '../lib/sourceRanking';
 import { EpisodeShelf, TMDBPlaceholderShelf } from '../components/EpisodeShelf';
 import { MultiRatingBar } from '../components/MultiRatingBar';
 import type {
@@ -48,6 +56,26 @@ interface ResolvedVodSource {
   siteName: string;
   vodInfo: VodInfo;
   match: SourceMatchResult;
+  rank: SourceRankMeta;
+}
+
+const SORT_MODE_OPTIONS: Array<{ value: SourceSortMode; label: string; hint: string }> = [
+  { value: 'balanced', label: '综合推荐', hint: '集数完整 › 网盘(夸克/百度/UC) › 清晰度' },
+  { value: 'pan', label: '网盘优先', hint: '夸克 › 百度 › UC › 其他网盘 › 清晰度' },
+  { value: 'quality', label: '清晰度优先', hint: '4K/原盘 › 1080P/蓝光 › 体积 › 完整度' },
+  { value: 'episodes', label: '集数最全', hint: '正片完整度 › 总条目数 › 网盘' },
+];
+
+function formatFlagHint(rf: RankedFlag): string | null {
+  const parts: string[] = [];
+  const flagUpper = rf.source.flag.toUpperCase();
+  if (rf.quality.label && !flagUpper.includes(rf.quality.label.toUpperCase())) {
+    parts.push(rf.quality.label);
+  }
+  if (rf.quality.sizeLabel) {
+    parts.push(rf.quality.sizeLabel);
+  }
+  return parts.length > 0 ? parts.join('·') : null;
 }
 
 function formatRelativeTime(ts: number | null): string {
@@ -139,9 +167,10 @@ export function TMDBDetailPage() {
     };
   }, []);
 
-  // 选中的片源与线路
+  // 选中的片源与线路（selectedFlagIdx 为 null 时自动取排序最佳线路）
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
-  const [selectedFlagIdx, setSelectedFlagIdx] = useState(0);
+  const [selectedFlagIdx, setSelectedFlagIdx] = useState<number | null>(null);
+  const [sourceSortMode, setSourceSortMode] = useState<SourceSortMode>('balanced');
 
   // 弹窗状态
   const [showSourcePicker, setShowSourcePicker] = useState(false);
@@ -236,7 +265,7 @@ export function TMDBDetailPage() {
       setSelectedFlagIdx(savedSel.flagIdx);
     } else {
       setSelectedSourceId(null);
-      setSelectedFlagIdx(0);
+      setSelectedFlagIdx(null);
     }
   }, [seasonKey, cacheHydrated]);
 
@@ -406,7 +435,9 @@ export function TMDBDetailPage() {
 
   const loadingDetails = loadingDetailBatches > 0;
 
-  // 当前季全部可用片源（含集数复查）
+  const rankContext = useMemo(() => buildRankContext(mediaType, meta), [mediaType, meta]);
+
+  // 当前季全部可用片源（含集数复查、非影视降权、以及集数完整度/网盘/清晰度综合排序）
   const resolvedSources = useMemo<ResolvedVodSource[]>(() => {
     void detailCacheVersion;
     if (!matchTarget) return [];
@@ -416,14 +447,28 @@ export function TMDBDetailPage() {
       const cached = detailCacheRef.current.get(id);
       if (!cached || cached.info.sources.length === 0) continue;
 
+      const rank = evaluateSourceRank(
+        cached.siteKey,
+        cached.siteName,
+        cached.info,
+        rankContext,
+        sourceSortMode,
+      );
+
       const maxEp = Math.max(0, ...cached.info.sources.map(s => s.episodes.length));
       const mismatch = checkEpisodeMismatch(maxEp, matchTarget);
-      const finalMatch: SourceMatchResult = mismatch
-        ? {
-            confidence: 'possible',
-            reason: [match.reason, mismatch].filter(Boolean).join(' · '),
-          }
-        : match;
+      const reasons = [
+        match.reason,
+        mismatch,
+        rank.isNonVideo ? '非影视站点' : null,
+      ].filter((r): r is string => Boolean(r));
+      const finalMatch: SourceMatchResult =
+        reasons.length > 0
+          ? {
+              confidence: 'possible',
+              reason: reasons.join(' · '),
+            }
+          : match;
 
       list.push({
         id,
@@ -431,18 +476,18 @@ export function TMDBDetailPage() {
         siteName: cached.siteName,
         vodInfo: cached.info,
         match: finalMatch,
+        rank,
       });
     }
 
-    return list.sort((a, b) => {
-      if (a.match.confidence !== b.match.confidence) {
-        return a.match.confidence === 'sure' ? -1 : 1;
-      }
-      const epA = Math.max(0, ...a.vodInfo.sources.map(s => s.episodes.length));
-      const epB = Math.max(0, ...b.vodInfo.sources.map(s => s.episodes.length));
-      return epB - epA;
-    });
-  }, [seasonCandidates, matchTarget, detailCacheVersion]);
+    return list.sort((a, b) =>
+      compareRankedSources(
+        { confidence: a.match.confidence, rank: a.rank },
+        { confidence: b.match.confidence, rank: b.rank },
+        sourceSortMode,
+      ),
+    );
+  }, [seasonCandidates, matchTarget, detailCacheVersion, rankContext, sourceSortMode]);
 
   const sureSources = useMemo(
     () => resolvedSources.filter(s => s.match.confidence === 'sure'),
@@ -525,19 +570,26 @@ export function TMDBDetailPage() {
     persistCache,
   ]);
 
-  // 自动选用最佳片源
+  // 自动选用最佳片源（跳过非影视站点，优先取排序最佳线路）
   const activeVodSource = useMemo(() => {
     if (selectedSourceId) {
       const hit = resolvedSources.find(s => s.id === selectedSourceId);
       if (hit) return hit;
     }
     if (sureSources.length > 0) return sureSources[0];
-    if (!isFindingSources && resolvedSources.length > 0) return resolvedSources[0];
+    if (!isFindingSources && resolvedSources.length > 0) {
+      return resolvedSources.find(s => !s.rank.isNonVideo) ?? resolvedSources[0];
+    }
     return null;
   }, [selectedSourceId, resolvedSources, sureSources, isFindingSources]);
 
+  const effectiveFlagIdx =
+    selectedFlagIdx !== null && activeVodSource?.vodInfo.sources[selectedFlagIdx]
+      ? selectedFlagIdx
+      : activeVodSource?.rank.bestFlag?.flagIdx ?? 0;
+
   const activeFlag =
-    activeVodSource?.vodInfo.sources[selectedFlagIdx] ?? activeVodSource?.vodInfo.sources[0] ?? null;
+    activeVodSource?.vodInfo.sources[effectiveFlagIdx] ?? activeVodSource?.vodInfo.sources[0] ?? null;
 
   const handlePickSource = (sourceId: string, flagIdx: number) => {
     setSelectedSourceId(sourceId);
@@ -559,7 +611,7 @@ export function TMDBDetailPage() {
     lastSavedSignatureRef.current = '';
     setAllCandidates([]);
     setSelectedSourceId(null);
-    setSelectedFlagIdx(0);
+    setSelectedFlagIdx(null);
     setDetailCacheVersion(v => v + 1);
     setHasSearchedSites(false);
     setSearchEpoch(e => e + 1);
@@ -891,7 +943,7 @@ export function TMDBDetailPage() {
                   type="button"
                   onClick={() =>
                     openPlay(
-                      activeHistory && activeHistory.sourceIndex === selectedFlagIdx
+                      activeHistory && activeHistory.sourceIndex === effectiveFlagIdx
                         ? activeHistory.episodeIndex
                         : 0,
                     )
@@ -954,20 +1006,24 @@ export function TMDBDetailPage() {
                   </button>
 
                   <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
-                    {activeVodSource.vodInfo.sources.map((src, idx) => (
-                      <button
-                        key={`${src.flag}_${idx}`}
-                        type="button"
-                        onClick={() => handlePickSource(activeVodSource.id, idx)}
-                        className={`shrink-0 rounded-full px-3.5 py-1 text-xs font-medium transition ${
-                          idx === selectedFlagIdx
-                            ? 'bg-amber-400 text-zinc-950'
-                            : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12 hover:text-white'
-                        }`}
-                      >
-                        {src.flag} ({src.episodes.length})
-                      </button>
-                    ))}
+                    {activeVodSource.rank.rankedFlags.map(rf => {
+                      const hint = formatFlagHint(rf);
+                      return (
+                        <button
+                          key={`${rf.source.flag}_${rf.flagIdx}`}
+                          type="button"
+                          onClick={() => handlePickSource(activeVodSource.id, rf.flagIdx)}
+                          className={`shrink-0 rounded-full px-3.5 py-1 text-xs font-medium transition ${
+                            rf.flagIdx === effectiveFlagIdx
+                              ? 'bg-amber-400 text-zinc-950'
+                              : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12 hover:text-white'
+                          }`}
+                        >
+                          {rf.source.flag}
+                          {hint ? ` · ${hint}` : ''} ({rf.rawCount})
+                        </button>
+                      );
+                    })}
                   </div>
                 </>
               )}
@@ -1049,12 +1105,12 @@ export function TMDBDetailPage() {
               metadata={meta}
               posterUrl={posterUrl}
               activeIndex={
-                activeHistory && activeHistory.sourceIndex === selectedFlagIdx
+                activeHistory && activeHistory.sourceIndex === effectiveFlagIdx
                   ? activeHistory.episodeIndex
                   : undefined
               }
               activeProgress={
-                activeHistory && activeHistory.sourceIndex === selectedFlagIdx
+                activeHistory && activeHistory.sourceIndex === effectiveFlagIdx
                   ? { progress: activeHistory.progress, duration: activeHistory.duration }
                   : null
               }
@@ -1149,6 +1205,31 @@ export function TMDBDetailPage() {
               </div>
             </div>
 
+            <div className="border-b border-white/8 bg-white/[0.02] px-5 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {SORT_MODE_OPTIONS.map(opt => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setSourceSortMode(opt.value)}
+                      title={opt.hint}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                        sourceSortMode === opt.value
+                          ? 'bg-amber-400 text-zinc-950'
+                          : 'bg-white/[0.05] text-zinc-300 hover:bg-white/10 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[11px] text-zinc-500">
+                  {SORT_MODE_OPTIONS.find(o => o.value === sourceSortMode)?.hint}
+                </span>
+              </div>
+            </div>
+
             <div className="flex-1 space-y-5 overflow-y-auto p-4">
               {resolvedSources.length === 0 ? (
                 <p className="py-10 text-center text-xs text-zinc-400">
@@ -1162,6 +1243,7 @@ export function TMDBDetailPage() {
                       <div className="space-y-2">
                         {sureSources.map(src => {
                           const isCurrent = activeVodSource?.id === src.id;
+                          const best = src.rank.bestFlag;
                           return (
                             <div
                               key={src.id}
@@ -1171,26 +1253,79 @@ export function TMDBDetailPage() {
                                   : 'border-white/8 bg-white/[0.03]'
                               }`}
                             >
-                              <div className="mb-2 flex items-center justify-between gap-2">
-                                <span className="text-sm font-medium text-white">
-                                  {src.siteName}
-                                  <span className="ml-2 text-xs font-normal text-zinc-400">
+                              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                  <span className="text-sm font-medium text-white">
+                                    {src.siteName}
+                                  </span>
+                                  {best?.completeness.label && (
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                        best.completeness.isComplete
+                                          ? 'bg-emerald-500/15 text-emerald-300'
+                                          : 'bg-amber-500/15 text-amber-300'
+                                      }`}
+                                    >
+                                      {best.completeness.label}
+                                    </span>
+                                  )}
+                                  {src.rank.panLabels.map(panLabel => (
+                                    <span
+                                      key={panLabel}
+                                      className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
+                                    >
+                                      {panLabel}网盘
+                                    </span>
+                                  ))}
+                                  {best?.quality.label && (
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                        best.quality.tier >= 60
+                                          ? 'bg-amber-400/20 text-amber-300'
+                                          : best.quality.tier >= 40
+                                            ? 'bg-violet-500/20 text-violet-300'
+                                            : best.quality.tier <= 15
+                                              ? 'bg-rose-500/15 text-rose-300'
+                                              : 'bg-white/10 text-zinc-300'
+                                      }`}
+                                    >
+                                      {best.quality.label}
+                                      {best.quality.sizeLabel ? ` · ${best.quality.sizeLabel}` : ''}
+                                    </span>
+                                  )}
+                                  {!best?.quality.label && best?.quality.sizeLabel && (
+                                    <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                                      {best.quality.sizeLabel}
+                                    </span>
+                                  )}
+                                  <span className="truncate text-xs font-normal text-zinc-400">
                                     {src.vodInfo.vod_name}
                                   </span>
-                                </span>
-                                {isCurrent && <Check className="h-4 w-4 text-amber-400" />}
+                                </div>
+                                {isCurrent && <Check className="h-4 w-4 shrink-0 text-amber-400" />}
                               </div>
                               <div className="flex flex-wrap gap-1.5">
-                                {src.vodInfo.sources.map((flag, fIdx) => (
-                                  <button
-                                    key={`${flag.flag}_${fIdx}`}
-                                    type="button"
-                                    onClick={() => handlePickSource(src.id, fIdx)}
-                                    className="rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 text-xs text-zinc-200 hover:border-amber-400/50 hover:text-amber-200"
-                                  >
-                                    {flag.flag} ({flag.episodes.length})
-                                  </button>
-                                ))}
+                                {src.rank.rankedFlags.map(rf => {
+                                  const isPickedFlag = isCurrent && rf.flagIdx === effectiveFlagIdx;
+                                  const hint = formatFlagHint(rf);
+                                  return (
+                                    <button
+                                      key={`${rf.source.flag}_${rf.flagIdx}`}
+                                      type="button"
+                                      onClick={() => handlePickSource(src.id, rf.flagIdx)}
+                                      className={`rounded-lg border px-2.5 py-1 text-xs transition ${
+                                        isPickedFlag
+                                          ? 'border-amber-400 bg-amber-400 font-semibold text-zinc-950'
+                                          : rf.hasAdWarning
+                                            ? 'border-white/8 bg-black/20 text-zinc-400 hover:border-amber-400/40 hover:text-zinc-200'
+                                            : 'border-white/10 bg-black/30 text-zinc-200 hover:border-amber-400/50 hover:text-amber-200'
+                                      }`}
+                                    >
+                                      {rf.source.flag}
+                                      {hint ? ` · ${hint}` : ''} ({rf.rawCount})
+                                    </button>
+                                  );
+                                })}
                               </div>
                             </div>
                           );
@@ -1203,38 +1338,76 @@ export function TMDBDetailPage() {
                     <div>
                       <h3 className="mb-2 text-xs font-medium text-zinc-400">可能相关</h3>
                       <div className="space-y-2">
-                        {possibleSources.map(src => (
-                          <div
-                            key={src.id}
-                            className="rounded-xl border border-white/8 bg-white/[0.02] p-3"
-                          >
-                            <div className="mb-2 flex items-center justify-between gap-2">
-                              <span className="text-sm font-medium text-zinc-200">
-                                {src.siteName}
-                                <span className="ml-2 text-xs font-normal text-zinc-400">
-                                  {src.vodInfo.vod_name}
-                                </span>
-                              </span>
-                              {src.match.reason && (
-                                <span className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-amber-300">
-                                  {src.match.reason}
-                                </span>
-                              )}
+                        {possibleSources.map(src => {
+                          const isCurrent = activeVodSource?.id === src.id;
+                          const best = src.rank.bestFlag;
+                          return (
+                            <div
+                              key={src.id}
+                              className={`rounded-xl border p-3 ${
+                                isCurrent
+                                  ? 'border-amber-400/50 bg-amber-400/10'
+                                  : 'border-white/8 bg-white/[0.02]'
+                              }`}
+                            >
+                              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                  <span className="text-sm font-medium text-zinc-200">
+                                    {src.siteName}
+                                  </span>
+                                  {!src.rank.isNonVideo && best?.completeness.label && (
+                                    <span className="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                                      {best.completeness.label}
+                                    </span>
+                                  )}
+                                  {src.rank.panLabels.map(panLabel => (
+                                    <span
+                                      key={panLabel}
+                                      className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
+                                    >
+                                      {panLabel}网盘
+                                    </span>
+                                  ))}
+                                  {best?.quality.label && (
+                                    <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                                      {best.quality.label}
+                                      {best.quality.sizeLabel ? ` · ${best.quality.sizeLabel}` : ''}
+                                    </span>
+                                  )}
+                                  <span className="truncate text-xs font-normal text-zinc-400">
+                                    {src.vodInfo.vod_name}
+                                  </span>
+                                </div>
+                                {src.match.reason && (
+                                  <span className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                    {src.match.reason}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {src.rank.rankedFlags.map(rf => {
+                                  const isPickedFlag = isCurrent && rf.flagIdx === effectiveFlagIdx;
+                                  const hint = formatFlagHint(rf);
+                                  return (
+                                    <button
+                                      key={`${rf.source.flag}_${rf.flagIdx}`}
+                                      type="button"
+                                      onClick={() => handlePickSource(src.id, rf.flagIdx)}
+                                      className={`rounded-lg border px-2.5 py-1 text-xs transition ${
+                                        isPickedFlag
+                                          ? 'border-amber-400 bg-amber-400 font-semibold text-zinc-950'
+                                          : 'border-white/10 bg-black/30 text-zinc-300 hover:border-amber-400/50 hover:text-amber-200'
+                                      }`}
+                                    >
+                                      {rf.source.flag}
+                                      {hint ? ` · ${hint}` : ''} ({rf.rawCount})
+                                    </button>
+                                  );
+                                })}
+                              </div>
                             </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {src.vodInfo.sources.map((flag, fIdx) => (
-                                <button
-                                  key={`${flag.flag}_${fIdx}`}
-                                  type="button"
-                                  onClick={() => handlePickSource(src.id, fIdx)}
-                                  className="rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 text-xs text-zinc-300 hover:border-amber-400/50 hover:text-amber-200"
-                                >
-                                  {flag.flag} ({flag.episodes.length})
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}

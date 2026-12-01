@@ -30,6 +30,12 @@ import {
   resolveEpisodeByRef,
   shouldNumberByOrder,
 } from '../lib/tmdbMatcher';
+import {
+  buildRankContext,
+  compareRankedSources,
+  evaluateSourceRank,
+  type SourceRankMeta,
+} from '../lib/sourceRanking';
 import { ArtPlayerView } from '../components/ArtPlayerView';
 import { DanmakuModal } from '../components/DanmakuModal';
 import { SkipConfigModal } from '../components/SkipConfigModal';
@@ -122,9 +128,24 @@ export function PlayPage() {
   });
 
   const tmdbMeta = tmdbRes?.metadata ?? null;
-  const crossSiteSources: StoredResolvedSource[] = useMemo(() => {
-    return sourceCacheRes?.entry?.seasons?.[seasonKey] ?? [];
-  }, [sourceCacheRes?.entry, seasonKey]);
+  const crossSiteSources: Array<StoredResolvedSource & { rank: SourceRankMeta }> = useMemo(() => {
+    const raw = sourceCacheRes?.entry?.seasons?.[seasonKey] ?? [];
+    if (raw.length === 0) return [];
+    const ctx = buildRankContext(tmdbType === 'movie' ? 'movie' : 'tv', tmdbMeta);
+    return raw
+      .map(s => {
+        const rank = evaluateSourceRank(s.siteKey, s.siteName, s.vodInfo, ctx, 'balanced');
+        const confidence: 'sure' | 'possible' = rank.isNonVideo ? 'possible' : s.confidence;
+        return { ...s, confidence, rank };
+      })
+      .sort((a, b) =>
+        compareRankedSources(
+          { confidence: a.confidence, rank: a.rank },
+          { confidence: b.confidence, rank: b.rank },
+          'balanced',
+        ),
+      );
+  }, [sourceCacheRes?.entry, seasonKey, tmdbType, tmdbMeta]);
 
   const [skipConfig, setSkipConfig] = useState<SkipConfig>({
     introSec: 0,
@@ -1347,6 +1368,7 @@ export function PlayPage() {
               {crossSiteSources.map(src => {
                 const isCurrentSite =
                   src.siteKey === decodedSiteKey && src.vodInfo.vod_id === decodedVodId;
+                const best = src.rank.bestFlag;
                 return (
                   <div
                     key={src.id}
@@ -1356,28 +1378,55 @@ export function PlayPage() {
                         : 'border-white/8 bg-white/[0.03]'
                     }`}
                   >
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-medium text-white">
-                        {src.siteName}
-                        <span className="ml-2 text-xs font-normal text-zinc-400">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="truncate text-sm font-medium text-white">
+                          {src.siteName}
+                        </span>
+                        {!src.rank.isNonVideo && best?.completeness.label && (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              best.completeness.isComplete
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-amber-500/15 text-amber-300'
+                            }`}
+                          >
+                            {best.completeness.label}
+                          </span>
+                        )}
+                        {src.rank.panLabels.map(panLabel => (
+                          <span
+                            key={panLabel}
+                            className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
+                          >
+                            {panLabel}网盘
+                          </span>
+                        ))}
+                        {best?.quality.label && (
+                          <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                            {best.quality.label}
+                            {best.quality.sizeLabel ? ` · ${best.quality.sizeLabel}` : ''}
+                          </span>
+                        )}
+                        <span className="truncate text-xs font-normal text-zinc-400">
                           {src.vodInfo.vod_name}
                         </span>
-                      </span>
+                      </div>
                       {isCurrentSite && <Check className="h-4 w-4 shrink-0 text-amber-400" />}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {src.vodInfo.sources.map((flag, fIdx) => (
+                      {src.rank.rankedFlags.map(rf => (
                         <button
-                          key={`${flag.flag}_${fIdx}`}
+                          key={`${rf.source.flag}_${rf.flagIdx}`}
                           type="button"
-                          onClick={() => switchToCrossSite(src, fIdx)}
+                          onClick={() => switchToCrossSite(src, rf.flagIdx)}
                           className={`rounded-lg border px-2.5 py-1 text-xs transition ${
-                            isCurrentSite && fIdx === sourceIdx
+                            isCurrentSite && rf.flagIdx === sourceIdx
                               ? 'border-amber-400 bg-amber-400 font-semibold text-zinc-950'
                               : 'border-white/10 bg-black/30 text-zinc-200 hover:border-amber-400/50 hover:text-amber-200'
                           }`}
                         >
-                          {flag.flag} ({flag.episodes.length})
+                          {rf.source.flag} ({rf.rawCount})
                         </button>
                       ))}
                     </div>
