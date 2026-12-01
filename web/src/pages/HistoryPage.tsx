@@ -3,8 +3,10 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, Loader2, Play, Trash2 } from 'lucide-react';
 import { api, proxyImageUrl } from '../lib/api';
 import { formatDuration } from '../lib/player';
+import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export function HistoryPage() {
+  useDocumentTitle('观看历史');
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 

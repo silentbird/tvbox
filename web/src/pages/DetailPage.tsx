@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
 import { formatDuration } from '../lib/player';
+import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { matchEpisodeRef, shouldNumberByOrder } from '../lib/tmdbMatcher';
 import { EpisodeShelf } from '../components/EpisodeShelf';
 import { TMDBMatchModal } from '../components/TMDBMatchModal';
@@ -92,6 +93,7 @@ export function DetailPage() {
   });
 
   const meta = tmdbData?.metadata ?? null;
+  useDocumentTitle(meta?.title || info?.vod_name || undefined);
   const episodeGroupKey =
     info && meta ? `${decodedSiteKey}|${info.vod_name}|${meta.tmdbID}|S${meta.season ?? 1}` : '';
 

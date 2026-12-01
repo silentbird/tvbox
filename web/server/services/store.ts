@@ -56,7 +56,10 @@ const DEFAULT_SKIP_CONFIG: SkipConfig = {
   autoNext: true,
 };
 
+const DEFAULT_SITE_NAME = (process.env.TVBOX_SITE_NAME || '').trim() || 'CineBox';
+
 const DEFAULT_STATE: StoredState = {
+  siteName: DEFAULT_SITE_NAME,
   apiUrl: '',
   currentSiteKey: null,
   apiHistory: [],
@@ -240,6 +243,10 @@ class StoreService {
       const lang =
         rawTmdb.language === 'zh-TW' || rawTmdb.language === 'en-US' ? rawTmdb.language : 'zh-CN';
       return {
+        siteName:
+          typeof parsed.siteName === 'string' && parsed.siteName.trim()
+            ? parsed.siteName.trim().slice(0, 32)
+            : DEFAULT_SITE_NAME,
         apiUrl: typeof parsed.apiUrl === 'string' ? parsed.apiUrl : '',
         currentSiteKey: typeof parsed.currentSiteKey === 'string' ? parsed.currentSiteKey : null,
         apiHistory: Array.isArray(parsed.apiHistory) ? parsed.apiHistory : [],
@@ -340,6 +347,17 @@ class StoreService {
 
   getState(): StoredState {
     return this.state;
+  }
+
+  getSiteName(): string {
+    return this.state.siteName || DEFAULT_SITE_NAME;
+  }
+
+  setSiteName(name: string): string {
+    const cleaned = name.trim().slice(0, 32) || DEFAULT_SITE_NAME;
+    this.state.siteName = cleaned;
+    this.save();
+    return cleaned;
   }
 
   setApiUrl(url: string): void {
@@ -638,6 +656,10 @@ class StoreService {
       const lang =
         rawTmdb.language === 'zh-TW' || rawTmdb.language === 'en-US' ? rawTmdb.language : 'zh-CN';
       this.state = {
+        siteName:
+          typeof incomingRaw.siteName === 'string' && incomingRaw.siteName.trim()
+            ? incomingRaw.siteName.trim().slice(0, 32)
+            : DEFAULT_SITE_NAME,
         apiUrl: typeof incomingRaw.apiUrl === 'string' ? incomingRaw.apiUrl.trim() : '',
         currentSiteKey: typeof incomingRaw.currentSiteKey === 'string' ? incomingRaw.currentSiteKey : null,
         apiHistory: incomingApiHistory,
@@ -677,6 +699,13 @@ class StoreService {
       // merge: 保留现有数据，按 ID 合并（保留更新时间较新的记录）
       if (!this.state.apiUrl && typeof incomingRaw.apiUrl === 'string' && incomingRaw.apiUrl.trim()) {
         this.state.apiUrl = incomingRaw.apiUrl.trim();
+      }
+      if (
+        this.state.siteName === DEFAULT_SITE_NAME &&
+        typeof incomingRaw.siteName === 'string' &&
+        incomingRaw.siteName.trim()
+      ) {
+        this.state.siteName = incomingRaw.siteName.trim().slice(0, 32);
       }
       this.state.apiHistory = sanitizeStringList([...this.state.apiHistory, ...incomingApiHistory], 20);
       this.state.searchHistory = sanitizeStringList([...this.state.searchHistory, ...incomingSearchHistory], 20);

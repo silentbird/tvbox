@@ -2,9 +2,11 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Heart, Loader2, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MovieCard } from '../components/MovieCard';
 
 export function FavoritesPage() {
+  useDocumentTitle('我的收藏');
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 

@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, subscribeSiteSearch, tmdbImageUrl } from '../lib/api';
+import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
   checkEpisodeMismatch,
   matchEpisodeRef,
@@ -105,6 +106,7 @@ export function TMDBDetailPage() {
   });
 
   const meta = tmdbRes?.metadata ?? null;
+  useDocumentTitle(meta?.title || state.searchItem?.title || undefined);
 
   // 服务端持久化缓存（对应 iOS SourceStore）
   const savedEntryRef = useRef<SourceStoreEntry | null>(null);

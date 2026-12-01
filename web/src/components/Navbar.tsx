@@ -1,8 +1,10 @@
 import { useState, type FormEvent } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
-import { Clock, Film, Heart, LogOut, Search, Settings, SlidersHorizontal } from 'lucide-react';
+import { Clock, Heart, LogOut, Search, Settings, SlidersHorizontal } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
+import { useSiteName } from '../lib/useDocumentTitle';
+import { BrandLogo } from './BrandLogo';
 
 export function Navbar() {
   const navigate = useNavigate();
@@ -18,6 +20,7 @@ export function Navbar() {
     queryFn: api.authStatus,
     staleTime: 60_000,
   });
+  const siteName = useSiteName();
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -36,13 +39,10 @@ export function Navbar() {
   return (
     <header className="sticky top-0 z-40 border-b border-white/8 bg-[#0b0c10]/80 backdrop-blur-xl">
       <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-3 px-4 py-3 sm:px-6">
-        <Link to="/" className="flex items-center gap-2.5 text-white">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/30">
-            <Film className="h-4 w-4" />
-          </div>
-          <span className="text-base font-semibold tracking-tight">TVBox</span>
-          <span className="hidden rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] font-medium text-zinc-400 sm:inline">
-            Web
+        <Link to="/" className="group flex items-center gap-2.5 text-white">
+          <BrandLogo className="h-8 w-8 shrink-0 drop-shadow-[0_2px_10px_rgba(245,158,11,0.2)] transition-transform duration-200 group-hover:scale-105" />
+          <span className="max-w-[140px] truncate text-base font-semibold tracking-tight">
+            {siteName}
           </span>
         </Link>
 

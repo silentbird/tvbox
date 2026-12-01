@@ -43,10 +43,11 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   // 健康检查（供 Docker HEALTHCHECK / 反向代理探活，无需鉴权）
   app.get('/api/health', async () => ({ ok: true }));
 
-  // 鉴权接口（公开）
+  // 鉴权接口（公开，附带站点名称供登录页与浏览器标题使用）
   app.get('/api/auth/status', async req => ({
     passwordEnabled: isPasswordEnabled(),
     authenticated: isAuthenticated(req),
+    siteName: store.getSiteName(),
   }));
 
   app.post('/api/auth/login', async (req, reply) => {
@@ -123,6 +124,12 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       catNodePort: catNodeRuntime.port,
       lanUrls: getLanAddresses(port),
     };
+  });
+
+  // 站点品牌名称设置
+  app.post('/api/site/branding', async req => {
+    const body = (req.body ?? {}) as { siteName?: string };
+    return { siteName: store.setSiteName(String(body.siteName ?? '')) };
   });
 
   // 配置管理

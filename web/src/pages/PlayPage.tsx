@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
 import { buildAbsoluteUrl, formatDuration, getExternalPlayerLinks } from '../lib/player';
+import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
   formatEpisodeCardTitle,
   matchEpisodeRef,
@@ -41,10 +42,13 @@ import type {
   PlayResolveResponse,
   SkipConfig,
   StoredResolvedSource,
+  SubtitleTrack,
   TMDBMediaType,
 } from '../lib/types';
 
 type PlaybackMode = 'direct' | 'browser' | 'remux' | 'videotoolbox';
+
+const EMPTY_SUBS: SubtitleTrack[] = [];
 
 function canUseBrowserDirect(res: PlayResolveResponse | null): boolean {
   if (!res?.rawUrl) return false;
@@ -654,6 +658,11 @@ export function PlayPage() {
   }, [currentSource?.episodes, epOverridesRes?.overrides, tmdbMeta]);
 
   const currentEpisodeDisplay = formattedEpisodes[epIdx]?.label || currentEpisode?.name || '';
+  useDocumentTitle(
+    info
+      ? [tmdbMeta?.title || info.vod_name, currentEpisodeDisplay].filter(Boolean).join(' ')
+      : '正在播放',
+  );
   const currentMatchedTmdbEp = formattedEpisodes[epIdx]?.tmdbEp ?? null;
   const currentDanmakuBinding = danmakuSettings.bindings?.[skipKey] ?? null;
 
@@ -950,7 +959,7 @@ export function PlayPage() {
                 }
                 introSkipSec={skipConfig.introSec}
                 timeOffset={mode === 'remux' || mode === 'videotoolbox' ? transcodeOffset : 0}
-                subs={resolved?.subs ?? []}
+                subs={resolved?.subs ?? EMPTY_SUBS}
                 danmaku={danmakuItems}
                 danmakuSettings={danmakuSettings}
                 onReady={() => setFatalError(null)}

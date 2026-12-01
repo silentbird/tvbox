@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import Artplayer from 'artplayer';
 import artplayerPluginDanmuku, { type Result as DanmukuPluginResult } from 'artplayer-plugin-danmuku';
 import Hls from 'hls.js';
@@ -98,6 +98,10 @@ export function ArtPlayerView({
   const danmukuPluginRef = useRef<DanmukuPluginResult | null>(null);
   const danmakuRef = useRef<DanmakuItem[]>(danmaku);
   const danmakuSettingsRef = useRef<DanmakuSettings | undefined>(danmakuSettings);
+  const titleRef = useRef(title);
+  const posterRef = useRef(poster);
+  const initialTimeRef = useRef(initialTime);
+  const subsRef = useRef<SubtitleTrack[]>(subs);
   const introSkipSecRef = useRef(introSkipSec);
   const onReadyRef = useRef(onReady);
   const onTimeTickRef = useRef(onTimeTick);
@@ -109,6 +113,10 @@ export function ArtPlayerView({
 
   danmakuRef.current = danmaku;
   danmakuSettingsRef.current = danmakuSettings;
+  titleRef.current = title;
+  posterRef.current = poster;
+  initialTimeRef.current = initialTime;
+  subsRef.current = subs;
   introSkipSecRef.current = introSkipSec;
   onReadyRef.current = onReady;
   onTimeTickRef.current = onTimeTick;
@@ -117,6 +125,11 @@ export function ArtPlayerView({
   onNextEpisodeRef.current = onNextEpisode;
   onPrevEpisodeRef.current = onPrevEpisode;
   onFatalErrorRef.current = onFatalError;
+
+  const subsKey = useMemo(
+    () => subs.map(s => `${s.proxyUrl}|${s.name}|${s.format ?? ''}`).join('\n'),
+    [subs],
+  );
 
   useEffect(() => {
     const container = containerRef.current;
@@ -155,7 +168,8 @@ export function ArtPlayerView({
     };
 
     const type = guessType(url, streamKind);
-    const firstNonAssSub = subs.find(s => !isAssSubtitle(s));
+    const currentSubs = subsRef.current;
+    const firstNonAssSub = currentSubs.find(s => !isAssSubtitle(s));
 
     // 与桌面端长按右键保持一致：移动端长按也使用 2x 倍速
     Artplayer.FAST_FORWARD_VALUE = 2;
@@ -166,7 +180,7 @@ export function ArtPlayerView({
         container,
         url,
         type,
-        poster: poster || '',
+        poster: posterRef.current || '',
         volume: 0.9,
         autoplay: true,
         pip: true,
@@ -237,14 +251,14 @@ export function ArtPlayerView({
             }
           : {}),
       settings:
-        subs.length > 0
+        currentSubs.length > 0
           ? [
               {
                 html: '外挂字幕',
                 tooltip: firstNonAssSub ? firstNonAssSub.name : '关闭',
                 selector: [
                   { html: '关闭字幕', default: !firstNonAssSub, subIndex: -1 },
-                  ...subs.map((s, idx) => ({
+                  ...currentSubs.map((s, idx) => ({
                     html: s.name || `字幕 ${idx + 1}`,
                     default: firstNonAssSub === s,
                     subIndex: idx,
@@ -260,7 +274,7 @@ export function ArtPlayerView({
                     art.subtitle.show = false;
                     return '关闭';
                   }
-                  const chosen = subs[idx];
+                  const chosen = currentSubs[idx];
                   if (isAssSubtitle(chosen)) {
                     art.subtitle.show = false;
                     try {
@@ -377,8 +391,8 @@ export function ArtPlayerView({
 
     // 如果是单条 ASS 字幕且无 SRT/VTT，自动用 jassub 挂上
     let cancelled = false;
-    if (!firstNonAssSub && subs.length > 0 && isAssSubtitle(subs[0])) {
-      void mountJassub(art.video, subs[0].proxyUrl, timeOffset)
+    if (!firstNonAssSub && currentSubs.length > 0 && isAssSubtitle(currentSubs[0])) {
+      void mountJassub(art.video, currentSubs[0].proxyUrl, timeOffset)
         .then(inst => {
           if (cancelled) {
             inst.destroy?.();
@@ -393,22 +407,24 @@ export function ArtPlayerView({
 
     art.on('ready', () => {
       onReadyRef.current?.();
+      const noticeTitle = titleRef.current;
       if (!soughtInitial) {
         soughtInitial = true;
+        const seekTarget = initialTimeRef.current;
         const skipIntro = introSkipSecRef.current;
-        if (initialTime > 3) {
-          art.seek = initialTime;
-          if (title) art.notice.show = title;
+        if (seekTarget > 3) {
+          art.seek = seekTarget;
+          if (noticeTitle) art.notice.show = noticeTitle;
         } else if (timeOffset === 0 && skipIntro > 3) {
           art.seek = skipIntro;
           const m = Math.floor(skipIntro / 60);
           const s = String(skipIntro % 60).padStart(2, '0');
           art.notice.show = `已自动跳过片头 (${m}:${s})`;
-        } else if (title) {
-          art.notice.show = title;
+        } else if (noticeTitle) {
+          art.notice.show = noticeTitle;
         }
-      } else if (title) {
-        art.notice.show = title;
+      } else if (noticeTitle) {
+        art.notice.show = noticeTitle;
       }
     });
 
@@ -568,7 +584,7 @@ export function ArtPlayerView({
       cleanupMediaEngines();
       art.destroy(false);
     };
-  }, [url, streamKind, title, poster, initialTime, timeOffset, subs]);
+  }, [url, streamKind, timeOffset, subsKey]);
 
   // 弹幕内容热更新：先更新 option.danmuku 再无参调用 load() 彻底替换旧队列（避免叠加），并在播放中立即启动渲染循环
   useEffect(() => {
@@ -611,7 +627,7 @@ export function ArtPlayerView({
   return (
     <div
       ref={containerRef}
-      className="aspect-video w-full overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-white/10"
+      className="relative z-0 isolate aspect-video w-full overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-white/10"
     />
   );
 }

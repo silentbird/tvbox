@@ -1,8 +1,12 @@
 import { useState, type FormEvent } from 'react';
-import { Film, Lock } from 'lucide-react';
+import { Lock } from 'lucide-react';
 import { api } from '../lib/api';
+import { useDocumentTitle, useSiteName } from '../lib/useDocumentTitle';
+import { BrandLogo } from './BrandLogo';
 
 export function AuthGate({ onSuccess }: { onSuccess: () => void }) {
+  const siteName = useSiteName();
+  useDocumentTitle('登录');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -28,11 +32,9 @@ export function AuthGate({ onSuccess }: { onSuccess: () => void }) {
         className="w-full max-w-sm rounded-2xl border border-white/10 bg-zinc-950/90 p-7 shadow-2xl"
       >
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/30">
-            <Film className="h-5 w-5" />
-          </div>
+          <BrandLogo className="h-10 w-10 shrink-0 drop-shadow-[0_4px_14px_rgba(245,158,11,0.25)]" />
           <div>
-            <h1 className="text-lg font-semibold text-white">TVBox Web</h1>
+            <h1 className="text-lg font-semibold text-white">{siteName}</h1>
             <p className="text-xs text-zinc-400">请输入访问密码继续观影</p>
           </div>
         </div>

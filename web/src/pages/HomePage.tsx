@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
 import { formatDuration } from '../lib/player';
+import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MovieCard } from '../components/MovieCard';
 import type { SiteBean, TMDBDiscoverCategory, WatchHistoryItem } from '../lib/types';
 
@@ -89,6 +90,8 @@ export function HomePage() {
   const isDoubanView = activeView === 'douban';
   const activeSite =
     !isTmdbView && !isDoubanView ? contentSites.find(s => s.key === activeView) ?? null : null;
+
+  useDocumentTitle(isTmdbView ? 'TMDB 发现' : activeSite ? activeSite.name : undefined);
 
   const tmdbCatParam = searchParams.get('tcat') as TMDBDiscoverCategory | null;
   const tmdbCat: TMDBDiscoverCategory = TMDB_DISCOVER_TABS.some(t => t.id === tmdbCatParam)

@@ -70,8 +70,14 @@ export function tmdbImageUrl(
 }
 
 export const api = {
-  // Auth
-  authStatus: () => request<{ passwordEnabled: boolean; authenticated: boolean }>('/api/auth/status'),
+  // Auth & Branding
+  authStatus: () =>
+    request<{ passwordEnabled: boolean; authenticated: boolean; siteName: string }>('/api/auth/status'),
+  updateSiteBranding: (siteName: string) =>
+    request<{ siteName: string }>('/api/site/branding', {
+      method: 'POST',
+      body: JSON.stringify({ siteName }),
+    }),
   login: (password: string) =>
     request<{ ok: boolean }>('/api/auth/login', {
       method: 'POST',

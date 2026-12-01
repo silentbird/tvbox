@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1f2330"/>
+      <stop offset="100%" stop-color="#0b0c10"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="20" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="52%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.65"/>
+      <stop offset="50%" stop-color="#f59e0b" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.12"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="url(#rim)" stroke-width="1.5"/>
+  <!-- 影院银幕微弧底框 -->
+  <rect x="11" y="13" width="42" height="38" rx="9" fill="#ffffff" fill-opacity="0.04" stroke="#fbbf24" stroke-opacity="0.22" stroke-width="1.2"/>
+  <!-- 琥珀金圆角播放标（视觉居中偏右 1.5px） -->
+  <path d="M25.5 21.8C25.5 19.6 27.9 18.25 29.8 19.4L44.2 28.1C46 29.2 46 31.8 44.2 32.9L29.8 41.6C27.9 42.75 25.5 41.4 25.5 39.2V21.8Z" fill="url(#amber)"/>
+  <!-- 底部银幕高光线 -->
+  <rect x="22" y="54.5" width="20" height="2.4" rx="1.2" fill="#f59e0b" fill-opacity="0.55"/>
+</svg>

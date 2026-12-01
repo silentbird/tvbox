@@ -8,6 +8,7 @@ COPY package.json package-lock.json ./
 RUN npm config set registry "${NPM_REGISTRY}" && npm ci
 
 COPY tsconfig.json tsconfig.server.json vite.config.ts index.html ./
+COPY public ./public
 COPY src ./src
 COPY server ./server
 

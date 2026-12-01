@@ -35,6 +35,20 @@ interface EpisodeShelfProps {
   onSetEpisodeOverride?: (episodeName: string, ref: string | null) => Promise<void> | void;
 }
 
+function extractMovieFileBadges(name: string): string[] {
+  const tags: string[] = [];
+  const resMatch = name.match(/\b(4K|2160p|1080p|720p|480p)\b/i);
+  if (resMatch) tags.push(resMatch[1].toUpperCase() === '2160P' ? '4K' : resMatch[1]);
+  const sizeMatch = name.match(/(\d+(?:\.\d+)?\s*[GM]B)/i);
+  if (sizeMatch) tags.push(sizeMatch[1].replace(/\s+/g, '').toUpperCase());
+  if (/remux/i.test(name)) tags.push('REMUX');
+  else if (/dv|dolby\s*vision|杜比视界/i.test(name)) tags.push('DV');
+  else if (/hdr/i.test(name)) tags.push('HDR');
+  if (/国语|普通话/.test(name)) tags.push('国语');
+  else if (/粤语/.test(name)) tags.push('粤语');
+  return tags.slice(0, 3);
+}
+
 /** 1:1 复刻 iOS DetailView 的 16:9 分集海报横向画廊 + 海报模糊占位 + 全部选集弹窗 */
 export function EpisodeShelf({
   episodes,
@@ -61,7 +75,37 @@ export function EpisodeShelf({
   const byOrder = useMemo(() => shouldNumberByOrder(episodes.map(e => e.name)), [episodes]);
 
   const resolvedList = useMemo(() => {
+    const isMovie = metadata?.mediaType === 'movie';
     const mapped = episodes.map((ep, idx) => {
+      if (isMovie && metadata) {
+        const badges = extractMovieFileBadges(ep.name);
+        const movieEp: TMDBEpisode = {
+          number: idx + 1,
+          name: metadata.title,
+          stillPath: metadata.backdropPath,
+          runtime: metadata.runtime,
+        };
+        const title =
+          episodes.length === 1
+            ? [metadata.title, ...badges.slice(0, 2)].join(' · ')
+            : badges.length > 0
+              ? `版本 ${idx + 1} · ${badges.join(' · ')}`
+              : `${metadata.title} · 版本 ${idx + 1}`;
+        return {
+          ep,
+          idx,
+          ref: null as string | null,
+          isManual: false,
+          isSpecial: false,
+          movieBadge: badges.length > 0 ? badges.join(' · ') : '正片',
+          tmdbEp: movieEp,
+          parsedNum: null as number | null,
+          title,
+          sortBucket: 0,
+          sortOrder: idx,
+        };
+      }
+
       const manualRef = episodeOverrides[ep.name];
       const ruleRef = manualRef === undefined ? matchEpisodeRef(ep.name, idx, byOrder, metadata) : null;
       const aiRef = manualRef === undefined && !ruleRef ? aiMatches[ep.name] ?? null : null;
@@ -91,6 +135,7 @@ export function EpisodeShelf({
         ref,
         isManual: manualRef !== undefined,
         isSpecial,
+        movieBadge: null as string | null,
         tmdbEp,
         parsedNum,
         title,
@@ -99,7 +144,7 @@ export function EpisodeShelf({
       };
     });
 
-    if (sortMode === 'tmdb' && mapped.some(m => m.tmdbEp !== null)) {
+    if (!isMovie && sortMode === 'tmdb' && mapped.some(m => m.tmdbEp !== null)) {
       return [...mapped].sort((a, b) => {
         if (a.sortBucket !== b.sortBucket) return a.sortBucket - b.sortBucket;
         if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
@@ -153,7 +198,7 @@ export function EpisodeShelf({
         </div>
 
         <div className="flex items-center gap-2">
-          {matchedCount > 0 && (
+          {matchedCount > 0 && metadata?.mediaType === 'tv' && (
             <button
               type="button"
               onClick={() => setSortMode(m => (m === 'tmdb' ? 'source' : 'tmdb'))}
@@ -221,7 +266,11 @@ export function EpisodeShelf({
           >
             {resolvedList.map(item => {
               const isCurrent = activeIndex === item.idx;
-              const stillUrl = tmdbImageUrl(metadata?.imageBase, item.tmdbEp?.stillPath, 'w300');
+              const stillUrl = tmdbImageUrl(
+                metadata?.imageBase,
+                item.tmdbEp?.stillPath,
+                metadata?.mediaType === 'movie' ? 'w780' : 'w300',
+              );
               const fraction =
                 isCurrent && activeProgress && activeProgress.duration > 0
                   ? Math.min(1, activeProgress.progress / activeProgress.duration)
@@ -289,10 +338,14 @@ export function EpisodeShelf({
                         </div>
                       </div>
 
-                      {/* 上次看到 / 特别篇角标 */}
+                      {/* 上次看到 / 电影画质 / 特别篇角标 */}
                       {isCurrent ? (
                         <span className="absolute left-2 top-2 rounded bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold text-zinc-950">
                           上次看到
+                        </span>
+                      ) : item.movieBadge ? (
+                        <span className="absolute left-2 top-2 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-amber-200 backdrop-blur-sm">
+                          {item.movieBadge}
                         </span>
                       ) : item.isSpecial ? (
                         <span className="absolute left-2 top-2 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 backdrop-blur-sm">
@@ -379,7 +432,11 @@ export function EpisodeShelf({
         <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {resolvedList.map(item => {
             const isCurrent = activeIndex === item.idx;
-            const stillUrl = tmdbImageUrl(metadata?.imageBase, item.tmdbEp?.stillPath, 'w300');
+            const stillUrl = tmdbImageUrl(
+              metadata?.imageBase,
+              item.tmdbEp?.stillPath,
+              metadata?.mediaType === 'movie' ? 'w780' : 'w300',
+            );
             const displayShortLabel =
               item.parsedNum !== null
                 ? String(item.parsedNum).padStart(2, '0')

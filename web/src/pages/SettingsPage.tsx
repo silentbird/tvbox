@@ -18,10 +18,14 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useDocumentTitle, useSiteName } from '../lib/useDocumentTitle';
+import { BrandLogo } from '../components/BrandLogo';
 import { SiteManagerSection } from '../components/SiteManagerSection';
 import type { DanmakuSourceConfig } from '../lib/types';
 
 export function SettingsPage() {
+  useDocumentTitle('设置');
+  const currentSiteName = useSiteName();
   const queryClient = useQueryClient();
 
   const { data: config } = useQuery({
@@ -48,6 +52,11 @@ export function SettingsPage() {
     queryKey: ['danmaku', 'settings'],
     queryFn: api.getDanmakuSettings,
   });
+
+  // 站点名称表单状态
+  const [siteNameInput, setSiteNameInput] = useState('');
+  const [siteNameBusy, setSiteNameBusy] = useState(false);
+  const [siteNameMsg, setSiteNameMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [urlInput, setUrlInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -89,6 +98,10 @@ export function SettingsPage() {
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    setSiteNameInput(currentSiteName);
+  }, [currentSiteName]);
+
+  useEffect(() => {
     if (config?.apiUrl && !urlInput) {
       setUrlInput(config.apiUrl);
     }
@@ -119,6 +132,22 @@ export function SettingsPage() {
     setDmFontSize(danmakuSettings.fontSize);
     setDmArea(danmakuSettings.area);
   }, [danmakuSettings]);
+
+  const handleSaveSiteName = async (e: FormEvent) => {
+    e.preventDefault();
+    setSiteNameBusy(true);
+    setSiteNameMsg(null);
+    try {
+      const res = await api.updateSiteBranding(siteNameInput);
+      setSiteNameInput(res.siteName);
+      await queryClient.invalidateQueries({ queryKey: ['auth', 'status'] });
+      setSiteNameMsg({ type: 'ok', text: `站点名称已更新为「${res.siteName}」` });
+    } catch (err) {
+      setSiteNameMsg({ type: 'err', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setSiteNameBusy(false);
+    }
+  };
 
   const handleLoad = async (e?: FormEvent, overrideUrl?: string) => {
     e?.preventDefault();
@@ -365,6 +394,47 @@ export function SettingsPage() {
   return (
     <div className="mx-auto max-w-4xl space-y-6 px-4 pb-16 pt-6 sm:px-6">
       <h1 className="text-xl font-semibold text-white">设置与视频源管理</h1>
+
+      {/* 站点名称与外观 */}
+      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+        <div className="mb-3.5 flex items-center gap-3">
+          <BrandLogo className="h-9 w-9 shrink-0" />
+          <div>
+            <h2 className="text-base font-medium text-white">站点名称</h2>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              自定义导航栏、登录页与浏览器标签页显示的影院名称（留空恢复默认 CineBox）。
+            </p>
+          </div>
+        </div>
+        <form onSubmit={handleSaveSiteName} className="flex flex-col gap-2.5 sm:flex-row">
+          <input
+            type="text"
+            maxLength={32}
+            value={siteNameInput}
+            onChange={e => setSiteNameInput(e.target.value)}
+            placeholder="CineBox"
+            className="flex-1 rounded-xl border border-white/10 bg-black/30 px-3.5 py-2 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={siteNameBusy}
+            className="rounded-xl bg-amber-400 px-5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-50"
+          >
+            {siteNameBusy ? '保存中...' : '保存名称'}
+          </button>
+        </form>
+        {siteNameMsg && (
+          <div
+            className={`mt-3 rounded-xl border px-3.5 py-2 text-xs ${
+              siteNameMsg.type === 'ok'
+                ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200'
+                : 'border-rose-400/30 bg-rose-400/10 text-rose-200'
+            }`}
+          >
+            {siteNameMsg.text}
+          </div>
+        )}
+      </section>
 
       {/* 配置源导入 */}
       <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">

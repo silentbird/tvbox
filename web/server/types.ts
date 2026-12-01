@@ -284,6 +284,7 @@ export interface DanmakuItem {
 }
 
 export interface StoredState {
+  siteName: string;
   apiUrl: string;
   currentSiteKey: string | null;
   apiHistory: string[];

@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, subscribeSiteSearch, tmdbImageUrl } from '../lib/api';
+import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { containsKeyword, matchSource, parseTitle } from '../lib/tmdbMatcher';
 import { MovieCard } from '../components/MovieCard';
 import type { MovieItem, TMDBMediaType, TMDBSearchItem } from '../lib/types';
@@ -26,6 +27,7 @@ export function SearchPage() {
   const queryClient = useQueryClient();
 
   const q = (params.get('q') || '').trim();
+  useDocumentTitle(q ? `搜索：${q}` : '搜索');
   const modeParam = params.get('mode'); // 'tmdb' | 'sites' | null
   const [input, setInput] = useState(q);
   const [mediaFilter, setMediaFilter] = useState<TMDBMediaType | null>(null);
