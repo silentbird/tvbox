@@ -199,10 +199,10 @@ export function DanmakuModal({
                 </div>
                 <input
                   type="range"
-                  min={3}
-                  max={12}
+                  min={2}
+                  max={10}
                   step={1}
-                  value={settings.speed}
+                  value={Math.min(10, Math.max(2, settings.speed))}
                   onChange={e => onUpdateSettings({ speed: Number(e.target.value) })}
                   className="w-full accent-amber-400"
                 />

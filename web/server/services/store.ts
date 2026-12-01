@@ -85,7 +85,7 @@ function normalizeDanmakuSettings(raw: Partial<DanmakuSettings> | undefined): Da
     enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : DEFAULT_DANMAKU_SETTINGS.enabled,
     opacity: Number(clamp(Number(raw?.opacity ?? DEFAULT_DANMAKU_SETTINGS.opacity), 0.1, 1, 0.85).toFixed(2)),
     fontSize: Math.round(clamp(Number(raw?.fontSize ?? DEFAULT_DANMAKU_SETTINGS.fontSize), 14, 36, 22)),
-    speed: Math.round(clamp(Number(raw?.speed ?? DEFAULT_DANMAKU_SETTINGS.speed), 3, 12, 7)),
+    speed: Math.round(clamp(Number(raw?.speed ?? DEFAULT_DANMAKU_SETTINGS.speed), 1, 10, 7)),
     area,
     apiBase: typeof raw?.apiBase === 'string' ? raw.apiBase.trim().replace(/\/+$/, '') : '',
   };

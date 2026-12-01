@@ -932,6 +932,18 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     }
   });
 
+  app.get('/api/danmaku/auto', async req => {
+    const query = req.query as { title?: string; episode?: string };
+    const title = (query.title || '').trim();
+    if (!title) return { items: [], count: 0, sourceLabel: null };
+    try {
+      const res = await danmakuService.autoMatch(title, query.episode);
+      return { items: res.items, count: res.items.length, sourceLabel: res.sourceLabel };
+    } catch {
+      return { items: [], count: 0, sourceLabel: null };
+    }
+  });
+
   // 站点管理偏好与流式测速体检
   app.get('/api/sites/prefs', async () => store.getSitePrefs());
 

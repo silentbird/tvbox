@@ -77,8 +77,11 @@ export function PlayPage() {
   });
   const [danmakuItems, setDanmakuItems] = useState<DanmakuItem[]>([]);
   const [danmakuSourceLabel, setDanmakuSourceLabel] = useState<string | null>(null);
+  const [danmakuLoading, setDanmakuLoading] = useState(false);
   const [showDanmakuModal, setShowDanmakuModal] = useState(false);
   const [selectedParseName, setSelectedParseName] = useState<string>('');
+  const danmakuEnabledRef = useRef<boolean>(true);
+  danmakuEnabledRef.current = danmakuSettings.enabled;
 
   useEffect(() => {
     if (serverDanmakuSettings) {
@@ -250,20 +253,33 @@ export function PlayPage() {
           setActiveUrl(res.proxyUrl);
         }
 
-        // 若源站自带弹幕地址，自动在后台拉取解析
-        if (res.danmaku) {
-          void api
-            .fetchDanmakuUrl(res.danmaku)
-            .then(dm => {
+        // 加载弹幕：优先源站自带 danmaku，否则若已开启弹幕则自动从 CatNode 内置弹幕库/弹幕 API 匹配
+        const loadEpisodeDanmaku = async () => {
+          if (!danmakuEnabledRef.current) return;
+          setDanmakuLoading(true);
+          try {
+            if (res.danmaku) {
+              const dm = await api.fetchDanmakuUrl(res.danmaku);
               if (!cancelled && dm.items.length > 0) {
                 setDanmakuItems(dm.items);
                 setDanmakuSourceLabel('源站自带弹幕');
+                return;
               }
-            })
-            .catch(() => {
-              // ignore
-            });
-        }
+            }
+            if (info?.vod_name) {
+              const autoDm = await api.autoDanmaku(info.vod_name, currentEpisodeName);
+              if (!cancelled && autoDm.items.length > 0) {
+                setDanmakuItems(autoDm.items);
+                setDanmakuSourceLabel(autoDm.sourceLabel || '自动匹配弹幕');
+              }
+            }
+          } catch {
+            // 弹幕加载失败不影响正常播放
+          } finally {
+            if (!cancelled) setDanmakuLoading(false);
+          }
+        };
+        void loadEpisodeDanmaku();
 
         // 后台异步探测格式，如发现 MKV / AC3 / DTS 提示用户一键转封装
         void api
@@ -690,12 +706,20 @@ export function PlayPage() {
                   }`}
                   title="弹幕显示设置、在线搜索或加载 XML 弹幕"
                 >
-                  <MessageSquareText className="h-3 w-3" />
+                  {danmakuLoading ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+                  ) : (
+                    <MessageSquareText className="h-3 w-3" />
+                  )}
                   弹幕
-                  {danmakuItems.length > 0 && (
+                  {danmakuLoading ? (
+                    <span className="text-[11px] opacity-80">匹配中...</span>
+                  ) : danmakuItems.length > 0 ? (
                     <span className="tabular-nums text-[11px] opacity-85">
                       ({danmakuItems.length})
                     </span>
+                  ) : (
+                    <span className="text-[11px] text-zinc-500">(0)</span>
                   )}
                 </button>
                 {(resolved.availableParses?.length ?? 0) > 0 && (

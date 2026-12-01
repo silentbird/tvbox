@@ -85,6 +85,7 @@ export function ArtPlayerView({
   onFatalError,
 }: ArtPlayerViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const artRef = useRef<Artplayer | null>(null);
   const danmukuPluginRef = useRef<DanmukuPluginResult | null>(null);
   const danmakuRef = useRef<DanmakuItem[]>(danmaku);
   const danmakuSettingsRef = useRef<DanmakuSettings | undefined>(danmakuSettings);
@@ -340,6 +341,7 @@ export function ArtPlayerView({
       return;
     }
 
+    artRef.current = art;
     danmukuPluginRef.current = (art.plugins as unknown as {
       artplayerPluginDanmuku?: DanmukuPluginResult;
     }).artplayerPluginDanmuku ?? null;
@@ -351,7 +353,8 @@ export function ArtPlayerView({
               .filter(d => d.time >= timeOffset)
               .map(d => ({ ...d, time: Number((d.time - timeOffset).toFixed(2)) }))
           : danmakuRef.current;
-      void danmukuPluginRef.current.load(shifted);
+      danmukuPluginRef.current.config({ danmuku: shifted });
+      void danmukuPluginRef.current.load();
     }
 
     // 如果是单条 ASS 字幕且无 SRT/VTT，自动用 jassub 挂上
@@ -487,6 +490,7 @@ export function ArtPlayerView({
 
     return () => {
       cancelled = true;
+      artRef.current = null;
       danmukuPluginRef.current = null;
       stopLongPressSpeed(false);
       window.removeEventListener('keydown', handleKeyDown, true);
@@ -501,7 +505,7 @@ export function ArtPlayerView({
     };
   }, [url, streamKind, title, poster, initialTime, timeOffset, subs]);
 
-  // 弹幕内容热更新（不重建播放器）
+  // 弹幕内容热更新：先更新 option.danmuku 再无参调用 load() 彻底替换旧队列（避免叠加），并在播放中立即启动渲染循环
   useEffect(() => {
     const plugin = danmukuPluginRef.current;
     if (!plugin) return;
@@ -511,7 +515,13 @@ export function ArtPlayerView({
             .filter(d => d.time >= timeOffset)
             .map(d => ({ ...d, time: Number((d.time - timeOffset).toFixed(2)) }))
         : danmaku;
-    void plugin.load(shifted);
+    plugin.config({ danmuku: shifted });
+    void plugin.load().then(() => {
+      const art = artRef.current;
+      if (art && !art.video.paused && !plugin.isHide) {
+        (plugin as unknown as { start?: () => void }).start?.();
+      }
+    });
   }, [danmaku, timeOffset]);
 
   // 弹幕外观与开关热更新
@@ -519,14 +529,13 @@ export function ArtPlayerView({
     const plugin = danmukuPluginRef.current;
     if (!plugin || !danmakuSettings) return;
     plugin.config({
-      danmuku: plugin.option.danmuku,
       opacity: danmakuSettings.opacity,
       fontSize: danmakuSettings.fontSize,
-      speed: danmakuSettings.speed,
+      speed: Math.min(10, Math.max(1, danmakuSettings.speed)),
       margin: [10, `${Math.max(0, 100 - danmakuSettings.area)}%`],
       antiOverlap: true,
       synchronousPlayback: true,
-    });
+    } as Parameters<DanmukuPluginResult['config']>[0]);
     if (danmakuSettings.enabled) {
       plugin.show();
     } else {

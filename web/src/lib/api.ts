@@ -268,6 +268,13 @@ export const api = {
     request<{ items: DanmakuItem[]; count: number }>(
       `/api/danmaku/episode/${encodeURIComponent(episodeId)}`,
     ),
+  autoDanmaku: (title: string, episode?: string) => {
+    const params = new URLSearchParams({ title });
+    if (episode) params.set('episode', episode);
+    return request<{ items: DanmakuItem[]; count: number; sourceLabel: string | null }>(
+      `/api/danmaku/auto?${params.toString()}`,
+    );
+  },
 
   // Site Management
   updateSitePrefs: (patch: Partial<SitePrefs>) =>

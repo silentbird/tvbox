@@ -628,7 +628,7 @@ export function SettingsPage() {
         <form onSubmit={handleSaveDanmaku} className="space-y-3.5">
           <label className="block">
             <span className="mb-1 block text-xs text-zinc-400">
-              自定义弹幕 API 地址（可选，留空默认 https://api.dandanplay.net）
+              自定义弹幕 API 地址（可选，留空自动优先使用 CatNode 内置弹幕库，其次使用公共弹幕库）
             </span>
             <input
               type="text"
