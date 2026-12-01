@@ -57,3 +57,31 @@ docker compose up -d --build
   * `deploy/Caddyfile.example`
   * `deploy/nginx.conf.example`
   * `deploy/frpc.toml.example`
+
+### Cloudflare Tunnel 公网代理（Mac mini 无公网 IP 推荐）
+
+1. 登录 **Cloudflare Zero Trust** → **Networks** → **Tunnels** → **Create a tunnel**（选择 `Cloudflared`），复制生成的 **Tunnel Token**。
+2. 在该 Tunnel 的 **Public Hostname** 中新增一条路由：
+   - **Subdomain**：`tv`（或其他子域名）
+   - **Domain**：你的域名（如 `pftennis.xyz`）
+   - **Service Type**：`HTTP`
+   - **URL**：`tvbox:7979`（与 `docker-compose.yml` 处于同一内网，无需经过宿主机端口）
+3. 编辑 `web/.env`，设置强密码与 Tunnel Token 并开启 `tunnel` profile：
+
+```env
+TVBOX_PASSWORD=请替换为你的强密码
+COMPOSE_PROFILES=tunnel
+CLOUDFLARE_TUNNEL_TOKEN=你的Cloudflare_Tunnel_Token
+```
+
+4. 启动（或更新）容器：
+
+```bash
+cd web
+docker compose up -d --build
+```
+
+> **说明**：
+> - 家里同局域网观看可直接访问 `http://<Mac-mini局域网IP>:7979`，走内网满速且不消耗公网/Cloudflare 流量；外出时访问 `https://tv.pftennis.xyz`。
+> - 如只允许通过 Cloudflare Tunnel 访问、不想在局域网暴露 `7979` 端口，可在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
+> - Linux Docker 容器内无法调用 macOS 的 `h264_videotoolbox` 硬编，日常播放以「直连代理」和「无损转封装 Remux」为主即可低负载流畅运行。

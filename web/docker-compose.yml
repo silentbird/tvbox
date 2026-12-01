@@ -9,7 +9,7 @@ services:
     container_name: tvbox-web
     restart: unless-stopped
     ports:
-      - "${PORT:-7979}:${PORT:-7979}"
+      - "${BIND_HOST:-0.0.0.0}:${PORT:-7979}:${PORT:-7979}"
     environment:
       - PORT=${PORT:-7979}
       - HOST=0.0.0.0
@@ -20,3 +20,15 @@ services:
     volumes:
       # 持久化配置、历史、收藏、CatNode 网盘 db.json、TMDB 元数据与片源缓存
       - ./data:/app/data
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: tvbox-cloudflared
+    restart: unless-stopped
+    profiles:
+      - tunnel
+    depends_on:
+      - tvbox
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
