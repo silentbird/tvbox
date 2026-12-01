@@ -9,7 +9,6 @@ import {
   Play,
   Search,
   Sparkles,
-  Star,
   User,
 } from 'lucide-react';
 import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
@@ -17,6 +16,7 @@ import { formatDuration } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { matchEpisodeRef, shouldNumberByOrder } from '../lib/tmdbMatcher';
 import { EpisodeShelf } from '../components/EpisodeShelf';
+import { MultiRatingBar } from '../components/MultiRatingBar';
 import { TMDBMatchModal } from '../components/TMDBMatchModal';
 import type { TMDBSearchItem } from '../lib/types';
 
@@ -194,7 +194,6 @@ export function DetailPage() {
   const displayTitle = meta?.title || info.vod_name;
   const displayOverview =
     meta?.overview || (info.vod_content ? info.vod_content.replace(/<[^>]+>/g, '').trim() : '');
-  const displayRating = meta?.rating ?? info.vod_score;
   const displayDate = meta?.releaseDate || info.vod_year;
 
   const openPlay = (sIdx: number, eIdx: number) => {
@@ -327,12 +326,6 @@ export function DetailPage() {
                     TMDB · {meta.mediaType === 'tv' ? '剧集' : '电影'}
                   </span>
                 )}
-                {displayRating && (
-                  <span className="inline-flex items-center gap-1 rounded-md bg-emerald-400/15 px-2 py-0.5 text-xs font-semibold text-emerald-300">
-                    <Star className="h-3 w-3 fill-current" />
-                    {displayRating.toFixed(1)}
-                  </span>
-                )}
                 {meta?.certification && (
                   <span className="rounded-md border border-white/20 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200">
                     {meta.certification}
@@ -375,6 +368,14 @@ export function DetailPage() {
                   )}
                 </div>
               )}
+
+              <MultiRatingBar
+                meta={meta}
+                fallbackTitle={info.vod_name}
+                fallbackYear={info.vod_year}
+                fallbackRating={info.vod_score}
+                className="mt-3.5"
+              />
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 {(meta?.genres ?? []).map(g => (

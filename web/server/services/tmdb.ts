@@ -738,11 +738,15 @@ class TMDBService {
       backdrop_path?: string | null;
       poster_path?: string | null;
       vote_average?: number;
-      genres?: Array<{ name: string }>;
+      vote_count?: number;
+      genres?: Array<{ id?: number; name: string }>;
       first_air_date?: string;
       episode_run_time?: number[];
       number_of_episodes?: number;
       original_language?: string;
+      external_ids?: {
+        imdb_id?: string | null;
+      };
       seasons?: Array<{
         season_number: number;
         name?: string;
@@ -768,7 +772,7 @@ class TMDBService {
         logos?: Array<{ file_path: string; iso_639_1?: string | null }>;
       };
     }>(`/tv/${id}`, {
-      append_to_response: 'aggregate_credits,content_ratings,images',
+      append_to_response: 'aggregate_credits,content_ratings,images,external_ids',
       include_image_language: imageLanguages,
     });
 
@@ -889,8 +893,14 @@ class TMDBService {
       posterPath: detail.poster_path || undefined,
       logoPath: this.pickLogo(detail.images?.logos, detail.original_language),
       rating: detail.vote_average && detail.vote_average > 0 ? detail.vote_average : undefined,
+      voteCount: detail.vote_count && detail.vote_count > 0 ? detail.vote_count : undefined,
+      imdbId: detail.external_ids?.imdb_id || undefined,
+      originalLanguage: detail.original_language || undefined,
       certification: this.pickCertification(ratings),
       genres: (detail.genres ?? []).map(g => g.name),
+      genreIds: (detail.genres ?? [])
+        .map(g => g.id)
+        .filter((id): id is number => typeof id === 'number' && Number.isFinite(id)),
       releaseDate: seasons.find(s => s.number === season)?.airDate || detail.first_air_date || undefined,
       runtime: detail.episode_run_time?.[0] ?? episodes[0]?.runtime,
       episodeCount,
@@ -914,10 +924,15 @@ class TMDBService {
       backdrop_path?: string | null;
       poster_path?: string | null;
       vote_average?: number;
-      genres?: Array<{ name: string }>;
+      vote_count?: number;
+      imdb_id?: string | null;
+      genres?: Array<{ id?: number; name: string }>;
       release_date?: string;
       runtime?: number;
       original_language?: string;
+      external_ids?: {
+        imdb_id?: string | null;
+      };
       credits?: {
         cast?: Array<{ name: string; character?: string; profile_path?: string | null }>;
         crew?: Array<{ name: string; job?: string; profile_path?: string | null }>;
@@ -932,7 +947,7 @@ class TMDBService {
         logos?: Array<{ file_path: string; iso_639_1?: string | null }>;
       };
     }>(`/movie/${id}`, {
-      append_to_response: 'credits,release_dates,images',
+      append_to_response: 'credits,release_dates,images,external_ids',
       include_image_language: imageLanguages,
     });
 
@@ -966,8 +981,14 @@ class TMDBService {
       posterPath: detail.poster_path || undefined,
       logoPath: this.pickLogo(detail.images?.logos, detail.original_language),
       rating: detail.vote_average && detail.vote_average > 0 ? detail.vote_average : undefined,
+      voteCount: detail.vote_count && detail.vote_count > 0 ? detail.vote_count : undefined,
+      imdbId: detail.external_ids?.imdb_id || detail.imdb_id || undefined,
+      originalLanguage: detail.original_language || undefined,
       certification: this.pickCertification(ratings),
       genres: (detail.genres ?? []).map(g => g.name),
+      genreIds: (detail.genres ?? [])
+        .map(g => g.id)
+        .filter((id): id is number => typeof id === 'number' && Number.isFinite(id)),
       releaseDate: detail.release_date || undefined,
       runtime: detail.runtime && detail.runtime > 0 ? detail.runtime : undefined,
       episodes: [],
@@ -976,6 +997,16 @@ class TMDBService {
       seasons: [],
       imageBase: settings.imageBase,
     };
+  }
+
+  async getExternalImdbId(type: TMDBMediaType, id: number): Promise<string | undefined> {
+    if (!this.isConfigured()) return undefined;
+    try {
+      const res = await this.getJson<{ imdb_id?: string | null }>(`/${type}/${id}/external_ids`);
+      return res.imdb_id || undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async loadById(type: TMDBMediaType, id: number, season = 1): Promise<VodMetadata | null> {

@@ -8,11 +8,13 @@ import type {
   DanmakuSearchAnime,
   DanmakuSettings,
   DoubanFilterParams,
+  ExternalRatingsResponse,
   FavoriteItem,
   HomeContent,
   MediaProbeInfo,
   MovieItem,
   PlayResolveResponse,
+  RatingsSettingsResponse,
   SearchGroup,
   SitePrefs,
   SkipConfig,
@@ -206,6 +208,43 @@ export const api = {
     }),
   testTmdb: () => request<{ ok: boolean; imageBase: string }>('/api/tmdb/test', { method: 'POST' }),
   clearTmdbCache: () => request<{ ok: boolean; cachedCount: number }>('/api/tmdb/cache', { method: 'DELETE' }),
+
+  // Multi-platform External Ratings
+  getExternalRatings: (params: {
+    mediaType?: TMDBMediaType;
+    tmdbId?: number;
+    imdbId?: string;
+    title: string;
+    originalTitle?: string;
+    year?: string;
+    genres?: string[];
+    genreIds?: number[];
+    originalLanguage?: string;
+    force?: boolean;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.mediaType) sp.set('type', params.mediaType);
+    if (params.tmdbId) sp.set('tmdbId', String(params.tmdbId));
+    if (params.imdbId) sp.set('imdbId', params.imdbId);
+    if (params.title) sp.set('title', params.title);
+    if (params.originalTitle) sp.set('originalTitle', params.originalTitle);
+    if (params.year) sp.set('year', params.year);
+    if (params.genres && params.genres.length > 0) sp.set('genres', params.genres.join(','));
+    if (params.genreIds && params.genreIds.length > 0) sp.set('genreIds', params.genreIds.join(','));
+    if (params.originalLanguage) sp.set('originalLanguage', params.originalLanguage);
+    if (params.force) sp.set('force', '1');
+    return request<ExternalRatingsResponse>(`/api/ratings?${sp.toString()}`);
+  },
+  getRatingsSettings: () => request<RatingsSettingsResponse>('/api/ratings/settings'),
+  updateRatingsSettings: (
+    patch: Partial<{ enabled: boolean; omdbApiKey: string; mdblistApiKey: string }>,
+  ) =>
+    request<RatingsSettingsResponse>('/api/ratings/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  clearRatingsCache: () =>
+    request<{ ok: boolean; cachedCount: number }>('/api/ratings/cache', { method: 'DELETE' }),
   searchTmdb: (q: string) =>
     request<{ items: TMDBSearchItem[]; parsedQuery: string; season: number | null }>(
       `/api/tmdb/search?q=${encodeURIComponent(q)}`,

@@ -23,6 +23,7 @@ import {
 } from '../services/douban.js';
 import { parserService } from '../services/parser.js';
 import { proxyService, SsrfBlockedError } from '../services/proxy.js';
+import { ratingsService } from '../services/ratings.js';
 import { sourceStore, type SourceStoreEntry } from '../services/sourceStore.js';
 import { spiderService } from '../services/spider.js';
 import { store } from '../services/store.js';
@@ -788,8 +789,92 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   app.delete('/api/tmdb/cache', async () => {
     tmdbService.clearCache();
+    ratingsService.clearCache();
     sourceStore.clearAll();
     aiMatcherService.clearCache();
+    return { ok: true, cachedCount: 0 };
+  });
+
+  // 多平台权威评分（IMDb / 豆瓣 / 烂番茄 + 按题材自动出现 Metacritic / Letterboxd / Bangumi / AniList）
+  app.get('/api/ratings', async (req, reply) => {
+    const query = req.query as {
+      type?: string;
+      tmdbId?: string;
+      imdbId?: string;
+      title?: string;
+      originalTitle?: string;
+      year?: string;
+      genres?: string;
+      genreIds?: string;
+      originalLanguage?: string;
+      force?: string;
+    };
+    const title = (query.title || '').trim();
+    const tmdbId = query.tmdbId ? Number.parseInt(query.tmdbId, 10) : undefined;
+    if (!title && !query.imdbId && !Number.isFinite(tmdbId)) {
+      reply.code(400).send({ error: '缺少片名或影片标识' });
+      return;
+    }
+    const mediaType: TMDBMediaType | undefined =
+      query.type === 'movie' || query.type === 'tv' ? query.type : undefined;
+    const genres = query.genres
+      ? query.genres
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean)
+      : [];
+    const genreIds = query.genreIds
+      ? query.genreIds
+          .split(',')
+          .map(s => Number.parseInt(s.trim(), 10))
+          .filter(n => Number.isFinite(n))
+      : [];
+    try {
+      return await ratingsService.getRatings({
+        mediaType,
+        tmdbId: Number.isFinite(tmdbId) ? tmdbId : undefined,
+        imdbId: query.imdbId?.trim() || undefined,
+        title,
+        originalTitle: query.originalTitle?.trim() || undefined,
+        year: query.year?.trim() || undefined,
+        genres,
+        genreIds,
+        originalLanguage: query.originalLanguage?.trim() || undefined,
+        force: query.force === '1' || query.force === 'true',
+      });
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/ratings/settings', async () => {
+    const s = store.getRatingsSettings();
+    return {
+      ...s,
+      cachedCount: ratingsService.cachedCount(),
+    };
+  });
+
+  app.post('/api/ratings/settings', async req => {
+    const body = (req.body ?? {}) as {
+      enabled?: boolean;
+      omdbApiKey?: string;
+      mdblistApiKey?: string;
+    };
+    const prev = store.getRatingsSettings();
+    const updated = store.updateRatingsSettings(body);
+    // 若用户更新了 OMDb/MDBList Key，主动清理评分缓存让新数据源生效
+    if (prev.omdbApiKey !== updated.omdbApiKey || prev.mdblistApiKey !== updated.mdblistApiKey) {
+      ratingsService.clearCache();
+    }
+    return {
+      ...updated,
+      cachedCount: ratingsService.cachedCount(),
+    };
+  });
+
+  app.delete('/api/ratings/cache', async () => {
+    ratingsService.clearCache();
     return { ok: true, cachedCount: 0 };
   });
 

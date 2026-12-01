@@ -201,8 +201,12 @@ export interface VodMetadata {
   posterPath?: string;
   logoPath?: string;
   rating?: number;
+  voteCount?: number;
+  imdbId?: string;
+  originalLanguage?: string;
   certification?: string;
   genres: string[];
+  genreIds?: number[];
   releaseDate?: string;
   runtime?: number;
   episodeCount?: number;
@@ -212,6 +216,42 @@ export interface VodMetadata {
   seasons: TMDBSeason[];
   season?: number;
   imageBase: string;
+}
+
+export type ExternalRatingSource =
+  | 'tmdb'
+  | 'imdb'
+  | 'douban'
+  | 'rotten_tomatoes'
+  | 'metacritic'
+  | 'letterboxd'
+  | 'bangumi'
+  | 'anilist';
+
+export interface ExternalRatingItem {
+  source: ExternalRatingSource;
+  label: string;
+  displayScore: string;
+  score: number;
+  scale: 10 | 100 | 5;
+  audienceScore?: number;
+  certified?: boolean;
+  votes?: number;
+  url: string;
+  isDirectUrl?: boolean;
+}
+
+export interface ExternalRatingsResponse {
+  items: ExternalRatingItem[];
+  imdbId?: string;
+  cached?: boolean;
+  fetchedAt: number;
+}
+
+export interface RatingsSettings {
+  enabled: boolean;
+  omdbApiKey: string;
+  mdblistApiKey: string;
 }
 
 export interface TMDBSearchItem {
@@ -324,6 +364,7 @@ export interface StoredState {
   watchHistory: WatchHistoryItem[];
   favorites: FavoriteItem[];
   tmdb: TMDBSettings;
+  ratings: RatingsSettings;
   aiMatch: AIMatchSettings;
   sitePrefs: SitePrefs;
   danmaku: DanmakuSettings;

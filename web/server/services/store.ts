@@ -7,6 +7,7 @@ import type {
   DanmakuShowBinding,
   DanmakuSourceConfig,
   FavoriteItem,
+  RatingsSettings,
   SitePrefs,
   SkipConfig,
   StoredState,
@@ -31,6 +32,12 @@ const DEFAULT_AI_SETTINGS: AIMatchSettings = {
   baseURL: '',
   apiKey: '',
   model: '',
+};
+
+const DEFAULT_RATINGS_SETTINGS: RatingsSettings = {
+  enabled: true,
+  omdbApiKey: '',
+  mdblistApiKey: '',
 };
 
 const DEFAULT_SITE_PREFS: SitePrefs = {
@@ -67,6 +74,7 @@ const DEFAULT_STATE: StoredState = {
   watchHistory: [],
   favorites: [],
   tmdb: { ...DEFAULT_TMDB_SETTINGS },
+  ratings: { ...DEFAULT_RATINGS_SETTINGS },
   aiMatch: { ...DEFAULT_AI_SETTINGS },
   sitePrefs: { disabledKeys: [], pinnedKeys: [] },
   danmaku: { ...DEFAULT_DANMAKU_SETTINGS },
@@ -237,6 +245,7 @@ class StoreService {
       const raw = fs.readFileSync(STATE_FILE, 'utf8');
       const parsed = JSON.parse(raw) as Partial<StoredState>;
       const rawTmdb = (parsed.tmdb ?? {}) as Partial<TMDBSettings>;
+      const rawRatings = (parsed.ratings ?? {}) as Partial<RatingsSettings>;
       const rawAi = (parsed.aiMatch ?? {}) as Partial<AIMatchSettings>;
       const rawSitePrefs = (parsed.sitePrefs ?? {}) as Partial<SitePrefs>;
       const rawDanmaku = (parsed.danmaku ?? {}) as Partial<DanmakuSettings>;
@@ -268,6 +277,11 @@ class StoreService {
             !Array.isArray(rawTmdb.episodeOverrides)
               ? { ...rawTmdb.episodeOverrides }
               : {},
+        },
+        ratings: {
+          enabled: typeof rawRatings.enabled === 'boolean' ? rawRatings.enabled : true,
+          omdbApiKey: typeof rawRatings.omdbApiKey === 'string' ? rawRatings.omdbApiKey.trim() : '',
+          mdblistApiKey: typeof rawRatings.mdblistApiKey === 'string' ? rawRatings.mdblistApiKey.trim() : '',
         },
         aiMatch: {
           enabled: typeof rawAi.enabled === 'boolean' ? rawAi.enabled : false,
@@ -503,6 +517,19 @@ class StoreService {
     return group;
   }
 
+  // Multi-platform Ratings Settings
+  getRatingsSettings(): RatingsSettings {
+    return { ...this.state.ratings };
+  }
+
+  updateRatingsSettings(patch: Partial<RatingsSettings>): RatingsSettings {
+    if (typeof patch.enabled === 'boolean') this.state.ratings.enabled = patch.enabled;
+    if (typeof patch.omdbApiKey === 'string') this.state.ratings.omdbApiKey = patch.omdbApiKey.trim();
+    if (typeof patch.mdblistApiKey === 'string') this.state.ratings.mdblistApiKey = patch.mdblistApiKey.trim();
+    this.save();
+    return this.getRatingsSettings();
+  }
+
   // AI Episode Match Settings
   getAiMatchSettings(): AIMatchSettings {
     return this.state.aiMatch;
@@ -651,6 +678,7 @@ class StoreService {
 
     if (mode === 'replace') {
       const rawTmdb = (incomingRaw.tmdb ?? {}) as Partial<TMDBSettings>;
+      const rawRatings = (incomingRaw.ratings ?? {}) as Partial<RatingsSettings>;
       const rawAi = (incomingRaw.aiMatch ?? {}) as Partial<AIMatchSettings>;
       const rawSitePrefs = (incomingRaw.sitePrefs ?? {}) as Partial<SitePrefs>;
       const lang =
@@ -681,6 +709,11 @@ class StoreService {
             !Array.isArray(rawTmdb.episodeOverrides)
               ? { ...rawTmdb.episodeOverrides }
               : {},
+        },
+        ratings: {
+          enabled: typeof rawRatings.enabled === 'boolean' ? rawRatings.enabled : true,
+          omdbApiKey: typeof rawRatings.omdbApiKey === 'string' ? rawRatings.omdbApiKey.trim() : '',
+          mdblistApiKey: typeof rawRatings.mdblistApiKey === 'string' ? rawRatings.mdblistApiKey.trim() : '',
         },
         aiMatch: {
           enabled: typeof rawAi.enabled === 'boolean' ? rawAi.enabled : false,

@@ -86,27 +86,27 @@ export function getDoubanCategories(): DoubanCategoryDef[] {
     {
       id: 'movie',
       name: '热门电影',
-      apiUrl: 'https://movie.douban.com/j/search_subjects?type=movie&tag=%E7%83%AD%E9%97%A8&page_limit=24&page_start=0',
+      apiUrl: 'https://movie.douban.com/j/search_subjects?type=movie&tag=%E7%83%AD%E9%97%A8&page_limit=20&page_start=0',
     },
     {
       id: 'tv',
       name: '热门剧集',
-      apiUrl: 'https://movie.douban.com/j/search_subjects?type=tv&tag=%E7%83%AD%E9%97%A8&page_limit=24&page_start=0',
+      apiUrl: 'https://movie.douban.com/j/search_subjects?type=tv&tag=%E7%83%AD%E9%97%A8&page_limit=20&page_start=0',
     },
     {
       id: 'top_movie',
       name: '豆瓣高分',
-      apiUrl: 'https://movie.douban.com/j/search_subjects?type=movie&tag=%E8%B1%86%E7%93%A3%E9%AB%98%E5%88%86&page_limit=24&page_start=0',
+      apiUrl: 'https://movie.douban.com/j/search_subjects?type=movie&tag=%E8%B1%86%E7%93%A3%E9%AB%98%E5%88%86&page_limit=20&page_start=0',
     },
     {
       id: 'cn_tv',
       name: '国产剧',
-      apiUrl: 'https://movie.douban.com/j/search_subjects?type=tv&tag=%E5%9B%BD%E4%BA%A7%E5%89%A7&page_limit=24&page_start=0',
+      apiUrl: 'https://movie.douban.com/j/search_subjects?type=tv&tag=%E5%9B%BD%E4%BA%A7%E5%89%A7&page_limit=20&page_start=0',
     },
     {
       id: 'variety',
       name: '综艺节目',
-      apiUrl: 'https://movie.douban.com/j/search_subjects?type=tv&tag=%E7%BB%BC%E8%89%BA&page_limit=24&page_start=0',
+      apiUrl: 'https://movie.douban.com/j/search_subjects?type=tv&tag=%E7%BB%BC%E8%89%BA&page_limit=20&page_start=0',
     },
   ];
 }
@@ -114,8 +114,7 @@ export function getDoubanCategories(): DoubanCategoryDef[] {
 export async function fetchDoubanCategory(categoryId: string, page = 1): Promise<MovieItem[]> {
   const categories = getDoubanCategories();
   const def = categories.find(c => c.id === categoryId) ?? categories[0];
-  const isNewSearch = def.apiUrl.includes('new_search_subjects');
-  const pageSize = isNewSearch ? 20 : 24;
+  const pageSize = 20;
   const start = Math.max(0, (page - 1) * pageSize);
   const cacheKey = `cat:${def.id}:${start}`;
   const hit = cache.get(cacheKey);

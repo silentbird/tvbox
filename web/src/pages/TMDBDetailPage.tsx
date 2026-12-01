@@ -11,7 +11,6 @@ import {
   Play,
   RefreshCw,
   Search,
-  Star,
   User,
   X,
 } from 'lucide-react';
@@ -26,6 +25,7 @@ import {
   type SourceMatchTarget,
 } from '../lib/tmdbMatcher';
 import { EpisodeShelf, TMDBPlaceholderShelf } from '../components/EpisodeShelf';
+import { MultiRatingBar } from '../components/MultiRatingBar';
 import type {
   MovieItem,
   SourceStoreEntry,
@@ -784,12 +784,6 @@ export function TMDBDetailPage() {
                 <span className="rounded-md bg-sky-400/15 px-2 py-0.5 text-xs font-medium text-sky-300 ring-1 ring-sky-400/25">
                   TMDB · {meta.mediaType === 'tv' ? '剧集' : '电影'}
                 </span>
-                {meta.rating && (
-                  <span className="inline-flex items-center gap-1 rounded-md bg-emerald-400/15 px-2 py-0.5 text-xs font-semibold text-emerald-300">
-                    <Star className="h-3 w-3 fill-current" />
-                    {meta.rating.toFixed(1)}
-                  </span>
-                )}
                 {meta.certification && (
                   <span className="rounded-md border border-white/20 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200">
                     {meta.certification}
@@ -832,6 +826,8 @@ export function TMDBDetailPage() {
                   )}
                 </div>
               )}
+
+              <MultiRatingBar meta={meta} className="mt-3.5" />
 
               {meta.genres.length > 0 && (
                 <div className="mt-3 flex flex-wrap items-center gap-2">

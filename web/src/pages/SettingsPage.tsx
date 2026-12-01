@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Server,
   Sparkles,
+  Star,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -43,6 +44,11 @@ export function SettingsPage() {
     queryFn: api.getTmdbSettings,
   });
 
+  const { data: ratingsSettings } = useQuery({
+    queryKey: ['ratings', 'settings'],
+    queryFn: api.getRatingsSettings,
+  });
+
   const { data: aiSettings } = useQuery({
     queryKey: ['tmdb', 'ai', 'settings'],
     queryFn: api.getAiMatchSettings,
@@ -69,6 +75,13 @@ export function SettingsPage() {
   const [tmdbLang, setTmdbLang] = useState<'zh-CN' | 'zh-TW' | 'en-US'>('zh-CN');
   const [tmdbBusy, setTmdbBusy] = useState(false);
   const [tmdbMsg, setTmdbMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // 多平台评分表单状态
+  const [ratingsEnabled, setRatingsEnabled] = useState(true);
+  const [omdbApiKey, setOmdbApiKey] = useState('');
+  const [mdblistApiKey, setMdblistApiKey] = useState('');
+  const [ratingsBusy, setRatingsBusy] = useState(false);
+  const [ratingsMsg, setRatingsMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // AI 分集匹配表单状态
   const [aiEnabled, setAiEnabled] = useState(false);
@@ -114,6 +127,13 @@ export function SettingsPage() {
     setTmdbProxy(tmdbSettings.proxy);
     setTmdbLang(tmdbSettings.language);
   }, [tmdbSettings]);
+
+  useEffect(() => {
+    if (!ratingsSettings) return;
+    setRatingsEnabled(ratingsSettings.enabled);
+    setOmdbApiKey(ratingsSettings.omdbApiKey);
+    setMdblistApiKey(ratingsSettings.mdblistApiKey);
+  }, [ratingsSettings]);
 
   useEffect(() => {
     if (!aiSettings) return;
@@ -193,6 +213,41 @@ export function SettingsPage() {
       setTmdbMsg({ type: 'err', text: err instanceof Error ? err.message : '保存失败' });
     } finally {
       setTmdbBusy(false);
+    }
+  };
+
+  const handleSaveRatings = async (e: FormEvent) => {
+    e.preventDefault();
+    setRatingsBusy(true);
+    setRatingsMsg(null);
+    try {
+      await api.updateRatingsSettings({
+        enabled: ratingsEnabled,
+        omdbApiKey,
+        mdblistApiKey,
+      });
+      await queryClient.invalidateQueries({ queryKey: ['ratings'] });
+      await queryClient.invalidateQueries({ queryKey: ['external-ratings'] });
+      setRatingsMsg({ type: 'ok', text: '多平台评分设置已保存' });
+    } catch (err) {
+      setRatingsMsg({ type: 'err', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setRatingsBusy(false);
+    }
+  };
+
+  const handleClearRatingsCache = async () => {
+    setRatingsBusy(true);
+    setRatingsMsg(null);
+    try {
+      await api.clearRatingsCache();
+      await queryClient.invalidateQueries({ queryKey: ['ratings'] });
+      await queryClient.invalidateQueries({ queryKey: ['external-ratings'] });
+      setRatingsMsg({ type: 'ok', text: '已清空多平台评分缓存' });
+    } catch (err) {
+      setRatingsMsg({ type: 'err', text: err instanceof Error ? err.message : '清空失败' });
+    } finally {
+      setRatingsBusy(false);
     }
   };
 
@@ -634,6 +689,96 @@ export function SettingsPage() {
               }`}
             >
               {tmdbMsg.text}
+            </div>
+          )}
+        </form>
+      </section>
+
+      {/* 多平台权威评分设置 */}
+      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Star className="h-4 w-4 text-amber-400" />
+            <div>
+              <h2 className="text-base font-medium text-white">多平台权威评分与直达外链</h2>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                详情页默认免 Key 自动展示 TMDB、IMDb、豆瓣、烂番茄，并按题材自动补充 Metacritic（电影）与 Bangumi / AniList（动画）。填写免费 API Key 可进一步增强稳定性与 Letterboxd 评分。
+              </p>
+            </div>
+          </div>
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
+            <input
+              type="checkbox"
+              checked={ratingsEnabled}
+              onChange={e => setRatingsEnabled(e.target.checked)}
+              className="h-4 w-4 accent-amber-400"
+            />
+            启用多平台评分
+          </label>
+        </div>
+
+        <form onSubmit={handleSaveRatings} className="space-y-3.5">
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block text-xs text-zinc-400">
+                MDBList API Key（可选，免费 Key 一次拿 IMDb / 烂番茄 / MTC / Letterboxd）
+              </span>
+              <input
+                type="text"
+                value={mdblistApiKey}
+                onChange={e => setMdblistApiKey(e.target.value)}
+                placeholder="可选：在 mdblist.com 免费申请"
+                className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              />
+            </label>
+
+            <label className="block">
+              <span className="mb-1 block text-xs text-zinc-400">
+                OMDb API Key（可选，免费 Key 补充 IMDb / 烂番茄 / Metacritic）
+              </span>
+              <input
+                type="text"
+                value={omdbApiKey}
+                onChange={e => setOmdbApiKey(e.target.value)}
+                placeholder="可选：在 omdbapi.com 免费申请"
+                className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span className="text-xs text-zinc-500">
+              已缓存 {ratingsSettings?.cachedCount ?? 0} 部作品的外部评分（有效期 7 天）
+            </span>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={ratingsBusy}
+                onClick={() => void handleClearRatingsCache()}
+                className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-50"
+              >
+                清空评分缓存
+              </button>
+              <button
+                type="submit"
+                disabled={ratingsBusy}
+                className="rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
+              >
+                保存设置
+              </button>
+            </div>
+          </div>
+
+          {ratingsMsg && (
+            <div
+              className={`rounded-xl border px-3.5 py-2 text-xs ${
+                ratingsMsg.type === 'ok'
+                  ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200'
+                  : 'border-rose-400/30 bg-rose-400/10 text-rose-200'
+              }`}
+            >
+              {ratingsMsg.text}
             </div>
           )}
         </form>
