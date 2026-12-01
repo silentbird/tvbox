@@ -10,15 +10,18 @@ import {
   ExternalLink,
   Globe,
   Loader2,
+  MessageSquareText,
   Play,
   RefreshCw,
   SkipForward,
+  Sparkles,
   Wrench,
 } from 'lucide-react';
 import { api, proxyImageUrl } from '../lib/api';
 import { buildAbsoluteUrl, getExternalPlayerLinks } from '../lib/player';
 import { ArtPlayerView } from '../components/ArtPlayerView';
-import type { MediaProbeInfo, PlayResolveResponse } from '../lib/types';
+import { DanmakuModal } from '../components/DanmakuModal';
+import type { DanmakuItem, DanmakuSettings, MediaProbeInfo, PlayResolveResponse } from '../lib/types';
 
 type PlaybackMode = 'direct' | 'browser' | 'remux' | 'videotoolbox';
 
@@ -57,6 +60,47 @@ export function PlayPage() {
     queryKey: ['config'],
     queryFn: api.getConfig,
   });
+
+  const { data: serverDanmakuSettings } = useQuery({
+    queryKey: ['danmaku', 'settings'],
+    queryFn: api.getDanmakuSettings,
+    staleTime: 60_000,
+  });
+
+  const [danmakuSettings, setDanmakuSettings] = useState<DanmakuSettings>({
+    enabled: true,
+    opacity: 0.85,
+    fontSize: 22,
+    speed: 7,
+    area: 50,
+    apiBase: '',
+  });
+  const [danmakuItems, setDanmakuItems] = useState<DanmakuItem[]>([]);
+  const [danmakuSourceLabel, setDanmakuSourceLabel] = useState<string | null>(null);
+  const [showDanmakuModal, setShowDanmakuModal] = useState(false);
+  const [selectedParseName, setSelectedParseName] = useState<string>('');
+
+  useEffect(() => {
+    if (serverDanmakuSettings) {
+      setDanmakuSettings(serverDanmakuSettings);
+    }
+  }, [serverDanmakuSettings]);
+
+  const handleUpdateDanmakuSettings = useCallback(
+    (patch: Partial<DanmakuSettings>) => {
+      setDanmakuSettings(prev => {
+        const next = { ...prev, ...patch };
+        void api
+          .updateDanmakuSettings(patch)
+          .then(() => queryClient.invalidateQueries({ queryKey: ['danmaku', 'settings'] }))
+          .catch(() => {
+            // ignore
+          });
+        return next;
+      });
+    },
+    [queryClient],
+  );
 
   const info = detailData?.info;
   const siteName = config?.sites.find(s => s.key === decodedSiteKey)?.name || decodedSiteKey;
@@ -182,11 +226,19 @@ export function PlayPage() {
       transcodeOffsetRef.current = 0;
       currentProgressRef.current = 0;
       knownDurationRef.current = 0;
+      setDanmakuItems([]);
+      setDanmakuSourceLabel(null);
       setMode('browser');
       setActiveUrl('');
 
       try {
-        const res = await api.resolvePlay(decodedSiteKey, currentSourceFlag, currentEpisodeUrl, false);
+        const res = await api.resolvePlay(
+          decodedSiteKey,
+          currentSourceFlag,
+          currentEpisodeUrl,
+          false,
+          selectedParseName || undefined,
+        );
         if (cancelled) return;
         setResolved(res);
         // 默认优先浏览器直连（省 VPS 带宽且避开服务端风控）；带自定义 Header / 本地代理流 / 混合内容则自动走服务端代理
@@ -196,6 +248,21 @@ export function PlayPage() {
         } else {
           setMode('direct');
           setActiveUrl(res.proxyUrl);
+        }
+
+        // 若源站自带弹幕地址，自动在后台拉取解析
+        if (res.danmaku) {
+          void api
+            .fetchDanmakuUrl(res.danmaku)
+            .then(dm => {
+              if (!cancelled && dm.items.length > 0) {
+                setDanmakuItems(dm.items);
+                setDanmakuSourceLabel('源站自带弹幕');
+              }
+            })
+            .catch(() => {
+              // ignore
+            });
         }
 
         // 后台异步探测格式，如发现 MKV / AC3 / DTS 提示用户一键转封装
@@ -227,7 +294,7 @@ export function PlayPage() {
     return () => {
       cancelled = true;
     };
-  }, [decodedSiteKey, currentSourceFlag, currentEpisodeUrl, stopCurrentTranscode]);
+  }, [decodedSiteKey, currentSourceFlag, currentEpisodeUrl, selectedParseName, stopCurrentTranscode]);
 
   const switchMode = useCallback(
     async (targetMode: PlaybackMode) => {
@@ -330,6 +397,7 @@ export function PlayPage() {
 
   const goToEpisode = useCallback(
     (sIdx: number, eIdx: number) => {
+      setSelectedParseName('');
       setSearchParams({ source: String(sIdx), ep: String(eIdx) }, { replace: true });
     },
     [setSearchParams],
@@ -486,6 +554,8 @@ export function PlayPage() {
                 }
                 timeOffset={mode === 'remux' || mode === 'videotoolbox' ? transcodeOffset : 0}
                 subs={resolved?.subs ?? []}
+                danmaku={danmakuItems}
+                danmakuSettings={danmakuSettings}
                 onReady={() => setFatalError(null)}
                 onProgress={handleProgress}
                 onEnded={handleEnded}
@@ -610,6 +680,45 @@ export function PlayPage() {
                   <Cpu className="h-3 w-3" />
                   硬件转码
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDanmakuModal(true)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    danmakuItems.length > 0 && danmakuSettings.enabled
+                      ? 'border border-amber-400/40 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+                      : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
+                  }`}
+                  title="弹幕显示设置、在线搜索或加载 XML 弹幕"
+                >
+                  <MessageSquareText className="h-3 w-3" />
+                  弹幕
+                  {danmakuItems.length > 0 && (
+                    <span className="tabular-nums text-[11px] opacity-85">
+                      ({danmakuItems.length})
+                    </span>
+                  )}
+                </button>
+                {(resolved.availableParses?.length ?? 0) > 0 && (
+                  <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 text-xs text-zinc-300">
+                    <Sparkles className="h-3 w-3 text-amber-400" />
+                    <span className="text-zinc-500">解析</span>
+                    <select
+                      value={selectedParseName}
+                      onChange={e => setSelectedParseName(e.target.value)}
+                      className="bg-transparent text-xs text-zinc-200 focus:outline-none"
+                      title="切换 TVBox 配置中的 JSON 解析接口"
+                    >
+                      <option value="" className="bg-zinc-900">
+                        {resolved.usedParseName ? `自动 (${resolved.usedParseName})` : '自动解析'}
+                      </option>
+                      {resolved.availableParses!.map(pName => (
+                        <option key={pName} value={pName} className="bg-zinc-900">
+                          {pName}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
@@ -690,6 +799,25 @@ export function PlayPage() {
           </div>
         </aside>
       </div>
+
+      <DanmakuModal
+        open={showDanmakuModal}
+        defaultQuery={info.vod_name}
+        defaultUrl={resolved?.danmaku || ''}
+        loadedCount={danmakuItems.length}
+        sourceLabel={danmakuSourceLabel}
+        settings={danmakuSettings}
+        onClose={() => setShowDanmakuModal(false)}
+        onUpdateSettings={handleUpdateDanmakuSettings}
+        onLoadDanmaku={(items, label) => {
+          setDanmakuItems(items);
+          setDanmakuSourceLabel(label);
+        }}
+        onClearDanmaku={() => {
+          setDanmakuItems([]);
+          setDanmakuSourceLabel(null);
+        }}
+      />
     </div>
   );
 }

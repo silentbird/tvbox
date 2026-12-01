@@ -14,10 +14,20 @@ export interface SiteBean {
   websiteBundleType?: number;
 }
 
+export interface ParseBean {
+  name: string;
+  type: number;
+  url: string;
+  ext?: Record<string, unknown>;
+}
+
 export interface ConfigResponse {
   apiUrl: string;
   currentSiteKey: string | null;
   sites: SiteBean[];
+  parses: ParseBean[];
+  disabledSiteKeys: string[];
+  pinnedSiteKeys: string[];
   catNodeRunning: boolean;
   catNodeConfigCenterPath: string | null;
   loadedAt: number | null;
@@ -145,6 +155,8 @@ export interface PlayResolveResponse {
   hasCustomHeaders?: boolean;
   streamType?: 'auto' | 'hls' | 'flv';
   parse: number;
+  usedParseName?: string;
+  availableParses?: string[];
   format?: string;
   danmaku?: string;
   subs: SubtitleTrack[];
@@ -251,6 +263,47 @@ export interface AIMatchSettings {
   baseURL: string;
   apiKey: string;
   model: string;
+  cachedCount?: number;
+}
+
+export interface DanmakuSettings {
+  enabled: boolean;
+  opacity: number;
+  fontSize: number;
+  speed: number;
+  area: number;
+  apiBase: string;
+}
+
+export interface DanmakuItem {
+  text: string;
+  time: number;
+  color: string;
+  mode: 0 | 1 | 2;
+}
+
+export interface DanmakuSearchAnime {
+  animeId: string;
+  animeTitle: string;
+  typeDescription?: string;
+  episodes: Array<{
+    episodeId: string;
+    episodeTitle: string;
+  }>;
+}
+
+export interface SitePrefs {
+  disabledKeys: string[];
+  pinnedKeys: string[];
+}
+
+export interface BackupImportResult {
+  ok: boolean;
+  mode: 'merge' | 'replace';
+  watchHistoryCount: number;
+  favoritesCount: number;
+  apiHistoryCount: number;
+  tmdbOverridesCount: number;
 }
 
 export interface StoredSourceHit {

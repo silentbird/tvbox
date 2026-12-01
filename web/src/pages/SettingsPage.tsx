@@ -1,18 +1,23 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   Cpu,
+  Download,
   ExternalLink,
   Globe,
+  HardDrive,
   Loader2,
   Lock,
+  MessageSquareText,
   RefreshCw,
   Server,
   Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { SiteManagerSection } from '../components/SiteManagerSection';
 
 export function SettingsPage() {
   const queryClient = useQueryClient();
@@ -37,6 +42,11 @@ export function SettingsPage() {
     queryFn: api.getAiMatchSettings,
   });
 
+  const { data: danmakuSettings } = useQuery({
+    queryKey: ['danmaku', 'settings'],
+    queryFn: api.getDanmakuSettings,
+  });
+
   const [urlInput, setUrlInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -56,6 +66,21 @@ export function SettingsPage() {
   const [aiModel, setAiModel] = useState('');
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMsg, setAiMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // 弹幕默认设置表单状态
+  const [dmEnabled, setDmEnabled] = useState(true);
+  const [dmApiBase, setDmApiBase] = useState('');
+  const [dmOpacity, setDmOpacity] = useState(0.85);
+  const [dmFontSize, setDmFontSize] = useState(22);
+  const [dmArea, setDmArea] = useState(50);
+  const [dmBusy, setDmBusy] = useState(false);
+  const [dmMsg, setDmMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // 数据备份导入导出状态
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMsg, setBackupMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (config?.apiUrl && !urlInput) {
@@ -78,6 +103,15 @@ export function SettingsPage() {
     setAiApiKey(aiSettings.apiKey);
     setAiModel(aiSettings.model);
   }, [aiSettings]);
+
+  useEffect(() => {
+    if (!danmakuSettings) return;
+    setDmEnabled(danmakuSettings.enabled);
+    setDmApiBase(danmakuSettings.apiBase);
+    setDmOpacity(danmakuSettings.opacity);
+    setDmFontSize(danmakuSettings.fontSize);
+    setDmArea(danmakuSettings.area);
+  }, [danmakuSettings]);
 
   const handleLoad = async (e?: FormEvent, overrideUrl?: string) => {
     e?.preventDefault();
@@ -178,6 +212,92 @@ export function SettingsPage() {
     }
   };
 
+  const handleTestAi = async () => {
+    setAiBusy(true);
+    setAiMsg(null);
+    try {
+      await api.updateAiMatchSettings({
+        enabled: aiEnabled,
+        baseURL: aiBaseURL,
+        apiKey: aiApiKey,
+        model: aiModel,
+      });
+      const res = await api.testAiMatch();
+      await queryClient.invalidateQueries({ queryKey: ['tmdb', 'ai', 'settings'] });
+      setAiMsg({ type: 'ok', text: `AI 连接正常（模型: ${res.model} · 耗时 ${res.latencyMs}ms）` });
+    } catch (err) {
+      setAiMsg({ type: 'err', text: err instanceof Error ? err.message : '连接测试失败' });
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const handleClearAiCache = async () => {
+    setAiBusy(true);
+    setAiMsg(null);
+    try {
+      await api.clearAiCache();
+      await queryClient.invalidateQueries({ queryKey: ['tmdb', 'ai', 'settings'] });
+      setAiMsg({ type: 'ok', text: '已清空 AI 分集匹配缓存' });
+    } catch (err) {
+      setAiMsg({ type: 'err', text: err instanceof Error ? err.message : '清空失败' });
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const handleSaveDanmaku = async (e: FormEvent) => {
+    e.preventDefault();
+    setDmBusy(true);
+    setDmMsg(null);
+    try {
+      await api.updateDanmakuSettings({
+        enabled: dmEnabled,
+        apiBase: dmApiBase,
+        opacity: dmOpacity,
+        fontSize: dmFontSize,
+        area: dmArea,
+      });
+      await queryClient.invalidateQueries({ queryKey: ['danmaku', 'settings'] });
+      setDmMsg({ type: 'ok', text: '弹幕默认设置已保存' });
+    } catch (err) {
+      setDmMsg({ type: 'err', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setDmBusy(false);
+    }
+  };
+
+  const handleImportFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (
+      importMode === 'replace' &&
+      !window.confirm('覆盖导入将替换现有的历史、收藏、TMDB 覆盖与设置，确认继续吗？')
+    ) {
+      return;
+    }
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await api.importBackup(parsed, importMode);
+      await queryClient.invalidateQueries();
+      setBackupMsg({
+        type: 'ok',
+        text: `${res.mode === 'merge' ? '合并' : '覆盖'}导入成功：当前共 ${res.watchHistoryCount} 条历史、${res.favoritesCount} 条收藏、${res.apiHistoryCount} 条配置源历史、${res.tmdbOverridesCount} 条 TMDB 手动覆盖`,
+      });
+    } catch (err) {
+      setBackupMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : '导入失败，请确认文件为有效的备份 JSON',
+      });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-4xl space-y-6 px-4 pb-16 pt-6 sm:px-6">
       <h1 className="text-xl font-semibold text-white">设置与视频源管理</h1>
@@ -269,6 +389,13 @@ export function SettingsPage() {
           </div>
         )}
       </section>
+
+      {/* 站点管理与健康度体检 */}
+      <SiteManagerSection
+        sites={config?.sites ?? []}
+        disabledKeys={config?.disabledSiteKeys ?? []}
+        pinnedKeys={config?.pinnedSiteKeys ?? []}
+      />
 
       {/* TMDB 刮削设置 */}
       <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
@@ -431,14 +558,35 @@ export function SettingsPage() {
               />
             </label>
           </div>
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={aiBusy}
-              className="rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
-            >
-              保存 AI 设置
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-zinc-500">
+              已缓存 {aiSettings?.cachedCount ?? 0} 组 AI 分集匹配结果
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={aiBusy}
+                onClick={() => void handleClearAiCache()}
+                className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-50"
+              >
+                清空 AI 缓存
+              </button>
+              <button
+                type="button"
+                disabled={aiBusy}
+                onClick={() => void handleTestAi()}
+                className="rounded-xl border border-white/10 bg-white/[0.06] px-3.5 py-1.5 text-xs text-zinc-200 hover:bg-white/12 disabled:opacity-50"
+              >
+                测试连接
+              </button>
+              <button
+                type="submit"
+                disabled={aiBusy}
+                className="rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
+              >
+                保存 AI 设置
+              </button>
+            </div>
           </div>
           {aiMsg && (
             <div
@@ -452,6 +600,190 @@ export function SettingsPage() {
             </div>
           )}
         </form>
+      </section>
+
+      {/* 弹幕设置 */}
+      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <MessageSquareText className="h-4 w-4 text-amber-400" />
+            <div>
+              <h2 className="text-base font-medium text-white">弹幕默认设置</h2>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                支持源站自带弹幕自动加载，也可填写自建弹幕 API（兼容弹弹play / danmu_api）供播放页搜索。
+              </p>
+            </div>
+          </div>
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
+            <input
+              type="checkbox"
+              checked={dmEnabled}
+              onChange={e => setDmEnabled(e.target.checked)}
+              className="h-4 w-4 accent-amber-400"
+            />
+            默认开启弹幕
+          </label>
+        </div>
+
+        <form onSubmit={handleSaveDanmaku} className="space-y-3.5">
+          <label className="block">
+            <span className="mb-1 block text-xs text-zinc-400">
+              自定义弹幕 API 地址（可选，留空默认 https://api.dandanplay.net）
+            </span>
+            <input
+              type="text"
+              value={dmApiBase}
+              onChange={e => setDmApiBase(e.target.value)}
+              placeholder="https://your-danmu-api.example.com"
+              className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+            />
+          </label>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="block text-xs">
+              <div className="mb-1 flex justify-between text-zinc-400">
+                <span>默认透明度</span>
+                <span className="text-zinc-200 tabular-nums">{Math.round(dmOpacity * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0.1}
+                max={1}
+                step={0.05}
+                value={dmOpacity}
+                onChange={e => setDmOpacity(Number(e.target.value))}
+                className="w-full accent-amber-400"
+              />
+            </label>
+
+            <label className="block text-xs">
+              <div className="mb-1 flex justify-between text-zinc-400">
+                <span>默认字号</span>
+                <span className="text-zinc-200 tabular-nums">{dmFontSize}px</span>
+              </div>
+              <input
+                type="range"
+                min={14}
+                max={36}
+                step={1}
+                value={dmFontSize}
+                onChange={e => setDmFontSize(Number(e.target.value))}
+                className="w-full accent-amber-400"
+              />
+            </label>
+
+            <label className="block text-xs">
+              <span className="mb-1 block text-zinc-400">显示区域</span>
+              <select
+                value={dmArea}
+                onChange={e => setDmArea(Number(e.target.value))}
+                className="w-full rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-amber-400/60 focus:outline-none"
+              >
+                <option value={25}>1/4 屏</option>
+                <option value={50}>半屏</option>
+                <option value={75}>3/4 屏</option>
+                <option value={100}>全屏</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={dmBusy}
+              className="rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
+            >
+              保存弹幕设置
+            </button>
+          </div>
+          {dmMsg && (
+            <div
+              className={`rounded-xl border px-3.5 py-2 text-xs ${
+                dmMsg.type === 'ok'
+                  ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200'
+                  : 'border-rose-400/30 bg-rose-400/10 text-rose-200'
+              }`}
+            >
+              {dmMsg.text}
+            </div>
+          )}
+        </form>
+      </section>
+
+      {/* 数据备份与恢复 */}
+      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <HardDrive className="h-4 w-4 text-amber-400" />
+            <div>
+              <h2 className="text-base font-medium text-white">数据备份与恢复</h2>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                导出或导入配置源历史、观看历史、收藏、TMDB/分集手动覆盖、站点偏好与弹幕设置。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <a
+            href="/api/backup/export"
+            download
+            className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
+          >
+            <Download className="h-3.5 w-3.5" />
+            导出备份 JSON
+          </a>
+
+          <div className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/25 p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setImportMode('merge')}
+              className={`rounded-lg px-2.5 py-1 transition ${
+                importMode === 'merge' ? 'bg-white/15 font-medium text-white' : 'text-zinc-400'
+              }`}
+            >
+              合并导入
+            </button>
+            <button
+              type="button"
+              onClick={() => setImportMode('replace')}
+              className={`rounded-lg px-2.5 py-1 transition ${
+                importMode === 'replace' ? 'bg-rose-500/25 font-medium text-rose-200' : 'text-zinc-400'
+              }`}
+            >
+              覆盖导入
+            </button>
+          </div>
+
+          <input
+            ref={importInputRef}
+            type="file"
+            accept="application/json,.json"
+            onChange={e => void handleImportFile(e)}
+            className="hidden"
+          />
+          <button
+            type="button"
+            disabled={backupBusy}
+            onClick={() => importInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-4 py-2 text-xs font-medium text-zinc-100 transition hover:bg-white/12 disabled:opacity-50"
+          >
+            {backupBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+            选择备份文件导入
+          </button>
+        </div>
+
+        {backupMsg && (
+          <div
+            className={`mt-3 rounded-xl border px-3.5 py-2 text-xs ${
+              backupMsg.type === 'ok'
+                ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200'
+                : 'border-rose-400/30 bg-rose-400/10 text-rose-200'
+            }`}
+          >
+            {backupMsg.text}
+          </div>
+        )}
       </section>
 
       {/* Mac mini 服务器状态 */}
@@ -485,6 +817,7 @@ export function SettingsPage() {
             </div>
             <p className="mt-2 text-sm font-medium text-white">
               已加载 {config?.sites.length ?? 0} 个站点
+              {(config?.parses.length ?? 0) > 0 ? ` · ${config!.parses.length} 个解析接口` : ''}
             </p>
             <p className="mt-1 text-xs text-zinc-400">
               CatNode 运行时：

@@ -1,4 +1,4 @@
-import type { ConfigSnapshot, SiteBean } from '../types.js';
+import type { ConfigSnapshot, ParseBean, SiteBean } from '../types.js';
 import { catNodeRuntime } from './catnode.js';
 import { store } from './store.js';
 
@@ -62,14 +62,48 @@ function toStringExt(ext: unknown): string | undefined {
   }
 }
 
+function parseParsesList(raw: unknown): ParseBean[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ParseBean[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+    if (!url) continue;
+    const name = String(obj.name ?? url).trim();
+    const type = Number(obj.type ?? 0);
+    const ext =
+      obj.ext && typeof obj.ext === 'object' && !Array.isArray(obj.ext)
+        ? (obj.ext as Record<string, unknown>)
+        : undefined;
+    out.push({ name, type: Number.isFinite(type) ? type : 0, url, ext });
+  }
+  return out;
+}
+
 class ConfigService {
   private sites: SiteBean[] = [];
+  private parses: ParseBean[] = [];
   private loadedAt: number | null = null;
   private sourceType: ConfigSnapshot['sourceType'] = 'none';
   private loadingPromise: Promise<ConfigSnapshot> | null = null;
 
   getSites(): SiteBean[] {
-    return this.sites;
+    const { pinnedKeys } = store.getSitePrefs();
+    if (pinnedKeys.length === 0) return this.sites;
+    const pinOrder = new Map(pinnedKeys.map((k, idx) => [k, idx]));
+    return [...this.sites].sort((a, b) => {
+      const ia = pinOrder.get(a.key);
+      const ib = pinOrder.get(b.key);
+      if (ia !== undefined && ib !== undefined) return ia - ib;
+      if (ia !== undefined) return -1;
+      if (ib !== undefined) return 1;
+      return 0;
+    });
+  }
+
+  getParses(): ParseBean[] {
+    return this.parses;
   }
 
   getSite(key: string): SiteBean | undefined {
@@ -78,10 +112,14 @@ class ConfigService {
 
   getSnapshot(): ConfigSnapshot {
     const state = store.getState();
+    const prefs = store.getSitePrefs();
     return {
       apiUrl: state.apiUrl,
       currentSiteKey: state.currentSiteKey,
-      sites: this.sites,
+      sites: this.getSites(),
+      parses: this.parses,
+      disabledSiteKeys: prefs.disabledKeys,
+      pinnedSiteKeys: prefs.pinnedKeys,
       catNodeRunning: catNodeRuntime.isRunning,
       catNodeConfigCenterPath: catNodeRuntime.isRunning ? '/website' : null,
       loadedAt: this.loadedAt,
@@ -165,7 +203,8 @@ class ConfigService {
 
   private parseCatNodeSites(configText: string, scriptUrl: string): void {
     const parsed = JSON.parse(configText) as {
-      video?: { sites?: Array<Record<string, unknown>> };
+      parses?: unknown;
+      video?: { sites?: Array<Record<string, unknown>>; parses?: unknown };
     };
     const rawSites = parsed.video?.sites ?? [];
     const mapped: SiteBean[] = [];
@@ -193,6 +232,7 @@ class ConfigService {
       throw new Error('CatNode 配置包未返回有效站点');
     }
     this.sites = mapped;
+    this.parses = parseParsesList(parsed.parses ?? parsed.video?.parses);
   }
 
   private parseJsonSites(content: string, sourceUrl: string): void {
@@ -228,6 +268,7 @@ class ConfigService {
         throw new Error('配置中未找到有效站点');
       }
       this.sites = mapped;
+      this.parses = parseParsesList(parsed.parses ?? (videoObj as Record<string, unknown>).parses);
       this.sourceType = 'config-center';
       return;
     }
@@ -254,6 +295,7 @@ class ConfigService {
         throw new Error('JSON 配置中未找到可用站点');
       }
       this.sites = mapped;
+      this.parses = parseParsesList(parsed.parses);
       this.sourceType = 'json';
       return;
     }

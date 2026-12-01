@@ -15,14 +15,16 @@ import {
 } from '../services/auth.js';
 import { catNodeRuntime } from '../services/catnode.js';
 import { configService } from '../services/config.js';
+import { danmakuService } from '../services/danmaku.js';
 import { fetchDoubanCategory, getDoubanCategories } from '../services/douban.js';
-import { proxyService } from '../services/proxy.js';
+import { parserService } from '../services/parser.js';
+import { proxyService, SsrfBlockedError } from '../services/proxy.js';
 import { sourceStore, type SourceStoreEntry } from '../services/sourceStore.js';
 import { spiderService } from '../services/spider.js';
 import { store } from '../services/store.js';
 import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
 import { transcodeService, type TranscodeMode } from '../services/transcode.js';
-import type { TMDBMediaType } from '../types.js';
+import type { DanmakuSettings, SitePrefs, StoredState, TMDBMediaType } from '../types.js';
 
 function getLanAddresses(port: number): string[] {
   const interfaces = os.networkInterfaces();
@@ -388,7 +390,13 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   // 解析播放地址并签发代理会话
   app.post('/api/spider/play', async (req, reply) => {
-    const body = (req.body ?? {}) as { siteKey?: string; flag?: string; id?: string; probe?: boolean };
+    const body = (req.body ?? {}) as {
+      siteKey?: string;
+      flag?: string;
+      id?: string;
+      probe?: boolean;
+      parseName?: string;
+    };
     if (!body.siteKey || !body.id) {
       reply.code(400).send({ error: '缺少 siteKey 或播放 id' });
       return;
@@ -400,9 +408,37 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         return;
       }
 
+      let finalUrl = content.url;
+      let finalHeaders = content.header;
+      let usedParseName: string | undefined;
+      const availableParses = parserService.getJsonParses().map(p => p.name);
+
+      // 当线路要求二次解析 (parse === 1) 或前端手动指定解析接口时，调用 JSON 解析接口获取直链
+      if (content.parse === 1 || body.parseName) {
+        try {
+          const parsed = await parserService.resolveWithParses(content.url, {
+            flag: body.flag || content.flag,
+            parseName: body.parseName,
+            sitePlayUrl: content.playUrl,
+          });
+          if (parsed?.url) {
+            finalUrl = parsed.url;
+            finalHeaders = { ...(finalHeaders ?? {}), ...(parsed.header ?? {}) };
+            usedParseName = parsed.parseName;
+          }
+        } catch (err) {
+          if (body.parseName) {
+            reply.code(502).send({
+              error: `解析接口「${body.parseName}」失败：${err instanceof Error ? err.message : String(err)}`,
+            });
+            return;
+          }
+        }
+      }
+
       const session = proxyService.createSession({
-        url: content.url,
-        headers: content.header,
+        url: finalUrl,
+        headers: finalHeaders,
         format: content.format,
         subs: content.subs,
       });
@@ -421,10 +457,12 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       return {
         sessionId: session.id,
         proxyUrl: `/api/proxy/stream/${session.id}`,
-        rawUrl: content.url,
-        hasCustomHeaders: Boolean(content.header && Object.keys(content.header).length > 0),
+        rawUrl: finalUrl,
+        hasCustomHeaders: Boolean(finalHeaders && Object.keys(finalHeaders).length > 0),
         streamType,
         parse: content.parse,
+        usedParseName,
+        availableParses,
         format: content.format,
         danmaku: content.danmaku,
         subs,
@@ -814,7 +852,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   // AI 辅助分集匹配设置与执行
-  app.get('/api/tmdb/ai/settings', async () => store.getAiMatchSettings());
+  app.get('/api/tmdb/ai/settings', async () => ({
+    ...store.getAiMatchSettings(),
+    cachedCount: aiMatcherService.cachedCount(),
+  }));
 
   app.post('/api/tmdb/ai/settings', async req => {
     const body = (req.body ?? {}) as {
@@ -823,7 +864,192 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       apiKey?: string;
       model?: string;
     };
-    return store.updateAiMatchSettings(body);
+    return {
+      ...store.updateAiMatchSettings(body),
+      cachedCount: aiMatcherService.cachedCount(),
+    };
+  });
+
+  app.post('/api/tmdb/ai/test', async (_req, reply) => {
+    try {
+      return await aiMatcherService.testConnection();
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/tmdb/ai/cache', async () => {
+    aiMatcherService.clearCache();
+    return { ok: true, cachedCount: 0 };
+  });
+
+  // 弹幕设置与弹幕数据拉取/搜索
+  app.get('/api/danmaku/settings', async () => store.getDanmakuSettings());
+
+  app.post('/api/danmaku/settings', async req => {
+    const body = (req.body ?? {}) as Partial<DanmakuSettings>;
+    return store.updateDanmakuSettings(body);
+  });
+
+  app.get('/api/danmaku/fetch', async (req, reply) => {
+    const query = req.query as { url?: string };
+    if (!query.url?.trim()) {
+      reply.code(400).send({ error: '缺少弹幕地址 url' });
+      return;
+    }
+    try {
+      const items = await danmakuService.fetchFromUrl(query.url);
+      return { items, count: items.length };
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        reply.code(403).send({ error: err.message });
+        return;
+      }
+      reply.code(502).send({ error: err instanceof Error ? err.message : '拉取弹幕失败' });
+    }
+  });
+
+  app.get('/api/danmaku/search', async (req, reply) => {
+    const query = req.query as { keyword?: string; episode?: string };
+    if (!query.keyword?.trim()) {
+      return { animes: [] };
+    }
+    try {
+      const animes = await danmakuService.search(query.keyword, query.episode);
+      return { animes };
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : '搜索弹幕失败' });
+    }
+  });
+
+  app.get('/api/danmaku/episode/:episodeId', async (req, reply) => {
+    const { episodeId } = req.params as { episodeId: string };
+    try {
+      const items = await danmakuService.fetchByEpisodeId(episodeId);
+      return { items, count: items.length };
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : '获取分集弹幕失败' });
+    }
+  });
+
+  // 站点管理偏好与流式测速体检
+  app.get('/api/sites/prefs', async () => store.getSitePrefs());
+
+  app.post('/api/sites/prefs', async req => {
+    const body = (req.body ?? {}) as Partial<SitePrefs>;
+    const prefs = store.updateSitePrefs(body);
+    return {
+      ...prefs,
+      snapshot: configService.getSnapshot(),
+    };
+  });
+
+  app.get('/api/sites/probe/stream', async (req, reply) => {
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    let closed = false;
+    req.raw.on('close', () => {
+      closed = true;
+    });
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (closed || raw.writableEnded) return;
+      raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const sites = configService
+      .getSites()
+      .filter(s => (s.type === 1 || (s.type === 8 && Boolean(s.catNodeApi))) && s.websiteBundleType !== 4);
+    const total = sites.length;
+    sendEvent({ type: 'start', total });
+
+    if (total === 0) {
+      sendEvent({ type: 'done', finished: 0, total: 0 });
+      raw.end();
+      return;
+    }
+
+    let finished = 0;
+    let cursor = 0;
+    const concurrency = Math.min(6, total);
+
+    const worker = async () => {
+      while (!closed) {
+        const idx = cursor++;
+        if (idx >= total) return;
+        const site = sites[idx];
+        const start = Date.now();
+        let ok = false;
+        let count = 0;
+        let error: string | undefined;
+        try {
+          const home = await Promise.race([
+            spiderService.home(site.key, false),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('请求超时 (>8s)')), 8_000)),
+          ]);
+          count = home.categories.length + home.videos.length;
+          ok = count > 0;
+          if (!ok) {
+            error = '站点返回空数据';
+          }
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err);
+        }
+        finished += 1;
+        sendEvent({
+          type: 'site',
+          finished,
+          total,
+          key: site.key,
+          name: site.name,
+          ok,
+          latencyMs: Date.now() - start,
+          count,
+          error,
+        });
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    sendEvent({ type: 'done', finished, total });
+    if (!raw.writableEnded) {
+      raw.end();
+    }
+  });
+
+  // 数据备份与恢复
+  app.get('/api/backup/export', async (_req, reply) => {
+    const backup = store.exportBackup();
+    const dateTag = new Date().toISOString().slice(0, 10);
+    reply
+      .header('Content-Type', 'application/json; charset=utf-8')
+      .header('Content-Disposition', `attachment; filename="tvbox-web-backup-${dateTag}.json"`)
+      .send(JSON.stringify(backup, null, 2));
+  });
+
+  app.post('/api/backup/import', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      mode?: 'merge' | 'replace';
+      data?: { state?: Partial<StoredState> } | Partial<StoredState>;
+    };
+    const rawState =
+      body.data && typeof body.data === 'object' && 'state' in body.data && body.data.state
+        ? body.data.state
+        : (body.data as Partial<StoredState> | undefined);
+    if (!rawState || typeof rawState !== 'object') {
+      reply.code(400).send({ error: '无效的备份 JSON 数据' });
+      return;
+    }
+    const mode = body.mode === 'replace' ? 'replace' : 'merge';
+    const summary = store.importBackup(rawState, mode);
+    return { ok: true, ...summary };
   });
 
   app.post('/api/tmdb/ai/match', async req => {

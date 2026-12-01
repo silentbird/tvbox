@@ -60,12 +60,49 @@ class EpisodeAIMatcherService {
     }
   }
 
+  cachedCount(): number {
+    try {
+      if (!fs.existsSync(this.cacheDir)) return 0;
+      return fs.readdirSync(this.cacheDir).filter(f => f.endsWith('.json')).length;
+    } catch {
+      return 0;
+    }
+  }
+
   clearCache(): void {
     try {
       fs.rmSync(this.cacheDir, { recursive: true, force: true });
     } catch {
       // ignore
     }
+  }
+
+  async testConnection(): Promise<{ ok: boolean; model: string; latencyMs: number }> {
+    const s = store.getAiMatchSettings();
+    const url = this.completionsUrl();
+    if (!url || !s.apiKey || !s.model) {
+      throw new Error('请先填写完整的接口地址、API Key 和模型名');
+    }
+    const start = Date.now();
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${s.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: s.model,
+        max_tokens: 16,
+        temperature: 0,
+        messages: [{ role: 'user', content: 'Reply OK' }],
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => '')).slice(0, 200);
+      throw new Error(`AI 接口返回 HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
+    }
+    return { ok: true, model: s.model, latencyMs: Date.now() - start };
   }
 
   async matchPending(input: {

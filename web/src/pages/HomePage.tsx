@@ -22,10 +22,10 @@ export function HomePage() {
     queryFn: api.getConfig,
   });
 
-  const contentSites = useMemo(
-    () => (config?.sites ?? []).filter(isContentSite),
-    [config?.sites],
-  );
+  const contentSites = useMemo(() => {
+    const disabled = new Set(config?.disabledSiteKeys ?? []);
+    return (config?.sites ?? []).filter(s => isContentSite(s) && !disabled.has(s.key));
+  }, [config?.sites, config?.disabledSiteKeys]);
 
   const activeSiteKey = config?.currentSiteKey ?? null;
   const activeSite = contentSites.find(s => s.key === activeSiteKey) ?? null;

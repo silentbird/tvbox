@@ -122,7 +122,7 @@ async function assertSafeTargetUrl(rawUrl: string, allowCatNodeLocal: boolean): 
   return parsed;
 }
 
-async function fetchWithSafeRedirects(
+export async function fetchWithSafeRedirects(
   rawUrl: string,
   options: {
     method: string;

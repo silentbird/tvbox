@@ -213,6 +213,41 @@ export interface TMDBSearchItem {
   imageBase: string;
 }
 
+export interface ParseBean {
+  name: string;
+  /** 0: web/嗅探, 1: json, 2: json 扩展, 3: 聚合 */
+  type: number;
+  url: string;
+  ext?: Record<string, unknown>;
+}
+
+export interface SitePrefs {
+  disabledKeys: string[];
+  pinnedKeys: string[];
+}
+
+export interface DanmakuSettings {
+  enabled: boolean;
+  /** 透明度 0.1 ~ 1 */
+  opacity: number;
+  /** 字号 px (14 ~ 36) */
+  fontSize: number;
+  /** 弹幕持续时间秒数 (3 ~ 12，越小越快) */
+  speed: number;
+  /** 显示区域百分比 (25 | 50 | 75 | 100) */
+  area: number;
+  /** 可选自定义弹幕 API 基地址（兼容弹弹play / danmu_api） */
+  apiBase: string;
+}
+
+export interface DanmakuItem {
+  text: string;
+  time: number;
+  color: string;
+  /** 0: 滚动, 1: 顶部, 2: 底部 */
+  mode: 0 | 1 | 2;
+}
+
 export interface StoredState {
   apiUrl: string;
   currentSiteKey: string | null;
@@ -222,12 +257,17 @@ export interface StoredState {
   favorites: FavoriteItem[];
   tmdb: TMDBSettings;
   aiMatch: AIMatchSettings;
+  sitePrefs: SitePrefs;
+  danmaku: DanmakuSettings;
 }
 
 export interface ConfigSnapshot {
   apiUrl: string;
   currentSiteKey: string | null;
   sites: SiteBean[];
+  parses: ParseBean[];
+  disabledSiteKeys: string[];
+  pinnedSiteKeys: string[];
   catNodeRunning: boolean;
   catNodeConfigCenterPath: string | null;
   loadedAt: number | null;

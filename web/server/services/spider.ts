@@ -13,6 +13,7 @@ import type {
 } from '../types.js';
 import { catNodeRuntime } from './catnode.js';
 import { configService } from './config.js';
+import { store } from './store.js';
 
 const DYNAMIC_HOST_PREFIX = 'js2p://_WEB_';
 const DEFAULT_UA =
@@ -335,10 +336,12 @@ class SpiderService {
   }
 
   getSearchableSites(): SiteBean[] {
+    const disabled = new Set(store.getSitePrefs().disabledKeys);
     return configService
       .getSites()
       .filter(
         s =>
+          !disabled.has(s.key) &&
           s.searchable === 1 &&
           (s.type === 1 || (s.type === 8 && Boolean(s.catNodeApi))) &&
           s.websiteBundleType !== 4,

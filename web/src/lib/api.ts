@@ -1,13 +1,18 @@
 import type {
   AIMatchSettings,
+  BackupImportResult,
   CategoryContent,
   ConfigResponse,
+  DanmakuItem,
+  DanmakuSearchAnime,
+  DanmakuSettings,
   FavoriteItem,
   HomeContent,
   MediaProbeInfo,
   MovieItem,
   PlayResolveResponse,
   SearchGroup,
+  SitePrefs,
   SourceStoreEntry,
   SystemInfo,
   TMDBEpisode,
@@ -123,10 +128,10 @@ export const api = {
   clearSearchHistory: () => request<{ items: string[] }>('/api/search/history', { method: 'DELETE' }),
 
   // Play & Transcode
-  resolvePlay: (siteKey: string, flag: string, id: string, probe = false) =>
+  resolvePlay: (siteKey: string, flag: string, id: string, probe = false, parseName?: string) =>
     request<PlayResolveResponse>('/api/spider/play', {
       method: 'POST',
-      body: JSON.stringify({ siteKey, flag, id, probe }),
+      body: JSON.stringify({ siteKey, flag, id, probe, ...(parseName ? { parseName } : {}) }),
     }),
   probePlay: (sessionId: string) =>
     request<MediaProbeInfo>(`/api/play/${encodeURIComponent(sessionId)}/probe`),
@@ -234,6 +239,49 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(patch),
     }),
+  testAiMatch: () =>
+    request<{ ok: boolean; model: string; latencyMs: number }>('/api/tmdb/ai/test', {
+      method: 'POST',
+    }),
+  clearAiCache: () =>
+    request<{ ok: boolean; cachedCount: number }>('/api/tmdb/ai/cache', {
+      method: 'DELETE',
+    }),
+
+  // Danmaku
+  getDanmakuSettings: () => request<DanmakuSettings>('/api/danmaku/settings'),
+  updateDanmakuSettings: (patch: Partial<DanmakuSettings>) =>
+    request<DanmakuSettings>('/api/danmaku/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  fetchDanmakuUrl: (url: string) =>
+    request<{ items: DanmakuItem[]; count: number }>(
+      `/api/danmaku/fetch?url=${encodeURIComponent(url)}`,
+    ),
+  searchDanmaku: (keyword: string, episode?: string) => {
+    const params = new URLSearchParams({ keyword });
+    if (episode) params.set('episode', episode);
+    return request<{ animes: DanmakuSearchAnime[] }>(`/api/danmaku/search?${params.toString()}`);
+  },
+  fetchDanmakuEpisode: (episodeId: string) =>
+    request<{ items: DanmakuItem[]; count: number }>(
+      `/api/danmaku/episode/${encodeURIComponent(episodeId)}`,
+    ),
+
+  // Site Management
+  updateSitePrefs: (patch: Partial<SitePrefs>) =>
+    request<SitePrefs & { snapshot: ConfigResponse }>('/api/sites/prefs', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+
+  // Backup & Restore
+  importBackup: (data: unknown, mode: 'merge' | 'replace') =>
+    request<BackupImportResult>('/api/backup/import', {
+      method: 'POST',
+      body: JSON.stringify({ data, mode }),
+    }),
   matchEpisodesWithAi: (payload: {
     groupKey: string;
     title: string;
@@ -288,6 +336,46 @@ export function subscribeSiteSearch(
       }
     } catch {
       // ignore parse errors
+    }
+  };
+  es.onerror = () => {
+    es.close();
+    onError?.();
+  };
+  return () => {
+    es.close();
+  };
+}
+
+export type SiteProbeStreamEvent =
+  | { type: 'start'; total: number }
+  | {
+      type: 'site';
+      finished: number;
+      total: number;
+      key: string;
+      name: string;
+      ok: boolean;
+      latencyMs: number;
+      count: number;
+      error?: string;
+    }
+  | { type: 'done'; finished: number; total: number };
+
+export function subscribeSiteProbe(
+  onEvent: (event: SiteProbeStreamEvent) => void,
+  onError?: () => void,
+): () => void {
+  const es = new EventSource('/api/sites/probe/stream', { withCredentials: true });
+  es.onmessage = evt => {
+    try {
+      const data = JSON.parse(evt.data) as SiteProbeStreamEvent;
+      onEvent(data);
+      if (data.type === 'done') {
+        es.close();
+      }
+    } catch {
+      // ignore
     }
   };
   es.onerror = () => {

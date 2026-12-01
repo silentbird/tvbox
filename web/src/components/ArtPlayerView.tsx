@@ -1,8 +1,9 @@
 import { useEffect, useRef } from 'react';
 import Artplayer from 'artplayer';
+import artplayerPluginDanmuku, { type Result as DanmukuPluginResult } from 'artplayer-plugin-danmuku';
 import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
-import type { SubtitleTrack } from '../lib/types';
+import type { DanmakuItem, DanmakuSettings, SubtitleTrack } from '../lib/types';
 
 export interface ArtPlayerViewProps {
   url: string;
@@ -10,9 +11,11 @@ export interface ArtPlayerViewProps {
   title?: string;
   poster?: string;
   initialTime?: number;
-  /** FFmpeg 从中间 -ss 起播时的时间偏移（秒），用于对齐 ASS 外挂字幕时间轴 */
+  /** FFmpeg 从中间 -ss 起播时的时间偏移（秒），用于对齐 ASS 外挂字幕和弹幕时间轴 */
   timeOffset?: number;
   subs?: SubtitleTrack[];
+  danmaku?: DanmakuItem[];
+  danmakuSettings?: DanmakuSettings;
   onReady?: () => void;
   onProgress?: (currentTime: number, duration: number) => void;
   onEnded?: () => void;
@@ -74,17 +77,24 @@ export function ArtPlayerView({
   initialTime = 0,
   timeOffset = 0,
   subs = [],
+  danmaku = [],
+  danmakuSettings,
   onReady,
   onProgress,
   onEnded,
   onFatalError,
 }: ArtPlayerViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const danmukuPluginRef = useRef<DanmukuPluginResult | null>(null);
+  const danmakuRef = useRef<DanmakuItem[]>(danmaku);
+  const danmakuSettingsRef = useRef<DanmakuSettings | undefined>(danmakuSettings);
   const onReadyRef = useRef(onReady);
   const onProgressRef = useRef(onProgress);
   const onEndedRef = useRef(onEnded);
   const onFatalErrorRef = useRef(onFatalError);
 
+  danmakuRef.current = danmaku;
+  danmakuSettingsRef.current = danmakuSettings;
   onReadyRef.current = onReady;
   onProgressRef.current = onProgress;
   onEndedRef.current = onEnded;
@@ -161,6 +171,19 @@ export function ArtPlayerView({
         theme: '#f59e0b',
         lang: 'zh-cn',
         fastForward: true,
+        plugins: [
+          artplayerPluginDanmuku({
+            danmuku: [],
+            emitter: false,
+            antiOverlap: true,
+            synchronousPlayback: true,
+            opacity: danmakuSettingsRef.current?.opacity ?? 0.85,
+            fontSize: danmakuSettingsRef.current?.fontSize ?? 22,
+            speed: danmakuSettingsRef.current?.speed ?? 7,
+            margin: [10, `${Math.max(0, 100 - (danmakuSettingsRef.current?.area ?? 50))}%`],
+            visible: danmakuSettingsRef.current?.enabled ?? true,
+          }),
+        ],
         layers: [
           {
             name: 'longPressSpeed',
@@ -317,6 +340,20 @@ export function ArtPlayerView({
       return;
     }
 
+    danmukuPluginRef.current = (art.plugins as unknown as {
+      artplayerPluginDanmuku?: DanmukuPluginResult;
+    }).artplayerPluginDanmuku ?? null;
+
+    if (danmukuPluginRef.current && danmakuRef.current.length > 0) {
+      const shifted =
+        timeOffset > 0
+          ? danmakuRef.current
+              .filter(d => d.time >= timeOffset)
+              .map(d => ({ ...d, time: Number((d.time - timeOffset).toFixed(2)) }))
+          : danmakuRef.current;
+      void danmukuPluginRef.current.load(shifted);
+    }
+
     // 如果是单条 ASS 字幕且无 SRT/VTT，自动用 jassub 挂上
     let cancelled = false;
     if (!firstNonAssSub && subs.length > 0 && isAssSubtitle(subs[0])) {
@@ -450,6 +487,7 @@ export function ArtPlayerView({
 
     return () => {
       cancelled = true;
+      danmukuPluginRef.current = null;
       stopLongPressSpeed(false);
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('keyup', handleKeyUp, true);
@@ -462,6 +500,39 @@ export function ArtPlayerView({
       art.destroy(false);
     };
   }, [url, streamKind, title, poster, initialTime, timeOffset, subs]);
+
+  // 弹幕内容热更新（不重建播放器）
+  useEffect(() => {
+    const plugin = danmukuPluginRef.current;
+    if (!plugin) return;
+    const shifted =
+      timeOffset > 0
+        ? danmaku
+            .filter(d => d.time >= timeOffset)
+            .map(d => ({ ...d, time: Number((d.time - timeOffset).toFixed(2)) }))
+        : danmaku;
+    void plugin.load(shifted);
+  }, [danmaku, timeOffset]);
+
+  // 弹幕外观与开关热更新
+  useEffect(() => {
+    const plugin = danmukuPluginRef.current;
+    if (!plugin || !danmakuSettings) return;
+    plugin.config({
+      danmuku: plugin.option.danmuku,
+      opacity: danmakuSettings.opacity,
+      fontSize: danmakuSettings.fontSize,
+      speed: danmakuSettings.speed,
+      margin: [10, `${Math.max(0, 100 - danmakuSettings.area)}%`],
+      antiOverlap: true,
+      synchronousPlayback: true,
+    });
+    if (danmakuSettings.enabled) {
+      plugin.show();
+    } else {
+      plugin.hide();
+    }
+  }, [danmakuSettings]);
 
   return (
     <div
