@@ -136,28 +136,138 @@ export async function fetchDoubanCategory(categoryId: string, page = 1): Promise
 
 const ALLOWED_DOUBAN_SORTS: DoubanSortBy[] = ['U', 'T', 'S', 'R'];
 
-function resolveDoubanYearRange(year?: string): string | null {
+interface RexxarRecommendItem {
+  id?: string;
+  type?: string;
+  title?: string;
+  year?: string;
+  card_subtitle?: string;
+  pic?: {
+    normal?: string;
+    large?: string;
+  };
+  rating?: {
+    value?: number;
+    count?: number;
+  };
+}
+
+interface RexxarRecommendResponse {
+  total?: number;
+  items?: RexxarRecommendItem[];
+}
+
+function resolveRexxarYearTag(year?: string): string | null {
   const trimmed = (year ?? '').trim();
   if (!trimmed) return null;
-  const currentYear = new Date().getFullYear();
-  if (trimmed === 'recent') {
-    return `${currentYear - 1},${currentYear}`;
-  }
-  if (/^\d{4}$/.test(trimmed)) {
-    return `${trimmed},${trimmed}`;
-  }
+  if (trimmed === 'recent') return '2020年代';
+  if (/^\d{4}$/.test(trimmed)) return trimmed;
   const rangeMatch = trimmed.match(/^(\d{4})-(\d{4})$/);
   if (rangeMatch) {
-    return `${rangeMatch[1]},${rangeMatch[2]}`;
+    const startYear = Number.parseInt(rangeMatch[1], 10);
+    const endYear = Number.parseInt(rangeMatch[2], 10);
+    if (endYear <= 1989) return '更早';
+    if (startYear === 1990) return '90年代';
+    if (startYear === 2000) return '2000年代';
+    if (startYear === 2010) return '2010年代';
+    if (startYear >= 2020) return '2020年代';
   }
   return null;
+}
+
+function parseRexxarItem(item: RexxarRecommendItem): MovieItem {
+  const rateVal =
+    typeof item.rating?.value === 'number' && item.rating.value > 0
+      ? item.rating.value.toFixed(1)
+      : '';
+  const parts = (item.card_subtitle ?? '')
+    .split('/')
+    .map(s => s.trim())
+    .filter(Boolean);
+  const year = item.year?.trim() || (parts[0] && /^\d{4}$/.test(parts[0]) ? parts[0] : undefined);
+  const area = parts.length >= 2 ? parts[1] : undefined;
+  const director = parts.length >= 4 ? parts[3] : undefined;
+  const actor = parts.length >= 5 ? parts[4] : undefined;
+
+  return {
+    vod_id: String(item.id ?? ''),
+    vod_name: String(item.title ?? ''),
+    vod_pic: item.pic?.normal || item.pic?.large || undefined,
+    vod_remarks: rateVal ? `豆瓣 ${rateVal}` : undefined,
+    vod_year: year,
+    vod_area: area,
+    vod_director: director,
+    vod_actor: actor,
+    sourceKey: 'douban',
+    sourceName: '豆瓣',
+  };
+}
+
+async function fetchRexxarRecommend(opts: {
+  channel: 'movie' | 'tv';
+  tags: string[];
+  selectedCategories: Record<string, string>;
+  minRating: number;
+  sort: DoubanSortBy;
+  start: number;
+  count: number;
+  recentOnly?: boolean;
+}): Promise<{ items: MovieItem[]; total: number }> {
+  const url = new URL(`https://m.douban.com/rexxar/api/v2/${opts.channel}/recommend`);
+  url.searchParams.set('refresh', '0');
+  url.searchParams.set('start', String(opts.start));
+  // 豆瓣 rexxar 的 score_range 仅接受整数，小数分（如 7.5/8.5）向下取整请求后在本地精滤，多拉取一倍余量
+  const hasFractionalRating = opts.minRating > 0 && !Number.isInteger(opts.minRating);
+  const fetchCount = hasFractionalRating || opts.recentOnly ? Math.min(50, opts.count * 2) : opts.count;
+  url.searchParams.set('count', String(fetchCount));
+  url.searchParams.set('selected_categories', JSON.stringify(opts.selectedCategories));
+  url.searchParams.set('uncollect', 'false');
+  url.searchParams.set('score_range', `${Math.floor(opts.minRating)},10`);
+  url.searchParams.set('tags', opts.tags.join(','));
+  url.searchParams.set('sort', opts.sort);
+
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': DOUBAN_UA,
+      Referer: opts.channel === 'tv' ? 'https://movie.douban.com/tv/' : 'https://movie.douban.com/explore',
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    throw new Error(`豆瓣筛选接口请求失败 (HTTP ${res.status})`);
+  }
+
+  const text = await res.text();
+  if (!text.trim().startsWith('{')) {
+    throw new Error('豆瓣筛选接口返回异常，请稍后重试或切换至「TMDB 发现」');
+  }
+  const json = JSON.parse(text) as RexxarRecommendResponse;
+  const currentYear = new Date().getFullYear();
+
+  const filtered = (json.items ?? []).filter(item => {
+    if (!item.id || (item.type !== 'movie' && item.type !== 'tv')) return false;
+    if (opts.minRating > 0) {
+      const val = typeof item.rating?.value === 'number' ? item.rating.value : 0;
+      if (val < opts.minRating) return false;
+    }
+    if (opts.recentOnly && item.year) {
+      const y = Number.parseInt(item.year, 10);
+      if (Number.isFinite(y) && y < currentYear - 2) return false;
+    }
+    return true;
+  });
+
+  return {
+    items: filtered.slice(0, opts.count).map(parseRexxarItem),
+    total: typeof json.total === 'number' ? json.total : filtered.length,
+  };
 }
 
 export async function fetchDoubanFilter(
   params: DoubanFilterParams,
 ): Promise<{ items: MovieItem[]; page: number; hasMore: boolean }> {
   const safePage = Math.max(1, Math.min(30, Math.floor(params.page || 1)));
-  const start = (safePage - 1) * 20;
+  const pageSize = 20;
   const sort: DoubanSortBy = ALLOWED_DOUBAN_SORTS.includes(params.sortBy as DoubanSortBy)
     ? (params.sortBy as DoubanSortBy)
     : 'U';
@@ -170,35 +280,109 @@ export async function fetchDoubanFilter(
   const genres = Array.from(
     new Set((params.genres ?? []).map(g => g.trim()).filter(Boolean)),
   ).slice(0, 4);
-  const yearRange = resolveDoubanYearRange(params.year);
+  const rawYear = (params.year ?? '').trim();
+  const yearTag = resolveRexxarYearTag(rawYear);
+  const recentOnly = rawYear === 'recent';
 
-  const tags = [form, ...genres, region].filter(Boolean).join(',');
-  const range = `${minRating},10`;
-
-  const cacheKey = `filter:${sort}|${range}|${tags}|${yearRange ?? ''}|${start}`;
+  const cacheKey = `rexxar:${sort}|${minRating}|${form}|${genres.join(',')}|${region}|${rawYear}|${safePage}`;
   const hit = cache.get(cacheKey);
   if (hit && hit.expiresAt > Date.now()) {
     return {
       items: hit.items,
       page: safePage,
-      hasMore: hit.items.length >= 20,
+      hasMore: hit.items.length >= pageSize,
     };
   }
 
-  const url = new URL('https://movie.douban.com/j/new_search_subjects');
-  url.searchParams.set('sort', sort);
-  url.searchParams.set('range', range);
-  url.searchParams.set('tags', tags);
-  url.searchParams.set('start', String(start));
-  if (yearRange) {
-    url.searchParams.set('year_range', yearRange);
+  const baseTags = [...genres, region, ...(yearTag ? [yearTag] : [])].filter(Boolean);
+  const baseCategories: Record<string, string> = {};
+  if (region) baseCategories['地区'] = region;
+
+  let items: MovieItem[] = [];
+  let hasMore = false;
+
+  if (!form) {
+    // 形式=全部：并发查电影 + 剧集各取 10 条交错合并，凑齐每页 20 条
+    const half = pageSize / 2;
+    const start = (safePage - 1) * half;
+    const [movieRes, tvRes] = await Promise.allSettled([
+      fetchRexxarRecommend({
+        channel: 'movie',
+        tags: baseTags,
+        selectedCategories: baseCategories,
+        minRating,
+        sort,
+        start,
+        count: half,
+        recentOnly,
+      }),
+      fetchRexxarRecommend({
+        channel: 'tv',
+        tags: baseTags,
+        selectedCategories: baseCategories,
+        minRating,
+        sort,
+        start,
+        count: half,
+        recentOnly,
+      }),
+    ]);
+
+    const movieItems = movieRes.status === 'fulfilled' ? movieRes.value.items : [];
+    const tvItems = tvRes.status === 'fulfilled' ? tvRes.value.items : [];
+    if (movieItems.length === 0 && tvItems.length === 0) {
+      if (movieRes.status === 'rejected') throw movieRes.reason;
+      if (tvRes.status === 'rejected') throw tvRes.reason;
+    }
+
+    const seen = new Set<string>();
+    const maxLen = Math.max(movieItems.length, tvItems.length);
+    for (let i = 0; i < maxLen; i++) {
+      for (const candidate of [movieItems[i], tvItems[i]]) {
+        if (!candidate || !candidate.vod_id || seen.has(candidate.vod_id)) continue;
+        seen.add(candidate.vod_id);
+        items.push(candidate);
+      }
+    }
+    const movieTotal = movieRes.status === 'fulfilled' ? movieRes.value.total : 0;
+    const tvTotal = tvRes.status === 'fulfilled' ? tvRes.value.total : 0;
+    hasMore = start + half < movieTotal || start + half < tvTotal;
+  } else {
+    const start = (safePage - 1) * pageSize;
+    const isTvChannel = form === '电视剧' || form === '综艺' || form === '动漫';
+    const channel: 'movie' | 'tv' = isTvChannel ? 'tv' : 'movie';
+    const categories = { ...baseCategories };
+    const tags = [...baseTags];
+
+    if (form === '电视剧') {
+      categories['类型'] = '电视剧';
+    } else if (form === '综艺') {
+      categories['类型'] = '综艺';
+      if (!tags.includes('综艺')) tags.unshift('综艺');
+    } else if (form === '动漫') {
+      if (!tags.includes('动画')) tags.unshift('动画');
+    } else if (form === '纪录片' || form === '短片') {
+      if (!tags.includes(form)) tags.unshift(form);
+    }
+
+    const res = await fetchRexxarRecommend({
+      channel,
+      tags,
+      selectedCategories: categories,
+      minRating,
+      sort,
+      start,
+      count: pageSize,
+      recentOnly,
+    });
+    items = res.items;
+    hasMore = start + pageSize < res.total && items.length > 0;
   }
 
-  const items = await fetchDoubanJson(url);
   setDoubanCache(cacheKey, items);
   return {
     items,
     page: safePage,
-    hasMore: items.length >= 20,
+    hasMore,
   };
 }
