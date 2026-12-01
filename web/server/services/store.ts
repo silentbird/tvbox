@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AIMatchSettings, FavoriteItem, StoredState, TMDBSettings, WatchHistoryItem } from '../types.js';
@@ -34,10 +35,13 @@ const DEFAULT_STATE: StoredState = {
 
 class StoreService {
   private state: StoredState;
+  private saveTimer: NodeJS.Timeout | null = null;
+  private dirty = false;
 
   constructor() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     this.state = this.loadFromDisk();
+    process.on('exit', () => this.flushSync());
   }
 
   get dataDir(): string {
@@ -91,11 +95,61 @@ class StoreService {
     }
   }
 
-  private save(): void {
+  private writeDiskAtomic(): void {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${STATE_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
-    fs.renameSync(tmp, STATE_FILE);
+    const tmp = `${STATE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
+      fs.renameSync(tmp, STATE_FILE);
+      this.dirty = false;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+  }
+
+  private save(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.writeDiskAtomic();
+  }
+
+  private scheduleSave(delayMs = 300): void {
+    this.dirty = true;
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+    }
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      if (this.dirty) {
+        try {
+          this.writeDiskAtomic();
+        } catch (err) {
+          console.warn('[store] 防抖写入 state.json 失败:', err);
+        }
+      }
+    }, delayMs);
+    this.saveTimer.unref();
+  }
+
+  flushSync(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (this.dirty) {
+      try {
+        this.writeDiskAtomic();
+      } catch (err) {
+        console.warn('[store] 退出刷盘 state.json 失败:', err);
+      }
+    }
   }
 
   getState(): StoredState {
@@ -154,7 +208,7 @@ class StoreService {
       record,
       ...this.state.watchHistory.filter(h => h.id !== id),
     ].slice(0, 200);
-    this.save();
+    this.scheduleSave();
     return record;
   }
 

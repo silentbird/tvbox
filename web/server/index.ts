@@ -15,6 +15,7 @@ import { registerApiRoutes } from './routes/api.js';
 import { isAuthenticated } from './services/auth.js';
 import { catNodeRuntime } from './services/catnode.js';
 import { configService } from './services/config.js';
+import { store } from './services/store.js';
 import { transcodeService } from './services/transcode.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -39,6 +40,13 @@ async function proxyToCatNode(
     return;
   }
 
+  if (!catNodeRuntime.baseURL) {
+    try {
+      await catNodeRuntime.ensureRecovered();
+    } catch {
+      // 未加载过配置或重启失败时返回 503
+    }
+  }
   const base = catNodeRuntime.baseURL;
   if (!base) {
     reply.code(503).send({ error: 'CatNode 配置包尚未启动，请先在设置页加载 CatNode 配置源' });
@@ -131,6 +139,7 @@ async function main(): Promise<void> {
   void configService.initFromSaved();
 
   const shutdown = () => {
+    store.flushSync();
     transcodeService.shutdownAll();
     catNodeRuntime.shutdown();
     process.exit(0);

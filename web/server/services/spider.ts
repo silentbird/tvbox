@@ -154,6 +154,12 @@ function extractCatNodeErrorMessage(err: unknown): string | null {
 class SpiderService {
   private initializedCatSites = new Set<string>();
 
+  constructor() {
+    catNodeRuntime.onRecovered(() => {
+      this.initializedCatSites.clear();
+    });
+  }
+
   private requireSite(siteKey: string): SiteBean {
     const site = configService.getSite(siteKey);
     if (!site) {

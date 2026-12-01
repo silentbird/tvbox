@@ -62,6 +62,9 @@ export function PlayPage() {
   const siteName = config?.sites.find(s => s.key === decodedSiteKey)?.name || decodedSiteKey;
   const currentSource = info?.sources[sourceIdx];
   const currentEpisode = currentSource?.episodes[epIdx];
+  const currentSourceFlag = currentSource?.flag ?? '';
+  const currentEpisodeUrl = currentEpisode?.url ?? '';
+  const currentEpisodeName = currentEpisode?.name ?? '';
 
   const [resolved, setResolved] = useState<PlayResolveResponse | null>(null);
   const [probeInfo, setProbeInfo] = useState<MediaProbeInfo | null>(null);
@@ -71,6 +74,7 @@ export function PlayPage() {
   const [mode, setMode] = useState<PlaybackMode>('browser');
   const [activeUrl, setActiveUrl] = useState<string>('');
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [transcodeOffset, setTranscodeOffset] = useState<number>(0);
   const [switchingMode, setSwitchingMode] = useState(false);
   const [playerNotice, setPlayerNotice] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
@@ -78,15 +82,31 @@ export function PlayPage() {
   const [copied, setCopied] = useState(false);
 
   const currentProgressRef = useRef<number>(0);
+  const knownDurationRef = useRef<number>(0);
+  const transcodeOffsetRef = useRef<number>(0);
+  transcodeOffsetRef.current = transcodeOffset;
+  const modeRef = useRef<PlaybackMode>('browser');
+  modeRef.current = mode;
   const activeJobIdRef = useRef<string | null>(null);
   activeJobIdRef.current = activeJobId;
 
   const initialTime = useMemo(() => {
     const h = detailData?.history;
     if (h && h.sourceIndex === sourceIdx && h.episodeIndex === epIdx && h.progress > 5) {
+      // 已看完的剧集再次点开时从头播放，而不是跳到片尾结束处
+      if (h.duration > 0 && h.progress >= h.duration * 0.95) {
+        return 0;
+      }
       return h.progress;
     }
     return 0;
+  }, [detailData?.history, sourceIdx, epIdx]);
+
+  useEffect(() => {
+    const h = detailData?.history;
+    if (h && h.sourceIndex === sourceIdx && h.episodeIndex === epIdx && h.duration > 0) {
+      knownDurationRef.current = Math.max(knownDurationRef.current, h.duration);
+    }
   }, [detailData?.history, sourceIdx, epIdx]);
 
   const stopCurrentTranscode = useCallback(async () => {
@@ -103,14 +123,51 @@ export function PlayPage() {
   }, []);
 
   useEffect(() => {
+    const flushOnLeave = () => {
+      const jobId = activeJobIdRef.current;
+      if (jobId) {
+        activeJobIdRef.current = null;
+        navigator.sendBeacon?.(`/api/transcode/${encodeURIComponent(jobId)}/stop`);
+      }
+      if (info && currentSourceFlag && currentEpisodeName && currentProgressRef.current > 3) {
+        const payload = {
+          siteKey: decodedSiteKey,
+          siteName,
+          vodId: info.vod_id,
+          vodName: info.vod_name,
+          vodPic: info.vod_pic,
+          sourceIndex: sourceIdx,
+          episodeIndex: epIdx,
+          playFlag: currentSourceFlag,
+          episodeName: currentEpisodeName,
+          progress: currentProgressRef.current,
+          duration: knownDurationRef.current,
+        };
+        navigator.sendBeacon?.(
+          '/api/history',
+          new Blob([JSON.stringify(payload)], { type: 'application/json' }),
+        );
+      }
+    };
+    window.addEventListener('pagehide', flushOnLeave);
     return () => {
+      window.removeEventListener('pagehide', flushOnLeave);
       void stopCurrentTranscode();
     };
-  }, [stopCurrentTranscode]);
+  }, [
+    stopCurrentTranscode,
+    info,
+    decodedSiteKey,
+    siteName,
+    sourceIdx,
+    epIdx,
+    currentSourceFlag,
+    currentEpisodeName,
+  ]);
 
-  // 解析当前剧集的播放地址
+  // 解析当前剧集的播放地址（仅依赖稳定的 flag 与 url，避免 detail 刷新导致播放器中断重载）
   useEffect(() => {
-    if (!currentSource || !currentEpisode) return;
+    if (!currentSourceFlag || !currentEpisodeUrl) return;
     let cancelled = false;
 
     const run = async () => {
@@ -121,11 +178,15 @@ export function PlayPage() {
       setFatalError(null);
       setTriedAutoFallback(false);
       setProbeInfo(null);
+      setTranscodeOffset(0);
+      transcodeOffsetRef.current = 0;
+      currentProgressRef.current = 0;
+      knownDurationRef.current = 0;
       setMode('browser');
       setActiveUrl('');
 
       try {
-        const res = await api.resolvePlay(decodedSiteKey, currentSource.flag, currentEpisode.url, false);
+        const res = await api.resolvePlay(decodedSiteKey, currentSourceFlag, currentEpisodeUrl, false);
         if (cancelled) return;
         setResolved(res);
         // 默认优先浏览器直连（省 VPS 带宽且避开服务端风控）；带自定义 Header / 本地代理流 / 混合内容则自动走服务端代理
@@ -143,6 +204,9 @@ export function PlayPage() {
           .then(probe => {
             if (cancelled) return;
             setProbeInfo(probe);
+            if (probe.duration && probe.duration > 0) {
+              knownDurationRef.current = Math.max(knownDurationRef.current, probe.duration);
+            }
             if (probe.recommendedMode !== 'direct' && probe.reason) {
               setPlayerNotice(probe.reason);
             }
@@ -163,7 +227,7 @@ export function PlayPage() {
     return () => {
       cancelled = true;
     };
-  }, [decodedSiteKey, currentSource, currentEpisode, stopCurrentTranscode]);
+  }, [decodedSiteKey, currentSourceFlag, currentEpisodeUrl, stopCurrentTranscode]);
 
   const switchMode = useCallback(
     async (targetMode: PlaybackMode) => {
@@ -174,15 +238,21 @@ export function PlayPage() {
       try {
         await stopCurrentTranscode();
         if (targetMode === 'direct') {
+          setTranscodeOffset(0);
+          transcodeOffsetRef.current = 0;
           setMode('direct');
           setActiveUrl(resolved.proxyUrl);
         } else if (targetMode === 'browser') {
+          setTranscodeOffset(0);
+          transcodeOffsetRef.current = 0;
           setMode('browser');
           setActiveUrl(resolved.rawUrl);
         } else {
           const startAt = Math.floor(currentProgressRef.current || initialTime || 0);
           const job = await api.startTranscode(resolved.sessionId, targetMode, startAt);
           setActiveJobId(job.jobId);
+          setTranscodeOffset(startAt);
+          transcodeOffsetRef.current = startAt;
           setMode(targetMode);
           setActiveUrl(job.playlistUrl);
         }
@@ -220,8 +290,18 @@ export function PlayPage() {
 
   const handleProgress = useCallback(
     (time: number, duration: number) => {
-      currentProgressRef.current = time;
-      if (!info || !currentSource || !currentEpisode) return;
+      const isTranscode = modeRef.current === 'remux' || modeRef.current === 'videotoolbox';
+      const offset = isTranscode ? transcodeOffsetRef.current : 0;
+      const effectiveTime = offset + time;
+      const candidateDuration = duration > 0 ? offset + duration : 0;
+      const effectiveDuration = Math.max(candidateDuration, knownDurationRef.current);
+
+      currentProgressRef.current = effectiveTime;
+      if (effectiveDuration > 0) {
+        knownDurationRef.current = effectiveDuration;
+      }
+
+      if (!info || !currentSourceFlag || !currentEpisodeName) return;
       void api
         .saveHistory({
           siteKey: decodedSiteKey,
@@ -231,10 +311,10 @@ export function PlayPage() {
           vodPic: info.vod_pic,
           sourceIndex: sourceIdx,
           episodeIndex: epIdx,
-          playFlag: currentSource.flag,
-          episodeName: currentEpisode.name,
-          progress: time,
-          duration,
+          playFlag: currentSourceFlag,
+          episodeName: currentEpisodeName,
+          progress: effectiveTime,
+          duration: effectiveDuration,
         })
         .then(() => {
           void queryClient.invalidateQueries({ queryKey: ['history'] });
@@ -243,7 +323,7 @@ export function PlayPage() {
           // ignore
         });
     },
-    [info, currentSource, currentEpisode, decodedSiteKey, siteName, sourceIdx, epIdx, queryClient],
+    [info, currentSourceFlag, currentEpisodeName, decodedSiteKey, siteName, sourceIdx, epIdx, queryClient],
   );
 
   const hasNext = Boolean(currentSource && epIdx + 1 < currentSource.episodes.length);
@@ -288,6 +368,9 @@ export function PlayPage() {
 
   const streamKind = useMemo<'auto' | 'hls' | 'flv' | 'native'>(() => {
     if (mode === 'remux' || mode === 'videotoolbox') return 'hls';
+    if (resolved?.streamType === 'hls' || resolved?.streamType === 'flv') {
+      return resolved.streamType;
+    }
     const raw = (resolved?.rawUrl || '').toLowerCase();
     if (raw.includes('.m3u8') || resolved?.format?.toLowerCase().includes('hls')) return 'hls';
     if (raw.includes('.flv')) return 'flv';
@@ -396,7 +479,12 @@ export function PlayPage() {
                 streamKind={streamKind}
                 title={`${info.vod_name} - ${currentEpisode?.name || ''}`}
                 poster={proxyImageUrl(info.vod_pic)}
-                initialTime={mode === 'direct' || mode === 'browser' ? initialTime : 0}
+                initialTime={
+                  mode === 'direct' || mode === 'browser'
+                    ? Math.floor(currentProgressRef.current || initialTime)
+                    : 0
+                }
+                timeOffset={mode === 'remux' || mode === 'videotoolbox' ? transcodeOffset : 0}
                 subs={resolved?.subs ?? []}
                 onReady={() => setFatalError(null)}
                 onProgress={handleProgress}

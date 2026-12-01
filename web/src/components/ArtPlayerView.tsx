@@ -10,11 +10,44 @@ export interface ArtPlayerViewProps {
   title?: string;
   poster?: string;
   initialTime?: number;
+  /** FFmpeg 从中间 -ss 起播时的时间偏移（秒），用于对齐 ASS 外挂字幕时间轴 */
+  timeOffset?: number;
   subs?: SubtitleTrack[];
   onReady?: () => void;
   onProgress?: (currentTime: number, duration: number) => void;
   onEnded?: () => void;
   onFatalError?: (reason: string) => void;
+}
+
+let cjkFontAvailablePromise: Promise<boolean> | null = null;
+function hasServerCjkFont(): Promise<boolean> {
+  if (!cjkFontAvailablePromise) {
+    cjkFontAvailablePromise = fetch('/api/fonts/cjk', { method: 'HEAD' })
+      .then(res => res.ok)
+      .catch(() => false);
+  }
+  return cjkFontAvailablePromise;
+}
+
+async function mountJassub(
+  video: HTMLVideoElement,
+  subUrl: string,
+  timeOffset: number,
+): Promise<{ destroy?: () => void }> {
+  const [mod, hasCjk] = await Promise.all([import('jassub'), hasServerCjkFont()]);
+  const JASSUB = mod.default;
+  return new JASSUB({
+    video,
+    subUrl,
+    timeOffset: timeOffset > 0 ? -timeOffset : 0,
+    queryFonts: 'localandremote',
+    ...(hasCjk
+      ? {
+          availableFonts: { 'cjk-fallback': '/api/fonts/cjk' },
+          defaultFont: 'cjk-fallback',
+        }
+      : {}),
+  });
 }
 
 function guessType(url: string, kind: ArtPlayerViewProps['streamKind']): string {
@@ -39,6 +72,7 @@ export function ArtPlayerView({
   title,
   poster,
   initialTime = 0,
+  timeOffset = 0,
   subs = [],
   onReady,
   onProgress,
@@ -94,6 +128,9 @@ export function ArtPlayerView({
     const type = guessType(url, streamKind);
     const firstNonAssSub = subs.find(s => !isAssSubtitle(s));
 
+    // 与桌面端长按右键保持一致：移动端长按也使用 2x 倍速
+    Artplayer.FAST_FORWARD_VALUE = 2;
+
     let art: Artplayer;
     try {
       art = new Artplayer({
@@ -124,6 +161,21 @@ export function ArtPlayerView({
         theme: '#f59e0b',
         lang: 'zh-cn',
         fastForward: true,
+        layers: [
+          {
+            name: 'longPressSpeed',
+            html: `<div style="display:flex;align-items:center;gap:6px;padding:6px 14px;border-radius:9999px;background:rgba(0,0,0,0.72);backdrop-filter:blur(8px);border:1px solid rgba(251,191,36,0.45);color:#fef3c7;font-size:13px;font-weight:600;letter-spacing:0.02em;box-shadow:0 8px 24px rgba(0,0,0,0.45);pointer-events:none;user-select:none;"><span style="color:#fbbf24;">▶▶</span><span>2x 倍速播放中</span></div>`,
+            style: {
+              display: 'none',
+              position: 'absolute',
+              top: '18px',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: '40',
+              pointerEvents: 'none',
+            },
+          },
+        ],
         moreVideoAttr: {
           crossOrigin: 'anonymous',
           playsInline: true,
@@ -170,12 +222,7 @@ export function ArtPlayerView({
                   if (isAssSubtitle(chosen)) {
                     art.subtitle.show = false;
                     try {
-                      const mod = await import('jassub');
-                      const JASSUB = mod.default;
-                      jassubInstance = new JASSUB({
-                        video: art.video,
-                        subUrl: chosen.proxyUrl,
-                      });
+                      jassubInstance = await mountJassub(art.video, chosen.proxyUrl, timeOffset);
                     } catch (err) {
                       console.warn('[player] JASSUB 加载 ASS 字幕失败，回退普通字幕:', err);
                       art.subtitle.url = chosen.proxyUrl;
@@ -271,14 +318,15 @@ export function ArtPlayerView({
     }
 
     // 如果是单条 ASS 字幕且无 SRT/VTT，自动用 jassub 挂上
+    let cancelled = false;
     if (!firstNonAssSub && subs.length > 0 && isAssSubtitle(subs[0])) {
-      void import('jassub')
-        .then(mod => {
-          const JASSUB = mod.default;
-          jassubInstance = new JASSUB({
-            video: art.video,
-            subUrl: subs[0].proxyUrl,
-          });
+      void mountJassub(art.video, subs[0].proxyUrl, timeOffset)
+        .then(inst => {
+          if (cancelled) {
+            inst.destroy?.();
+          } else {
+            jassubInstance = inst;
+          }
         })
         .catch(() => {
           // ignore
@@ -307,7 +355,7 @@ export function ArtPlayerView({
 
     art.on('video:ended', () => {
       if (art.duration > 0) {
-        onProgressRef.current?.(0, art.duration);
+        onProgressRef.current?.(art.duration, art.duration);
       }
       onEndedRef.current?.();
     });
@@ -316,14 +364,104 @@ export function ArtPlayerView({
       onFatalErrorRef.current?.('浏览器原生播放失败（可能是 MKV / AC3 / HEVC 编码不兼容），可点击上方切换「无损转封装」或「硬件转码」');
     });
 
+    // 短按右方向键快进 5 秒，长按右方向键 2x 倍速播放（松开恢复原倍速）
+    const hotkeyKeys = (art.hotkey as unknown as { keys?: Record<string, unknown> })?.keys;
+    if (hotkeyKeys && 'ArrowRight' in hotkeyKeys) {
+      delete hotkeyKeys.ArrowRight;
+    }
+
+    const LONG_PRESS_MS = 260;
+    let rightKeyDown = false;
+    let isLongPressSpeed = false;
+    let savedPlaybackRate = 1;
+    let longPressTimer: number | null = null;
+
+    const setSpeedBadgeVisible = (visible: boolean) => {
+      const layer = art.layers?.longPressSpeed as HTMLElement | undefined;
+      if (layer) {
+        layer.style.display = visible ? 'block' : 'none';
+      }
+    };
+
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      const el = (target instanceof HTMLElement ? target : document.activeElement) as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      const editable = el.getAttribute('contenteditable');
+      return editable === '' || editable === 'true';
+    };
+
+    const stopLongPressSpeed = (triggerShortSeek: boolean) => {
+      if (!rightKeyDown) return;
+      rightKeyDown = false;
+      if (longPressTimer !== null) {
+        window.clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+      if (isLongPressSpeed) {
+        isLongPressSpeed = false;
+        setSpeedBadgeVisible(false);
+        art.playbackRate = savedPlaybackRate;
+      } else if (triggerShortSeek) {
+        art.forward = Artplayer.SEEK_STEP;
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'ArrowRight') return;
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (isEditableTarget(e.target)) return;
+
+      e.preventDefault();
+      if (rightKeyDown || e.repeat) return;
+
+      rightKeyDown = true;
+      isLongPressSpeed = false;
+      longPressTimer = window.setTimeout(() => {
+        longPressTimer = null;
+        if (!rightKeyDown) return;
+        isLongPressSpeed = true;
+        savedPlaybackRate = art.playbackRate || 1;
+        art.playbackRate = 2;
+        setSpeedBadgeVisible(true);
+      }, LONG_PRESS_MS);
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== 'ArrowRight') return;
+      stopLongPressSpeed(true);
+    };
+
+    const handleWindowBlur = () => {
+      stopLongPressSpeed(false);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopLongPressSpeed(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('keyup', handleKeyUp, true);
+    window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     return () => {
+      cancelled = true;
+      stopLongPressSpeed(false);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keyup', handleKeyUp, true);
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (art.duration > 0 && art.currentTime > 3) {
         onProgressRef.current?.(art.currentTime, art.duration);
       }
       cleanupMediaEngines();
       art.destroy(false);
     };
-  }, [url, streamKind, title, poster, initialTime, subs]);
+  }, [url, streamKind, title, poster, initialTime, timeOffset, subs]);
 
   return (
     <div

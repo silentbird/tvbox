@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { Readable } from 'node:stream';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { SubtitleInfo } from '../types.js';
+import { catNodeRuntime } from './catnode.js';
+
+export type StreamKindHint = 'auto' | 'hls' | 'flv';
 
 export interface PlaySession {
   id: string;
@@ -16,6 +21,179 @@ export interface PlaySession {
 const DEFAULT_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 小时
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_REDIRECTS = 5;
+
+function isPrivateIPv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+}
+
+function isBlockedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const version = net.isIP(ip);
+  if (version === 4) {
+    return isPrivateIPv4(ip);
+  }
+  if (version === 6) {
+    if (ip === '::' || ip === '::1') return true;
+    // IPv4-mapped IPv6 ::ffff:a.b.c.d or ::ffff:xxxx:xxxx
+    const mappedV4 = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mappedV4) {
+      return isPrivateIPv4(mappedV4[1]);
+    }
+    const mappedHex = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mappedHex) {
+      const hi = Number.parseInt(mappedHex[1], 16);
+      const lo = Number.parseInt(mappedHex[2], 16);
+      const v4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      return isPrivateIPv4(v4);
+    }
+    // Unique local fc00::/7 (fc.. or fd..), link-local fe80::/10 (fe80..febf), multicast ff00::/8
+    if (/^(fc|fd|ff)/.test(ip)) return true;
+    if (/^fe[89ab]/.test(ip)) return true;
+    return false;
+  }
+  return true;
+}
+
+function isAllowedCatNodeLocalUrl(parsed: URL): boolean {
+  const port = catNodeRuntime.port;
+  if (!port || parsed.protocol !== 'http:') return false;
+  const host = parsed.hostname.toLowerCase();
+  return (host === '127.0.0.1' || host === 'localhost') && Number(parsed.port) === port;
+}
+
+export class SsrfBlockedError extends Error {
+  constructor(message = '禁止访问内网或本地地址') {
+    super(message);
+    this.name = 'SsrfBlockedError';
+  }
+}
+
+async function assertSafeTargetUrl(rawUrl: string, allowCatNodeLocal: boolean): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('无效的 URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('仅支持 http/https 协议');
+  }
+
+  if (allowCatNodeLocal && isAllowedCatNodeLocalUrl(parsed)) {
+    return parsed;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    throw new SsrfBlockedError();
+  }
+
+  if (net.isIP(host)) {
+    if (isBlockedIp(host)) {
+      throw new SsrfBlockedError();
+    }
+    return parsed;
+  }
+
+  let addresses: Array<{ address: string }>;
+  try {
+    addresses = await dns.lookup(host, { all: true });
+  } catch {
+    throw new Error(`域名解析失败: ${host}`);
+  }
+  if (addresses.length === 0 || addresses.some(a => isBlockedIp(a.address))) {
+    throw new SsrfBlockedError();
+  }
+  return parsed;
+}
+
+async function fetchWithSafeRedirects(
+  rawUrl: string,
+  options: {
+    method: string;
+    headers: Record<string, string>;
+    timeoutMs: number;
+    allowCatNodeLocal: boolean;
+  },
+): Promise<{ response: Response; finalUrl: string }> {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    await assertSafeTargetUrl(currentUrl, options.allowCatNodeLocal);
+    const res = await fetch(currentUrl, {
+      method: options.method,
+      headers: options.headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(options.timeoutMs),
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (location) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+    }
+
+    return { response: res, finalUrl: currentUrl };
+  }
+  throw new Error('上游重定向次数过多');
+}
+
+async function readResponseWithLimit(res: Response, maxBytes: number): Promise<Buffer | null> {
+  const lenHeader = res.headers.get('content-length');
+  if (lenHeader) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+  }
+  if (!res.body) return Buffer.alloc(0);
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
+}
 
 class ProxyService {
   private sessions = new Map<string, PlaySession>();
@@ -87,6 +265,68 @@ class ProxyService {
     return out;
   }
 
+  /** 对没有明显扩展名的播放地址做轻量嗅探，识别无 .m3u8 后缀的 HLS / FLV 流 */
+  async detectStreamType(session: PlaySession): Promise<StreamKindHint> {
+    const fmt = (session.format || '').toLowerCase();
+    if (fmt.includes('hls') || fmt.includes('m3u8') || fmt.includes('mpegurl')) return 'hls';
+    if (fmt.includes('flv')) return 'flv';
+
+    const cleanPath = session.url.split('?')[0].toLowerCase();
+    if (cleanPath.endsWith('.m3u8')) return 'hls';
+    if (cleanPath.endsWith('.flv')) return 'flv';
+    if (/\.(mp4|mkv|webm|mov|m4v|avi|ts)$/.test(cleanPath)) return 'auto';
+
+    try {
+      const headers = this.buildUpstreamHeaders(session.headers, 'bytes=0-511');
+      const { response, finalUrl } = await fetchWithSafeRedirects(session.url, {
+        method: 'GET',
+        headers,
+        timeoutMs: 4_000,
+        allowCatNodeLocal: true,
+      });
+
+      const finalClean = finalUrl.split('?')[0].toLowerCase();
+      const ct = (response.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('mpegurl') || finalClean.endsWith('.m3u8')) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return 'hls';
+      }
+      if (ct.includes('x-flv') || ct.includes('video/flv') || finalClean.endsWith('.flv')) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return 'flv';
+      }
+
+      if (response.ok && response.body) {
+        const reader = response.body.getReader();
+        const { value } = await reader.read();
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        if (value && value.byteLength > 0) {
+          const head = Buffer.from(value.slice(0, 64)).toString('utf8').trimStart();
+          if (head.startsWith('#EXTM3U')) return 'hls';
+          if (value.byteLength >= 3 && value[0] === 0x46 && value[1] === 0x4c && value[2] === 0x56) {
+            return 'flv';
+          }
+        }
+      }
+    } catch {
+      // 探测失败不影响正常起播
+    }
+
+    return 'auto';
+  }
+
   rewriteM3u8(content: string, baseUrl: string, sessionId: string): string {
     const toProxy = (rawRef: string): string => {
       try {
@@ -132,14 +372,21 @@ class ProxyService {
     const headers = this.buildUpstreamHeaders(session.headers, range);
 
     let upstream: Response;
+    let finalUrl: string;
     try {
-      upstream = await fetch(targetUrl, {
+      const result = await fetchWithSafeRedirects(targetUrl, {
         method: req.method === 'HEAD' ? 'HEAD' : 'GET',
         headers,
-        redirect: 'follow',
-        signal: AbortSignal.timeout(25_000),
+        timeoutMs: 25_000,
+        allowCatNodeLocal: true,
       });
+      upstream = result.response;
+      finalUrl = result.finalUrl;
     } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        reply.code(403).send({ error: err.message });
+        return;
+      }
       const cause = err instanceof Error ? (err as Error & { cause?: { code?: string; message?: string } }).cause : undefined;
       const detail = cause?.code || cause?.message || (err instanceof Error ? err.message : '连接上游失败');
       reply.code(502).send({
@@ -149,7 +396,6 @@ class ProxyService {
     }
 
     const contentType = upstream.headers.get('content-type') ?? 'application/octet-stream';
-    const finalUrl = upstream.url || targetUrl;
     const looksLikeM3u8 =
       contentType.toLowerCase().includes('mpegurl') ||
       finalUrl.toLowerCase().split('?')[0].endsWith('.m3u8');
@@ -208,18 +454,31 @@ class ProxyService {
       return;
     }
     const sub = session.subs[idx];
-    const upstream = await fetch(sub.url, {
-      headers: this.buildUpstreamHeaders(session.headers),
-      redirect: 'follow',
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!upstream.ok) {
-      reply.code(upstream.status).send({ error: `获取字幕失败 (${upstream.status})` });
-      return;
+    try {
+      const { response: upstream } = await fetchWithSafeRedirects(sub.url, {
+        method: 'GET',
+        headers: this.buildUpstreamHeaders(session.headers),
+        timeoutMs: 20_000,
+        allowCatNodeLocal: true,
+      });
+      if (!upstream.ok) {
+        reply.code(upstream.status).send({ error: `获取字幕失败 (${upstream.status})` });
+        return;
+      }
+      const buf = await readResponseWithLimit(upstream, MAX_IMAGE_BYTES);
+      if (!buf) {
+        reply.code(413).send({ error: '字幕文件过大' });
+        return;
+      }
+      const ct = upstream.headers.get('content-type') || 'text/plain; charset=utf-8';
+      reply.header('Content-Type', ct).header('Cache-Control', 'private, max-age=3600').send(buf);
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        reply.code(403).send({ error: err.message });
+        return;
+      }
+      reply.code(502).send({ error: err instanceof Error ? err.message : '获取字幕失败' });
     }
-    const buf = Buffer.from(await upstream.arrayBuffer());
-    const ct = upstream.headers.get('content-type') || 'text/plain; charset=utf-8';
-    reply.header('Content-Type', ct).header('Cache-Control', 'private, max-age=3600').send(buf);
   }
 
   async proxyImage(
@@ -238,26 +497,35 @@ class ProxyService {
     }
 
     try {
-      const upstream = await fetch(rawUrl, {
+      const { response: upstream } = await fetchWithSafeRedirects(rawUrl, {
+        method: 'GET',
         headers,
-        redirect: 'follow',
-        signal: AbortSignal.timeout(15_000),
+        timeoutMs: 15_000,
+        allowCatNodeLocal: false,
       });
       if (!upstream.ok) {
         reply.code(upstream.status).send();
         return;
       }
       const ct = upstream.headers.get('content-type') || 'image/jpeg';
-      if (!ct.startsWith('image/')) {
+      if (!ct.toLowerCase().startsWith('image/')) {
         reply.code(415).send();
         return;
       }
-      const buf = Buffer.from(await upstream.arrayBuffer());
+      const buf = await readResponseWithLimit(upstream, MAX_IMAGE_BYTES);
+      if (!buf) {
+        reply.code(413).send({ error: '图片体积超过限制' });
+        return;
+      }
       reply
         .header('Content-Type', ct)
         .header('Cache-Control', 'public, max-age=86400')
         .send(buf);
-    } catch {
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        reply.code(403).send({ error: err.message });
+        return;
+      }
       reply.code(502).send();
     }
   }

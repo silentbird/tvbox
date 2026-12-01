@@ -401,7 +401,11 @@ export function DetailPage() {
                   <Play className="h-4 w-4 fill-current" />
                   {history
                     ? `继续播放 · ${history.episodeName || `第 ${history.episodeIndex + 1} 集`}${
-                        history.progress > 5 ? ` (${formatDuration(history.progress)})` : ''
+                        history.duration > 0 && history.progress >= history.duration * 0.95
+                          ? ' (已看完)'
+                          : history.progress > 5
+                            ? ` (${formatDuration(history.progress)})`
+                            : ''
                       }`
                     : '立即播放'}
                 </button>

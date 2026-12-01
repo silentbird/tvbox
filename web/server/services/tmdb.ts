@@ -98,18 +98,24 @@ function cleanEpisodeName(name: string): string {
   return name
     .replace(/[\[【(（][^\]】)）]*[\]】)）]/g, ' ')
     .replace(/\.(mkv|mp4|avi|ts|flv|rmvb|mov|m4v|webm|iso)\s*$/i, '')
+    .replace(/\b(4k|2160p|1080p|720p|hdr|sdr|dv|hevc|h265|h264|x265|x264|web-dl|remux|60fps|aac|dts)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
 function varietyKey(name: string): { airDate: string | null; title: string; isPart: boolean } {
   let title = cleanEpisodeName(name);
   let airDate: string | null = null;
-  const dateMatch = title.match(/(20\d{2})[.-]?(0[1-9]|1[0-2])[.-]?(0[1-9]|[12]\d|3[01])(?!\d)/);
+  const dateMatch = title.match(/(20\d{2})[._-]?(0[1-9]|1[0-2])[._-]?(0[1-9]|[12]\d|3[01])(?!\d)/);
   if (dateMatch) {
     airDate = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}`;
-    title = title.replace(dateMatch[0], ' ').replace(/\s+/g, ' ').trim();
+    title = title
+      .replace(dateMatch[0], ' ')
+      .replace(/^[\s._-]+|[\s._-]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
-  const isPart = /[上中下]$|加更|彩蛋|先导|花絮|纯享|特辑|特别篇/.test(title);
+  const isPart = /([上中下])(\s|$)|加更|彩蛋|先导|花絮|纯享|特辑|特别篇|超前|未播|衍生|陪看|抢先|vlog/i.test(title);
   return { airDate, title, isPart };
 }
 
@@ -149,23 +155,30 @@ export function matchEpisodeForSite(
   const variety = varietyKey(episodeName);
 
   if (variety.isPart || variety.airDate !== null || parsedNumber === null) {
-    const all = [...metadata.episodes, ...metadata.specials];
+    const all = [
+      ...metadata.episodes.map(ep => ({ ep, isSpecial: false })),
+      ...metadata.specials.map(ep => ({ ep, isSpecial: true })),
+    ];
     const candidates = variety.airDate
-      ? all.filter(ep => ep.airDate === variety.airDate)
+      ? all.filter(x => x.ep.airDate === variety.airDate)
       : all;
     const key = normalizeVariety(variety.title);
     if (key) {
-      const hit = candidates.find(ep => {
+      const hit = candidates.find(({ ep }) => {
         const epKey = normalizeVariety(ep.name ?? '');
         return (
           epKey.length > 0 &&
           (epKey.includes(key) || (key.includes(epKey) && /\d/.test(epKey)))
         );
       });
-      if (hit) return hit;
+      if (hit) return hit.ep;
     }
-    if (variety.airDate && candidates.length === 1) {
-      return candidates[0];
+    if (variety.airDate && candidates.length > 0) {
+      if (candidates.length === 1) return candidates[0].ep;
+      const regular = candidates.filter(c => !c.isSpecial);
+      const special = candidates.filter(c => c.isSpecial);
+      if (!variety.isPart && regular.length === 1) return regular[0].ep;
+      if (variety.isPart && special.length === 1) return special[0].ep;
     }
   }
 

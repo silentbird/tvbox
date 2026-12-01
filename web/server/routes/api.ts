@@ -1,11 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { aiMatcherService } from '../services/aiMatcher.js';
 import {
+  checkLoginRateLimit,
   clearAuthCookie,
+  clearLoginFailures,
   isAuthenticated,
   isPasswordEnabled,
+  recordLoginFailure,
   setAuthCookie,
   verifyPassword,
 } from '../services/auth.js';
@@ -47,30 +51,54 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     if (!isPasswordEnabled()) {
       return { ok: true };
     }
+    const rate = checkLoginRateLimit(req);
+    if (!rate.allowed) {
+      if (rate.retryAfterSec) {
+        reply.header('Retry-After', String(rate.retryAfterSec));
+      }
+      reply.code(429).send({
+        error: `密码尝试次数过多，请 ${Math.ceil((rate.retryAfterSec ?? 60) / 60)} 分钟后再试`,
+      });
+      return;
+    }
     const body = (req.body ?? {}) as { password?: string };
     if (!verifyPassword(body.password)) {
+      const fail = recordLoginFailure(req);
+      if (fail.locked && fail.retryAfterSec) {
+        reply.header('Retry-After', String(fail.retryAfterSec));
+        reply.code(429).send({
+          error: `密码连续错误次数过多，请 ${Math.ceil(fail.retryAfterSec / 60)} 分钟后再试`,
+        });
+        return;
+      }
       reply.code(401).send({ error: '密码错误' });
       return;
     }
-    setAuthCookie(reply);
+    clearLoginFailures(req);
+    setAuthCookie(reply, req);
     return { ok: true };
   });
 
-  app.post('/api/auth/logout', async (_req, reply) => {
-    clearAuthCookie(reply);
+  app.post('/api/auth/logout', async (req, reply) => {
+    clearAuthCookie(reply, req);
     return { ok: true };
   });
 
-  // 保护其余 /api/* 路由（视频流与转码切片本身使用 96-bit 随机 sessionId/jobId，方便外部播放器 IINA/Infuse/VLC 免 Cookie 直接播放）
+  // 保护其余 /api/* 路由（视频流与转码切片本身使用随机 sessionId/jobId，方便外部播放器 IINA/Infuse/VLC 免 Cookie 直接播放）
   app.addHook('preHandler', async (req, reply) => {
     if (!req.url.startsWith('/api/')) return;
+    const urlPath = req.url.split('?')[0];
+    const isTranscodeAsset =
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      /^\/api\/transcode\/[^/]+\/[^/]+$/.test(urlPath);
     if (
-      req.url === '/api/health' ||
-      req.url.startsWith('/api/auth/') ||
-      req.url.startsWith('/api/proxy/stream/') ||
-      req.url.startsWith('/api/proxy/subtitle/') ||
-      req.url.startsWith('/api/proxy/image') ||
-      req.url.startsWith('/api/transcode/')
+      urlPath === '/api/health' ||
+      urlPath.startsWith('/api/auth/') ||
+      urlPath.startsWith('/api/proxy/stream/') ||
+      urlPath.startsWith('/api/proxy/subtitle/') ||
+      urlPath === '/api/proxy/image' ||
+      urlPath === '/api/fonts/cjk' ||
+      isTranscodeAsset
     ) {
       return;
     }
@@ -384,14 +412,18 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         proxyUrl: `/api/proxy/subtitle/${session.id}/${idx}`,
       }));
 
-      // 默认给直连代理 URL，并按需做快速 ffprobe 检测
-      const probe = body.probe ? await transcodeService.probe(session) : null;
+      // 默认给直连代理 URL，同时轻量识别无 .m3u8 后缀的 HLS/FLV 流，并按需做快速 ffprobe 检测
+      const [streamType, probe] = await Promise.all([
+        proxyService.detectStreamType(session),
+        body.probe ? transcodeService.probe(session) : Promise.resolve(null),
+      ]);
 
       return {
         sessionId: session.id,
         proxyUrl: `/api/proxy/stream/${session.id}`,
         rawUrl: content.url,
         hasCustomHeaders: Boolean(content.header && Object.keys(content.header).length > 0),
+        streamType,
         parse: content.parse,
         format: content.format,
         danmaku: content.danmaku,
@@ -438,6 +470,52 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     const { jobId } = req.params as { jobId: string };
     transcodeService.stopJob(jobId);
     return { ok: true };
+  });
+
+  // 供前端 pagehide 时通过 navigator.sendBeacon 立即释放 FFmpeg 任务
+  app.post('/api/transcode/:jobId/stop', async req => {
+    const { jobId } = req.params as { jobId: string };
+    transcodeService.stopJob(jobId);
+    return { ok: true };
+  });
+
+  // 可选 CJK 回退字体（供 jassub 渲染无内嵌字体的中文 ASS 字幕）
+  app.route({
+    method: ['GET', 'HEAD'],
+    url: '/api/fonts/cjk',
+    handler: async (req, reply) => {
+      const MAX_FONT_BYTES = 12 * 1024 * 1024;
+      const candidates = [
+        path.join(store.dataDir, 'fonts', 'cjk.woff2'),
+        path.join(store.dataDir, 'fonts', 'cjk.ttf'),
+        path.join(store.dataDir, 'fonts', 'cjk.otf'),
+        '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+        '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+        '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+      ];
+      for (const fontPath of candidates) {
+        try {
+          const stat = fs.statSync(fontPath);
+          if (!stat.isFile() || stat.size === 0 || stat.size > MAX_FONT_BYTES) continue;
+          const ct = fontPath.endsWith('.woff2')
+            ? 'font/woff2'
+            : fontPath.endsWith('.otf')
+              ? 'font/otf'
+              : 'font/ttf';
+          reply
+            .header('Content-Type', ct)
+            .header('Content-Length', String(stat.size))
+            .header('Cache-Control', 'public, max-age=604800');
+          if (req.method === 'HEAD') {
+            return reply.send();
+          }
+          return reply.send(fs.createReadStream(fontPath));
+        } catch {
+          // try next
+        }
+      }
+      reply.code(404).send();
+    },
   });
 
   app.get('/api/transcode/:jobId/:filename', async (req, reply) => {
@@ -608,6 +686,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   app.delete('/api/tmdb/cache', async () => {
     tmdbService.clearCache();
     sourceStore.clearAll();
+    aiMatcherService.clearCache();
     return { ok: true, cachedCount: 0 };
   });
 

@@ -60,8 +60,14 @@ export function HistoryPage() {
       ) : (
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
           {items.map(item => {
-            const pct =
-              item.duration > 0 ? Math.min(100, Math.round((item.progress / item.duration) * 100)) : 0;
+            const isFinished =
+              item.duration > 0 &&
+              (item.progress <= 0 || item.progress >= item.duration * 0.95);
+            const pct = isFinished
+              ? 100
+              : item.duration > 0
+                ? Math.min(100, Math.round((item.progress / item.duration) * 100))
+                : 0;
             const img = proxyImageUrl(item.vodPic);
             return (
               <div
@@ -114,7 +120,11 @@ export function HistoryPage() {
                   <div>
                     <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-500">
                       <span>
-                        {item.progress > 0 ? `已看 ${formatDuration(item.progress)}` : '已看完'}
+                        {isFinished
+                          ? '已看完'
+                          : item.progress > 0
+                            ? `已看 ${formatDuration(item.progress)}`
+                            : '刚开始'}
                         {item.duration > 0 ? ` / ${formatDuration(item.duration)}` : ''}
                       </span>
                       {pct > 0 && <span className="text-amber-300">{pct}%</span>}

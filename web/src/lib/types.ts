@@ -143,6 +143,7 @@ export interface PlayResolveResponse {
   proxyUrl: string;
   rawUrl: string;
   hasCustomHeaders?: boolean;
+  streamType?: 'auto' | 'hls' | 'flv';
   parse: number;
   format?: string;
   danmaku?: string;

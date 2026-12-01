@@ -8,6 +8,9 @@ import { store } from './store.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const RESTART_WINDOW_MS = 5 * 60 * 1000;
+const MAX_RESTARTS_IN_WINDOW = 5;
+
 function resolveBootstrapScript(): string {
   // 开发态: server/services/catnode.ts -> ../catnode-bootstrap.cjs
   // 构建态: dist-server/services/catnode.js -> ../../server/catnode-bootstrap.cjs
@@ -33,6 +36,12 @@ class CatNodeRuntimeService {
   private child: ChildProcess | null = null;
   private controlPort = 0;
   private serverPort = 0;
+  private lastBundleDir: string | null = null;
+  private shuttingDown = false;
+  private recoverPromise: Promise<void> | null = null;
+  private restartTimer: NodeJS.Timeout | null = null;
+  private restartTimestamps: number[] = [];
+  private recoveredListeners: Array<() => void> = [];
   private readonly dataDir: string;
 
   constructor() {
@@ -52,7 +61,16 @@ class CatNodeRuntimeService {
     return this.serverPort;
   }
 
+  onRecovered(listener: () => void): void {
+    this.recoveredListeners.push(listener);
+  }
+
   shutdown(): void {
+    this.shuttingDown = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     if (this.child && !this.child.killed) {
       try {
         this.child.kill('SIGTERM');
@@ -66,13 +84,85 @@ class CatNodeRuntimeService {
   }
 
   async load(scriptContent: string, scriptUrl: string): Promise<string> {
+    this.shuttingDown = false;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     await this.startEngineIfNeeded();
     const bundleDir = await this.prepareBundle(scriptContent, scriptUrl);
+    this.lastBundleDir = bundleDir;
     this.serverPort = await this.runBundle(bundleDir);
+    this.restartTimestamps = [];
     return this.requestText('/config');
   }
 
+  private scheduleAutoRecovery(): void {
+    if (this.shuttingDown || !this.lastBundleDir || this.restartTimer || this.recoverPromise) {
+      return;
+    }
+    const now = Date.now();
+    this.restartTimestamps = this.restartTimestamps.filter(ts => now - ts < RESTART_WINDOW_MS);
+    if (this.restartTimestamps.length >= MAX_RESTARTS_IN_WINDOW) {
+      console.error('[catnode] 短时间内崩溃次数过多，暂停自动重启，请在设置页重新加载配置');
+      return;
+    }
+    const delayMs = Math.min(15_000, 1000 * 2 ** this.restartTimestamps.length);
+    console.warn(`[catnode] 检测到子进程异常退出，将在 ${delayMs}ms 后自动拉起...`);
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      void this.ensureRecovered().catch(err => {
+        console.error('[catnode] 自动重启失败:', err);
+      });
+    }, delayMs);
+    this.restartTimer.unref();
+  }
+
+  async ensureRecovered(): Promise<void> {
+    if (this.serverPort > 0 && this.child && !this.child.killed) {
+      return;
+    }
+    if (this.shuttingDown || !this.lastBundleDir) {
+      throw new Error('CatNode 配置包服务未运行');
+    }
+    if (this.recoverPromise) {
+      return this.recoverPromise;
+    }
+
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+
+    const bundleDir = this.lastBundleDir;
+    this.recoverPromise = (async () => {
+      const now = Date.now();
+      this.restartTimestamps = this.restartTimestamps.filter(ts => now - ts < RESTART_WINDOW_MS);
+      if (this.restartTimestamps.length >= MAX_RESTARTS_IN_WINDOW) {
+        throw new Error('CatNode 子进程多次异常退出，请在设置页重新加载配置');
+      }
+      this.restartTimestamps.push(now);
+      await this.startEngineIfNeeded();
+      this.serverPort = await this.runBundle(bundleDir);
+      console.log(`[catnode] 子进程已自动恢复，监听端口 ${this.serverPort}`);
+      for (const cb of this.recoveredListeners) {
+        try {
+          cb();
+        } catch {
+          // ignore
+        }
+      }
+    })().finally(() => {
+      this.recoverPromise = null;
+    });
+
+    return this.recoverPromise;
+  }
+
   async request(reqPath: string, json?: Record<string, unknown>): Promise<Buffer> {
+    if (!this.baseURL && this.lastBundleDir && !this.shuttingDown) {
+      await this.ensureRecovered();
+    }
     const base = this.baseURL;
     if (!base) {
       throw new Error('CatNode 配置包服务未运行');
@@ -143,6 +233,9 @@ class CatNodeRuntimeService {
         this.child = null;
         this.controlPort = 0;
         this.serverPort = 0;
+        if (!this.shuttingDown && this.lastBundleDir) {
+          this.scheduleAutoRecovery();
+        }
       }
     });
 
