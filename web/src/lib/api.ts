@@ -3,6 +3,7 @@ import type {
   BackupImportResult,
   CategoryContent,
   ConfigResponse,
+  DanmakuAutoMatchResponse,
   DanmakuItem,
   DanmakuSearchAnime,
   DanmakuSettings,
@@ -268,25 +269,76 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(patch),
     }),
+  testDanmakuSource: (payload: { sourceId?: string; apiBase?: string }) =>
+    request<{ ok: boolean; latencyMs: number; animeCount: number; message: string }>(
+      '/api/danmaku/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  setDanmakuBinding: (
+    key: string,
+    binding: {
+      providerId: string;
+      providerLabel: string;
+      animeId: string;
+      animeTitle: string;
+    } | null,
+  ) =>
+    request<{ ok: boolean; bindingCount: number }>('/api/danmaku/binding', {
+      method: 'POST',
+      body: JSON.stringify({ key, binding }),
+    }),
+  clearDanmakuBindings: () =>
+    request<{ ok: boolean; bindingCount: number }>('/api/danmaku/bindings', {
+      method: 'DELETE',
+    }),
   fetchDanmakuUrl: (url: string) =>
     request<{ items: DanmakuItem[]; count: number }>(
       `/api/danmaku/fetch?url=${encodeURIComponent(url)}`,
     ),
-  searchDanmaku: (keyword: string, episode?: string) => {
+  searchDanmaku: (keyword: string, episode?: string, sourceId?: string) => {
     const params = new URLSearchParams({ keyword });
     if (episode) params.set('episode', episode);
+    if (sourceId) params.set('sourceId', sourceId);
     return request<{ animes: DanmakuSearchAnime[] }>(`/api/danmaku/search?${params.toString()}`);
   },
-  fetchDanmakuEpisode: (episodeId: string) =>
-    request<{ items: DanmakuItem[]; count: number }>(
-      `/api/danmaku/episode/${encodeURIComponent(episodeId)}`,
-    ),
-  autoDanmaku: (title: string, episode?: string) => {
-    const params = new URLSearchParams({ title });
-    if (episode) params.set('episode', episode);
-    return request<{ items: DanmakuItem[]; count: number; sourceLabel: string | null }>(
-      `/api/danmaku/auto?${params.toString()}`,
+  fetchDanmakuEpisode: (episodeId: string, providerId?: string) => {
+    const params = new URLSearchParams();
+    if (providerId) params.set('providerId', providerId);
+    const qs = params.toString();
+    return request<{ items: DanmakuItem[]; count: number }>(
+      `/api/danmaku/episode/${encodeURIComponent(episodeId)}${qs ? `?${qs}` : ''}`,
     );
+  },
+  autoDanmaku: (opts: {
+    title: string;
+    episode?: string;
+    tmdbTitle?: string;
+    originalTitle?: string;
+    year?: string;
+    season?: number;
+    episodeNumber?: number;
+    mediaType?: TMDBMediaType;
+    episodeCount?: number;
+    bindingKey?: string;
+    sourceId?: string;
+    ignoreBinding?: boolean;
+  }) => {
+    const params = new URLSearchParams({ title: opts.title });
+    if (opts.episode) params.set('episode', opts.episode);
+    if (opts.tmdbTitle) params.set('tmdbTitle', opts.tmdbTitle);
+    if (opts.originalTitle) params.set('originalTitle', opts.originalTitle);
+    if (opts.year) params.set('year', opts.year);
+    if (opts.season !== undefined) params.set('season', String(opts.season));
+    if (opts.episodeNumber !== undefined) params.set('episodeNumber', String(opts.episodeNumber));
+    if (opts.mediaType) params.set('mediaType', opts.mediaType);
+    if (opts.episodeCount !== undefined) params.set('episodeCount', String(opts.episodeCount));
+    if (opts.bindingKey) params.set('bindingKey', opts.bindingKey);
+    if (opts.sourceId) params.set('sourceId', opts.sourceId);
+    if (opts.ignoreBinding) params.set('ignoreBinding', '1');
+    return request<DanmakuAutoMatchResponse>(`/api/danmaku/auto?${params.toString()}`);
   },
 
   // Site Management

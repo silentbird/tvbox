@@ -33,7 +33,9 @@ import { ArtPlayerView } from '../components/ArtPlayerView';
 import { DanmakuModal } from '../components/DanmakuModal';
 import { SkipConfigModal } from '../components/SkipConfigModal';
 import type {
+  DanmakuCandidate,
   DanmakuItem,
+  DanmakuSearchAnime,
   DanmakuSettings,
   MediaProbeInfo,
   PlayResolveResponse,
@@ -94,7 +96,7 @@ export function PlayPage() {
     enabled: Boolean(decodedSiteKey && decodedVodId),
   });
 
-  const { data: tmdbRes } = useQuery({
+  const { data: tmdbRes, isLoading: tmdbLoading } = useQuery({
     queryKey: ['tmdb', 'detail', tmdbType, tmdbId, tmdbSeason],
     queryFn: () => api.tmdbDetail(tmdbType!, tmdbId!, tmdbSeason),
     enabled: Boolean(tmdbType && tmdbId),
@@ -163,14 +165,22 @@ export function PlayPage() {
     speed: 7,
     area: 50,
     apiBase: '',
+    activeSourceId: 'auto',
+    customSources: [],
+    bindings: {},
   });
   const [danmakuItems, setDanmakuItems] = useState<DanmakuItem[]>([]);
   const [danmakuSourceLabel, setDanmakuSourceLabel] = useState<string | null>(null);
+  const [danmakuCandidates, setDanmakuCandidates] = useState<DanmakuCandidate[]>([]);
+  const [activeDanmakuCandidateId, setActiveDanmakuCandidateId] = useState<string | null>(null);
+  const [danmakuNotice, setDanmakuNotice] = useState<string | null>(null);
+  const [danmakuUsedBinding, setDanmakuUsedBinding] = useState(false);
   const [danmakuLoading, setDanmakuLoading] = useState(false);
   const [showDanmakuModal, setShowDanmakuModal] = useState(false);
   const [selectedParseName, setSelectedParseName] = useState<string>('');
   const danmakuEnabledRef = useRef<boolean>(true);
   danmakuEnabledRef.current = danmakuSettings.enabled;
+  const danmakuReqSeqRef = useRef(0);
 
   useEffect(() => {
     if (serverDanmakuSettings) {
@@ -203,6 +213,7 @@ export function PlayPage() {
   const currentEpisodeName = currentEpisode?.name ?? '';
 
   const [resolved, setResolved] = useState<PlayResolveResponse | null>(null);
+  const [resolvedEpKey, setResolvedEpKey] = useState<string>('');
   const [probeInfo, setProbeInfo] = useState<MediaProbeInfo | null>(null);
   const [resolving, setResolving] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
@@ -327,10 +338,17 @@ export function PlayPage() {
       knownDurationRef.current = 0;
       setDanmakuItems([]);
       setDanmakuSourceLabel(null);
+      setDanmakuCandidates([]);
+      setActiveDanmakuCandidateId(null);
+      setDanmakuNotice(null);
+      setDanmakuUsedBinding(false);
+      setResolvedEpKey('');
       setNextCountdown(null);
       outroTriggeredRef.current = false;
       setMode('browser');
       setActiveUrl('');
+
+      const epKey = `${currentSourceFlag}|${currentEpisodeUrl}`;
 
       try {
         const res = await api.resolvePlay(
@@ -342,6 +360,7 @@ export function PlayPage() {
         );
         if (cancelled) return;
         setResolved(res);
+        setResolvedEpKey(epKey);
         // 默认优先浏览器直连（省 VPS 带宽且避开服务端风控）；带自定义 Header / 本地代理流 / 混合内容则自动走服务端代理
         if (canUseBrowserDirect(res)) {
           setMode('browser');
@@ -350,34 +369,6 @@ export function PlayPage() {
           setMode('direct');
           setActiveUrl(res.proxyUrl);
         }
-
-        // 加载弹幕：优先源站自带 danmaku，否则若已开启弹幕则自动从 CatNode 内置弹幕库/弹幕 API 匹配
-        const loadEpisodeDanmaku = async () => {
-          if (!danmakuEnabledRef.current) return;
-          setDanmakuLoading(true);
-          try {
-            if (res.danmaku) {
-              const dm = await api.fetchDanmakuUrl(res.danmaku);
-              if (!cancelled && dm.items.length > 0) {
-                setDanmakuItems(dm.items);
-                setDanmakuSourceLabel('源站自带弹幕');
-                return;
-              }
-            }
-            if (info?.vod_name) {
-              const autoDm = await api.autoDanmaku(info.vod_name, currentEpisodeName);
-              if (!cancelled && autoDm.items.length > 0) {
-                setDanmakuItems(autoDm.items);
-                setDanmakuSourceLabel(autoDm.sourceLabel || '自动匹配弹幕');
-              }
-            }
-          } catch {
-            // 弹幕加载失败不影响正常播放
-          } finally {
-            if (!cancelled) setDanmakuLoading(false);
-          }
-        };
-        void loadEpisodeDanmaku();
 
         // 后台异步探测格式，如发现 MKV / AC3 / DTS 提示用户一键转封装
         void api
@@ -663,6 +654,153 @@ export function PlayPage() {
   }, [currentSource?.episodes, epOverridesRes?.overrides, tmdbMeta]);
 
   const currentEpisodeDisplay = formattedEpisodes[epIdx]?.label || currentEpisode?.name || '';
+  const currentMatchedTmdbEp = formattedEpisodes[epIdx]?.tmdbEp ?? null;
+  const currentDanmakuBinding = danmakuSettings.bindings?.[skipKey] ?? null;
+
+  const runAutoDanmaku = useCallback(
+    async (opts?: { sourceId?: string; ignoreBinding?: boolean; preferSiteDanmakuUrl?: string }) => {
+      if (!info?.vod_name) return;
+      const reqSeq = ++danmakuReqSeqRef.current;
+      setDanmakuLoading(true);
+      setDanmakuNotice(null);
+      try {
+        if (opts?.preferSiteDanmakuUrl) {
+          try {
+            const dm = await api.fetchDanmakuUrl(opts.preferSiteDanmakuUrl);
+            if (reqSeq !== danmakuReqSeqRef.current) return;
+            if (dm.items.length > 0) {
+              setDanmakuItems(dm.items);
+              setDanmakuSourceLabel('源站自带弹幕');
+              setActiveDanmakuCandidateId(null);
+              setDanmakuUsedBinding(false);
+              return;
+            }
+          } catch {
+            // 源站自带弹幕拉取失败时继续走弹幕库自动匹配
+          }
+        }
+
+        const autoDm = await api.autoDanmaku({
+          title: info.vod_name,
+          episode: currentEpisodeName,
+          tmdbTitle: tmdbMeta?.title,
+          originalTitle: tmdbMeta?.originalTitle,
+          year: tmdbMeta?.releaseDate?.slice(0, 4) || info.vod_year,
+          season: tmdbType === 'tv' ? tmdbSeason : undefined,
+          episodeNumber: currentMatchedTmdbEp?.number,
+          mediaType: tmdbType ?? undefined,
+          episodeCount: currentSource?.episodes.length,
+          bindingKey: skipKey,
+          sourceId: opts?.sourceId,
+          ignoreBinding: opts?.ignoreBinding,
+        });
+        if (reqSeq !== danmakuReqSeqRef.current) return;
+
+        setDanmakuCandidates(autoDm.candidates ?? []);
+        setDanmakuNotice(autoDm.notice ?? null);
+        setDanmakuUsedBinding(Boolean(autoDm.usedBinding));
+        if (autoDm.items.length > 0) {
+          setDanmakuItems(autoDm.items);
+          setDanmakuSourceLabel(autoDm.sourceLabel || '自动匹配弹幕');
+          setActiveDanmakuCandidateId(autoDm.activeCandidateId ?? null);
+        } else {
+          setDanmakuItems([]);
+          setDanmakuSourceLabel(null);
+          setActiveDanmakuCandidateId(null);
+        }
+      } catch {
+        // 弹幕加载失败不影响正常播放
+      } finally {
+        if (reqSeq === danmakuReqSeqRef.current) {
+          setDanmakuLoading(false);
+        }
+      }
+    },
+    [
+      info?.vod_name,
+      info?.vod_year,
+      currentEpisodeName,
+      tmdbMeta?.title,
+      tmdbMeta?.originalTitle,
+      tmdbMeta?.releaseDate,
+      tmdbType,
+      tmdbSeason,
+      currentMatchedTmdbEp?.number,
+      currentSource?.episodes.length,
+      skipKey,
+    ],
+  );
+
+  // 独立触发开播自动匹配弹幕：等待当前集播放解析完成且 TMDB 元数据就绪（若有），不干扰视频播放
+  const currentEpKey =
+    currentSourceFlag && currentEpisodeUrl ? `${currentSourceFlag}|${currentEpisodeUrl}` : '';
+  useEffect(() => {
+    if (!currentEpKey || resolvedEpKey !== currentEpKey) return;
+    if (!danmakuEnabledRef.current) return;
+    if (tmdbType && tmdbId && tmdbLoading) return;
+    void runAutoDanmaku({ preferSiteDanmakuUrl: resolved?.danmaku || undefined });
+  }, [currentEpKey, resolvedEpKey, resolved?.danmaku, tmdbType, tmdbId, tmdbLoading, runAutoDanmaku]);
+
+  const handlePickDanmakuCandidate = useCallback(
+    async (cand: DanmakuCandidate, lockShow: boolean) => {
+      const reqSeq = ++danmakuReqSeqRef.current;
+      const res = await api.fetchDanmakuEpisode(cand.episodeId, cand.providerId);
+      if (reqSeq !== danmakuReqSeqRef.current) return;
+      if (res.items.length === 0) {
+        throw new Error('该备选分集暂无有效弹幕，请尝试其他候选');
+      }
+      setDanmakuItems(res.items);
+      setDanmakuSourceLabel(`${cand.animeTitle} · ${cand.episodeTitle}（${cand.providerLabel}）`);
+      setActiveDanmakuCandidateId(cand.id);
+      setDanmakuNotice(null);
+      if (lockShow && skipKey) {
+        await api.setDanmakuBinding(skipKey, {
+          providerId: cand.providerId,
+          providerLabel: cand.providerLabel,
+          animeId: cand.animeId,
+          animeTitle: cand.animeTitle,
+        });
+        setDanmakuUsedBinding(true);
+        await queryClient.invalidateQueries({ queryKey: ['danmaku', 'settings'] });
+      }
+    },
+    [skipKey, queryClient],
+  );
+
+  const handlePickSearchEpisode = useCallback(
+    async (anime: DanmakuSearchAnime, episodeId: string, episodeTitle: string, lockShow: boolean) => {
+      const reqSeq = ++danmakuReqSeqRef.current;
+      const res = await api.fetchDanmakuEpisode(episodeId, anime.providerId);
+      if (reqSeq !== danmakuReqSeqRef.current) return;
+      if (res.items.length === 0) {
+        throw new Error('该分集暂无有效弹幕');
+      }
+      const candId = `${anime.providerId}:${episodeId}`;
+      setDanmakuItems(res.items);
+      setDanmakuSourceLabel(`${anime.animeTitle} · ${episodeTitle}（${anime.providerLabel}）`);
+      setActiveDanmakuCandidateId(candId);
+      setDanmakuNotice(null);
+      if (lockShow && skipKey) {
+        await api.setDanmakuBinding(skipKey, {
+          providerId: anime.providerId,
+          providerLabel: anime.providerLabel,
+          animeId: anime.animeId,
+          animeTitle: anime.animeTitle,
+        });
+        setDanmakuUsedBinding(true);
+        await queryClient.invalidateQueries({ queryKey: ['danmaku', 'settings'] });
+      }
+    },
+    [skipKey, queryClient],
+  );
+
+  const handleClearDanmakuBinding = useCallback(async () => {
+    if (!skipKey) return;
+    await api.setDanmakuBinding(skipKey, null);
+    setDanmakuUsedBinding(false);
+    await queryClient.invalidateQueries({ queryKey: ['danmaku', 'settings'] });
+    await runAutoDanmaku({ ignoreBinding: true });
+  }, [skipKey, queryClient, runAutoDanmaku]);
 
   const externalLinks = useMemo(
     () => (resolved ? getExternalPlayerLinks(resolved.proxyUrl) : []),
@@ -980,7 +1118,11 @@ export function PlayPage() {
                       ? 'border border-amber-400/40 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
                       : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
                   }`}
-                  title="弹幕显示设置、在线搜索或加载 XML 弹幕"
+                  title={
+                    danmakuSourceLabel
+                      ? `当前弹幕：${danmakuSourceLabel}（点击切换备选或调整设置）`
+                      : '弹幕显示设置、切换备选弹幕库或在线搜索'
+                  }
                 >
                   {danmakuLoading ? (
                     <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
@@ -1253,16 +1395,29 @@ export function PlayPage() {
         defaultUrl={resolved?.danmaku || ''}
         loadedCount={danmakuItems.length}
         sourceLabel={danmakuSourceLabel}
+        notice={danmakuNotice}
+        matching={danmakuLoading}
+        candidates={danmakuCandidates}
+        activeCandidateId={activeDanmakuCandidateId}
+        currentBinding={currentDanmakuBinding}
+        usedBinding={danmakuUsedBinding}
         settings={danmakuSettings}
         onClose={() => setShowDanmakuModal(false)}
         onUpdateSettings={handleUpdateDanmakuSettings}
+        onRematch={opts => runAutoDanmaku(opts)}
+        onPickCandidate={handlePickDanmakuCandidate}
+        onPickSearchEpisode={handlePickSearchEpisode}
+        onClearBinding={handleClearDanmakuBinding}
         onLoadDanmaku={(items, label) => {
           setDanmakuItems(items);
           setDanmakuSourceLabel(label);
+          setActiveDanmakuCandidateId(null);
+          setDanmakuNotice(null);
         }}
         onClearDanmaku={() => {
           setDanmakuItems([]);
           setDanmakuSourceLabel(null);
+          setActiveDanmakuCandidateId(null);
         }}
       />
     </div>

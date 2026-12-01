@@ -127,16 +127,20 @@ export async function fetchWithSafeRedirects(
   options: {
     method: string;
     headers: Record<string, string>;
+    body?: string;
     timeoutMs: number;
     allowCatNodeLocal: boolean;
   },
 ): Promise<{ response: Response; finalUrl: string }> {
   let currentUrl = rawUrl;
+  let method = options.method;
+  let body = options.body;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     await assertSafeTargetUrl(currentUrl, options.allowCatNodeLocal);
     const res = await fetch(currentUrl, {
-      method: options.method,
+      method,
       headers: options.headers,
+      body,
       redirect: 'manual',
       signal: AbortSignal.timeout(options.timeoutMs),
     });
@@ -148,6 +152,10 @@ export async function fetchWithSafeRedirects(
           await res.body?.cancel();
         } catch {
           // ignore
+        }
+        if ((res.status === 301 || res.status === 302 || res.status === 303) && method.toUpperCase() === 'POST') {
+          method = 'GET';
+          body = undefined;
         }
         currentUrl = new URL(location, currentUrl).toString();
         continue;

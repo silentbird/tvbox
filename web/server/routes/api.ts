@@ -940,11 +940,79 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   // 弹幕设置与弹幕数据拉取/搜索
-  app.get('/api/danmaku/settings', async () => store.getDanmakuSettings());
+  app.get('/api/danmaku/settings', async () => {
+    const settings = store.getDanmakuSettings();
+    return {
+      ...settings,
+      sources: danmakuService.getAvailableSources(),
+      bindingCount: Object.keys(settings.bindings).length,
+    };
+  });
 
   app.post('/api/danmaku/settings', async req => {
     const body = (req.body ?? {}) as Partial<DanmakuSettings>;
-    return store.updateDanmakuSettings(body);
+    const updated = store.updateDanmakuSettings(body);
+    return {
+      ...updated,
+      sources: danmakuService.getAvailableSources(),
+      bindingCount: Object.keys(updated.bindings).length,
+    };
+  });
+
+  app.post('/api/danmaku/test', async (req, reply) => {
+    const body = (req.body ?? {}) as { sourceId?: string; apiBase?: string };
+    try {
+      return await danmakuService.testSource({
+        sourceId: body.sourceId,
+        apiBase: body.apiBase,
+      });
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        reply.code(403).send({ error: err.message });
+        return;
+      }
+      reply.code(400).send({ error: err instanceof Error ? err.message : '弹幕库测试失败' });
+    }
+  });
+
+  app.post('/api/danmaku/binding', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      key?: string;
+      binding?: {
+        providerId?: string;
+        providerLabel?: string;
+        animeId?: string;
+        animeTitle?: string;
+      } | null;
+    };
+    const key = body.key?.trim();
+    if (!key) {
+      reply.code(400).send({ error: '缺少剧集标识 key' });
+      return;
+    }
+    if (body.binding === null) {
+      const bindings = store.setDanmakuBinding(key, null);
+      return { ok: true, binding: null, bindingCount: Object.keys(bindings).length };
+    }
+    const b = body.binding;
+    if (!b?.providerId?.trim() || !b?.animeId?.trim() || !b?.animeTitle?.trim()) {
+      reply.code(400).send({ error: '缺少有效的弹幕作品绑定信息' });
+      return;
+    }
+    const nextBinding = {
+      providerId: b.providerId.trim(),
+      providerLabel: b.providerLabel?.trim() || b.providerId.trim(),
+      animeId: b.animeId.trim(),
+      animeTitle: b.animeTitle.trim(),
+      updatedAt: Date.now(),
+    };
+    const bindings = store.setDanmakuBinding(key, nextBinding);
+    return { ok: true, binding: nextBinding, bindingCount: Object.keys(bindings).length };
+  });
+
+  app.delete('/api/danmaku/bindings', async () => {
+    store.clearDanmakuBindings();
+    return { ok: true, bindingCount: 0 };
   });
 
   app.get('/api/danmaku/fetch', async (req, reply) => {
@@ -966,12 +1034,12 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   app.get('/api/danmaku/search', async (req, reply) => {
-    const query = req.query as { keyword?: string; episode?: string };
+    const query = req.query as { keyword?: string; episode?: string; sourceId?: string };
     if (!query.keyword?.trim()) {
       return { animes: [] };
     }
     try {
-      const animes = await danmakuService.search(query.keyword, query.episode);
+      const animes = await danmakuService.search(query.keyword, query.episode, query.sourceId);
       return { animes };
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : '搜索弹幕失败' });
@@ -980,8 +1048,9 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   app.get('/api/danmaku/episode/:episodeId', async (req, reply) => {
     const { episodeId } = req.params as { episodeId: string };
+    const query = req.query as { providerId?: string };
     try {
-      const items = await danmakuService.fetchByEpisodeId(episodeId);
+      const items = await danmakuService.fetchByEpisodeId(episodeId, query.providerId);
       return { items, count: items.length };
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : '获取分集弹幕失败' });
@@ -989,14 +1058,80 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   app.get('/api/danmaku/auto', async req => {
-    const query = req.query as { title?: string; episode?: string };
+    const query = req.query as {
+      title?: string;
+      episode?: string;
+      tmdbTitle?: string;
+      originalTitle?: string;
+      year?: string;
+      season?: string;
+      episodeNumber?: string;
+      mediaType?: string;
+      episodeCount?: string;
+      bindingKey?: string;
+      sourceId?: string;
+      ignoreBinding?: string;
+    };
     const title = (query.title || '').trim();
-    if (!title) return { items: [], count: 0, sourceLabel: null };
+    if (!title) {
+      return {
+        items: [],
+        count: 0,
+        sourceLabel: null,
+        activeCandidateId: null,
+        matchedProviderId: null,
+        matchedAnimeId: null,
+        matchedAnimeTitle: null,
+        usedBinding: false,
+        candidates: [],
+        notice: null,
+      };
+    }
+    const parsedSeason = Number.parseInt(query.season || '', 10);
+    const parsedEpNum = Number.parseInt(query.episodeNumber || '', 10);
+    const parsedEpCount = Number.parseInt(query.episodeCount || '', 10);
+    const mediaType: TMDBMediaType | undefined =
+      query.mediaType === 'movie' || query.mediaType === 'tv' ? query.mediaType : undefined;
     try {
-      const res = await danmakuService.autoMatch(title, query.episode);
-      return { items: res.items, count: res.items.length, sourceLabel: res.sourceLabel };
+      const res = await danmakuService.autoMatch({
+        title,
+        episode: query.episode,
+        tmdbTitle: query.tmdbTitle,
+        originalTitle: query.originalTitle,
+        year: query.year,
+        season: Number.isFinite(parsedSeason) ? parsedSeason : undefined,
+        episodeNumber: Number.isFinite(parsedEpNum) ? parsedEpNum : undefined,
+        mediaType,
+        episodeCount: Number.isFinite(parsedEpCount) ? parsedEpCount : undefined,
+        bindingKey: query.bindingKey,
+        sourceId: query.sourceId,
+        ignoreBinding: query.ignoreBinding === '1' || query.ignoreBinding === 'true',
+      });
+      return {
+        items: res.items,
+        count: res.items.length,
+        sourceLabel: res.sourceLabel,
+        activeCandidateId: res.activeCandidateId,
+        matchedProviderId: res.matchedProviderId,
+        matchedAnimeId: res.matchedAnimeId,
+        matchedAnimeTitle: res.matchedAnimeTitle,
+        usedBinding: res.usedBinding,
+        candidates: res.candidates,
+        notice: res.notice ?? null,
+      };
     } catch {
-      return { items: [], count: 0, sourceLabel: null };
+      return {
+        items: [],
+        count: 0,
+        sourceLabel: null,
+        activeCandidateId: null,
+        matchedProviderId: null,
+        matchedAnimeId: null,
+        matchedAnimeTitle: null,
+        usedBinding: false,
+        candidates: [],
+        notice: '自动匹配弹幕出错，可手动搜索或切换弹幕库',
+      };
     }
   });
 

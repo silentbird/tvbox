@@ -286,6 +286,30 @@ export interface AIMatchSettings {
   cachedCount?: number;
 }
 
+export interface DanmakuSourceConfig {
+  id: string;
+  name: string;
+  apiBase: string;
+  enabled: boolean;
+}
+
+export interface DanmakuProviderInfo {
+  id: string;
+  name: string;
+  type: 'auto' | 'builtin' | 'public' | 'custom';
+  available: boolean;
+  enabled: boolean;
+  apiBase?: string;
+}
+
+export interface DanmakuShowBinding {
+  providerId: string;
+  providerLabel: string;
+  animeId: string;
+  animeTitle: string;
+  updatedAt: number;
+}
+
 export interface DanmakuSettings {
   enabled: boolean;
   opacity: number;
@@ -293,6 +317,11 @@ export interface DanmakuSettings {
   speed: number;
   area: number;
   apiBase: string;
+  activeSourceId: string;
+  customSources: DanmakuSourceConfig[];
+  bindings?: Record<string, DanmakuShowBinding>;
+  sources?: DanmakuProviderInfo[];
+  bindingCount?: number;
 }
 
 export interface DanmakuItem {
@@ -306,10 +335,40 @@ export interface DanmakuSearchAnime {
   animeId: string;
   animeTitle: string;
   typeDescription?: string;
+  providerId: string;
+  providerLabel: string;
   episodes: Array<{
     episodeId: string;
     episodeTitle: string;
   }>;
+}
+
+export interface DanmakuCandidate {
+  id: string;
+  providerId: string;
+  providerLabel: string;
+  animeId: string;
+  animeTitle: string;
+  episodeId: string;
+  episodeTitle: string;
+  typeDescription?: string;
+  score: number;
+  rawScore: number;
+  reasons: string[];
+  fromBinding?: boolean;
+}
+
+export interface DanmakuAutoMatchResponse {
+  items: DanmakuItem[];
+  count: number;
+  sourceLabel: string | null;
+  activeCandidateId: string | null;
+  matchedProviderId: string | null;
+  matchedAnimeId: string | null;
+  matchedAnimeTitle: string | null;
+  usedBinding: boolean;
+  candidates: DanmakuCandidate[];
+  notice?: string | null;
 }
 
 export interface SitePrefs {

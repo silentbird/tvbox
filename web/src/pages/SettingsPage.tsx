@@ -10,6 +10,7 @@ import {
   Loader2,
   Lock,
   MessageSquareText,
+  Plus,
   RefreshCw,
   Server,
   Sparkles,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { SiteManagerSection } from '../components/SiteManagerSection';
+import type { DanmakuSourceConfig } from '../lib/types';
 
 export function SettingsPage() {
   const queryClient = useQueryClient();
@@ -69,11 +71,15 @@ export function SettingsPage() {
 
   // 弹幕默认设置表单状态
   const [dmEnabled, setDmEnabled] = useState(true);
-  const [dmApiBase, setDmApiBase] = useState('');
+  const [dmActiveSourceId, setDmActiveSourceId] = useState('auto');
+  const [dmCustomSources, setDmCustomSources] = useState<DanmakuSourceConfig[]>([]);
+  const [dmNewName, setDmNewName] = useState('');
+  const [dmNewUrl, setDmNewUrl] = useState('');
   const [dmOpacity, setDmOpacity] = useState(0.85);
   const [dmFontSize, setDmFontSize] = useState(22);
   const [dmArea, setDmArea] = useState(50);
   const [dmBusy, setDmBusy] = useState(false);
+  const [dmTestingId, setDmTestingId] = useState<string | null>(null);
   const [dmMsg, setDmMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // 数据备份导入导出状态
@@ -107,7 +113,8 @@ export function SettingsPage() {
   useEffect(() => {
     if (!danmakuSettings) return;
     setDmEnabled(danmakuSettings.enabled);
-    setDmApiBase(danmakuSettings.apiBase);
+    setDmActiveSourceId(danmakuSettings.activeSourceId || 'auto');
+    setDmCustomSources(danmakuSettings.customSources ?? []);
     setDmOpacity(danmakuSettings.opacity);
     setDmFontSize(danmakuSettings.fontSize);
     setDmArea(danmakuSettings.area);
@@ -253,15 +260,72 @@ export function SettingsPage() {
     try {
       await api.updateDanmakuSettings({
         enabled: dmEnabled,
-        apiBase: dmApiBase,
+        activeSourceId: dmActiveSourceId,
+        customSources: dmCustomSources,
         opacity: dmOpacity,
         fontSize: dmFontSize,
         area: dmArea,
       });
       await queryClient.invalidateQueries({ queryKey: ['danmaku', 'settings'] });
-      setDmMsg({ type: 'ok', text: '弹幕默认设置已保存' });
+      setDmMsg({ type: 'ok', text: '弹幕设置已保存' });
     } catch (err) {
       setDmMsg({ type: 'err', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setDmBusy(false);
+    }
+  };
+
+  const handleAddDanmakuSource = () => {
+    const cleanedUrl = dmNewUrl.trim().replace(/\/+$/, '');
+    if (!cleanedUrl || !/^https?:\/\//i.test(cleanedUrl)) {
+      setDmMsg({ type: 'err', text: '请输入以 http:// 或 https:// 开头的弹幕 API 基地址' });
+      return;
+    }
+    if (dmCustomSources.some(s => s.apiBase.toLowerCase() === cleanedUrl.toLowerCase())) {
+      setDmMsg({ type: 'err', text: '该弹幕库地址已在列表中' });
+      return;
+    }
+    const id = `custom-${Date.now().toString(36)}`;
+    const name = dmNewName.trim() || `备选弹幕库 ${dmCustomSources.length + 1}`;
+    setDmCustomSources(prev => [...prev, { id, name, apiBase: cleanedUrl, enabled: true }]);
+    setDmNewName('');
+    setDmNewUrl('');
+    setDmMsg({ type: 'ok', text: `已添加「${name}」，点击下方“保存弹幕设置”生效` });
+  };
+
+  const handleRemoveDanmakuSource = (id: string) => {
+    setDmCustomSources(prev => prev.filter(s => s.id !== id));
+    if (dmActiveSourceId === id) {
+      setDmActiveSourceId('auto');
+    }
+  };
+
+  const handleToggleDanmakuSource = (id: string) => {
+    setDmCustomSources(prev => prev.map(s => (s.id === id ? { ...s, enabled: !s.enabled } : s)));
+  };
+
+  const handleTestDanmakuSource = async (opts: { key: string; sourceId?: string; apiBase?: string }) => {
+    setDmTestingId(opts.key);
+    setDmMsg(null);
+    try {
+      const res = await api.testDanmakuSource({ sourceId: opts.sourceId, apiBase: opts.apiBase });
+      setDmMsg({ type: 'ok', text: res.message });
+    } catch (err) {
+      setDmMsg({ type: 'err', text: err instanceof Error ? err.message : '弹幕库测试失败' });
+    } finally {
+      setDmTestingId(null);
+    }
+  };
+
+  const handleClearDanmakuBindings = async () => {
+    setDmBusy(true);
+    setDmMsg(null);
+    try {
+      await api.clearDanmakuBindings();
+      await queryClient.invalidateQueries({ queryKey: ['danmaku', 'settings'] });
+      setDmMsg({ type: 'ok', text: '已清空所有作品弹幕匹配记忆' });
+    } catch (err) {
+      setDmMsg({ type: 'err', text: err instanceof Error ? err.message : '清空失败' });
     } finally {
       setDmBusy(false);
     }
@@ -608,9 +672,9 @@ export function SettingsPage() {
           <div className="flex items-center gap-2">
             <MessageSquareText className="h-4 w-4 text-amber-400" />
             <div>
-              <h2 className="text-base font-medium text-white">弹幕默认设置</h2>
+              <h2 className="text-base font-medium text-white">弹幕库与默认设置</h2>
               <p className="mt-0.5 text-xs text-zinc-400">
-                支持源站自带弹幕自动加载，也可填写自建弹幕 API（兼容弹弹play / danmu_api）供播放页搜索。
+                支持自动多维评分匹配、同剧记忆锁定，也可配置多个自定义/备选弹幕 API（兼容弹弹play / danmu_api）随时切换。
               </p>
             </div>
           </div>
@@ -625,19 +689,149 @@ export function SettingsPage() {
           </label>
         </div>
 
-        <form onSubmit={handleSaveDanmaku} className="space-y-3.5">
-          <label className="block">
-            <span className="mb-1 block text-xs text-zinc-400">
-              自定义弹幕 API 地址（可选，留空自动优先使用 CatNode 内置弹幕库，其次使用公共弹幕库）
-            </span>
-            <input
-              type="text"
-              value={dmApiBase}
-              onChange={e => setDmApiBase(e.target.value)}
-              placeholder="https://your-danmu-api.example.com"
-              className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
-            />
-          </label>
+        <form onSubmit={handleSaveDanmaku} className="space-y-4">
+          {/* 首选弹幕库策略 */}
+          <div className="rounded-xl border border-white/8 bg-black/20 p-3.5">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-zinc-200">默认弹幕库策略</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={dmTestingId !== null || !sysInfo?.catNodeRunning}
+                  onClick={() => void handleTestDanmakuSource({ key: 'catnode', sourceId: 'catnode' })}
+                  className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10 disabled:opacity-40"
+                >
+                  {dmTestingId === 'catnode' ? '测试中...' : '测试 CatNode'}
+                </button>
+                <button
+                  type="button"
+                  disabled={dmTestingId !== null}
+                  onClick={() => void handleTestDanmakuSource({ key: 'public', sourceId: 'public' })}
+                  className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10 disabled:opacity-40"
+                >
+                  {dmTestingId === 'public' ? '测试中...' : '测试公共库'}
+                </button>
+              </div>
+            </div>
+            <select
+              value={dmActiveSourceId}
+              onChange={e => setDmActiveSourceId(e.target.value)}
+              className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-xs text-white focus:border-amber-400/60 focus:outline-none"
+            >
+              <option value="auto" className="bg-zinc-900">
+                自动（优先已启用的自定义弹幕库 → CatNode 内置 → 公共弹幕库）
+              </option>
+              <option value="catnode" className="bg-zinc-900">
+                CatNode 内置弹幕库{sysInfo?.catNodeRunning ? '（运行中）' : '（未运行）'}
+              </option>
+              <option value="public" className="bg-zinc-900">
+                公共弹幕库 (logvardanmu.konfan.cn)
+              </option>
+              {dmCustomSources.map(src => (
+                <option key={src.id} value={src.id} className="bg-zinc-900">
+                  自定义：{src.name}（{src.apiBase}）{src.enabled ? '' : ' [已停用]'}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* 自定义 / 备选弹幕库列表 */}
+          <div className="space-y-2.5 rounded-xl border border-white/8 bg-black/20 p-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-200">
+                自定义 / 备选弹幕库（{dmCustomSources.length}）
+              </span>
+              <span className="text-[11px] text-zinc-500">
+                添加后可在播放页弹幕弹窗里随时切换
+              </span>
+            </div>
+
+            {dmCustomSources.length > 0 && (
+              <div className="space-y-1.5">
+                {dmCustomSources.map(src => (
+                  <div
+                    key={src.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-black/30 px-3 py-2 text-xs"
+                  >
+                    <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={src.enabled}
+                        onChange={() => handleToggleDanmakuSource(src.id)}
+                        className="h-3.5 w-3.5 shrink-0 accent-amber-400"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-medium text-white">{src.name}</span>
+                          {dmActiveSourceId === src.id && (
+                            <span className="shrink-0 rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                              当前首选
+                            </span>
+                          )}
+                        </div>
+                        <p className="truncate text-[11px] text-zinc-500">{src.apiBase}</p>
+                      </div>
+                    </label>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {dmActiveSourceId !== src.id && src.enabled && (
+                        <button
+                          type="button"
+                          onClick={() => setDmActiveSourceId(src.id)}
+                          className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-zinc-300 hover:border-amber-400/40 hover:text-amber-200"
+                        >
+                          设为首选
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={dmTestingId !== null}
+                        onClick={() =>
+                          void handleTestDanmakuSource({ key: src.id, apiBase: src.apiBase })
+                        }
+                        className="rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-zinc-300 hover:bg-white/10 disabled:opacity-40"
+                      >
+                        {dmTestingId === src.id ? '测试中...' : '测试'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveDanmakuSource(src.id)}
+                        className="rounded-lg p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
+                        title="移除此弹幕库"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-[140px_1fr_auto]">
+              <input
+                type="text"
+                value={dmNewName}
+                onChange={e => setDmNewName(e.target.value)}
+                placeholder="名称（如 自建 danmu_api）"
+                className="rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              />
+              <input
+                type="text"
+                value={dmNewUrl}
+                onChange={e => setDmNewUrl(e.target.value)}
+                placeholder="https://your-danmu-api.example.com"
+                className="rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleAddDanmakuSource}
+                disabled={!dmNewUrl.trim()}
+                className="inline-flex items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/10 px-3.5 py-2 text-xs font-medium text-white hover:bg-white/15 disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                添加备选
+              </button>
+            </div>
+          </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <label className="block text-xs">
@@ -687,14 +881,29 @@ export function SettingsPage() {
             </label>
           </div>
 
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={dmBusy}
-              className="rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
-            >
-              保存弹幕设置
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-zinc-500">
+              已记住 {danmakuSettings?.bindingCount ?? 0} 部作品的手动弹幕锁定
+            </span>
+            <div className="flex items-center gap-2">
+              {(danmakuSettings?.bindingCount ?? 0) > 0 && (
+                <button
+                  type="button"
+                  disabled={dmBusy}
+                  onClick={() => void handleClearDanmakuBindings()}
+                  className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-50"
+                >
+                  清空匹配记忆
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={dmBusy}
+                className="rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
+              >
+                保存弹幕设置
+              </button>
+            </div>
           </div>
           {dmMsg && (
             <div
