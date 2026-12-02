@@ -17,6 +17,7 @@
 | `v0.4.1` | 观影状态管理（想看 / 正在追 / 已看） | ✅ | 收藏升级为三态观影清单、播放联动自动流转状态、片单分栏与追剧进度、找片隐藏已看 |
 | `v0.5.0` | 转码进阶、多音轨与字幕生态 | ❌ | 音轨切换、MKV 内封字幕提取、转码自由 Seek 与外网清晰度档位、本地/在线字幕搜索 |
 | `v0.6.0` | 直播（IPTV + EPG）与 PWA | ❌ | M3U/TXT/JSON 直播页、EPG 节目单、PWA 桌面/移动端安装与全屏体验 |
+| `v0.7.0` | 多协议源站兼容（全量链接支持） | ❌ | 加密/隐写配置解码、BasicAuth/多仓、XBPQ/Python/DRPY/type=4 原生引擎、安卓 JAR 桥接方案 |
 
 ---
 
@@ -157,3 +158,33 @@
 ### 3. PWA 支持
 - [ ] **Web App Manifest & 图标**：补充 `manifest.webmanifest`、桌面/Apple Touch 图标、`theme-color` 及 Safari `apple-mobile-web-app-capable` 元信息。
 - [ ] **离线外壳与安装体验**：配置轻量 Service Worker 缓存前端静态资源，手机/平板/桌面「添加到主屏幕」后可全屏无地址栏启动观影。
+
+---
+
+## v0.7.0 — 多协议源站兼容（支持更多 TVBox / 短剧 / 加密配置链接） ❌
+
+> 目标：尽可能打通 [源站.txt](./源站.txt) 中的各类接口，按「配置拉取解码 → 原生可执行规则引擎 → 安卓 DEX `.jar` 桥接」分阶段推进。
+
+### 1. 配置拉取、鉴权与解码层（`config.ts`）
+- [ ] **URL 内嵌 BasicAuth 与 `okhttp` UA 回退**：
+  - 自动剥离 `http://user:pass@host/...` 凭据并转为 `Authorization: Basic` 请求头（兼容猫爪自建域名等带账密源）。
+  - 拉取配置返回 HTML 导航页或失败时，自动切换 `User-Agent: okhttp/3.15` 重试（兼容王二小、饭太硬、肥猫等 UA 校验源）。
+- [ ] **TVBox 加密 / 隐写配置自动解包**：
+  - 支持 `**Base64` 图片/文本隐写格式解码（如饭太硬）。
+  - 支持 TVBox `AES-128-CBC` 十六进制加密（`2423...2324`）自动解密（如肥猫）。
+  - 支持相对路径 `ext` / `spider` 按配置源基址补全，以及多仓格式（`{ urls: [...] }`）仓内选源切换。
+- [ ] **多源分组收藏与快捷切换**：支持保存多条源站配置并分组管理（CatNode / 短剧 / 采集源等），设置页一键切换与测活。
+
+### 2. 原生扩展爬虫引擎（`spider.ts`）
+- [ ] **补齐 `type=0`（XML 采集）与 `type=4`（远程 HTTP 爬虫）**：直接接入苹果 CMS XML 接口及远程 HTTP Spider API（兼容 `szyyds` 中的 XML 站及各类远程爬虫）。
+- [ ] **原生 `csp_XBPQ` 规则引擎（TypeScript）**：按 `ext` 中的 JSON 规则实现 `home` / `category` / `detail` / `search` / `play`，无需 `.jar` 即可原生跑通 `box.ufuzi`（35/35 短剧站）与 `gh-proxy` 乐哥短剧（38/41 短剧站）。
+- [ ] **Python 爬虫（`*.py` / Pyramid）运行器**：通过服务端 Python3 子进程加载 TVBox `Spider` 基类脚本（覆盖 `gh-proxy` 中的 `py星芽短剧`、`py河马短剧` 等 Python 爬虫；Docker 镜像按需内置 Python3 依赖）。
+- [ ] **`drpy` / JS 规则源支持（`type=3` JS）**：支持常见的 `drpy2.min.js` 等纯 JS 规则源，复用服务端 JS 沙箱执行。
+
+### 3. 安卓 DEX `.jar` 爬虫兼容（饭太硬 / 肥猫 / 王二小 `csp_*Guard`）
+> 说明：饭太硬、肥猫、王二小的 `csp_*` 站点为编译后的 Android DEX `.jar`（含 Dalvik 字节码、Android API 依赖及部分加壳保护），Node.js 无法直接执行，需独立桥接或运行时承载。
+- [ ] **外部 Spider 桥接网关（推荐轻量方案）**：支持配置局域网安卓设备（TVBox / OK影视）或社区 HTTP Spider 桥接服务地址，将 `type=3` `.jar` 请求转发为标准 `type=4` JSON 接口供 Web 端统一播放。
+- [ ] **JVM / DEX Sidecar 可行性调研**：评估在 Mac mini / Docker 中通过独立 Java Sidecar（`dex2jar` + Android Stub）加载无强 Native `.so` 依赖的常规 `.jar` 爬虫，记录兼容性边界与维护成本。
+
+### 4. 前端站点协议标识与容错体验
+- [ ] **站点协议标签与不支持项分级展示**：在站点列表与设置页清晰标识每个站点的运行时类型（`CatNode` / `JSON` / `XML` / `XBPQ` / `Python` / `远程HTTP` / `仅安卓JAR`），默认过滤或置灰当前不可执行站点，避免用户点进后满屏报错。

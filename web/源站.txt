@@ -1,0 +1,119 @@
+# TVBox / CatNode 源站测试记录
+# 测试时间：2026-12-02
+# 说明：
+# - [Web可用]：可在本仓库 Web 端（CatNode 原生配置包，或含 type=1 JSON 采集源的明文配置）直接使用
+# - [仅安卓/OK影视]：配置为 type=3 Java JAR 爬虫或含 TVBox 专有加密/隐写，适用于安卓 TVBox / OK影视
+# - [不稳定]：源站 302 跳转正常，但目标图床金山云 CDN（oss4liview.moji.com）部分边缘节点会触发 ECONNRESET/限流，切换节点或重试后可恢复
+# - [失效]：超时、404 或域名无法解析
+
+================================================================================
+一、魔力云播 / 猫爪（iOS & 本项目 Web 端原生 CatNode 配置包）
+================================================================================
+
+[可用 | 推荐 | Web可用]
+魔力云播专用接口（凯速镜像）
+https://9280.kstore.vip/cat/index.js.md5
+- 状态：HTTP 200（index.js 6.34MB，index.config.js 200，MD5 校验一致 d8e69da8c37a29afe50fdc8de9dbf268）
+- 适用：本项目 Web 端（推荐首选）、魔力云播、iOS 猫爪
+
+[不稳定 | 不推荐 | Web不支持URL内嵌账密]
+猫爪（常规top）
+http://wexfnw:wexfnw@cat.xn--4kq62z5rby2qupq9ub.top/index.js.md5
+猫爪（987xyz）
+http://wexfnw:wexfnw@cat.999888987.xyz/index.js.md5
+猫爪（123xyz）
+http://wexfnw:wexfnw@cat.999888123.xyz/index.js.md5
+- 状态：index.js.md5 返回 200（与凯速镜像 MD5 完全相同），index.js 302 跳转至 oss4liview.moji.com（金山云 CDN），部分边缘节点或并发请求时易触发 ECONNRESET，并非永久失效；且 Web 端原生 fetch 不支持 URL 内嵌账号密码，建议统一改用上方凯速镜像
+
+================================================================================
+二、短剧 & 综合明文 JSON 接口
+================================================================================
+
+[可用 | Web可用(含type=1采集源)]
+综合影视（szyyds，原列在短剧下，实测为综合影视源）
+https://szyyds.cn/tv/x.json
+- 状态：HTTP 200（约 257ms，明文 JSON，共 62 站点：15 个 type=1 直连 JSON 采集源 + 1 个 type=0 + 46 个 type=3）
+- 适用：本项目 Web 端（可直接导入使用其中的 15 个 type=1 站点）、安卓 TVBox / OK影视
+
+[可用 | 仅安卓/OK影视]
+短剧（乐哥甄选 / gh-proxy）
+https://gh-proxy.com/https://raw.githubusercontent.com/lege0001/TVbox/main/TV/dj.json
+- 状态：HTTP 200（约 545ms，明文 JSON，41 个短剧站点，均为 type=3 爬虫）
+
+短剧（夫子短剧频道）
+http://box.ufuzi.com/tv/qq/%E7%9F%AD%E5%89%A7%E9%A2%91%E9%81%93/api.json
+- 状态：HTTP 200（约 317ms，明文 JSON，35 个短剧站点，均为 type=3 爬虫）
+
+[失效]
+短剧（124.71.189.194）
+http://124.71.189.194/a1.json
+- 状态：连接超时（UND_ERR_CONNECT_TIMEOUT）
+
+================================================================================
+三、王二小放牛娃（OK影视 / 安卓 TVBox 专用）
+================================================================================
+
+[可用 | 推荐 | 仅安卓/OK影视]
+牛二（新接口防屏蔽 / 凯速）
+https://9280.kstore.vip/newwex.json
+- 状态：HTTP 200（约 544ms，HTTPS 直连，明文 JSON，95 站点，均为 type=3，更新日期 20261127）
+
+牛二（凯速）
+https://9280.kstore.vip/wex.json
+- 状态：HTTP 200（约 750ms，HTTPS 直连，明文 JSON，95 站点，均为 type=3，与 newwex.json 内容一致）
+
+[不稳定 | 仅安卓/OK影视 | 跳转图床频繁重置]
+牛二（新接口-中文top）
+http://new.王二小放牛娃.top
+牛二（新接口-123xyz）
+http://new.999888123.xyz
+牛二（新接口-987xyz）
+http://new.999888987.xyz
+牛二（中文top）
+http://tvbox.王二小放牛娃.top
+牛二（常规top）
+http://tvbox.xn--4kq62z5rby2qupq9ub.top
+牛二（1数字xyz）
+http://tv.999888987.xyz/
+牛二（2数字xyz）
+http://tv.999888123.xyz/
+- 状态：使用 okhttp UA 请求均返回 302 跳转至 oss4liview.moji.com（同上 95 站点明文 JSON；浏览器打开为“唐三接口导航”）。实测该域名走金山云 CDN（ks-cdn.com），部分边缘节点（如 59.56.23.1/9）或并发访问时会触发 ECONNRESET，调度到正常节点（如 115.238.237.240）后可秒回 200；凯速 JSON 内的 spider.jar 同样托管在该图床，安卓端拉取失败时重试换节点即可（缓存后按 MD5 复用）
+
+================================================================================
+四、饭太硬（安卓 TVBox / OK影视 专用）
+================================================================================
+
+[可用 | 仅安卓/OK影视]
+饭太硬（cc）
+http://www.饭太硬.cc/tv
+饭太硬（net）
+http://www.饭太硬.net/tv
+饭太硬（art）
+http://www.饭太硬.art/tv
+饭太硬（888484.xyz）
+http://fty.888484.xyz/tv
+饭太硬（333232.xyz）
+http://fty.333232.xyz/tv
+- 状态：HTTP 200，采用 TVBox **Base64 隐写格式，解码后共 50 个 type=3 站点（cc / 888484 / 333232 需 okhttp UA，浏览器访问显示导航页）
+
+[失效]
+饭太硬（xxooo.cf）
+http://fty.xxooo.cf/tv
+- 状态：域名无法解析（ENOTFOUND）
+
+饭太硬防屏蔽（江苏/郑州专用 AtomGit BMP）
+https://raw.atomgit.com/xxxooo/fan/blobs/cef5f441c422cffe4852e0fc8b102f9be6d2bb2b/in.bmp
+- 状态：HTTP 404（文件已失效或被删除）
+
+================================================================================
+五、肥猫（安卓 TVBox / OK影视 专用）
+================================================================================
+
+[可用 | 仅安卓/OK影视]
+肥猫（主）
+http://肥猫.net/tv
+肥猫（备一）
+http://hello.肥猫.net
+肥猫（备二）
+http://肥猫.net
+- 状态：HTTP 200，采用 TVBox AES-128-CBC 十六进制加密，解密后共 41 个 type=3 站点（备一/备二需 okhttp UA，浏览器访问显示导航页）
