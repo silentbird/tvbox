@@ -1,10 +1,10 @@
 import { lazy, Suspense } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { api } from './lib/api';
 import { AuthGate } from './components/AuthGate';
-import { Navbar } from './components/Navbar';
+import { MobileBottomNav, Navbar } from './components/Navbar';
 import { HomePage } from './pages/HomePage';
 
 const SearchPage = lazy(() => import('./pages/SearchPage').then(m => ({ default: m.SearchPage })));
@@ -24,7 +24,34 @@ const SettingsPage = lazy(() =>
 function RouteFallback() {
   return (
     <div className="flex min-h-[60vh] items-center justify-center">
-      <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
+      <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
+    </div>
+  );
+}
+
+function AppShell() {
+  const { pathname } = useLocation();
+  const isPlayRoute = pathname.startsWith('/play/');
+
+  return (
+    <div className="min-h-[100dvh] bg-[#0b0c10] text-zinc-100">
+      <Navbar />
+      <main className={isPlayRoute ? 'safe-bottom' : 'pb-mobile-nav'}>
+        <Suspense fallback={<RouteFallback />}>
+          <Routes>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/search" element={<SearchPage />} />
+            <Route path="/detail/:siteKey/:vodId" element={<DetailPage />} />
+            <Route path="/tmdb/:mediaType/:id" element={<TMDBDetailPage />} />
+            <Route path="/play/:siteKey/:vodId" element={<PlayPage />} />
+            <Route path="/history" element={<HistoryPage />} />
+            <Route path="/favorites" element={<FavoritesPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
+      </main>
+      {!isPlayRoute && <MobileBottomNav />}
     </div>
   );
 }
@@ -39,8 +66,8 @@ export function App() {
 
   if (isLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0b0c10]">
-        <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
+      <div className="flex min-h-[100dvh] items-center justify-center bg-[#0b0c10]">
+        <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
       </div>
     );
   }
@@ -57,24 +84,7 @@ export function App() {
 
   return (
     <BrowserRouter>
-      <div className="min-h-screen bg-[#0b0c10] text-zinc-100">
-        <Navbar />
-        <main>
-          <Suspense fallback={<RouteFallback />}>
-            <Routes>
-              <Route path="/" element={<HomePage />} />
-              <Route path="/search" element={<SearchPage />} />
-              <Route path="/detail/:siteKey/:vodId" element={<DetailPage />} />
-              <Route path="/tmdb/:mediaType/:id" element={<TMDBDetailPage />} />
-              <Route path="/play/:siteKey/:vodId" element={<PlayPage />} />
-              <Route path="/history" element={<HistoryPage />} />
-              <Route path="/favorites" element={<FavoritesPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </Suspense>
-        </main>
-      </div>
+      <AppShell />
     </BrowserRouter>
   );
 }

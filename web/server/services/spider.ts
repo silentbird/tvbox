@@ -15,6 +15,7 @@ import { catNodeRuntime } from './catnode.js';
 import { cmsXmlCategory, cmsXmlDetail, cmsXmlHome, cmsXmlSearch } from './cmsXml.js';
 import { configService, isSiteExecutable } from './config.js';
 import { jarBridgeService } from './jarBridge.js';
+import { jsSpiderManager, runJsSpider } from './jsSpider.js';
 import { runPythonSpider } from './pythonSpider.js';
 import { store } from './store.js';
 import { xbpqCategory, xbpqDetail, xbpqHome, xbpqPlay, xbpqSearch } from './xbpq.js';
@@ -175,6 +176,7 @@ class SpiderService {
 
   resetCache(): void {
     this.initializedCatSites.clear();
+    jsSpiderManager.resetCache();
   }
 
   private async callCatNode(
@@ -277,12 +279,30 @@ class SpiderService {
     }
 
     const rawUrl = extractPlayUrl(data.url);
+    const mappedUrl = mapUrl(rawUrl);
+    const jxFlag = Number(data.jx ?? 0);
+    let parseFlag = Number(data.parse ?? 0);
+    if (jxFlag === 1) {
+      parseFlag = 1;
+    } else if (
+      parseFlag === 1 &&
+      /\.(?:m3u8|mp4|flv|mkv|webm|mpd|ts)(?:[?#].*)?$/i.test(mappedUrl)
+    ) {
+      parseFlag = 0;
+    }
+
+    let danmaku = typeof data.danmaku === 'string' ? data.danmaku : undefined;
+    if (danmaku && /^https?:\/\/(?:127\.0\.0\.1|localhost):9978\/proxy\?/i.test(danmaku)) {
+      const m = danmaku.match(/[?&]url=(https?:\/\/.+)$/i);
+      danmaku = m?.[1] ? decodeURIComponent(m[1]) : undefined;
+    }
+
     return {
-      url: mapUrl(rawUrl),
+      url: mappedUrl,
       header,
-      parse: Number(data.parse ?? 0),
+      parse: parseFlag,
       flag,
-      danmaku: typeof data.danmaku === 'string' ? data.danmaku : undefined,
+      danmaku,
       format: typeof data.format === 'string' ? data.format : undefined,
       subs,
     };
@@ -345,6 +365,17 @@ class SpiderService {
       };
     }
 
+    if (site.runtime === 'drpy-js') {
+      const data = await runJsSpider(site, 'home', { filter });
+      return {
+        categories: normalizeCategories(data.class),
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        filters: normalizeFilters(data.filters),
+      };
+    }
+
     if (site.runtime === 'android-jar') {
       const { data } = await jarBridgeService.callSpider(site, 'home', { filter });
       return {
@@ -358,7 +389,7 @@ class SpiderService {
 
     throw new Error(
       site.unavailableReason ||
-        `站点 "${site.name}" (type=${site.type}) 暂不支持，当前支持 CatNode / JSON / XML / XBPQ / Python / 远程 HTTP`,
+        `站点 "${site.name}" (type=${site.type}) 暂不支持，当前支持 CatNode / JSON / XML / XBPQ / Python / JS(DRPY) / 远程 HTTP`,
     );
   }
 
@@ -446,6 +477,18 @@ class SpiderService {
       };
     }
 
+    if (site.runtime === 'drpy-js') {
+      const data = await runJsSpider(site, 'category', { tid, page, filter, extend });
+      return {
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        page: Number(data.page ?? page),
+        pageCount: Number(data.pagecount ?? 1),
+        total: Number(data.total ?? 0),
+      };
+    }
+
     if (site.runtime === 'android-jar') {
       const { data } = await jarBridgeService.callSpider(site, 'category', { tid, page, filter, extend });
       return {
@@ -484,6 +527,9 @@ class SpiderService {
       list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
     } else if (site.runtime === 'python') {
       const data = await runPythonSpider(site, 'detail', { id });
+      list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
+    } else if (site.runtime === 'drpy-js') {
+      const data = await runJsSpider(site, 'detail', { id });
       list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
     } else if (site.runtime === 'android-jar') {
       const { data } = await jarBridgeService.callSpider(site, 'detail', { id });
@@ -536,6 +582,13 @@ class SpiderService {
 
     if (site.runtime === 'python') {
       const data = await runPythonSpider(site, 'search', { keyword, quick, page });
+      return Array.isArray(data.list)
+        ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+        : [];
+    }
+
+    if (site.runtime === 'drpy-js') {
+      const data = await runJsSpider(site, 'search', { keyword, quick, page });
       return Array.isArray(data.list)
         ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
         : [];
@@ -624,6 +677,23 @@ class SpiderService {
 
     if (site.runtime === 'python') {
       const data = await runPythonSpider(site, 'play', { flag, id });
+      return this.normalizePlayResult(data, flag);
+    }
+
+    if (site.runtime === 'drpy-js') {
+      const vipFlags = [
+        'qiyi',
+        'iqiyi',
+        'qq',
+        'youku',
+        'mgtv',
+        'bilibili',
+        'sohu',
+        'letv',
+        'pptv',
+        'migu',
+      ];
+      const data = await runJsSpider(site, 'play', { flag, id, flags: vipFlags });
       return this.normalizePlayResult(data, flag);
     }
 

@@ -4,6 +4,7 @@ export type SiteRuntime =
   | 'cms-xml'
   | 'xbpq'
   | 'python'
+  | 'drpy-js'
   | 'remote-http'
   | 'android-jar'
   | 'unsupported';
@@ -183,7 +184,7 @@ export interface PlayResolveResponse {
   proxyUrl: string;
   rawUrl: string;
   hasCustomHeaders?: boolean;
-  streamType?: 'auto' | 'hls' | 'flv';
+  streamType?: 'auto' | 'hls' | 'flv' | 'dash';
   parse: number;
   usedParseName?: string;
   availableParses?: string[];

@@ -31,6 +31,7 @@ function resolveRemoteAdbTarget(): string {
 
 const REMOTE_ADB_TARGET = resolveRemoteAdbTarget();
 const APK_DOWNLOAD_URL = (process.env.JAR_BRIDGE_APK_URL || DEFAULT_RELEASE_APK_URL).trim();
+const HOST_DAEMON_URL = (process.env.JAR_BRIDGE_DAEMON_URL || '').trim().replace(/\/+$/, '');
 
 interface BridgeHealthPayload {
   ok?: boolean;
@@ -190,12 +191,59 @@ class JarBridgeService {
     this.idleTimer.unref();
   }
 
+  private shouldDelegateToHostDaemon(cfg: JarBridgeSettings): boolean {
+    return cfg.mode === 'emulator' && !resolveEmulatorBin() && Boolean(HOST_DAEMON_URL);
+  }
+
+  private async fetchHostDaemon<T>(
+    reqPath: string,
+    options: { method?: 'GET' | 'POST'; body?: unknown; timeoutMs?: number } = {},
+  ): Promise<T> {
+    const res = await fetch(`${HOST_DAEMON_URL}${reqPath}`, {
+      method: options.method ?? 'GET',
+      headers: options.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: AbortSignal.timeout(options.timeoutMs ?? 5_000),
+    });
+    const text = await res.text();
+    let data: unknown = {};
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // ignore
+    }
+    if (!res.ok) {
+      const msg =
+        data && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string'
+          ? (data as { error: string }).error
+          : `宿主机守护进程请求失败 (HTTP ${res.status})`;
+      throw new Error(msg);
+    }
+    return data as T;
+  }
+
   getSettings(): JarBridgeSettings {
     return store.getJarBridgeSettings();
   }
 
   updateSettings(patch: Partial<JarBridgeSettings>): JarBridgeSettings {
     const updated = store.updateJarBridgeSettings(patch);
+    if (this.shouldDelegateToHostDaemon(updated)) {
+      void this.fetchHostDaemon('/settings', {
+        method: 'POST',
+        body: {
+          avdName: updated.avdName,
+          memoryMb: updated.memoryMb,
+          idleShutdownMinutes: updated.idleShutdownMinutes,
+          autoStart: updated.autoStart,
+        },
+        timeoutMs: 3_000,
+      }).catch(() => {});
+      if (!updated.enabled && this.state === 'running') {
+        void this.stop().catch(() => {});
+      }
+      return updated;
+    }
     if (!updated.enabled && this.state === 'running' && updated.mode === 'emulator') {
       void this.stop().catch(() => {});
     }
@@ -205,6 +253,9 @@ class JarBridgeService {
   private getEffectiveBridgeUrl(cfg: JarBridgeSettings): string | null {
     if (cfg.mode === 'external') {
       return cfg.externalUrl ? cfg.externalUrl.replace(/\/+$/, '') : null;
+    }
+    if (this.shouldDelegateToHostDaemon(cfg)) {
+      return HOST_DAEMON_URL;
     }
     return `http://127.0.0.1:${LOCAL_FORWARD_PORT}`;
   }
@@ -236,6 +287,63 @@ class JarBridgeService {
   async getStatus(refreshHealth = true): Promise<JarBridgeStatus> {
     const cfg = store.getJarBridgeSettings();
     const bridgeUrl = this.getEffectiveBridgeUrl(cfg);
+
+    if (this.shouldDelegateToHostDaemon(cfg)) {
+      try {
+        const remote = await this.fetchHostDaemon<Partial<JarBridgeStatus>>('/status', {
+          timeoutMs: 2_000,
+        });
+        this.state = remote.state ?? 'stopped';
+        this.startedAt = remote.startedAt ?? null;
+        this.lastUsedAt = remote.lastUsedAt ?? null;
+        this.lastError = remote.lastError ?? null;
+        return {
+          enabled: cfg.enabled,
+          mode: cfg.mode,
+          state: this.state,
+          bridgeUrl: HOST_DAEMON_URL,
+          avdName: remote.avdName ?? cfg.avdName,
+          avdExists: Boolean(remote.avdExists),
+          emulatorAvailable: Boolean(remote.emulatorAvailable),
+          apkBuilt: Boolean(remote.apkBuilt),
+          pid: remote.pid ?? null,
+          memoryMb: remote.memoryMb ?? cfg.memoryMb,
+          idleShutdownMinutes: remote.idleShutdownMinutes ?? cfg.idleShutdownMinutes,
+          autoStart: remote.autoStart ?? cfg.autoStart,
+          startedAt: remote.startedAt ?? null,
+          lastUsedAt: remote.lastUsedAt ?? null,
+          idleRemainingSec: remote.idleRemainingSec ?? null,
+          loadedJars: remote.loadedJars ?? 0,
+          loadedSpiders: remote.loadedSpiders ?? 0,
+          androidVersion: remote.androidVersion,
+          abi: remote.abi,
+          lastError: remote.lastError ?? null,
+        };
+      } catch {
+        this.state = 'stopped';
+        return {
+          enabled: cfg.enabled,
+          mode: cfg.mode,
+          state: 'stopped',
+          bridgeUrl: HOST_DAEMON_URL,
+          avdName: cfg.avdName,
+          avdExists: false,
+          emulatorAvailable: false,
+          apkBuilt: false,
+          pid: null,
+          memoryMb: cfg.memoryMb,
+          idleShutdownMinutes: cfg.idleShutdownMinutes,
+          autoStart: cfg.autoStart,
+          startedAt: null,
+          lastUsedAt: null,
+          idleRemainingSec: null,
+          loadedJars: 0,
+          loadedSpiders: 0,
+          lastError: `无法连接宿主机模拟器守护进程 (${HOST_DAEMON_URL})`,
+        };
+      }
+    }
+
     const emulatorBin = resolveEmulatorBin();
     const adbBin = resolveAdbBin();
     const apkPath = resolveBridgeApkPath();
@@ -484,6 +592,28 @@ class JarBridgeService {
       return this.getStatus(false);
     }
 
+    if (this.shouldDelegateToHostDaemon(cfg)) {
+      this.startPromise = (async () => {
+        this.state = 'starting';
+        this.lastError = null;
+        await this.fetchHostDaemon('/settings', {
+          method: 'POST',
+          body: {
+            avdName: cfg.avdName,
+            memoryMb: cfg.memoryMb,
+            idleShutdownMinutes: cfg.idleShutdownMinutes,
+            autoStart: cfg.autoStart,
+          },
+          timeoutMs: 3_000,
+        }).catch(() => {});
+        await this.fetchHostDaemon('/start', { method: 'POST', timeoutMs: 165_000 });
+        return this.getStatus(true);
+      })().finally(() => {
+        this.startPromise = null;
+      });
+      return this.startPromise;
+    }
+
     this.startPromise = this.doStartEmulator(cfg).finally(() => {
       this.startPromise = null;
     });
@@ -646,6 +776,20 @@ class JarBridgeService {
   }
 
   async stop(): Promise<JarBridgeStatus> {
+    const cfg = store.getJarBridgeSettings();
+    if (this.shouldDelegateToHostDaemon(cfg)) {
+      try {
+        await this.fetchHostDaemon('/stop', { method: 'POST', timeoutMs: 15_000 });
+      } catch {
+        // ignore
+      }
+      this.state = 'stopped';
+      this.startedAt = null;
+      this.lastUsedAt = null;
+      this.lastError = null;
+      return this.getStatus(true);
+    }
+
     const adbBin = resolveAdbBin();
     const serial = this.activeSerial || (adbBin ? await this.findBootedEmulatorSerial(adbBin) : null);
 
@@ -696,6 +840,17 @@ class JarBridgeService {
       }
       this.lastUsedAt = Date.now();
       return bridgeUrl;
+    }
+
+    if (this.shouldDelegateToHostDaemon(cfg)) {
+      if (this.state !== 'running') {
+        if (!cfg.autoStart) {
+          throw new Error('无头安卓模拟器未运行，请在设置页点击「启动无头模拟器」或开启自动唤醒');
+        }
+        await this.start();
+      }
+      this.lastUsedAt = Date.now();
+      return HOST_DAEMON_URL;
     }
 
     if (this.state === 'running') {

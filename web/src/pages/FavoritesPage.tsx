@@ -10,7 +10,6 @@ import {
   Play,
   PlayCircle,
   Search,
-  Sparkles,
   Star,
   Trash2,
   X,
@@ -205,18 +204,18 @@ export function FavoritesPage() {
   };
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 pb-16 pt-6 sm:px-6">
+    <div className="mx-auto max-w-[1440px] px-4 pb-10 pt-4 sm:px-6 sm:pb-16 sm:pt-6">
       {/* 标题与分栏 Tab */}
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
+      <div className="mb-4 flex flex-col gap-3 sm:mb-5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4">
         <div className="flex items-center gap-2.5">
-          <Bookmark className="h-5 w-5 text-amber-400" />
-          <h1 className="text-xl font-semibold text-white">我的片单</h1>
-          <span className="rounded-full bg-white/8 px-2.5 py-0.5 text-xs text-zinc-400 tabular-nums">
+          <Bookmark className="h-5 w-5 text-amber-400" strokeWidth={1.75} />
+          <h1 className="text-lg font-semibold text-white sm:text-xl">我的片单</h1>
+          <span className="rounded-md bg-white/8 px-2 py-0.5 text-xs text-zinc-400 tabular-nums">
             {counts.all}
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-white/8 bg-white/[0.03] p-1">
+        <div className="no-scrollbar flex items-center gap-1 overflow-x-auto rounded-xl border border-white/8 bg-[#12141a] p-1">
           {TABS.map(tab => {
             const active = activeTab === tab.id;
             const count = counts[tab.id];
@@ -225,9 +224,9 @@ export function FavoritesPage() {
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors ${
                   active
-                    ? 'bg-amber-400 text-zinc-950 shadow-sm'
+                    ? 'bg-amber-400 text-zinc-950'
                     : 'text-zinc-300 hover:bg-white/8 hover:text-white'
                 }`}
               >
@@ -236,7 +235,7 @@ export function FavoritesPage() {
                 )}
                 <span>{tab.label}</span>
                 <span
-                  className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none tabular-nums ${
+                  className={`rounded px-1.5 py-0.5 text-[11px] leading-none tabular-nums ${
                     active ? 'bg-black/15 text-zinc-950' : 'bg-white/8 text-zinc-400'
                   }`}
                 >
@@ -249,10 +248,10 @@ export function FavoritesPage() {
       </div>
 
       {/* 筛选与排序栏 */}
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/8 bg-white/[0.025] px-4 py-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1 text-xs">
-            <span className="mr-1 text-zinc-500">类型</span>
+      <div className="mb-5 flex flex-col gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-3.5 sm:mb-6 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4 sm:py-3">
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
+          <div className="no-scrollbar flex items-center gap-1 overflow-x-auto text-xs">
+            <span className="mr-1 shrink-0 text-zinc-500">类型</span>
             {(
               [
                 { value: 'all', label: '全部' },
@@ -264,9 +263,9 @@ export function FavoritesPage() {
                 key={opt.value}
                 type="button"
                 onClick={() => setMediaFilter(opt.value)}
-                className={`rounded-lg px-2.5 py-1 transition ${
+                className={`h-8 shrink-0 rounded-lg px-2.5 transition-colors ${
                   mediaFilter === opt.value
-                    ? 'bg-amber-400/20 font-medium text-amber-300 ring-1 ring-amber-400/40'
+                    ? 'bg-amber-400/18 font-medium text-amber-300 ring-1 ring-amber-400/35'
                     : 'text-zinc-400 hover:bg-white/8 hover:text-zinc-200'
                 }`}
               >
@@ -275,10 +274,10 @@ export function FavoritesPage() {
             ))}
           </div>
 
-          <div className="h-4 w-px bg-white/10" />
+          <div className="hidden h-4 w-px bg-white/10 sm:block" />
 
-          <div className="flex items-center gap-1 text-xs">
-            <span className="mr-1 text-zinc-500">排序</span>
+          <div className="no-scrollbar flex items-center gap-1 overflow-x-auto text-xs">
+            <span className="mr-1 shrink-0 text-zinc-500">排序</span>
             {(
               [
                 { value: 'updatedAt', label: '最近更新' },
@@ -290,7 +289,7 @@ export function FavoritesPage() {
                 key={opt.value}
                 type="button"
                 onClick={() => setSortBy(opt.value)}
-                className={`rounded-lg px-2.5 py-1 transition ${
+                className={`h-8 shrink-0 rounded-lg px-2.5 transition-colors ${
                   sortBy === opt.value
                     ? 'bg-white/14 font-medium text-white'
                     : 'text-zinc-400 hover:bg-white/8 hover:text-zinc-200'
@@ -303,29 +302,32 @@ export function FavoritesPage() {
         </div>
 
         <div className="relative w-full sm:w-56">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+          <Search
+            className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500"
+            strokeWidth={1.75}
+          />
           <input
             type="search"
             value={keyword}
             onChange={e => setKeyword(e.target.value)}
-            placeholder="筛片名或短评..."
-            className="w-full rounded-xl border border-white/10 bg-black/25 py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
+            placeholder="筛片名或短评"
+            className="h-9 w-full rounded-lg border border-white/10 bg-black/25 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
           />
         </div>
       </div>
 
       {isLoading ? (
-        <div className="flex min-h-[260px] items-center justify-center">
+        <div className="flex min-h-[240px] items-center justify-center">
           <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
         </div>
       ) : filteredItems.length === 0 ? (
-        <div className="rounded-2xl border border-white/8 bg-white/[0.02] p-14 text-center text-sm text-zinc-400">
+        <div className="rounded-2xl border border-white/8 bg-[#12141a] p-10 text-center text-sm text-zinc-400 sm:p-14">
           {allItems.length === 0
-            ? '片单还是空的，在影片详情页点击「想看 / 正在追 / 已看」即可加入管理。'
-            : '当前筛选条件下暂无影片。'}
+            ? '片单还是空的，在影片详情页点击「想看 / 正在追 / 已看」即可加入管理'
+            : '当前筛选条件下暂无影片'}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
           {filteredItems.map(item => {
             const poster = proxyImageUrl(item.vodPic);
             const detailUrl = buildDetailUrl(item);
@@ -349,33 +351,33 @@ export function FavoritesPage() {
             return (
               <div
                 key={item.id}
-                className="group flex gap-3.5 rounded-2xl border border-white/8 bg-white/[0.025] p-3.5 transition hover:border-white/15 hover:bg-white/[0.04]"
+                className="group flex gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-3 transition-colors hover:border-white/16 sm:gap-3.5 sm:p-3.5"
               >
                 {/* 海报 */}
                 <button
                   type="button"
                   onClick={() => navigate(detailUrl)}
-                  className="relative h-36 w-24 shrink-0 overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/10"
+                  className="relative h-32 w-20 shrink-0 overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 sm:h-36 sm:w-24"
                 >
                   {poster ? (
                     <img
                       src={poster}
                       alt={item.vodName}
                       loading="lazy"
-                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      className="h-full w-full object-cover"
                     />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center text-zinc-600">
-                      <Film className="h-7 w-7" />
+                      <Film className="h-6 w-6" strokeWidth={1.5} />
                     </div>
                   )}
                   <span
-                    className={`absolute left-1.5 top-1.5 rounded px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-md ${WATCH_STATUS_META[item.status].badgeClass}`}
+                    className={`absolute left-1.5 top-1.5 rounded px-1.5 py-0.5 text-[11px] font-medium backdrop-blur-sm ${WATCH_STATUS_META[item.status].badgeClass}`}
                   >
                     {WATCH_STATUS_META[item.status].shortLabel}
                   </span>
                   {item.personalRating && (
-                    <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-0.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 backdrop-blur-md">
+                    <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-0.5 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 tabular-nums backdrop-blur-sm">
                       <Star className="h-2.5 w-2.5 fill-current" />
                       {item.personalRating}
                     </span>
@@ -389,7 +391,7 @@ export function FavoritesPage() {
                       <button
                         type="button"
                         onClick={() => navigate(detailUrl)}
-                        className="line-clamp-1 text-left text-sm font-semibold text-white transition hover:text-amber-300"
+                        className="line-clamp-1 text-left text-sm font-medium text-white transition-colors hover:text-amber-300"
                       >
                         {item.vodName}
                       </button>
@@ -411,13 +413,12 @@ export function FavoritesPage() {
                         </span>
                       )}
                       {newEpCount > 0 && (
-                        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/18 px-1.5 py-0.5 font-medium text-emerald-300 ring-1 ring-emerald-400/30">
-                          <Sparkles className="h-2.5 w-2.5" />
-                          更新至第 {updateInfo.airedEpisodes} 集 · +{newEpCount} 集未看
+                        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/18 px-1.5 py-0.5 font-medium text-emerald-300 ring-1 ring-emerald-400/25 tabular-nums">
+                          更新至第 {updateInfo.airedEpisodes} 集 · +{newEpCount} 未看
                         </span>
                       )}
                       {newEpCount === 0 && updateInfo && item.status === 'watching' && (
-                        <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-zinc-400">
+                        <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-zinc-400 tabular-nums">
                           已播 {updateInfo.airedEpisodes}
                           {updateInfo.totalEpisodes > updateInfo.airedEpisodes
                             ? `/${updateInfo.totalEpisodes}`
@@ -427,11 +428,11 @@ export function FavoritesPage() {
                       )}
                     </div>
 
-                    {/* 追剧进度条（关联观看历史） */}
+                    {/* 追剧进度条 */}
                     {matchedHistory && (
                       <div className="mt-2 rounded-lg border border-white/6 bg-black/25 px-2.5 py-1.5">
                         <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="truncate text-zinc-300">
+                          <span className="truncate text-zinc-300 tabular-nums">
                             看到 {matchedHistory.episodeName || `第 ${matchedHistory.episodeIndex + 1} 集`}
                             {matchedHistory.duration > 0
                               ? progressPct >= 95
@@ -442,7 +443,7 @@ export function FavoritesPage() {
                           <button
                             type="button"
                             onClick={() => navigate(buildResumePlayUrl(matchedHistory))}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-400/20 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition hover:bg-amber-400/30"
+                            className="inline-flex h-6 shrink-0 items-center gap-1 rounded bg-amber-400/20 px-2 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-400/30"
                           >
                             <Play className="h-2.5 w-2.5 fill-current" />
                             续播
@@ -468,7 +469,7 @@ export function FavoritesPage() {
                   </div>
 
                   {/* 底部状态切换与操作 */}
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-2.5">
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-white/6 pt-2">
                     <div className="inline-flex items-center gap-1">
                       {QUICK_STATUSES.map(({ value, label, Icon }) => {
                         const active = item.status === value;
@@ -478,7 +479,7 @@ export function FavoritesPage() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleStatusChange(item, value)}
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                               active
                                 ? WATCH_STATUS_META[value].pillActiveClass
                                 : 'border-transparent bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
@@ -496,7 +497,7 @@ export function FavoritesPage() {
                         type="button"
                         onClick={() => openEditor(item)}
                         title="编辑个人评分与短评"
-                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-zinc-400 transition hover:bg-white/10 hover:text-amber-200"
+                        className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-zinc-400 transition-colors hover:bg-white/10 hover:text-amber-200"
                       >
                         <MessageSquare className="h-3 w-3" />
                         {item.personalRating || item.note ? '编辑' : '短评'}
@@ -506,7 +507,8 @@ export function FavoritesPage() {
                         disabled={isBusy}
                         onClick={() => void handleRemove(item.id)}
                         title="移出片单"
-                        className="rounded-md p-1 text-zinc-500 transition hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-50"
+                        aria-label="移出片单"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -519,25 +521,25 @@ export function FavoritesPage() {
         </div>
       )}
 
-      {/* 个人评分/短评编辑弹窗 */}
+      {/* 个人评分/短评编辑弹窗（手机端底部抽屉） */}
       {editingItem && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           onClick={() => setEditingItem(null)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-white/12 bg-[#12141a] p-5 shadow-2xl"
+            className="safe-bottom w-full max-w-md rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 sm:rounded-2xl sm:border"
             onClick={e => e.stopPropagation()}
           >
             <div className="mb-4 flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <h2 className="truncate text-base font-semibold text-white">{editingItem.vodName}</h2>
+                <h2 className="truncate text-base font-medium text-white">{editingItem.vodName}</h2>
                 <p className="mt-0.5 text-xs text-zinc-400">记录你的个人评分与观影短评</p>
               </div>
               <button
                 type="button"
                 onClick={() => setEditingItem(null)}
-                className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -550,19 +552,19 @@ export function FavoritesPage() {
                   <button
                     type="button"
                     onClick={() => setRatingDraft(0)}
-                    className="text-zinc-500 hover:text-zinc-300"
+                    className="text-zinc-400 hover:text-zinc-200"
                   >
                     清除评分
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-10 gap-1.5">
+              <div className="grid grid-cols-5 gap-1.5 sm:grid-cols-10">
                 {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => (
                   <button
                     key={n}
                     type="button"
                     onClick={() => setRatingDraft(ratingDraft === n ? 0 : n)}
-                    className={`rounded-lg py-1.5 text-xs font-semibold tabular-nums transition ${
+                    className={`h-9 rounded-lg text-xs font-medium tabular-nums transition-colors sm:h-8 ${
                       ratingDraft === n
                         ? 'bg-amber-400 text-zinc-950'
                         : n <= ratingDraft
@@ -583,8 +585,8 @@ export function FavoritesPage() {
                 maxLength={300}
                 value={noteDraft}
                 onChange={e => setNoteDraft(e.target.value)}
-                placeholder="写点观影感受、看点记录..."
-                className="w-full resize-none rounded-xl border border-white/10 bg-black/30 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
+                placeholder="写点观影感受或看点记录"
+                className="w-full resize-none rounded-lg border border-white/10 bg-black/30 px-3 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
               />
             </div>
 
@@ -592,7 +594,7 @@ export function FavoritesPage() {
               <button
                 type="button"
                 onClick={() => setEditingItem(null)}
-                className="rounded-xl border border-white/10 px-4 py-2 text-xs text-zinc-300 hover:bg-white/10"
+                className="h-9 rounded-lg border border-white/10 px-4 text-xs text-zinc-300 hover:bg-white/10"
               >
                 取消
               </button>
@@ -600,7 +602,7 @@ export function FavoritesPage() {
                 type="button"
                 disabled={savingEdit}
                 onClick={() => void handleSaveEditor()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
               >
                 {savingEdit && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 保存

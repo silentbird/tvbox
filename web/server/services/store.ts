@@ -210,6 +210,47 @@ function inferLegacyStatus(
   return 'watching';
 }
 
+function sanitizeWatchHistory(raw: unknown): WatchHistoryItem[] {
+  if (!Array.isArray(raw)) return [];
+  const valid = raw
+    .filter(
+      (h): h is WatchHistoryItem =>
+        Boolean(
+          h &&
+            typeof h === 'object' &&
+            typeof (h as Partial<WatchHistoryItem>).siteKey === 'string' &&
+            typeof (h as Partial<WatchHistoryItem>).vodId === 'string' &&
+            typeof (h as Partial<WatchHistoryItem>).vodName === 'string',
+        ),
+    )
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+
+  const out: WatchHistoryItem[] = [];
+  const seenIds = new Set<string>();
+  const seenTmdb = new Set<string>();
+
+  for (const h of valid) {
+    const id = typeof h.id === 'string' && h.id.trim() ? h.id.trim() : `${h.siteKey}_${h.vodId}`;
+    const tmdbType = h.tmdbType === 'movie' || h.tmdbType === 'tv' ? h.tmdbType : undefined;
+    const tmdbId = Number.isFinite(h.tmdbId) ? Number(h.tmdbId) : undefined;
+    const tmdbSeason = Number.isFinite(h.tmdbSeason) ? Number(h.tmdbSeason) : undefined;
+    const tmdbKey = tmdbType && tmdbId ? `${tmdbType}:${tmdbId}` : null;
+
+    if (seenIds.has(id) || (tmdbKey && seenTmdb.has(tmdbKey))) continue;
+    seenIds.add(id);
+    if (tmdbKey) seenTmdb.add(tmdbKey);
+
+    out.push({
+      ...h,
+      id,
+      ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
+    });
+    if (out.length >= 200) break;
+  }
+
+  return out;
+}
+
 function sanitizeFavorites(raw: unknown, historyList: WatchHistoryItem[]): FavoriteItem[] {
   if (!Array.isArray(raw)) return [];
   const out: FavoriteItem[] = [];
@@ -494,7 +535,7 @@ class StoreService {
       const rawDanmaku = (parsed.danmaku ?? {}) as Partial<DanmakuSettings>;
       const lang =
         rawTmdb.language === 'zh-TW' || rawTmdb.language === 'en-US' ? rawTmdb.language : 'zh-CN';
-      const watchHistory = Array.isArray(parsed.watchHistory) ? parsed.watchHistory : [];
+      const watchHistory = sanitizeWatchHistory(parsed.watchHistory);
       return {
         siteName:
           typeof parsed.siteName === 'string' && parsed.siteName.trim()
@@ -723,14 +764,24 @@ class StoreService {
 
   upsertWatchHistory(item: Omit<WatchHistoryItem, 'id' | 'updatedAt'>): WatchHistoryItem {
     const id = `${item.siteKey}_${item.vodId}`;
+    const prevById = this.state.watchHistory.find(h => h.id === id);
+    const tmdbType = item.tmdbType ?? prevById?.tmdbType;
+    const tmdbId = item.tmdbId ?? prevById?.tmdbId;
+    const tmdbSeason = item.tmdbSeason ?? prevById?.tmdbSeason;
+
     const record: WatchHistoryItem = {
       ...item,
       id,
+      ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
       updatedAt: Date.now(),
     };
     this.state.watchHistory = [
       record,
-      ...this.state.watchHistory.filter(h => h.id !== id),
+      ...this.state.watchHistory.filter(
+        h =>
+          h.id !== id &&
+          !(tmdbType && tmdbId && h.tmdbType === tmdbType && h.tmdbId === tmdbId),
+      ),
     ].slice(0, 200);
     this.scheduleSave();
     return record;
@@ -1149,12 +1200,7 @@ class StoreService {
   } {
     const incomingApiHistory = sanitizeStringList(incomingRaw.apiHistory, 20);
     const incomingSearchHistory = sanitizeStringList(incomingRaw.searchHistory, 20);
-    const incomingHistory = Array.isArray(incomingRaw.watchHistory)
-      ? incomingRaw.watchHistory.filter(
-          (h): h is WatchHistoryItem =>
-            Boolean(h && typeof h.siteKey === 'string' && typeof h.vodId === 'string' && typeof h.vodName === 'string'),
-        )
-      : [];
+    const incomingHistory = sanitizeWatchHistory(incomingRaw.watchHistory);
     const incomingFavorites = sanitizeFavorites(incomingRaw.favorites, incomingHistory);
 
     if (mode === 'replace') {
@@ -1234,12 +1280,15 @@ class StoreService {
       this.state.searchHistory = sanitizeStringList([...this.state.searchHistory, ...incomingSearchHistory], 20);
 
       const historyMap = new Map<string, WatchHistoryItem>();
-      for (const h of this.state.watchHistory) historyMap.set(h.id, h);
+      const historyKeyOf = (h: WatchHistoryItem) =>
+        h.tmdbType && h.tmdbId ? `tmdb:${h.tmdbType}:${h.tmdbId}` : h.id || `${h.siteKey}_${h.vodId}`;
+      for (const h of this.state.watchHistory) historyMap.set(historyKeyOf(h), h);
       for (const h of incomingHistory) {
         const id = h.id || `${h.siteKey}_${h.vodId}`;
-        const prev = historyMap.get(id);
+        const k = historyKeyOf({ ...h, id });
+        const prev = historyMap.get(k);
         if (!prev || (h.updatedAt ?? 0) > (prev.updatedAt ?? 0)) {
-          historyMap.set(id, { ...h, id });
+          historyMap.set(k, { ...h, id });
         }
       }
       this.state.watchHistory = [...historyMap.values()]

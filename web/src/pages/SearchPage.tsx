@@ -5,10 +5,9 @@ import {
   ChevronDown,
   ChevronRight,
   Film,
-  Layers,
   Loader2,
+  RefreshCw,
   Search,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { api, subscribeSiteSearch, tmdbImageUrl } from '../lib/api';
@@ -19,7 +18,6 @@ import {
   lookupWatchFavorite,
   WATCH_STATUS_META,
 } from '../lib/watchStatus';
-import { MovieCard } from '../components/MovieCard';
 import type { MovieItem, TMDBMediaType, TMDBSearchItem } from '../lib/types';
 
 function tmdbItemId(item: TMDBSearchItem): string {
@@ -33,20 +31,14 @@ export function SearchPage() {
 
   const q = (params.get('q') || '').trim();
   useDocumentTitle(q ? `搜索：${q}` : '搜索');
-  const modeParam = params.get('mode'); // 'tmdb' | 'sites' | null
   const [input, setInput] = useState(q);
   const [mediaFilter, setMediaFilter] = useState<TMDBMediaType | null>(null);
   const [showOthers, setShowOthers] = useState(false);
+  const [retryEpoch, setRetryEpoch] = useState(0);
 
   useEffect(() => {
     setInput(q);
   }, [q]);
-
-  const { data: tmdbSettings } = useQuery({
-    queryKey: ['tmdb', 'settings'],
-    queryFn: api.getTmdbSettings,
-    staleTime: 60_000,
-  });
 
   const { data: favoritesData } = useQuery({
     queryKey: ['favorites'],
@@ -64,9 +56,7 @@ export function SearchPage() {
     queryFn: api.searchHistory,
   });
 
-  const useTmdbMode = modeParam === 'sites' ? false : modeParam === 'tmdb' ? true : (tmdbSettings?.enabled ?? true);
-
-  // TMDB 优先搜索状态（与 iOS TMDBSearchView 一致）
+  // 全站统一 TMDB 优先搜索
   const parsed = useMemo(() => parseTitle(q), [q]);
   const cleanQuery = parsed.query || q;
 
@@ -79,20 +69,8 @@ export function SearchPage() {
   const [totalSites, setTotalSites] = useState(0);
   const [siteSearchDone, setSiteSearchDone] = useState(false);
 
-  // 站点分组模式
-  const {
-    data: siteModeData,
-    isLoading: siteModeLoading,
-    error: siteModeError,
-  } = useQuery({
-    queryKey: ['spider', 'search', q],
-    queryFn: () => api.spiderSearch(q),
-    enabled: Boolean(q && !useTmdbMode),
-    staleTime: 60_000,
-  });
-
   useEffect(() => {
-    if (!q || !useTmdbMode) return;
+    if (!q) return;
     let cancelled = false;
 
     setTmdbItems([]);
@@ -152,7 +130,7 @@ export function SearchPage() {
       cancelled = true;
       unsubscribe();
     };
-  }, [q, cleanQuery, useTmdbMode, queryClient]);
+  }, [q, cleanQuery, queryClient, retryEpoch]);
 
   // 与 iOS TMDBSearchViewModel.assign 一致的归类逻辑
   const { matchedByTmdb, sureSitesByTmdb, others } = useMemo(() => {
@@ -209,15 +187,7 @@ export function SearchPage() {
     e.preventDefault();
     const trimmed = input.trim();
     if (!trimmed) return;
-    const next: Record<string, string> = { q: trimmed };
-    if (modeParam) next.mode = modeParam;
-    setParams(next);
-  };
-
-  const switchSearchMode = (mode: 'tmdb' | 'sites') => {
-    const next: Record<string, string> = { mode };
-    if (q) next.q = q;
-    setParams(next);
+    setParams({ q: trimmed });
   };
 
   const openTmdbDetail = (item: TMDBSearchItem) => {
@@ -233,114 +203,74 @@ export function SearchPage() {
     });
   };
 
-  const siteGroups = siteModeData?.groups ?? [];
-  const siteTotalCount = siteGroups.reduce((acc, g) => acc + g.items.length, 0);
-
   return (
-    <div className="mx-auto max-w-[1440px] px-4 pb-16 pt-6 sm:px-6">
+    <div className="mx-auto max-w-[1440px] px-4 pb-10 pt-4 sm:px-6 sm:pb-16 sm:pt-6">
       <form onSubmit={handleSubmit} className="mb-5 flex gap-2">
         <div className="relative flex-1">
-          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+          <Search
+            className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
+            strokeWidth={1.75}
+          />
           <input
             type="search"
             value={input}
             onChange={e => setInput(e.target.value)}
-            placeholder={
-              useTmdbMode
-                ? '搜索 TMDB 影视作品，后台自动匹配全部站点片源...'
-                : '按站点分组聚合搜索全部已配置片源...'
-            }
-            className="w-full rounded-2xl border border-white/10 bg-white/[0.05] py-3 pl-10 pr-4 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
+            placeholder="搜索影片、剧集"
+            className="h-11 w-full rounded-xl border border-white/10 bg-[#12141a] pl-10 pr-4 text-sm text-white placeholder:text-zinc-500 transition-colors focus:border-amber-400/50 focus:outline-none"
           />
         </div>
         <button
           type="submit"
-          className="rounded-2xl bg-amber-400 px-6 py-3 text-sm font-semibold text-zinc-950 transition hover:bg-amber-300"
+          className="h-11 shrink-0 rounded-xl bg-amber-400 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] sm:px-6"
         >
           搜索
         </button>
       </form>
 
-      {/* 搜索模式切换 + TMDB 过滤栏 */}
+      {/* TMDB 类型过滤栏 + 后台片源匹配进度 */}
       {q && (
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            {useTmdbMode && (
-              <>
-                {(
-                  [
-                    { label: '全部', value: null },
-                    { label: '剧集', value: 'tv' },
-                    { label: '电影', value: 'movie' },
-                  ] as const
-                ).map(chip => {
-                  const selected = mediaFilter === chip.value;
-                  return (
-                    <button
-                      key={chip.label}
-                      type="button"
-                      onClick={() => setMediaFilter(chip.value)}
-                      className={`rounded-full px-4 py-1.5 text-xs font-medium transition ${
-                        selected
-                          ? 'bg-amber-400 text-zinc-950'
-                          : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
-                      }`}
-                    >
-                      {chip.label}
-                    </button>
-                  );
-                })}
-              </>
-            )}
-
-            <div className="ml-1 flex rounded-full border border-white/10 bg-black/30 p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => switchSearchMode('tmdb')}
-                className={`inline-flex items-center gap-1 rounded-full px-3 py-1 transition ${
-                  useTmdbMode ? 'bg-white/15 text-white' : 'text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                <Sparkles className="h-3 w-3 text-amber-400" />
-                TMDB 搜索
-              </button>
-              <button
-                type="button"
-                onClick={() => switchSearchMode('sites')}
-                className={`inline-flex items-center gap-1 rounded-full px-3 py-1 transition ${
-                  !useTmdbMode ? 'bg-white/15 text-white' : 'text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                <Layers className="h-3 w-3" />
-                按站点查看
-              </button>
-            </div>
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 sm:mb-6">
+          <div className="flex items-center gap-2">
+            {(
+              [
+                { label: '全部', value: null },
+                { label: '剧集', value: 'tv' },
+                { label: '电影', value: 'movie' },
+              ] as const
+            ).map(chip => {
+              const selected = mediaFilter === chip.value;
+              return (
+                <button
+                  key={chip.label}
+                  type="button"
+                  onClick={() => setMediaFilter(chip.value)}
+                  className={`h-8 rounded-lg px-3.5 text-xs font-medium transition-colors ${
+                    selected
+                      ? 'bg-amber-400 text-zinc-950'
+                      : 'border border-white/10 bg-[#12141a] text-zinc-300 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              );
+            })}
           </div>
 
-          {useTmdbMode ? (
-            <div className="flex items-center gap-2 text-xs text-zinc-400 tabular-nums">
-              {isSearchingSites ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
-                  <span>
-                    正在匹配站点 {finishedSites}/{totalSites || '...'}
-                  </span>
-                </>
-              ) : (
+          <div className="flex items-center gap-2 text-xs text-zinc-400 tabular-nums">
+            {isSearchingSites ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
                 <span>
-                  已扫 {totalSites} 个站点 ·{' '}
-                  <strong className="font-semibold text-emerald-300">{itemsWithSourcesCount}</strong> 部有资源
+                  匹配片源 {finishedSites}/{totalSites || '…'}
                 </span>
-              )}
-            </div>
-          ) : (
-            !siteModeLoading && (
-              <p className="text-xs text-zinc-400">
-                共在 <span className="text-amber-300">{siteGroups.length}</span> 个站点找到{' '}
-                <span className="text-white">{siteTotalCount}</span> 条结果
-              </p>
-            )
-          )}
+              </>
+            ) : (
+              <span>
+                已扫 {totalSites} 站 ·{' '}
+                <strong className="font-medium text-emerald-300">{itemsWithSourcesCount}</strong> 部有源
+              </span>
+            )}
+          </div>
         </div>
       )}
 
@@ -348,14 +278,14 @@ export function SearchPage() {
       {!q && (history?.items.length ?? 0) > 0 && (
         <section className="mb-8">
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">最近搜索</h2>
+            <h2 className="text-xs font-medium text-zinc-400">最近搜索</h2>
             <button
               type="button"
               onClick={async () => {
                 await api.clearSearchHistory();
                 await queryClient.invalidateQueries({ queryKey: ['search', 'history'] });
               }}
-              className="inline-flex items-center gap-1 text-xs text-zinc-500 hover:text-zinc-300"
+              className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs text-zinc-500 transition-colors hover:bg-white/8 hover:text-zinc-300"
             >
               <Trash2 className="h-3.5 w-3.5" />
               清空
@@ -370,7 +300,7 @@ export function SearchPage() {
                   setInput(item);
                   setParams({ q: item });
                 }}
-                className="rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs text-zinc-300 transition hover:bg-white/10 hover:text-white"
+                className="h-8 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
               >
                 {item}
               </button>
@@ -379,34 +309,35 @@ export function SearchPage() {
         </section>
       )}
 
-      {/* 模式 A：TMDB 优先搜索（复刻 iOS TMDBSearchView） */}
-      {q && useTmdbMode && (
-        <div className="space-y-8">
+      {/* 全站统一 TMDB 搜索结果 */}
+      {q && (
+        <div className="space-y-6 sm:space-y-8">
           {tmdbLoading ? (
-            <div className="flex min-h-[280px] flex-col items-center justify-center gap-3 text-zinc-400">
-              <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
-              <p className="text-sm">正在搜索 TMDB「{cleanQuery}」...</p>
-            </div>
-          ) : tmdbError ? (
-            <div className="rounded-2xl border border-rose-500/20 bg-rose-500/10 p-6 text-center">
-              <p className="text-sm text-rose-200">TMDB 搜索失败：{tmdbError}</p>
-              <button
-                type="button"
-                onClick={() => switchSearchMode('sites')}
-                className="mt-4 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300"
-              >
-                改用按站点搜索
-              </button>
+            <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 text-zinc-400">
+              <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
+              <p className="text-sm">正在搜索「{cleanQuery}」</p>
             </div>
           ) : (
             <>
-              {filteredTmdbItems.length === 0 ? (
-                <div className="rounded-2xl border border-white/8 bg-white/[0.02] p-10 text-center text-sm text-zinc-400">
+              {tmdbError ? (
+                <div className="rounded-2xl border border-rose-500/20 bg-rose-500/10 p-6 text-center">
+                  <p className="text-sm text-rose-200">TMDB 搜索失败：{tmdbError}</p>
+                  <button
+                    type="button"
+                    onClick={() => setRetryEpoch(v => v + 1)}
+                    className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    重试搜索
+                  </button>
+                </div>
+              ) : filteredTmdbItems.length === 0 ? (
+                <div className="rounded-2xl border border-white/8 bg-[#12141a] p-10 text-center text-sm text-zinc-400">
                   TMDB 没有找到「{cleanQuery}」
-                  {others.length > 0 ? '，可查看下方站点搜到的结果。' : '。'}
+                  {others.length > 0 ? '，可查看下方站点搜到的结果' : ''}
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
                   {filteredTmdbItems.map(item => {
                     const id = tmdbItemId(item);
                     const count = sureSitesByTmdb[id]?.size ?? 0;
@@ -422,10 +353,10 @@ export function SearchPage() {
                         key={id}
                         type="button"
                         onClick={() => openTmdbDetail(item)}
-                        className="group flex flex-col text-left focus:outline-none"
+                        className="group flex flex-col text-left transition-transform duration-150 active:scale-[0.98] focus:outline-none"
                       >
                         <div
-                          className={`relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/10 transition-all duration-200 group-hover:-translate-y-0.5 group-hover:ring-amber-400/50 group-hover:shadow-xl group-hover:shadow-black/50 ${
+                          className={`relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 transition-colors duration-150 group-hover:ring-amber-400/50 ${
                             isEmpty ? 'opacity-55 grayscale' : ''
                           }`}
                         >
@@ -434,27 +365,27 @@ export function SearchPage() {
                               src={poster}
                               alt={item.title}
                               loading="lazy"
-                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                              className="h-full w-full object-cover"
                             />
                           ) : (
                             <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-zinc-600">
-                              <Film className="h-8 w-8" />
+                              <Film className="h-8 w-8" strokeWidth={1.5} />
                               <span className="max-w-[80%] truncate text-xs">{item.title}</span>
                             </div>
                           )}
 
-                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
 
                           {fav && (
                             <span
-                              className={`absolute right-2 top-2 rounded-md px-1.5 py-0.5 text-[10px] font-semibold shadow-sm backdrop-blur-md ${WATCH_STATUS_META[fav.status].badgeClass}`}
+                              className={`absolute right-2 top-2 rounded px-1.5 py-0.5 text-[11px] font-medium backdrop-blur-sm ${WATCH_STATUS_META[fav.status].badgeClass}`}
                             >
                               {WATCH_STATUS_META[fav.status].shortLabel}
                             </span>
                           )}
 
-                          {/* 左下角实时资源数角标：查找中 → 🟢 N 源 → 无源 */}
-                          <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded-full bg-black/70 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-md tabular-nums">
+                          {/* 左下角实时资源数角标 */}
+                          <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm tabular-nums">
                             {count > 0 && (
                               <>
                                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
@@ -472,10 +403,10 @@ export function SearchPage() {
                           </span>
                         </div>
 
-                        <h3 className="mt-2 line-clamp-1 text-sm font-semibold text-zinc-100 transition-colors group-hover:text-amber-300">
+                        <h3 className="mt-2 line-clamp-1 text-sm font-medium text-zinc-100 transition-colors group-hover:text-amber-300">
                           {item.title}
                         </h3>
-                        <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500">
+                        <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500 tabular-nums">
                           {[item.mediaType === 'tv' ? '剧集' : '电影', item.year]
                             .filter(Boolean)
                             .join(' · ')}
@@ -488,11 +419,11 @@ export function SearchPage() {
 
               {/* TMDB 未收录的站点结果 */}
               {others.length > 0 && (
-                <section className="rounded-2xl border border-white/8 bg-white/[0.025]">
+                <section className="rounded-2xl border border-white/8 bg-[#12141a]">
                   <button
                     type="button"
                     onClick={() => setShowOthers(v => !v)}
-                    className="flex w-full items-center justify-between px-5 py-4 text-left"
+                    className="flex w-full items-center justify-between px-4 py-3.5 text-left sm:px-5 sm:py-4"
                   >
                     <div className="flex items-center gap-2">
                       {showOthers || filteredTmdbItems.length === 0 ? (
@@ -500,15 +431,15 @@ export function SearchPage() {
                       ) : (
                         <ChevronRight className="h-4 w-4 text-zinc-400" />
                       )}
-                      <span className="text-sm font-semibold text-white">站点结果（TMDB 未收录）</span>
+                      <span className="text-sm font-medium text-white">站点结果（TMDB 未收录）</span>
                     </div>
-                    <span className="rounded-full bg-white/8 px-2.5 py-0.5 text-xs text-zinc-400">
+                    <span className="rounded-md bg-white/8 px-2 py-0.5 text-xs text-zinc-400 tabular-nums">
                       {others.length}
                     </span>
                   </button>
 
                   {(showOthers || filteredTmdbItems.length === 0) && (
-                    <div className="divide-y divide-white/6 border-t border-white/8 px-5 pb-2">
+                    <div className="divide-y divide-white/6 border-t border-white/8 px-4 pb-2 sm:px-5">
                       {others.slice(0, 80).map((movie, idx) => (
                         <button
                           key={`${movie.sourceKey || 's'}_${movie.vod_id}_${idx}`}
@@ -518,7 +449,7 @@ export function SearchPage() {
                               `/detail/${encodeURIComponent(movie.sourceKey || '')}/${encodeURIComponent(movie.vod_id)}`,
                             )
                           }
-                          className="flex w-full items-center justify-between gap-4 py-3 text-left text-sm transition hover:text-amber-300"
+                          className="flex min-h-[44px] w-full items-center justify-between gap-4 py-2.5 text-left text-sm transition-colors hover:text-amber-300"
                         >
                           <span className="truncate text-zinc-100">{movie.vod_name}</span>
                           <span className="shrink-0 text-xs text-zinc-500">
@@ -533,64 +464,6 @@ export function SearchPage() {
                 </section>
               )}
             </>
-          )}
-        </div>
-      )}
-
-      {/* 模式 B：按站点分组搜索 */}
-      {q && !useTmdbMode && (
-        <div>
-          {siteModeLoading ? (
-            <div className="flex min-h-[280px] flex-col items-center justify-center gap-3 text-zinc-400">
-              <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
-              <p className="text-sm">正在并发搜索全部站点「{q}」...</p>
-            </div>
-          ) : siteModeError ? (
-            <div className="rounded-2xl border border-rose-500/20 bg-rose-500/10 p-5 text-sm text-rose-200">
-              {siteModeError instanceof Error ? siteModeError.message : '搜索失败'}
-            </div>
-          ) : siteGroups.length === 0 ? (
-            <div className="rounded-2xl border border-white/8 bg-white/[0.02] p-12 text-center text-sm text-zinc-400">
-              未搜索到相关影片。
-            </div>
-          ) : (
-            <div className="space-y-10">
-              {siteGroups.map(group => (
-                <section key={group.siteKey}>
-                  <div className="mb-4 flex items-center gap-2.5">
-                    <h2 className="text-base font-semibold text-white">{group.siteName}</h2>
-                    <span className="rounded-full bg-white/8 px-2.5 py-0.5 text-xs text-zinc-400">
-                      {group.items.length}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                    {group.items.map((item, idx) => {
-                      const fav = lookupWatchFavorite(watchStatusIndex, {
-                        siteKey: group.siteKey,
-                        vodId: item.vod_id,
-                        title: item.vod_name,
-                      });
-                      return (
-                        <MovieCard
-                          key={`${group.siteKey}_${item.vod_id}_${idx}`}
-                          title={item.vod_name}
-                          pic={item.vod_pic}
-                          remarks={item.vod_remarks}
-                          badge={group.siteName}
-                          watchStatus={fav?.status ?? null}
-                          subtitle={item.vod_year || item.type_name}
-                          onClick={() =>
-                            navigate(
-                              `/detail/${encodeURIComponent(group.siteKey)}/${encodeURIComponent(item.vod_id)}`,
-                            )
-                          }
-                        />
-                      );
-                    })}
-                  </div>
-                </section>
-              ))}
-            </div>
           )}
         </div>
       )}

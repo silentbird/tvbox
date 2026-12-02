@@ -4,6 +4,7 @@ export type SiteRuntime =
   | 'cms-xml'
   | 'xbpq'
   | 'python'
+  | 'drpy-js'
   | 'remote-http'
   | 'android-jar'
   | 'unsupported';

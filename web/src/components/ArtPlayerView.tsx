@@ -174,6 +174,15 @@ export function ArtPlayerView({
     // 与桌面端长按右键保持一致：移动端长按也使用 2x 倍速
     Artplayer.FAST_FORWARD_VALUE = 2;
 
+    const isSameOrigin = (() => {
+      if (url.startsWith('/')) return true;
+      try {
+        return new URL(url, window.location.origin).origin === window.location.origin;
+      } catch {
+        return false;
+      }
+    })();
+
     let art: Artplayer;
     try {
       art = new Artplayer({
@@ -233,7 +242,8 @@ export function ArtPlayerView({
           },
         ],
         moreVideoAttr: {
-          crossOrigin: 'anonymous',
+          // 仅同源代理流启用 crossOrigin（避免跨域第三方 MP4 未返回 ACAO 头被浏览器 CORS 直接拦截）
+          ...(isSameOrigin ? { crossOrigin: 'anonymous' } : {}),
           playsInline: true,
         },
         ...(firstNonAssSub
@@ -449,7 +459,14 @@ export function ArtPlayerView({
     });
 
     art.on('video:error', () => {
-      onFatalErrorRef.current?.('浏览器原生播放失败（可能是 MKV / AC3 / HEVC 编码不兼容），可点击上方切换「无损转封装」或「硬件转码」');
+      const errCode = art.video?.error?.code;
+      if (errCode === 2) {
+        onFatalErrorRef.current?.('视频流网络加载失败，可切换「代理」或尝试其他线路');
+      } else if (errCode === 3) {
+        onFatalErrorRef.current?.('浏览器视频解码失败（常见于 HEVC / AC3 / 异常封装），可切换「转码 H.264」或「无损转封装」');
+      } else {
+        onFatalErrorRef.current?.('浏览器无法直接播放该流（可能是 DASH / MKV / HEVC 不兼容或防盗链），可切换「无损转封装」或「转码 H.264」');
+      }
     });
 
     // 短按右方向键快进 5 秒，长按右方向键 2x 倍速播放（松开恢复原倍速）
@@ -627,7 +644,7 @@ export function ArtPlayerView({
   return (
     <div
       ref={containerRef}
-      className="relative z-0 isolate aspect-video w-full overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-white/10"
+      className="relative z-0 isolate aspect-video w-full overflow-hidden rounded-none bg-black sm:rounded-2xl sm:ring-1 sm:ring-white/10"
     />
   );
 }

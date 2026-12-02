@@ -29,9 +29,9 @@ export const WATCH_STATUS_META: Record<
   watched: {
     label: '已看',
     shortLabel: '已看',
-    badgeClass: 'bg-violet-500/85 text-white ring-1 ring-violet-300/40',
-    pillActiveClass: 'border-violet-400/50 bg-violet-500/20 text-violet-200',
-    dotClass: 'bg-violet-400',
+    badgeClass: 'bg-zinc-700/90 text-zinc-100 ring-1 ring-white/15',
+    pillActiveClass: 'border-white/25 bg-white/14 text-zinc-100',
+    dotClass: 'bg-zinc-400',
   },
 };
 

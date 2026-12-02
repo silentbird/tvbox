@@ -101,7 +101,7 @@ export function JarBridgeSection() {
       await queryClient.invalidateQueries({ queryKey: ['config'] });
       setMsg({
         type: 'ok',
-        text: `桥接已就绪！（Android ${next.androidVersion || '?'} / ${next.abi || '?'}，地址 ${next.bridgeUrl}）`,
+        text: `桥接已就绪（Android ${next.androidVersion || '?'} / ${next.abi || '?'}，地址 ${next.bridgeUrl}）`,
       });
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : '启动失败' });
@@ -139,11 +139,11 @@ export function JarBridgeSection() {
   })();
 
   return (
-    <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+    <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-400/15 text-amber-300 ring-1 ring-amber-400/25">
-            <Smartphone className="h-4.5 w-4.5" />
+            <Smartphone className="h-4 w-4" strokeWidth={1.75} />
           </div>
           <div>
             <div className="flex flex-wrap items-center gap-2">

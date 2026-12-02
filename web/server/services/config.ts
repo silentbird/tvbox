@@ -69,7 +69,7 @@ export function isSiteExecutable(site: SiteBean): boolean {
   if (typeof site.executable === 'boolean') return site.executable;
   if (site.type === 8) return Boolean(site.catNodeApi) && site.websiteBundleType !== 4;
   if (site.type === 1 || site.type === 0 || site.type === 4) return true;
-  if (site.runtime === 'xbpq' || site.runtime === 'python') return true;
+  if (site.runtime === 'xbpq' || site.runtime === 'python' || site.runtime === 'drpy-js') return true;
   return false;
 }
 
@@ -136,6 +136,15 @@ function classifyNonCatNodeSite(
     }
     return { runtime: 'python', executable: false, unavailableReason: 'Python 爬虫缺少有效脚本地址' };
   }
+  if (
+    type === 3 &&
+    (/\.(?:m?js)(\?.*)?$/i.test(api) || apiLower.includes('drpy') || apiLower.startsWith('js_'))
+  ) {
+    if (/^https?:\/\//i.test(api)) {
+      return { runtime: 'drpy-js', executable: true };
+    }
+    return { runtime: 'drpy-js', executable: false, unavailableReason: 'JS/DRPY 爬虫缺少有效脚本地址' };
+  }
   if (type === 3 && apiLower.startsWith('csp_')) {
     return {
       runtime: 'android-jar',
@@ -177,6 +186,15 @@ function computeSiteFingerprint(site: SiteBean): string {
   }
   if (runtime === 'python') {
     return `python:${normalizeEndpointKey(site.api)}`;
+  }
+  if (runtime === 'drpy-js') {
+    const extRaw = (site.ext ?? '').trim();
+    const extKey = /^https?:\/\//i.test(extRaw)
+      ? normalizeEndpointKey(extRaw)
+      : extRaw
+        ? crypto.createHash('md5').update(extRaw).digest('hex').slice(0, 12)
+        : '';
+    return `drpy-js:${normalizeEndpointKey(site.api)}:${extKey}`;
   }
   if (runtime === 'android-jar') {
     const extNorm = (site.ext ?? '').trim().toLowerCase().slice(0, 200);
@@ -344,24 +362,51 @@ class ConfigService {
     this.loadUnifiedCacheFromDisk();
   }
 
+  private migrateCachedSite(site: SiteBean): SiteBean {
+    if (site.runtime !== 'unsupported' || site.type !== 3) return site;
+    const cls = classifyNonCatNodeSite(site.type, site.api, site.ext);
+    if (cls.runtime === 'unsupported') return site;
+    const updated: SiteBean = {
+      ...site,
+      runtime: cls.runtime,
+      executable: cls.executable,
+      unavailableReason: cls.unavailableReason,
+    };
+    updated.fingerprint = computeSiteFingerprint(updated);
+    return updated;
+  }
+
   private loadUnifiedCacheFromDisk(): void {
     try {
       if (!fs.existsSync(UNIFIED_FILE)) return;
       const raw = fs.readFileSync(UNIFIED_FILE, 'utf8');
       const data = JSON.parse(raw) as Partial<UnifiedPoolDiskFile>;
+      let migrated = false;
       if (data.bySubscription && typeof data.bySubscription === 'object') {
         for (const [id, payload] of Object.entries(data.bySubscription)) {
           if (payload && Array.isArray(payload.sites)) {
-            this.bySubscription.set(id, payload);
+            const sites = payload.sites.map(s => {
+              const next = this.migrateCachedSite(s);
+              if (next !== s) migrated = true;
+              return next;
+            });
+            this.bySubscription.set(id, { ...payload, sites });
           }
         }
       }
       if (Array.isArray(data.unifiedSites) && data.unifiedSites.length > 0) {
-        this.sites = data.unifiedSites;
+        this.sites = data.unifiedSites.map(s => {
+          const next = this.migrateCachedSite(s);
+          if (next !== s) migrated = true;
+          return next;
+        });
         this.parses = Array.isArray(data.unifiedParses) ? data.unifiedParses : [];
         this.dedupRemovedCount = Number(data.dedupRemovedCount ?? 0) || 0;
         this.loadedAt = typeof data.updatedAt === 'number' ? data.updatedAt : null;
         this.recomputeSourceType();
+        if (migrated) {
+          this.saveUnifiedCacheToDisk();
+        }
       }
     } catch (err) {
       console.warn('[config] 读取 unified-sources.json 缓存失败:', err);

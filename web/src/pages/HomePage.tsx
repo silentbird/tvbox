@@ -14,7 +14,6 @@ import {
   RefreshCw,
   Settings2,
   SlidersHorizontal,
-  Sparkles,
   Star,
   X,
 } from 'lucide-react';
@@ -117,23 +116,14 @@ export function HomePage() {
     return (config?.sites ?? []).filter(s => isContentSite(s) && !disabled.has(s.key));
   }, [config?.sites, config?.disabledSiteKeys]);
 
-  // 浏览状态全部同步在 URL query 中，点进详情返回可精准保留分类/筛选/页码
+  // 浏览状态全部同步在 URL query 中，全站统一以 TMDB 发现（默认）与豆瓣热门为发现入口
   const viewParam = searchParams.get('view');
-  const activeView: 'tmdb' | 'douban' | string = useMemo(() => {
-    if (viewParam === 'tmdb' || viewParam === 'douban') return viewParam;
-    if (viewParam && contentSites.some(s => s.key === viewParam)) return viewParam;
-    if (config?.currentSiteKey && contentSites.some(s => s.key === config.currentSiteKey)) {
-      return config.currentSiteKey;
-    }
-    return 'douban';
-  }, [viewParam, contentSites, config?.currentSiteKey]);
+  const activeView: 'tmdb' | 'douban' = viewParam === 'douban' ? 'douban' : 'tmdb';
 
   const isTmdbView = activeView === 'tmdb';
   const isDoubanView = activeView === 'douban';
-  const activeSite =
-    !isTmdbView && !isDoubanView ? contentSites.find(s => s.key === activeView) ?? null : null;
 
-  useDocumentTitle(isTmdbView ? 'TMDB 发现' : activeSite ? activeSite.name : undefined);
+  useDocumentTitle(isTmdbView ? 'TMDB 发现' : '豆瓣热门');
 
   const tmdbCatParam = searchParams.get('tcat');
   const tmdbTab: TMDBDiscoverCategory | 'filter' =
@@ -157,19 +147,8 @@ export function HomePage() {
   );
   const doubanFilterCount = useMemo(() => countDoubanActiveFilters(doubanFilter), [doubanFilter]);
 
-  const selectedTid = searchParams.get('tid') || '';
   const page = Math.max(1, Number.parseInt(searchParams.get('page') || '1', 10) || 1);
-
-  const extendFilters = useMemo<Record<string, string>>(() => {
-    const raw = searchParams.get('ext');
-    if (!raw) return {};
-    try {
-      const parsed = JSON.parse(raw) as Record<string, string>;
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  }, [searchParams]);
+  const [resolvingDoubanTitle, setResolvingDoubanTitle] = useState<string | null>(null);
 
   const updateUrlParams = (patch: Record<string, string | null>, replace = false) => {
     const next = new URLSearchParams(searchParams);
@@ -241,29 +220,34 @@ export function HomePage() {
     staleTime: 10 * 60_000,
   });
 
-  const {
-    data: siteHome,
-    isLoading: siteHomeLoading,
-    error: siteHomeError,
-    refetch: refetchSiteHome,
-  } = useQuery({
-    queryKey: ['spider', 'home', activeSite?.key],
-    queryFn: () => api.spiderHome(activeSite!.key),
-    enabled: Boolean(activeSite),
-    staleTime: 5 * 60_000,
-  });
-
-  const {
-    data: siteCategory,
-    isLoading: siteCatLoading,
-    error: siteCatError,
-    refetch: refetchSiteCategory,
-  } = useQuery({
-    queryKey: ['spider', 'category', activeSite?.key, selectedTid, page, extendFilters],
-    queryFn: () => api.spiderCategory(activeSite!.key, selectedTid, page, extendFilters),
-    enabled: Boolean(activeSite && selectedTid),
-    staleTime: 3 * 60_000,
-  });
+  const openDoubanItem = async (item: MovieItem) => {
+    if (resolvingDoubanTitle) return;
+    setResolvingDoubanTitle(item.vod_name);
+    try {
+      const inferredTv =
+        (isDoubanFilter && /剧|综艺|动漫|番/i.test(doubanFilter.form)) ||
+        (!isDoubanFilter && /tv|show|anime|drama/i.test(doubanCat)) ||
+        Boolean(item.vod_remarks && /更新至|全\d+[集期]|第\d+[集期季]/.test(item.vod_remarks));
+      const res = await api.matchTmdb({
+        siteKey: 'douban',
+        vodName: item.vod_name,
+        year: item.vod_year,
+        episodeCount: inferredTv ? 2 : 1,
+        episodeNames: [],
+      });
+      if (res.metadata) {
+        const meta = res.metadata;
+        const seasonQuery = meta.mediaType === 'tv' && meta.season ? `?season=${meta.season}` : '';
+        navigate(`/tmdb/${meta.mediaType}/${meta.tmdbID}${seasonQuery}`);
+        return;
+      }
+    } catch {
+      // ignore and fallback to search
+    } finally {
+      setResolvingDoubanTitle(null);
+    }
+    navigate(`/search?q=${encodeURIComponent(item.vod_name)}`);
+  };
 
   // 「随便挑一部」随机抽签状态（切换视角或筛选条件自动重置）
   const [randomPick, setRandomPick] = useState<RandomPickTarget | null>(null);
@@ -276,11 +260,8 @@ export function HomePage() {
     if (isTmdbView) {
       return (isTmdbFilter ? `tmdb:filter:${JSON.stringify(tmdbFilter)}` : `tmdb:${tmdbTab}`) + hwKey;
     }
-    if (isDoubanView) {
-      return (isDoubanFilter ? `douban:filter:${JSON.stringify(doubanFilter)}` : `douban:${doubanCat}`) + hwKey;
-    }
-    return `site:${activeSite?.key ?? ''}${hwKey}`;
-  }, [isTmdbView, isTmdbFilter, tmdbFilter, tmdbTab, isDoubanView, isDoubanFilter, doubanFilter, doubanCat, activeSite?.key, hideWatched]);
+    return (isDoubanFilter ? `douban:filter:${JSON.stringify(doubanFilter)}` : `douban:${doubanCat}`) + hwKey;
+  }, [isTmdbView, isTmdbFilter, tmdbFilter, tmdbTab, isDoubanFilter, doubanFilter, doubanCat, hideWatched]);
 
   useEffect(() => {
     setRandomPick(null);
@@ -450,20 +431,12 @@ export function HomePage() {
     }
   };
 
-  const handleSelectView = async (target: 'tmdb' | 'douban' | string) => {
+  const handleSelectView = (target: 'tmdb' | 'douban') => {
     const next = new URLSearchParams();
-    next.set('view', target);
-    setSearchParams(next);
-
-    if (target === 'douban' || target === 'tmdb') {
-      if (config?.currentSiteKey !== null) {
-        await api.setCurrentSite(null);
-        await queryClient.invalidateQueries({ queryKey: ['config'] });
-      }
-    } else if (config?.currentSiteKey !== target) {
-      await api.setCurrentSite(target);
-      await queryClient.invalidateQueries({ queryKey: ['config'] });
+    if (target !== 'tmdb') {
+      next.set('view', target);
     }
+    setSearchParams(next);
   };
 
   const handleRemoveHistory = async (id: string) => {
@@ -471,16 +444,11 @@ export function HomePage() {
     await queryClient.invalidateQueries({ queryKey: ['history'] });
   };
 
-  const activeFilters = selectedTid ? siteHome?.filters?.[selectedTid] ?? [] : [];
-  const rawVideos = activeSite
-    ? selectedTid
-      ? siteCategory?.videos ?? []
-      : siteHome?.videos ?? []
-    : isDoubanView
-      ? isDoubanFilter
-        ? doubanFiltered?.items ?? []
-        : doubanData?.items ?? []
-      : [];
+  const rawVideos = isDoubanView
+    ? isDoubanFilter
+      ? doubanFiltered?.items ?? []
+      : doubanData?.items ?? []
+    : [];
 
   const rawTmdbItems = activeTmdbData?.items ?? [];
   const displayedTmdbItems = hideWatched
@@ -489,8 +457,8 @@ export function HomePage() {
   const hiddenTmdbCount = rawTmdbItems.length - displayedTmdbItems.length;
 
   const videos =
-    hideWatched && (isDoubanView || activeSite)
-      ? rawVideos.filter(it => !isMovieItemWatched(it, activeSite?.key))
+    hideWatched && isDoubanView
+      ? rawVideos.filter(it => !isMovieItemWatched(it))
       : rawVideos;
   const hiddenVideoCount = rawVideos.length - videos.length;
 
@@ -500,46 +468,38 @@ export function HomePage() {
       ? isTmdbFilter
         ? tmdbFilterLoading
         : tmdbLoading
-      : isDoubanView
-        ? isDoubanFilter
-          ? doubanFilterLoading
-          : doubanLoading
-        : selectedTid
-          ? siteCatLoading
-          : siteHomeLoading);
+      : isDoubanFilter
+        ? doubanFilterLoading
+        : doubanLoading);
 
   const activeError = isTmdbView
     ? isTmdbFilter
       ? tmdbFilterError
       : tmdbError
-    : isDoubanView
-      ? isDoubanFilter
-        ? doubanFilterError
-        : doubanError
-      : selectedTid
-        ? siteCatError
-        : siteHomeError;
+    : isDoubanFilter
+      ? doubanFilterError
+      : doubanError;
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 pb-16 pt-6 sm:px-6">
+    <div className="mx-auto max-w-[1440px] px-4 pb-10 pt-4 sm:px-6 sm:pb-16 sm:pt-6">
       {/* 未配置提示条 */}
       {!configLoading && (!config?.apiUrl || contentSites.length === 0) && (
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-amber-400/20 bg-amber-400/[0.06] px-5 py-4">
+        <div className="mb-6 flex flex-col gap-3 rounded-2xl border border-amber-400/20 bg-amber-400/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
           <div className="flex items-start gap-3">
-            <Sparkles className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+            <Settings2 className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" strokeWidth={1.75} />
             <div>
               <p className="text-sm font-medium text-amber-100">尚未导入 TVBox 视频源</p>
-              <p className="mt-0.5 text-xs text-zinc-400">
-                当前正在浏览推荐榜单。导入你的 CatNode 配置包（index.js.md5）或 JSON 配置源后即可搜索并直接观看。
+              <p className="mt-0.5 text-xs leading-relaxed text-zinc-400">
+                当前正在浏览推荐榜单。导入 CatNode 配置包或 JSON 配置源后即可搜索并直接观看。
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={() => navigate('/settings')}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
+            className="inline-flex h-10 w-full shrink-0 items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] sm:h-9 sm:w-auto"
           >
-            <Settings2 className="h-3.5 w-3.5" />
+            <Settings2 className="h-3.5 w-3.5" strokeWidth={1.75} />
             去配置视频源
           </button>
         </div>
@@ -550,18 +510,18 @@ export function HomePage() {
         <section className="mb-6">
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <Clock className="h-4 w-4 text-amber-400" />
-              <h2 className="text-sm font-semibold text-white">继续观看</h2>
+              <Clock className="h-4 w-4 text-amber-400" strokeWidth={1.75} />
+              <h2 className="text-sm font-medium text-white">继续观看</h2>
             </div>
             <Link
               to="/history"
-              className="inline-flex items-center gap-0.5 text-xs text-zinc-400 transition hover:text-amber-300"
+              className="inline-flex items-center gap-0.5 py-1 text-xs text-zinc-400 transition-colors hover:text-amber-300"
             >
               全部记录
               <ChevronRight className="h-3.5 w-3.5" />
             </Link>
           </div>
-          <div className="no-scrollbar flex gap-3 overflow-x-auto pb-1">
+          <div className="no-scrollbar flex snap-x snap-mandatory gap-3 overflow-x-auto pb-1">
             {continueWatching.map(item => {
               const isFinished =
                 item.duration > 0 && (item.progress <= 0 || item.progress >= item.duration * 0.95);
@@ -574,21 +534,21 @@ export function HomePage() {
               return (
                 <div
                   key={item.id}
-                  className="group relative flex w-[252px] shrink-0 gap-3 rounded-2xl border border-white/8 bg-white/[0.03] p-2.5 transition hover:border-amber-400/40 hover:bg-white/[0.06]"
+                  className="group relative flex w-60 shrink-0 snap-start gap-3 rounded-xl border border-white/8 bg-[#12141a] p-2.5 transition-colors hover:border-amber-400/35 sm:w-64"
                 >
                   <button
                     type="button"
                     onClick={() => navigate(buildPlayUrl(item))}
-                    className="relative h-20 w-14 shrink-0 overflow-hidden rounded-lg bg-zinc-900"
+                    className="relative h-20 w-14 shrink-0 overflow-hidden rounded-lg bg-[#181b22]"
                   >
                     {img ? (
                       <img src={img} alt={item.vodName} loading="lazy" className="h-full w-full object-cover" />
                     ) : (
                       <div className="flex h-full w-full items-center justify-center text-zinc-600">
-                        <Film className="h-5 w-5" />
+                        <Film className="h-5 w-5" strokeWidth={1.5} />
                       </div>
                     )}
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition group-hover:opacity-100">
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition-opacity group-hover:opacity-100">
                       <Play className="h-5 w-5 fill-white text-white" />
                     </div>
                   </button>
@@ -598,8 +558,8 @@ export function HomePage() {
                     onClick={() => navigate(buildPlayUrl(item))}
                     className="flex min-w-0 flex-1 flex-col justify-between py-0.5 text-left"
                   >
-                    <div className="pr-5">
-                      <p className="truncate text-xs font-semibold text-white group-hover:text-amber-300">
+                    <div className="pr-7">
+                      <p className="truncate text-xs font-medium text-white group-hover:text-amber-300">
                         {item.vodName}
                       </p>
                       <p className="mt-0.5 truncate text-[11px] text-zinc-400">
@@ -607,7 +567,7 @@ export function HomePage() {
                       </p>
                     </div>
                     <div>
-                      <div className="mb-1 flex items-center justify-between text-[10px] text-zinc-500">
+                      <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-500 tabular-nums">
                         <span className="truncate">
                           {isFinished
                             ? '已看完'
@@ -615,7 +575,7 @@ export function HomePage() {
                               ? formatDuration(item.progress)
                               : '刚开始'}
                         </span>
-                        {pct > 0 && <span className="text-amber-300 tabular-nums">{pct}%</span>}
+                        {pct > 0 && <span className="text-amber-300">{pct}%</span>}
                       </div>
                       <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
                         <div className="h-full rounded-full bg-amber-400" style={{ width: `${pct}%` }} />
@@ -630,7 +590,8 @@ export function HomePage() {
                       void handleRemoveHistory(item.id);
                     }}
                     title="从继续观看移除"
-                    className="absolute right-2 top-2 rounded-md p-1 text-zinc-500 opacity-0 transition group-hover:opacity-100 hover:bg-white/10 hover:text-rose-300"
+                    aria-label="从继续观看移除"
+                    className="absolute right-1.5 top-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 opacity-75 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 hover:bg-white/10 hover:text-rose-300"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -641,66 +602,63 @@ export function HomePage() {
         </section>
       )}
 
-      {/* 站点/发现切换栏 */}
-      <section className="mb-5">
-        <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
+      {/* 发现视角切换栏 */}
+      <section className="mb-4 flex flex-wrap items-center justify-between gap-2 sm:mb-5">
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void handleSelectView('tmdb')}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-medium transition ${
+            onClick={() => handleSelectView('tmdb')}
+            className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3.5 text-sm font-medium transition-colors ${
               isTmdbView
-                ? 'bg-amber-400 text-zinc-950 shadow-lg shadow-amber-400/15'
-                : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09] hover:text-white'
+                ? 'bg-amber-400 text-zinc-950'
+                : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08] hover:text-white'
             }`}
           >
-            <Flame className="h-3.5 w-3.5" />
+            <Flame className="h-4 w-4" strokeWidth={1.75} />
             TMDB 发现
           </button>
 
           <button
             type="button"
-            onClick={() => void handleSelectView('douban')}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-medium transition ${
+            onClick={() => handleSelectView('douban')}
+            className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3.5 text-sm font-medium transition-colors ${
               isDoubanView
-                ? 'bg-amber-400 text-zinc-950 shadow-lg shadow-amber-400/15'
-                : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09] hover:text-white'
+                ? 'bg-amber-400 text-zinc-950'
+                : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08] hover:text-white'
             }`}
           >
-            <Compass className="h-3.5 w-3.5" />
+            <Compass className="h-4 w-4" strokeWidth={1.75} />
             豆瓣热门
           </button>
-
-          {contentSites.map(site => (
-            <button
-              key={site.key}
-              type="button"
-              onClick={() => void handleSelectView(site.key)}
-              className={`shrink-0 rounded-full px-4 py-1.5 text-sm font-medium transition ${
-                activeSite?.key === site.key
-                  ? 'bg-white text-zinc-950 shadow-lg'
-                  : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09] hover:text-white'
-              }`}
-            >
-              {site.name}
-            </button>
-          ))}
         </div>
+
+        {contentSites.length > 0 && (
+          <Link
+            to="/settings"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/8 bg-[#12141a] px-2.5 text-xs text-zinc-400 transition-colors hover:border-amber-400/35 hover:text-zinc-200"
+            title="管理后台聚合片源站点"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span className="hidden sm:inline">片源引擎已启用</span>
+            <strong className="font-medium text-zinc-200 tabular-nums">{contentSites.length} 站</strong>
+          </Link>
+        )}
       </section>
 
-      {/* 二级分类栏：TMDB 发现 / 豆瓣频道 / 站点分类 */}
+      {/* 二级分类栏：TMDB 发现 / 豆瓣频道 */}
       {isTmdbView ? (
         <div className="mb-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto py-1">
+          <div className="mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5">
               {TMDB_DISCOVER_TABS.map(tab => (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => updateUrlParams({ view: 'tmdb', tcat: tab.id, page: null })}
-                  className={`shrink-0 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
+                  className={`h-8 shrink-0 rounded-lg border px-3 text-xs font-medium transition-colors ${
                     tmdbTab === tab.id
-                      ? 'border-white/20 bg-white/15 text-white'
-                      : 'border-transparent text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
+                      ? 'border-white/18 bg-white/12 text-white'
+                      : 'border-transparent text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
                   }`}
                 >
                   {tab.label}
@@ -709,16 +667,16 @@ export function HomePage() {
               <button
                 type="button"
                 onClick={() => updateUrlParams({ view: 'tmdb', tcat: 'filter', page: null })}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                   isTmdbFilter
-                    ? 'border-amber-400/45 bg-amber-400/20 text-amber-300'
+                    ? 'border-amber-400/40 bg-amber-400/18 text-amber-300'
                     : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:text-amber-200'
                 }`}
               >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
                 筛选找片
                 {tmdbFilterCount > 0 && (
-                  <span className="rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-zinc-950 tabular-nums">
+                  <span className="rounded bg-amber-400 px-1.5 py-0.5 text-[11px] font-medium leading-none text-zinc-950 tabular-nums">
                     {tmdbFilterCount}
                   </span>
                 )}
@@ -732,13 +690,13 @@ export function HomePage() {
                     type="button"
                     onClick={toggleHideWatched}
                     title="隐藏已标记为「已看」的影片（随机抽签也会跳过）"
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                       hideWatched
-                        ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                        ? 'border-white/25 bg-white/14 text-white'
                         : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
                     }`}
                   >
-                    <EyeOff className="h-3.5 w-3.5" />
+                    <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} />
                     隐藏已看
                   </button>
                 )}
@@ -746,9 +704,9 @@ export function HomePage() {
                   type="button"
                   disabled={pickingRandom}
                   onClick={() => void handlePickRandom()}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-400/22 disabled:opacity-50"
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-400/20 disabled:opacity-50"
                 >
-                  <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} />
+                  <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} strokeWidth={1.75} />
                   随便挑一部
                 </button>
               </div>
@@ -769,19 +727,19 @@ export function HomePage() {
             />
           )}
         </div>
-      ) : isDoubanView ? (
+      ) : (
         <div className="mb-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto py-1">
+          <div className="mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5">
               {(doubanCats?.categories ?? []).map(cat => (
                 <button
                   key={cat.id}
                   type="button"
                   onClick={() => updateUrlParams({ view: 'douban', dcat: cat.id, page: null })}
-                  className={`shrink-0 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
+                  className={`h-8 shrink-0 rounded-lg border px-3 text-xs font-medium transition-colors ${
                     doubanCat === cat.id
-                      ? 'border-white/20 bg-white/15 text-white'
-                      : 'border-transparent text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
+                      ? 'border-white/18 bg-white/12 text-white'
+                      : 'border-transparent text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
                   }`}
                 >
                   {cat.name}
@@ -790,16 +748,16 @@ export function HomePage() {
               <button
                 type="button"
                 onClick={() => updateUrlParams({ view: 'douban', dcat: 'filter', page: null })}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                   isDoubanFilter
-                    ? 'border-amber-400/45 bg-amber-400/20 text-amber-300'
+                    ? 'border-amber-400/40 bg-amber-400/18 text-amber-300'
                     : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:text-amber-200'
                 }`}
               >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
                 筛选找片
                 {doubanFilterCount > 0 && (
-                  <span className="rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-zinc-950 tabular-nums">
+                  <span className="rounded bg-amber-400 px-1.5 py-0.5 text-[11px] font-medium leading-none text-zinc-950 tabular-nums">
                     {doubanFilterCount}
                   </span>
                 )}
@@ -813,13 +771,13 @@ export function HomePage() {
                     type="button"
                     onClick={toggleHideWatched}
                     title="隐藏已标记为「已看」的影片（随机抽签也会跳过）"
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                       hideWatched
-                        ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                        ? 'border-white/25 bg-white/14 text-white'
                         : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
                     }`}
                   >
-                    <EyeOff className="h-3.5 w-3.5" />
+                    <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} />
                     隐藏已看
                   </button>
                 )}
@@ -827,9 +785,9 @@ export function HomePage() {
                   type="button"
                   disabled={pickingRandom}
                   onClick={() => void handlePickRandom()}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-400/22 disabled:opacity-50"
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-400/20 disabled:opacity-50"
                 >
-                  <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} />
+                  <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} strokeWidth={1.75} />
                   随便挑一部
                 </button>
               </div>
@@ -849,80 +807,6 @@ export function HomePage() {
             />
           )}
         </div>
-      ) : (
-        siteHome &&
-        siteHome.categories.length > 0 && (
-          <div className="mb-5 space-y-3">
-            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto py-1">
-              <button
-                type="button"
-                onClick={() => updateUrlParams({ tid: null, page: null, ext: null })}
-                className={`shrink-0 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
-                  selectedTid === ''
-                    ? 'border-white/20 bg-white/15 text-white'
-                    : 'border-transparent text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
-                }`}
-              >
-                推荐
-              </button>
-              {siteHome.categories.map(cat => (
-                <button
-                  key={cat.type_id}
-                  type="button"
-                  onClick={() => updateUrlParams({ tid: cat.type_id, page: null, ext: null })}
-                  className={`shrink-0 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
-                    selectedTid === cat.type_id
-                      ? 'border-white/20 bg-white/15 text-white'
-                      : 'border-transparent text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
-                  }`}
-                >
-                  {cat.type_name}
-                </button>
-              ))}
-            </div>
-
-            {/* 筛选行 */}
-            {activeFilters.length > 0 && (
-              <div className="space-y-2 rounded-2xl border border-white/8 bg-white/[0.025] p-3.5">
-                {activeFilters.map(filter => (
-                  <div key={filter.key} className="flex items-start gap-3">
-                    <span className="mt-1 w-12 shrink-0 text-xs text-zinc-500">{filter.name}</span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {filter.value.map(opt => {
-                        const selected = (extendFilters[filter.key] ?? '') === opt.v;
-                        return (
-                          <button
-                            key={`${filter.key}_${opt.v}`}
-                            type="button"
-                            onClick={() => {
-                              const next = { ...extendFilters };
-                              if (!opt.v) {
-                                delete next[filter.key];
-                              } else {
-                                next[filter.key] = opt.v;
-                              }
-                              updateUrlParams({
-                                page: null,
-                                ext: Object.keys(next).length > 0 ? JSON.stringify(next) : null,
-                              });
-                            }}
-                            className={`rounded-lg px-2.5 py-1 text-xs transition ${
-                              selected
-                                ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40'
-                                : 'text-zinc-400 hover:bg-white/8 hover:text-zinc-200'
-                            }`}
-                          >
-                            {opt.n}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )
       )}
 
       {/* 「随便挑一部」抽签提示或聚焦推荐卡 */}
@@ -932,17 +816,17 @@ export function HomePage() {
           <button
             type="button"
             onClick={() => setRandomTip(null)}
-            className="rounded-md p-1 text-amber-300/70 hover:bg-white/10 hover:text-amber-200"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-amber-300/70 hover:bg-white/10 hover:text-amber-200"
           >
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
       )}
 
-      {randomPick && (isTmdbView || isDoubanView) && (
+      {randomPick && (
         <RandomPickCard
           pick={randomPick}
-          loading={pickingRandom}
+          loading={pickingRandom || Boolean(resolvingDoubanTitle)}
           onReroll={() => void handlePickRandom()}
           onClose={() => setRandomPick(null)}
           onOpen={() => {
@@ -951,7 +835,7 @@ export function HomePage() {
                 state: { searchItem: randomPick.item },
               });
             } else {
-              navigate(`/search?q=${encodeURIComponent(randomPick.item.vod_name)}`);
+              void openDoubanItem(randomPick.item);
             }
           }}
         />
@@ -959,12 +843,12 @@ export function HomePage() {
 
       {/* 内容网格 */}
       {isLoading ? (
-        <div className="flex min-h-[360px] flex-col items-center justify-center gap-3 text-zinc-400">
-          <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
-          <p className="text-sm">正在加载片单...</p>
+        <div className="flex min-h-[320px] flex-col items-center justify-center gap-3 text-zinc-400">
+          <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
+          <p className="text-sm">正在加载片单</p>
         </div>
       ) : activeError ? (
-        <div className="flex min-h-[320px] flex-col items-center justify-center gap-3 rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center">
+        <div className="flex min-h-[280px] flex-col items-center justify-center gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-6 text-center">
           <p className="text-sm text-rose-300">
             {activeError instanceof Error ? activeError.message : '加载失败'}
           </p>
@@ -974,13 +858,13 @@ export function HomePage() {
               if (isTmdbView) {
                 if (isTmdbFilter) void refetchTmdbFilter();
                 else void refetchTmdbDiscover();
-              } else if (isDoubanView) {
-                if (isDoubanFilter) void refetchDoubanFilter();
-                else void refetchDouban();
-              } else if (selectedTid) void refetchSiteCategory();
-              else void refetchSiteHome();
+              } else if (isDoubanFilter) {
+                void refetchDoubanFilter();
+              } else {
+                void refetchDouban();
+              }
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/8 px-4 py-2 text-xs font-medium text-white hover:bg-white/14"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-white/8 px-4 text-xs font-medium text-white hover:bg-white/14"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             重试
@@ -988,19 +872,19 @@ export function HomePage() {
         </div>
       ) : isTmdbView ? (
         displayedTmdbItems.length === 0 ? (
-          <div className="flex min-h-[280px] flex-col items-center justify-center gap-3 rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
+          <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-6 text-center text-sm text-zinc-400">
             <p>
               {hiddenTmdbCount > 0
-                ? `本页 ${hiddenTmdbCount} 部影片均已标记为「已看」。`
+                ? `本页 ${hiddenTmdbCount} 部影片均已标记为「已看」`
                 : isTmdbFilter
-                  ? '没有符合当前筛选条件的作品，试试减少题材组合或适当放宽评分/年代。'
-                  : '暂无 TMDB 推荐内容，请检查设置页中的 TMDB 连接。'}
+                  ? '没有符合当前筛选条件的作品，试试减少题材组合或放宽评分/年代'
+                  : '暂无 TMDB 推荐内容，请检查设置页中的 TMDB 连接'}
             </p>
             {hiddenTmdbCount > 0 && (
               <button
                 type="button"
                 onClick={toggleHideWatched}
-                className="rounded-xl border border-white/12 bg-white/8 px-4 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/14"
+                className="h-9 rounded-lg border border-white/12 bg-white/8 px-4 text-xs font-medium text-zinc-200 hover:bg-white/14"
               >
                 显示已看影片
               </button>
@@ -1009,18 +893,18 @@ export function HomePage() {
         ) : (
           <>
             {hiddenTmdbCount > 0 && (
-              <div className="mb-3 flex items-center justify-between rounded-xl border border-violet-400/20 bg-violet-500/[0.07] px-3.5 py-2 text-xs text-violet-200">
+              <div className="mb-3 flex items-center justify-between rounded-xl border border-white/10 bg-[#12141a] px-3.5 py-2 text-xs text-zinc-300">
                 <span>已隐藏本页 {hiddenTmdbCount} 部已看影片</span>
                 <button
                   type="button"
                   onClick={toggleHideWatched}
-                  className="underline decoration-violet-300/60 underline-offset-2 hover:text-white"
+                  className="text-amber-300 hover:text-amber-200"
                 >
                   显示全部
                 </button>
               </div>
             )}
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-5 xl:gap-5">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4 lg:grid-cols-5 lg:gap-5">
               {displayedTmdbItems.map(item => {
                 const poster = tmdbImageUrl(item.imageBase, item.posterPath, 'w342');
                 const fav = lookupWatchFavorite(watchStatusIndex, {
@@ -1037,35 +921,35 @@ export function HomePage() {
                         state: { searchItem: item },
                       })
                     }
-                    className="group flex flex-col text-left focus:outline-none"
+                    className="group flex flex-col text-left transition-transform duration-150 active:scale-[0.98] focus:outline-none"
                   >
-                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/8 transition-all duration-200 group-hover:-translate-y-0.5 group-hover:ring-amber-400/45 group-hover:shadow-xl group-hover:shadow-black/50">
+                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/8 transition-colors duration-150 group-hover:ring-amber-400/45">
                       {poster ? (
                         <img
                           src={poster}
                           alt={item.title}
                           loading="lazy"
-                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                          className="h-full w-full object-cover"
                         />
                       ) : (
                         <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-zinc-600">
-                          <Film className="h-8 w-8" />
+                          <Film className="h-8 w-8" strokeWidth={1.5} />
                           <span className="max-w-[80%] truncate text-xs">{item.title}</span>
                         </div>
                       )}
-                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-                      <span className="absolute left-2 top-2 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 backdrop-blur-md">
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                      <span className="absolute left-2 top-2 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200 backdrop-blur-sm">
                         {item.mediaType === 'tv' ? '剧集' : '电影'}
                       </span>
                       {fav && (
                         <span
-                          className={`absolute right-2 top-2 rounded-md px-1.5 py-0.5 text-[10px] font-semibold shadow-sm backdrop-blur-md ${WATCH_STATUS_META[fav.status].badgeClass}`}
+                          className={`absolute right-2 top-2 rounded px-1.5 py-0.5 text-[11px] font-medium backdrop-blur-sm ${WATCH_STATUS_META[fav.status].badgeClass}`}
                         >
                           {WATCH_STATUS_META[fav.status].shortLabel}
                         </span>
                       )}
                       {item.rating && (
-                        <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300 backdrop-blur-md">
+                        <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 tabular-nums backdrop-blur-sm">
                           <Star className="h-3 w-3 fill-current" />
                           {item.rating.toFixed(1)}
                         </span>
@@ -1075,7 +959,7 @@ export function HomePage() {
                       {item.title}
                     </h3>
                     {item.year && (
-                      <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500">{item.year}</p>
+                      <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500 tabular-nums">{item.year}</p>
                     )}
                   </button>
                 );
@@ -1090,11 +974,11 @@ export function HomePage() {
                   updateUrlParams({ page: page - 1 > 1 ? String(page - 1) : null });
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
-                className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"
+                className="h-10 rounded-lg border border-white/10 bg-[#12141a] px-4 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 sm:h-9"
               >
                 上一页
               </button>
-              <span className="text-xs text-zinc-400">
+              <span className="text-xs text-zinc-400 tabular-nums">
                 第 {page} 页
                 {activeTmdbData?.totalPages && activeTmdbData.totalPages > 1
                   ? ` / ${activeTmdbData.totalPages}`
@@ -1107,7 +991,7 @@ export function HomePage() {
                   updateUrlParams({ page: String(page + 1) });
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
-                className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"
+                className="h-10 rounded-lg border border-white/10 bg-[#12141a] px-4 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 sm:h-9"
               >
                 下一页
               </button>
@@ -1115,19 +999,19 @@ export function HomePage() {
           </>
         )
       ) : videos.length === 0 ? (
-        <div className="flex min-h-[280px] flex-col items-center justify-center gap-3 rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
+        <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-6 text-center text-sm text-zinc-400">
           <p>
             {hiddenVideoCount > 0
-              ? `本页 ${hiddenVideoCount} 部影片均已标记为「已看」。`
+              ? `本页 ${hiddenVideoCount} 部影片均已标记为「已看」`
               : isDoubanFilter
-                ? '没有符合当前筛选条件的豆瓣条目，试试减少标签组合或放宽评分/年代。'
-                : '当前分类暂无内容，请切换其他分类或站点试试。'}
+                ? '没有符合当前筛选条件的豆瓣条目，试试减少标签组合或放宽评分/年代'
+                : '当前分类暂无内容，请切换其他分类试试'}
           </p>
           {hiddenVideoCount > 0 && (
             <button
               type="button"
               onClick={toggleHideWatched}
-              className="rounded-xl border border-white/12 bg-white/8 px-4 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/14"
+              className="h-9 rounded-lg border border-white/12 bg-white/8 px-4 text-xs font-medium text-zinc-200 hover:bg-white/14"
             >
               显示已看影片
             </button>
@@ -1136,82 +1020,69 @@ export function HomePage() {
       ) : (
         <>
           {hiddenVideoCount > 0 && (
-            <div className="mb-3 flex items-center justify-between rounded-xl border border-violet-400/20 bg-violet-500/[0.07] px-3.5 py-2 text-xs text-violet-200">
+            <div className="mb-3 flex items-center justify-between rounded-xl border border-white/10 bg-[#12141a] px-3.5 py-2 text-xs text-zinc-300">
               <span>已隐藏本页 {hiddenVideoCount} 部已看影片</span>
               <button
                 type="button"
                 onClick={toggleHideWatched}
-                className="underline decoration-violet-300/60 underline-offset-2 hover:text-white"
+                className="text-amber-300 hover:text-amber-200"
               >
                 显示全部
               </button>
             </div>
           )}
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-5 xl:gap-5">
+          {resolvingDoubanTitle && (
+            <div className="mb-3 flex items-center gap-2 rounded-xl border border-amber-400/25 bg-amber-400/[0.07] px-3.5 py-2 text-xs text-amber-200">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+              <span>正在为「{resolvingDoubanTitle}」匹配 TMDB 作品页…</span>
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4 lg:grid-cols-5 lg:gap-5">
             {videos.map((item, idx) => {
               const fav = lookupWatchFavorite(watchStatusIndex, {
-                siteKey: activeSite?.key || item.sourceKey,
+                siteKey: item.sourceKey,
                 vodId: item.vod_id,
                 title: item.vod_name,
               });
               return (
                 <MovieCard
-                  key={`${item.sourceKey || activeSite?.key || 'douban'}_${item.vod_id}_${idx}`}
+                  key={`${item.sourceKey || 'douban'}_${item.vod_id}_${idx}`}
                   title={item.vod_name}
                   pic={item.vod_pic}
                   remarks={item.vod_remarks}
                   watchStatus={fav?.status ?? null}
-                  subtitle={activeSite ? item.vod_year || item.type_name : undefined}
-                  onClick={() => {
-                    if (!activeSite) {
-                      navigate(`/search?q=${encodeURIComponent(item.vod_name)}`);
-                    } else {
-                      navigate(
-                        `/detail/${encodeURIComponent(activeSite.key)}/${encodeURIComponent(item.vod_id)}`,
-                      );
-                    }
-                  }}
+                  onClick={() => void openDoubanItem(item)}
                 />
               );
             })}
           </div>
 
           {/* 分页控件 */}
-          {(!activeSite || selectedTid) && (
-            <div className="mt-8 flex items-center justify-center gap-3">
-              <button
-                type="button"
-                disabled={page <= 1}
-                onClick={() => {
-                  updateUrlParams({ page: page - 1 > 1 ? String(page - 1) : null });
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-                className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"
-              >
-                上一页
-              </button>
-              <span className="text-xs text-zinc-400">
-                第 {page} 页
-                {activeSite && siteCategory?.pageCount && siteCategory.pageCount > 1
-                  ? ` / ${siteCategory.pageCount}`
-                  : ''}
-              </span>
-              <button
-                type="button"
-                disabled={Boolean(
-                  (activeSite && siteCategory && page >= siteCategory.pageCount) ||
-                    (isDoubanFilter && doubanFiltered && !doubanFiltered.hasMore),
-                )}
-                onClick={() => {
-                  updateUrlParams({ page: String(page + 1) });
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-                className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"
-              >
-                下一页
-              </button>
-            </div>
-          )}
+          <div className="mt-8 flex items-center justify-center gap-3">
+            <button
+              type="button"
+              disabled={page <= 1}
+              onClick={() => {
+                updateUrlParams({ page: page - 1 > 1 ? String(page - 1) : null });
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="h-10 rounded-lg border border-white/10 bg-[#12141a] px-4 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 sm:h-9"
+            >
+              上一页
+            </button>
+            <span className="text-xs text-zinc-400 tabular-nums">第 {page} 页</span>
+            <button
+              type="button"
+              disabled={Boolean(isDoubanFilter && doubanFiltered && !doubanFiltered.hasMore)}
+              onClick={() => {
+                updateUrlParams({ page: String(page + 1) });
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="h-10 rounded-lg border border-white/10 bg-[#12141a] px-4 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 sm:h-9"
+            >
+              下一页
+            </button>
+          </div>
         </>
       )}
     </div>

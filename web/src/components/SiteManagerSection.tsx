@@ -43,6 +43,8 @@ function getRuntimeBadge(site: SiteBean): { label: string; cls: string } {
       return { label: 'XBPQ', cls: 'bg-amber-500/15 text-amber-300' };
     case 'python':
       return { label: 'Python', cls: 'bg-violet-500/15 text-violet-300' };
+    case 'drpy-js':
+      return { label: 'JS/DRPY', cls: 'bg-yellow-500/15 text-yellow-300' };
     case 'remote-http':
       return { label: '远程HTTP', cls: 'bg-cyan-500/15 text-cyan-300' };
     case 'android-jar':
@@ -197,7 +199,7 @@ export function SiteManagerSection({
   const pinnedCount = manageableSites.filter(s => pinnedSet.has(s.key)).length;
 
   return (
-    <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+    <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <Activity className="h-4 w-4 text-amber-400" />

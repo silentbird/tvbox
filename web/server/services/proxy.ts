@@ -6,7 +6,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { SubtitleInfo } from '../types.js';
 import { catNodeRuntime } from './catnode.js';
 
-export type StreamKindHint = 'auto' | 'hls' | 'flv';
+export type StreamKindHint = 'auto' | 'hls' | 'flv' | 'dash';
 
 export interface PlaySession {
   id: string;
@@ -273,13 +273,17 @@ class ProxyService {
     return out;
   }
 
-  /** 对没有明显扩展名的播放地址做轻量嗅探，识别无 .m3u8 后缀的 HLS / FLV 流 */
+  /** 对没有明显扩展名的播放地址做轻量嗅探，识别无 .m3u8 后缀的 HLS / FLV / DASH 流 */
   async detectStreamType(session: PlaySession): Promise<StreamKindHint> {
     const fmt = (session.format || '').toLowerCase();
+    if (fmt.includes('dash') || fmt.includes('mpd')) return 'dash';
     if (fmt.includes('hls') || fmt.includes('m3u8') || fmt.includes('mpegurl')) return 'hls';
     if (fmt.includes('flv')) return 'flv';
 
     const cleanPath = session.url.split('?')[0].toLowerCase();
+    if (cleanPath.endsWith('.mpd') || cleanPath.includes('/proxy/mpd/') || cleanPath.includes('/mpd/')) {
+      return 'dash';
+    }
     if (cleanPath.endsWith('.m3u8')) return 'hls';
     if (cleanPath.endsWith('.flv')) return 'flv';
     if (/\.(mp4|mkv|webm|mov|m4v|avi|ts)$/.test(cleanPath)) return 'auto';
@@ -295,6 +299,14 @@ class ProxyService {
 
       const finalClean = finalUrl.split('?')[0].toLowerCase();
       const ct = (response.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('dash+xml') || finalClean.endsWith('.mpd') || finalClean.includes('/mpd/')) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return 'dash';
+      }
       if (ct.includes('mpegurl') || finalClean.endsWith('.m3u8')) {
         try {
           await response.body?.cancel();
@@ -321,8 +333,11 @@ class ProxyService {
           // ignore
         }
         if (value && value.byteLength > 0) {
-          const head = Buffer.from(value.slice(0, 64)).toString('utf8').trimStart();
+          const head = Buffer.from(value.slice(0, 256)).toString('utf8').trimStart();
           if (head.startsWith('#EXTM3U')) return 'hls';
+          if (head.includes('<MPD') || (head.startsWith('<?xml') && head.includes('MPD'))) {
+            return 'dash';
+          }
           if (value.byteLength >= 3 && value[0] === 0x46 && value[1] === 0x4c && value[2] === 0x56) {
             return 'flv';
           }

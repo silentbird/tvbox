@@ -21,6 +21,10 @@ services:
       - JAR_BRIDGE_URL=${JAR_BRIDGE_URL:-}
       - JAR_BRIDGE_ADB=${JAR_BRIDGE_ADB:-}
       - JAR_BRIDGE_APK_URL=${JAR_BRIDGE_APK_URL:-}
+      # macOS Docker 模式下自动对接宿主机轻量模拟器守护进程（无需修改域名/Tunnel 配置）
+      - JAR_BRIDGE_DAEMON_URL=${JAR_BRIDGE_DAEMON_URL:-http://host.docker.internal:19979}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       # 持久化配置、历史、收藏、CatNode 网盘 db.json、TMDB 元数据与片源缓存
       - ./data:/app/data

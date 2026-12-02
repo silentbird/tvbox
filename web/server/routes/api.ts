@@ -55,6 +55,41 @@ function getLanAddresses(port: number): string[] {
   return urls;
 }
 
+const BENIGN_BROWSER_HEADERS = new Set([
+  'accept',
+  'accept-language',
+  'accept-encoding',
+  'connection',
+  'cache-control',
+  'pragma',
+  'range',
+  'upgrade-insecure-requests',
+  'dnt',
+  'host',
+]);
+
+const SPECIAL_UA_PATTERN =
+  /quark|ucbrowser|netdisk|baidu|aliyundrive|alipan|115|pikpak|tvbox|okhttp|dalvik|exoplayer|vlc|potplayer|lavf|ffmpeg|curl|wget|python|node|dart|flutter/i;
+
+/** 判断是否包含浏览器无法自带/跨域伪造的必需请求头（Cookie / Referer / 特殊客户端 UA 等） */
+function requiresProxyHeaders(headers?: Record<string, string>): boolean {
+  if (!headers) return false;
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    const val = (rawVal ?? '').trim();
+    if (!val) continue;
+    const key = rawKey.toLowerCase();
+    if (BENIGN_BROWSER_HEADERS.has(key)) continue;
+    if (key === 'user-agent') {
+      if (/mozilla\/5\.0/i.test(val) && !SPECIAL_UA_PATTERN.test(val)) {
+        continue;
+      }
+      return true;
+    }
+    return true;
+  }
+  return false;
+}
+
 export async function registerApiRoutes(app: FastifyInstance, port: number): Promise<void> {
   // 健康检查（供 Docker HEALTHCHECK / 反向代理探活，无需鉴权）
   app.get('/api/health', async () => ({ ok: true }));
@@ -646,7 +681,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         sessionId: session.id,
         proxyUrl: `/api/proxy/stream/${session.id}`,
         rawUrl: finalUrl,
-        hasCustomHeaders: Boolean(finalHeaders && Object.keys(finalHeaders).length > 0),
+        hasCustomHeaders: requiresProxyHeaders(finalHeaders),
         streamType,
         parse: content.parse,
         usedParseName,

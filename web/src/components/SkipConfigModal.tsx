@@ -62,31 +62,31 @@ export function SkipConfigModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-white/12 bg-[#12141a] p-5 shadow-2xl"
+        className="safe-bottom w-full max-w-md rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 sm:rounded-2xl sm:border"
         onClick={e => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <FastForward className="h-4 w-4 text-amber-400" />
+            <FastForward className="h-4 w-4 text-amber-400" strokeWidth={1.75} />
             <div>
-              <h2 className="text-base font-semibold text-white">跳过片头 / 片尾</h2>
+              <h2 className="text-base font-medium text-white">跳过片头 / 片尾</h2>
               <p className="text-xs text-zinc-400">按当前剧集记住设置，切换集数自动生效</p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-4">
+        <div className="space-y-3">
           <div className="rounded-xl border border-white/8 bg-white/[0.025] p-3.5">
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-medium text-zinc-200">片头时长（秒）</span>
@@ -101,15 +101,15 @@ export function SkipConfigModal({
                 max={1800}
                 value={introSec}
                 onChange={e => setIntroSec(Math.max(0, Number(e.target.value) || 0))}
-                className="w-28 rounded-xl border border-white/10 bg-black/30 px-3 py-1.5 text-xs text-white focus:border-amber-400/60 focus:outline-none"
+                className="h-9 w-24 rounded-lg border border-white/10 bg-black/30 px-3 text-xs text-white focus:border-amber-400/60 focus:outline-none sm:w-28"
               />
               <button
                 type="button"
                 disabled={currentTime <= 0}
                 onClick={() => setIntroSec(Math.min(1800, Math.floor(currentTime)))}
-                className="flex-1 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-400/20 disabled:opacity-40"
+                className="h-9 flex-1 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20 disabled:opacity-40 tabular-nums"
               >
-                设为当前位置 ({formatDuration(currentTime)})
+                设为当前 ({formatDuration(currentTime)})
               </button>
             </div>
           </div>
@@ -128,26 +128,26 @@ export function SkipConfigModal({
                 max={1800}
                 value={outroSec}
                 onChange={e => setOutroSec(Math.max(0, Number(e.target.value) || 0))}
-                className="w-28 rounded-xl border border-white/10 bg-black/30 px-3 py-1.5 text-xs text-white focus:border-amber-400/60 focus:outline-none"
+                className="h-9 w-24 rounded-lg border border-white/10 bg-black/30 px-3 text-xs text-white focus:border-amber-400/60 focus:outline-none sm:w-28"
               />
               <button
                 type="button"
                 disabled={remainingSec <= 0 || remainingSec > 1800}
                 onClick={() => setOutroSec(remainingSec)}
-                className="flex-1 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-400/20 disabled:opacity-40"
+                className="h-9 flex-1 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20 disabled:opacity-40 tabular-nums"
               >
-                设为当前剩余 ({formatDuration(remainingSec)})
+                设为剩余 ({formatDuration(remainingSec)})
               </button>
             </div>
           </div>
 
-          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/8 bg-white/[0.025] px-3.5 py-3 text-xs text-zinc-200">
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.025] px-3.5 py-3 text-xs text-zinc-200">
             <span>进入片尾或播完时 5 秒倒计时自动连播下一集</span>
             <input
               type="checkbox"
               checked={autoNext}
               onChange={e => setAutoNext(e.target.checked)}
-              className="h-4 w-4 accent-amber-400"
+              className="h-4 w-4 shrink-0 accent-amber-400"
             />
           </label>
         </div>
@@ -157,16 +157,16 @@ export function SkipConfigModal({
             type="button"
             disabled={saving}
             onClick={() => void handleClear()}
-            className="inline-flex items-center gap-1 rounded-xl border border-white/10 px-3 py-2 text-xs text-zinc-400 hover:border-rose-400/40 hover:text-rose-200"
+            className="inline-flex h-9 items-center gap-1 rounded-lg border border-white/10 px-3 text-xs text-zinc-400 hover:border-rose-400/40 hover:text-rose-200"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            重置默认
+            重置
           </button>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-xl border border-white/10 px-4 py-2 text-xs text-zinc-300 hover:bg-white/10"
+              className="h-9 rounded-lg border border-white/10 px-4 text-xs text-zinc-300 hover:bg-white/10"
             >
               取消
             </button>
@@ -174,7 +174,7 @@ export function SkipConfigModal({
               type="button"
               disabled={saving}
               onClick={() => void handleSave()}
-              className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
+              className="h-9 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
             >
               保存设置
             </button>

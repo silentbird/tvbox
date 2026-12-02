@@ -28,7 +28,12 @@ RUN if [ -n "$APT_MIRROR" ]; then \
         /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true; \
     fi \
   && apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl python3 adb \
+  && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
+  && rm -rf /var/lib/apt/lists/*
+
+# 单独拆层安装 python3 与 adb（不影响上层 ffmpeg 缓存；支持 Python 爬虫与 Linux Redroid 自动装包）
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 adb \
   && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production
@@ -43,6 +48,9 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-server ./dist-server
 COPY server/catnode-bootstrap.cjs ./server/catnode-bootstrap.cjs
 COPY server/py-spider-runner.py ./server/py-spider-runner.py
+COPY server/js-spider-worker.mjs ./server/js-spider-worker.mjs
+COPY server/js-spider-loader.mjs ./server/js-spider-loader.mjs
+COPY server/js-lib ./server/js-lib
 
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]

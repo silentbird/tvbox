@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Cpu,
   ExternalLink,
@@ -17,7 +19,7 @@ import {
   RefreshCw,
   SkipBack,
   SkipForward,
-  Sparkles,
+  SlidersHorizontal,
   Wrench,
   X,
 } from 'lucide-react';
@@ -56,6 +58,17 @@ type PlaybackMode = 'direct' | 'browser' | 'remux' | 'videotoolbox';
 
 const EMPTY_SUBS: SubtitleTrack[] = [];
 
+let cachedHevcSupport: boolean | null = null;
+function browserSupportsHevc(): boolean {
+  if (cachedHevcSupport !== null) return cachedHevcSupport;
+  if (typeof document === 'undefined') return true;
+  const video = document.createElement('video');
+  cachedHevcSupport =
+    Boolean(video.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')) ||
+    Boolean(video.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"'));
+  return cachedHevcSupport;
+}
+
 function canUseBrowserDirect(res: PlayResolveResponse | null): boolean {
   if (!res?.rawUrl) return false;
   if (res.hasCustomHeaders) return false;
@@ -73,8 +86,10 @@ function canUseBrowserDirect(res: PlayResolveResponse | null): boolean {
 export function PlayPage() {
   const { siteKey = '', vodId = '' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const fromDetail = Boolean((location.state as { fromDetail?: boolean } | null)?.fromDetail);
 
   const decodedSiteKey = decodeURIComponent(siteKey);
   const decodedVodId = decodeURIComponent(vodId);
@@ -82,14 +97,48 @@ export function PlayPage() {
   const sourceIdx = Math.max(0, Number(searchParams.get('source') ?? 0));
   const epIdx = Math.max(0, Number(searchParams.get('ep') ?? 0));
 
-  // 可选 TMDB 上下文（从 TMDB 详情页 / 历史 / 详情页透传，刷新不丢）
+  // TMDB 上下文：优先读取 URL 透传参数；若旧入口未携带则自动用片名补全匹配
   const rawTmdbType = searchParams.get('tmdbType');
-  const tmdbType: TMDBMediaType | null =
+  const urlTmdbType: TMDBMediaType | null =
     rawTmdbType === 'movie' || rawTmdbType === 'tv' ? rawTmdbType : null;
   const parsedTmdbId = Number.parseInt(searchParams.get('tmdbId') || '', 10);
-  const tmdbId = tmdbType && Number.isFinite(parsedTmdbId) ? parsedTmdbId : null;
+  const urlTmdbId = urlTmdbType && Number.isFinite(parsedTmdbId) ? parsedTmdbId : null;
+  const urlTmdbSeason =
+    urlTmdbType === 'tv' ? Math.max(1, Number.parseInt(searchParams.get('season') || '1', 10) || 1) : 1;
+
+  const { data: detailData, isLoading: detailLoading } = useQuery({
+    queryKey: ['spider', 'detail', decodedSiteKey, decodedVodId],
+    queryFn: () => api.spiderDetail(decodedSiteKey, decodedVodId),
+    enabled: Boolean(decodedSiteKey && decodedVodId),
+  });
+
+  const { data: fallbackTmdbRes } = useQuery({
+    queryKey: ['tmdb', 'match', 'play', decodedSiteKey, detailData?.info?.vod_name, detailData?.info?.vod_year],
+    queryFn: () =>
+      api.matchTmdb({
+        siteKey: decodedSiteKey,
+        vodName: detailData!.info.vod_name,
+        year: detailData?.info?.vod_year,
+        episodeCount: Math.max(1, ...(detailData?.info?.sources ?? []).map(s => s.episodes.length)),
+        episodeNames: (
+          detailData?.info?.sources[sourceIdx]?.episodes ??
+          detailData?.info?.sources[0]?.episodes ??
+          []
+        ).map(ep => ep.name),
+      }),
+    enabled: Boolean(!urlTmdbId && detailData?.info?.vod_name),
+    staleTime: 10 * 60_000,
+  });
+
+  const matchedMeta = fallbackTmdbRes?.metadata ?? null;
+  const tmdbType: TMDBMediaType | null = urlTmdbType ?? matchedMeta?.mediaType ?? null;
+  const tmdbId: number | null = urlTmdbId ?? matchedMeta?.tmdbID ?? null;
   const tmdbSeason =
-    tmdbType === 'tv' ? Math.max(1, Number.parseInt(searchParams.get('season') || '1', 10) || 1) : 1;
+    tmdbType === 'tv'
+      ? urlTmdbId
+        ? urlTmdbSeason
+        : Math.max(1, matchedMeta?.season ?? 1)
+      : 1;
   const seasonKey = tmdbType === 'tv' ? String(tmdbSeason) : '0';
 
   const backUrl =
@@ -100,16 +149,10 @@ export function PlayPage() {
   const skipKey =
     tmdbType && tmdbId ? `tmdb:${tmdbType}:${tmdbId}:S${tmdbSeason}` : `${decodedSiteKey}_${decodedVodId}`;
 
-  const { data: detailData, isLoading: detailLoading } = useQuery({
-    queryKey: ['spider', 'detail', decodedSiteKey, decodedVodId],
-    queryFn: () => api.spiderDetail(decodedSiteKey, decodedVodId),
-    enabled: Boolean(decodedSiteKey && decodedVodId),
-  });
-
   const { data: tmdbRes, isLoading: tmdbLoading } = useQuery({
     queryKey: ['tmdb', 'detail', tmdbType, tmdbId, tmdbSeason],
     queryFn: () => api.tmdbDetail(tmdbType!, tmdbId!, tmdbSeason),
-    enabled: Boolean(tmdbType && tmdbId),
+    enabled: Boolean(urlTmdbType && urlTmdbId),
     staleTime: 10 * 60_000,
   });
 
@@ -127,7 +170,7 @@ export function PlayPage() {
     staleTime: 60_000,
   });
 
-  const tmdbMeta = tmdbRes?.metadata ?? null;
+  const tmdbMeta = tmdbRes?.metadata ?? matchedMeta ?? null;
   const crossSiteSources: Array<StoredResolvedSource & { rank: SourceRankMeta }> = useMemo(() => {
     const raw = sourceCacheRes?.entry?.seasons?.[seasonKey] ?? [];
     if (raw.length === 0) return [];
@@ -276,6 +319,64 @@ export function PlayPage() {
   modeRef.current = mode;
   const activeJobIdRef = useRef<string | null>(null);
   activeJobIdRef.current = activeJobId;
+  const triedAutoTranscodeRef = useRef(false);
+  const sourceListRef = useRef<HTMLDivElement | null>(null);
+  const activeSourceBtnRef = useRef<HTMLButtonElement | null>(null);
+  const activeEpisodeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [sourceScrollState, setSourceScrollState] = useState({ left: false, right: false });
+
+  const updateSourceScrollState = useCallback(() => {
+    const el = sourceListRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setSourceScrollState(prev => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  const scrollSourceListBy = useCallback((delta: number) => {
+    const el = sourceListRef.current;
+    if (!el) return;
+    el.scrollBy({ left: delta, behavior: 'smooth' });
+  }, []);
+
+  // 线路栏：自动居中定位到当前选中项 + 支持鼠标滚轮横向滚动 + 动态更新左右箭头状态
+  useEffect(() => {
+    const el = sourceListRef.current;
+    if (!el) return;
+
+    const rafId = requestAnimationFrame(() => {
+      const activeBtn = activeSourceBtnRef.current;
+      if (activeBtn) {
+        const targetLeft = activeBtn.offsetLeft - (el.clientWidth - activeBtn.offsetWidth) / 2;
+        el.scrollTo({ left: Math.max(0, targetLeft), behavior: 'smooth' });
+      }
+      updateSourceScrollState();
+    });
+
+    const handleWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    };
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    window.addEventListener('resize', updateSourceScrollState);
+    return () => {
+      cancelAnimationFrame(rafId);
+      el.removeEventListener('wheel', handleWheel);
+      window.removeEventListener('resize', updateSourceScrollState);
+    };
+  }, [sourceIdx, decodedSiteKey, decodedVodId, info?.sources.length, updateSourceScrollState]);
+
+  // 选集列表：切换集数或进入播放页时自动定位到当前集
+  useEffect(() => {
+    const rafId = requestAnimationFrame(() => {
+      activeEpisodeBtnRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [epIdx, sourceIdx, decodedSiteKey, decodedVodId, currentSource?.episodes.length]);
 
   const initialTime = useMemo(() => {
     const h = detailData?.history;
@@ -371,6 +472,7 @@ export function PlayPage() {
       setPlayerNotice(null);
       setFatalError(null);
       setTriedAutoFallback(false);
+      triedAutoTranscodeRef.current = false;
       setProbeInfo(null);
       setTranscodeOffset(0);
       transcodeOffsetRef.current = 0;
@@ -401,8 +503,45 @@ export function PlayPage() {
         if (cancelled) return;
         setResolved(res);
         setResolvedEpKey(epKey);
-        // 默认优先浏览器直连（省 VPS 带宽且避开服务端风控）；带自定义 Header / 本地代理流 / 混合内容则自动走服务端代理
-        if (canUseBrowserDirect(res)) {
+
+        const startAutoTranscode = async (
+          targetMode: 'remux' | 'videotoolbox',
+          noticeText: string,
+        ) => {
+          triedAutoTranscodeRef.current = true;
+          setSwitchingMode(true);
+          setFatalError(null);
+          setPlayerNotice(noticeText);
+          try {
+            await stopCurrentTranscode();
+            const startAt = Math.floor(currentProgressRef.current || 0);
+            const job = await api.startTranscode(res.sessionId, targetMode, startAt);
+            if (cancelled) {
+              void api.stopTranscode(job.jobId).catch(() => {});
+              return;
+            }
+            setActiveJobId(job.jobId);
+            setTranscodeOffset(startAt);
+            transcodeOffsetRef.current = startAt;
+            setMode(targetMode);
+            setActiveUrl(job.playlistUrl);
+          } catch (err) {
+            if (!cancelled) {
+              setFatalError(err instanceof Error ? err.message : '自动转封装/转码失败');
+            }
+          } finally {
+            if (!cancelled) setSwitchingMode(false);
+          }
+        };
+
+        // DASH 音视频分离流（如 B 站 MPD）浏览器原生无法直接播放，自动启用无损转封装
+        if (res.streamType === 'dash') {
+          await startAutoTranscode(
+            'remux',
+            '检测到 DASH 音视频分离流，已自动启用无损转封装为 HLS 播放',
+          );
+        } else if (canUseBrowserDirect(res)) {
+          // 默认优先浏览器直连（省服务器带宽且避开服务端风控）；带自定义 Header / 本地代理流 / 混合内容则走服务端代理
           setMode('browser');
           setActiveUrl(res.rawUrl);
         } else {
@@ -410,7 +549,7 @@ export function PlayPage() {
           setActiveUrl(res.proxyUrl);
         }
 
-        // 后台异步探测格式，如发现 MKV / AC3 / DTS 提示用户一键转封装
+        // 后台异步探测格式：识别 DASH / HEVC 不兼容时自动切换，发现 MKV / AC3 / DTS 提示用户一键转封装
         void api
           .probePlay(res.sessionId)
           .then(probe => {
@@ -419,7 +558,25 @@ export function PlayPage() {
             if (probe.duration && probe.duration > 0) {
               knownDurationRef.current = Math.max(knownDurationRef.current, probe.duration);
             }
-            if (probe.recommendedMode !== 'direct' && probe.reason) {
+            const isDirectLike = modeRef.current === 'direct' || modeRef.current === 'browser';
+            const isDashContainer = Boolean(probe.container?.toLowerCase().includes('dash'));
+            const isHevc = probe.videoCodec === 'hevc' || probe.videoCodec === 'h265';
+
+            if (isDirectLike && !triedAutoTranscodeRef.current && isDashContainer) {
+              void startAutoTranscode(
+                'remux',
+                '检测到 DASH 音视频分离流，已自动启用无损转封装为 HLS 播放',
+              );
+              return;
+            }
+            if (isDirectLike && !triedAutoTranscodeRef.current && isHevc && !browserSupportsHevc()) {
+              void startAutoTranscode(
+                'videotoolbox',
+                '当前浏览器不支持 HEVC (H.265) 原生解码，已自动转码为 H.264 播放',
+              );
+              return;
+            }
+            if (probe.recommendedMode !== 'direct' && probe.reason && isDirectLike) {
               setPlayerNotice(probe.reason);
             }
           })
@@ -487,6 +644,23 @@ export function PlayPage() {
         setActiveUrl(resolved.proxyUrl);
         return;
       }
+      // 代理/直连均无法原生解码时：针对 DASH 或当前浏览器不支持的 HEVC 自动兜底一次转封装/转码
+      if ((mode === 'direct' || mode === 'browser') && !triedAutoTranscodeRef.current && resolved) {
+        const isDash =
+          resolved.streamType === 'dash' ||
+          Boolean(probeInfo?.container?.toLowerCase().includes('dash'));
+        const isHevc = probeInfo?.videoCodec === 'hevc' || probeInfo?.videoCodec === 'h265';
+        if (isDash) {
+          triedAutoTranscodeRef.current = true;
+          void switchMode('remux');
+          return;
+        }
+        if (isHevc && !browserSupportsHevc()) {
+          triedAutoTranscodeRef.current = true;
+          void switchMode('videotoolbox');
+          return;
+        }
+      }
       // 反向兜底：手动切代理失败时如支持浏览器直连也自动试一次
       if (mode === 'direct' && !triedAutoFallback && canUseBrowserDirect(resolved)) {
         setTriedAutoFallback(true);
@@ -497,7 +671,7 @@ export function PlayPage() {
       }
       setFatalError(msg);
     },
-    [mode, triedAutoFallback, resolved],
+    [mode, triedAutoFallback, resolved, probeInfo, switchMode],
   );
 
   const handleProgress = useCallback(
@@ -670,9 +844,9 @@ export function PlayPage() {
       const next = new URLSearchParams(searchParams);
       next.set('source', String(sIdx));
       next.set('ep', String(eIdx));
-      setSearchParams(next, { replace: true });
+      setSearchParams(next, { replace: true, state: location.state });
     },
-    [searchParams, setSearchParams],
+    [searchParams, setSearchParams, location.state],
   );
 
   const switchToCrossSite = useCallback(
@@ -695,10 +869,10 @@ export function PlayPage() {
       setShowSiteSwitcher(false);
       navigate(
         `/play/${encodeURIComponent(target.siteKey)}/${encodeURIComponent(target.vodInfo.vod_id)}?${q.toString()}`,
-        { replace: true },
+        { replace: true, state: location.state },
       );
     },
-    [currentEpisodeName, epIdx, tmdbType, tmdbId, tmdbSeason, navigate],
+    [currentEpisodeName, epIdx, tmdbType, tmdbId, tmdbSeason, navigate, location.state],
   );
 
   const switchToSourceIndex = useCallback(
@@ -989,23 +1163,37 @@ export function PlayPage() {
 
   const allowBrowserDirect = canUseBrowserDirect(resolved);
 
+  const handleBack = () => {
+    const historyIdx =
+      window.history.state && typeof window.history.state.idx === 'number'
+        ? window.history.state.idx
+        : 0;
+    if (fromDetail && historyIdx > 0) {
+      navigate(-1);
+    } else {
+      navigate(backUrl, { replace: true });
+    }
+  };
+
   return (
-    <div className="mx-auto max-w-[1440px] px-4 pb-16 pt-4 sm:px-6">
-      {/* 顶部标题条 */}
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <Link
-            to={backUrl}
+    <div className="mx-auto max-w-[1440px] px-4 pb-10 pt-3 sm:px-6 sm:pb-16 sm:pt-4">
+      {/* 顶部标题条与快捷操作（手机端紧凑单行不挤占视频区） */}
+      <div className="mb-3 flex flex-col gap-2.5 sm:mb-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
+        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+          <button
+            type="button"
+            onClick={handleBack}
             title={tmdbType && tmdbId ? '返回 TMDB 作品详情' : '返回影片详情'}
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.05] text-zinc-300 hover:bg-white/10 hover:text-white"
+            aria-label={tmdbType && tmdbId ? '返回 TMDB 作品详情' : '返回影片详情'}
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#12141a] text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
           >
-            <ArrowLeft className="h-4 w-4" />
-          </Link>
-          <div className="min-w-0">
-            <h1 className="truncate text-base font-semibold text-white sm:text-lg">
+            <ArrowLeft className="h-4 w-4" strokeWidth={1.75} />
+          </button>
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-sm font-semibold text-white sm:text-lg">
               {tmdbMeta?.title || info.vod_name}
               {currentEpisodeDisplay && (
-                <span className="ml-2 text-sm font-normal text-amber-300">
+                <span className="ml-2 text-xs font-normal text-amber-300 sm:text-sm">
                   {currentEpisodeDisplay}
                 </span>
               )}
@@ -1013,7 +1201,7 @@ export function PlayPage() {
             <p className="truncate text-xs text-zinc-400">
               {siteName} · {currentSource?.flag}
               {probeInfo?.videoCodec && (
-                <span className="ml-2 text-zinc-500">
+                <span className="ml-2 text-zinc-500 tabular-nums">
                   {probeInfo.width && probeInfo.height ? `${probeInfo.width}×${probeInfo.height} · ` : ''}
                   {probeInfo.videoCodec.toUpperCase()}
                   {probeInfo.audioCodec ? ` / ${probeInfo.audioCodec.toUpperCase()}` : ''}
@@ -1023,46 +1211,46 @@ export function PlayPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="no-scrollbar flex flex-nowrap items-center gap-2 overflow-x-auto sm:flex-wrap">
           {crossSiteSources.length > 1 && (
             <button
               type="button"
               onClick={() => setShowSiteSwitcher(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/20"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20 sm:h-9"
             >
-              <Layers className="h-3.5 w-3.5 text-amber-400" />
-              切换站点 ({crossSiteSources.length})
+              <Layers className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
+              <span className="tabular-nums">换站 ({crossSiteSources.length})</span>
             </button>
           )}
           {info.sources.length > 1 && (
             <button
               type="button"
               onClick={switchToNextSource}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-white/12"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 sm:h-9"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              换下一条线路
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              换线路
             </button>
           )}
           {hasPrev && (
             <button
               type="button"
               onClick={() => goToEpisode(sourceIdx, epIdx - 1)}
-              className="inline-flex items-center gap-1 rounded-xl border border-white/12 bg-white/[0.06] px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/12"
+              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 sm:h-9"
               title="上一集 (快捷键 P)"
             >
-              <SkipBack className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">上一集</span>
+              <SkipBack className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>上一集</span>
             </button>
           )}
           {hasNext && (
             <button
               type="button"
               onClick={() => goToEpisode(sourceIdx, epIdx + 1)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-zinc-100 hover:bg-white/12"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-white/10 sm:h-9"
               title="下一集 (快捷键 N)"
             >
-              <SkipForward className="h-3.5 w-3.5" />
+              <SkipForward className="h-3.5 w-3.5" strokeWidth={1.75} />
               下一集
             </button>
           )}
@@ -1070,29 +1258,30 @@ export function PlayPage() {
       </div>
 
       {/* 主布局：左侧播放器 + 控制工具条，右侧选集面板 */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_340px]">
-        <div className="space-y-4">
-          <div className="relative">
+      <div className="grid grid-cols-1 gap-4 sm:gap-6 lg:grid-cols-[1fr_340px]">
+        <div className="space-y-3 sm:space-y-4">
+          {/* 手机端满宽贴边播放器，最大化观影画面 */}
+          <div className="relative -mx-4 sm:mx-0">
             {resolving || switchingMode ? (
-              <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 rounded-2xl bg-black ring-1 ring-white/10">
-                <Loader2 className="h-8 w-8 animate-spin text-amber-400" />
-                <p className="text-sm text-zinc-300">
+              <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-black sm:rounded-2xl sm:ring-1 sm:ring-white/10">
+                <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
+                <p className="px-4 text-center text-xs text-zinc-300 sm:text-sm">
                   {switchingMode
-                    ? '正在启动 Mac mini FFmpeg 实时转封装流...'
-                    : '正在解析视频直链...'}
+                    ? '正在启动 FFmpeg 实时转封装流…'
+                    : '正在解析视频直链…'}
                 </p>
               </div>
             ) : resolveError ? (
-              <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 rounded-2xl bg-zinc-950 p-6 text-center ring-1 ring-rose-500/30">
-                <AlertTriangle className="h-8 w-8 text-rose-400" />
-                <p className="text-sm text-rose-300">{resolveError}</p>
+              <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-zinc-950 p-5 text-center sm:rounded-2xl sm:p-6 sm:ring-1 sm:ring-rose-500/30">
+                <AlertTriangle className="h-7 w-7 text-rose-400" />
+                <p className="text-xs text-rose-300 sm:text-sm">{resolveError}</p>
                 {info.sources.length > 1 && (
                   <button
                     type="button"
                     onClick={switchToNextSource}
-                    className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300"
+                    className="h-9 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300"
                   >
-                    切换下一条线路试试
+                    切换下一条线路
                   </button>
                 )}
               </div>
@@ -1125,27 +1314,27 @@ export function PlayPage() {
 
             {/* 片尾 / 播完 5 秒倒计时自动下一集浮层 */}
             {nextCountdown !== null && hasNext && !fatalError && (
-              <div className="absolute bottom-16 right-4 z-30 flex items-center gap-3 rounded-2xl border border-amber-400/35 bg-black/85 px-4 py-3 text-xs text-white shadow-2xl backdrop-blur-md">
-                <div>
-                  <p className="font-semibold text-amber-200 tabular-nums">
-                    {nextCountdown} 秒后自动播放下一集
+              <div className="absolute inset-x-2 bottom-12 z-30 flex items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-black/88 px-3.5 py-2.5 text-xs text-white backdrop-blur-sm sm:inset-x-auto sm:bottom-16 sm:right-4 sm:px-4 sm:py-3">
+                <div className="min-w-0">
+                  <p className="font-medium text-amber-200 tabular-nums">
+                    {nextCountdown} 秒后播放下一集
                   </p>
-                  <p className="mt-0.5 max-w-[200px] truncate text-[11px] text-zinc-400">
+                  <p className="mt-0.5 truncate text-[11px] text-zinc-400 sm:max-w-[200px]">
                     {formattedEpisodes[epIdx + 1]?.label || currentSource?.episodes[epIdx + 1]?.name}
                   </p>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => goToEpisode(sourceIdx, epIdx + 1)}
-                    className="rounded-lg bg-amber-400 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-300"
+                    className="h-8 rounded-lg bg-amber-400 px-3 font-medium text-zinc-950 hover:bg-amber-300"
                   >
-                    立即播放
+                    立即播
                   </button>
                   <button
                     type="button"
                     onClick={() => setNextCountdown(null)}
-                    className="rounded-lg border border-white/15 px-2.5 py-1.5 text-zinc-300 hover:bg-white/10"
+                    className="h-8 rounded-lg border border-white/15 px-2.5 text-zinc-300 hover:bg-white/10"
                   >
                     取消
                   </button>
@@ -1153,42 +1342,52 @@ export function PlayPage() {
               </div>
             )}
 
-            {/* 播放失败可视化浮层：绝不让用户对着黑屏发呆 */}
+            {/* 播放失败可视化浮层 */}
             {fatalError && !resolving && !switchingMode && (
-              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-2xl bg-black/85 p-6 text-center backdrop-blur-sm">
-                <AlertTriangle className="h-9 w-9 text-amber-400" />
-                <p className="max-w-md text-sm font-medium text-white">{fatalError}</p>
-                <p className="max-w-md text-xs text-zinc-400">
-                  部分采集线路可能已失效或拒绝非原生客户端连接，建议直接切换其他线路，或尝试无损转封装。
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 bg-black/88 p-4 text-center backdrop-blur-xs sm:gap-3 sm:rounded-2xl sm:p-6">
+                <AlertTriangle className="h-8 w-8 text-amber-400" />
+                <p className="max-w-md text-xs font-medium text-white sm:text-sm">{fatalError}</p>
+                <p className="hidden max-w-md text-xs text-zinc-400 sm:block">
+                  部分采集线路可能已失效或拒绝非原生客户端连接，建议切换其他线路，或尝试无损转封装。
                 </p>
                 <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
                   {info.sources.length > 1 && (
                     <button
                       type="button"
                       onClick={switchToNextSource}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300"
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-medium text-zinc-950 hover:bg-amber-300"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
-                      切换下一条线路 ({info.sources[(sourceIdx + 1) % info.sources.length]?.flag})
+                      切换下一条线路
                     </button>
                   )}
                   {mode !== 'remux' && (
                     <button
                       type="button"
                       onClick={() => void switchMode('remux')}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-4 py-2 text-xs font-medium text-white hover:bg-white/15"
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3.5 text-xs font-medium text-white hover:bg-white/15"
                     >
                       <Wrench className="h-3.5 w-3.5" />
-                      尝试无损转封装
+                      无损转封装
+                    </button>
+                  )}
+                  {mode !== 'videotoolbox' && (
+                    <button
+                      type="button"
+                      onClick={() => void switchMode('videotoolbox')}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3.5 text-xs font-medium text-white hover:bg-white/15"
+                    >
+                      <Cpu className="h-3.5 w-3.5" />
+                      转码 H.264
                     </button>
                   )}
                   {mode === 'browser' && (
                     <button
                       type="button"
                       onClick={() => void switchMode('direct')}
-                      className="rounded-xl border border-white/15 bg-white/10 px-4 py-2 text-xs text-zinc-200 hover:bg-white/15"
+                      className="h-9 rounded-lg border border-white/15 bg-white/10 px-3.5 text-xs text-zinc-200 hover:bg-white/15"
                     >
-                      切回代理直连
+                      代理直连
                     </button>
                   )}
                 </div>
@@ -1198,82 +1397,82 @@ export function PlayPage() {
 
           {/* 播放兼容提示 */}
           {playerNotice && !fatalError && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-400/25 bg-amber-400/[0.08] px-4 py-3 text-xs text-amber-200">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-400/25 bg-amber-400/[0.08] px-3.5 py-2.5 text-xs text-amber-200 sm:px-4 sm:py-3">
               <span>{playerNotice}</span>
               {(mode === 'direct' || mode === 'browser') && resolved && (
                 <button
                   type="button"
                   onClick={() => void switchMode('remux')}
-                  className="shrink-0 rounded-lg bg-amber-400 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-300"
+                  className="h-8 shrink-0 rounded-lg bg-amber-400 px-3 font-medium text-zinc-950 hover:bg-amber-300"
                 >
-                  一键无损转封装修复
+                  无损转封装修复
                 </button>
               )}
             </div>
           )}
 
-          {/* 播放引擎模式 + 外置播放器工具栏 */}
+          {/* 播放引擎模式 + 外置播放器工具栏（手机端单行横滑，避免多行堆砌） */}
           {resolved && (
-            <div className="flex flex-col gap-3 rounded-2xl border border-white/8 bg-white/[0.025] p-4 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="mr-1 text-xs text-zinc-500">播放模式</span>
+            <div className="flex flex-col gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-3.5 sm:p-4 lg:flex-row lg:items-center lg:justify-between">
+              <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto sm:flex-wrap sm:gap-2">
+                <span className="mr-1 shrink-0 text-xs text-zinc-500">播放</span>
                 {allowBrowserDirect && (
                   <button
                     type="button"
                     onClick={() => void switchMode('browser')}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
                       mode === 'browser'
                         ? 'bg-amber-400 text-zinc-950'
                         : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
                     }`}
-                    title="由浏览器直接拉取公开视频流，不消耗 VPS 带宽，可绕过部分 CDN 444 防爬"
+                    title="由浏览器直接拉取公开视频流，不消耗服务器带宽"
                   >
-                    <Globe className="h-3 w-3" />
-                    浏览器直连
+                    <Globe className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    直连
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => void switchMode('direct')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
                     mode === 'direct'
                       ? 'bg-amber-400 text-zinc-950'
                       : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
                   }`}
                 >
-                  <Play className="h-3 w-3" />
-                  代理直连
+                  <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  代理
                 </button>
                 <button
                   type="button"
                   onClick={() => void switchMode('remux')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
                     mode === 'remux'
                       ? 'bg-amber-400 text-zinc-950'
                       : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
                   }`}
-                  title="视频无损直通，仅将 AC3/DTS 音频转为 AAC 并转封装 HLS，解决 MKV 黑屏或无声"
+                  title="视频无损直通，仅将 AC3/DTS 音频转为 AAC 并转封装 HLS"
                 >
-                  <Wrench className="h-3 w-3" />
-                  无损转封装
+                  <Wrench className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  转封装
                 </button>
                 <button
                   type="button"
                   onClick={() => void switchMode('videotoolbox')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
                     mode === 'videotoolbox'
                       ? 'bg-amber-400 text-zinc-950'
                       : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
                   }`}
-                  title="调用 Mac mini VideoToolbox 硬件编码器实时转 H.264"
+                  title="调用硬件编码器实时转 H.264"
                 >
-                  <Cpu className="h-3 w-3" />
-                  硬件转码
+                  <Cpu className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  硬解转码
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowDanmakuModal(true)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
                     danmakuItems.length > 0 && danmakuSettings.enabled
                       ? 'border border-amber-400/40 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
                       : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
@@ -1285,13 +1484,13 @@ export function PlayPage() {
                   }
                 >
                   {danmakuLoading ? (
-                    <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
                   ) : (
-                    <MessageSquareText className="h-3 w-3" />
+                    <MessageSquareText className="h-3.5 w-3.5" strokeWidth={1.75} />
                   )}
                   弹幕
                   {danmakuLoading ? (
-                    <span className="text-[11px] opacity-80">匹配中...</span>
+                    <span className="text-[11px] opacity-80">…</span>
                   ) : danmakuItems.length > 0 ? (
                     <span className="tabular-nums text-[11px] opacity-85">
                       ({danmakuItems.length})
@@ -1303,17 +1502,17 @@ export function PlayPage() {
                 <button
                   type="button"
                   onClick={() => setShowSkipModal(true)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
                     skipConfig.introSec > 0 || skipConfig.outroSec > 0
                       ? 'border border-amber-400/40 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
                       : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
                   }`}
                   title="设置本剧自动跳过片头/片尾与自动连播"
                 >
-                  <FastForward className="h-3 w-3" />
-                  片头/片尾
+                  <FastForward className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  片头尾
                   {(skipConfig.introSec > 0 || skipConfig.outroSec > 0) && (
-                    <span className="tabular-nums text-[10px] opacity-85">
+                    <span className="tabular-nums text-[11px] opacity-85">
                       {skipConfig.introSec > 0 ? formatDuration(skipConfig.introSec) : '0'}
                       /
                       {skipConfig.outroSec > 0 ? formatDuration(skipConfig.outroSec) : '0'}
@@ -1321,8 +1520,8 @@ export function PlayPage() {
                   )}
                 </button>
                 {(resolved.availableParses?.length ?? 0) > 0 && (
-                  <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 text-xs text-zinc-300">
-                    <Sparkles className="h-3 w-3 text-amber-400" />
+                  <label className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-black/30 px-2.5 text-xs text-zinc-300">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
                     <span className="text-zinc-500">解析</span>
                     <select
                       value={selectedParseName}
@@ -1343,14 +1542,14 @@ export function PlayPage() {
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1 text-xs text-zinc-500">外部播放器</span>
+              <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto border-t border-white/8 pt-2.5 sm:flex-wrap lg:border-t-0 lg:pt-0">
+                <span className="mr-1 shrink-0 text-xs text-zinc-500">外置</span>
                 {externalLinks.map(link => (
                   <a
                     key={link.name}
                     href={link.href}
                     title={link.hint}
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs text-zinc-300 transition hover:border-amber-400/40 hover:text-white"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-white"
                   >
                     {link.name.split(' ')[0]}
                     <ExternalLink className="h-3 w-3 text-zinc-500" />
@@ -1363,9 +1562,9 @@ export function PlayPage() {
                     setCopied(true);
                     setTimeout(() => setCopied(false), 2000);
                   }}
-                  className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs text-zinc-300 transition hover:bg-white/10 hover:text-white"
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
                 >
-                  {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
                   {copied ? '已复制' : '复制直链'}
                 </button>
               </div>
@@ -1373,7 +1572,7 @@ export function PlayPage() {
           )}
 
           {/* 桌面快捷键提示 */}
-          <p className="hidden text-[11px] text-zinc-500 sm:block">
+          <p className="hidden text-xs text-zinc-500 sm:block">
             快捷键：<span className="text-zinc-400">空格</span> 播放/暂停 ·{' '}
             <span className="text-zinc-400">← / →</span> 快退/快进 ·{' '}
             <span className="text-zinc-400">长按 →</span> 2x 倍速 ·{' '}
@@ -1384,30 +1583,60 @@ export function PlayPage() {
           </p>
         </div>
 
-        {/* 右侧选集 & 线路面板 */}
-        <aside className="flex max-h-[680px] flex-col rounded-2xl border border-white/8 bg-white/[0.025] p-4">
+        {/* 右侧 / 下方选集 & 线路面板 */}
+        <aside className="flex min-w-0 max-h-[420px] flex-col rounded-2xl border border-white/8 bg-[#12141a] p-4 lg:max-h-[680px]">
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-white">选集与线路</h2>
-            <span className="text-xs text-zinc-500">
+            <h2 className="text-sm font-medium text-white">选集与线路</h2>
+            <span className="text-xs text-zinc-500 tabular-nums">
               共 {currentSource?.episodes.length ?? 0} 集
             </span>
           </div>
 
-          <div className="no-scrollbar mb-3 flex gap-1.5 overflow-x-auto pb-1">
-            {info.sources.map((src, idx) => (
+          <div className="relative mb-3">
+            {sourceScrollState.left && (
               <button
-                key={`${src.flag}_${idx}`}
                 type="button"
-                onClick={() => switchToSourceIndex(idx)}
-                className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  idx === sourceIdx
-                    ? 'bg-amber-400 text-zinc-950'
-                    : 'bg-white/[0.05] text-zinc-300 hover:bg-white/10'
-                }`}
+                onClick={() => scrollSourceListBy(-160)}
+                aria-label="向左滚动线路"
+                className="absolute left-0 top-0 z-10 inline-flex h-8 w-7 items-center justify-center rounded-l-lg bg-gradient-to-r from-[#12141a] via-[#12141a]/95 to-transparent text-zinc-300 transition-colors hover:text-white"
               >
-                {src.flag}
+                <ChevronLeft className="h-4 w-4" />
               </button>
-            ))}
+            )}
+            <div
+              ref={sourceListRef}
+              onScroll={updateSourceScrollState}
+              className="no-scrollbar flex gap-1.5 overflow-x-auto pb-1"
+            >
+              {info.sources.map((src, idx) => {
+                const isActive = idx === sourceIdx;
+                return (
+                  <button
+                    key={`${src.flag}_${idx}`}
+                    ref={isActive ? activeSourceBtnRef : undefined}
+                    type="button"
+                    onClick={() => switchToSourceIndex(idx)}
+                    className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors ${
+                      isActive
+                        ? 'bg-amber-400 text-zinc-950'
+                        : 'bg-white/[0.05] text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    {src.flag}
+                  </button>
+                );
+              })}
+            </div>
+            {sourceScrollState.right && (
+              <button
+                type="button"
+                onClick={() => scrollSourceListBy(160)}
+                aria-label="向右滚动线路"
+                className="absolute right-0 top-0 z-10 inline-flex h-8 w-7 items-center justify-center rounded-r-lg bg-gradient-to-l from-[#12141a] via-[#12141a]/95 to-transparent text-zinc-300 transition-colors hover:text-white"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            )}
           </div>
 
           {tmdbMeta && formattedEpisodes.some(f => Boolean(f.tmdbEp)) ? (
@@ -1417,10 +1646,11 @@ export function PlayPage() {
                 return (
                   <button
                     key={`${ep.name}_${idx}`}
+                    ref={active ? activeEpisodeBtnRef : undefined}
                     type="button"
                     onClick={() => goToEpisode(sourceIdx, idx)}
                     title={ep.name}
-                    className={`flex w-full items-center gap-2.5 rounded-xl border p-1.5 text-left transition ${
+                    className={`flex min-h-[48px] w-full items-center gap-2.5 rounded-xl border p-1.5 text-left transition-colors ${
                       active
                         ? 'border-amber-400 bg-amber-400/15 text-amber-200'
                         : 'border-white/8 bg-white/[0.03] text-zinc-300 hover:border-white/20 hover:bg-white/8 hover:text-white'
@@ -1431,13 +1661,13 @@ export function PlayPage() {
                         src={still}
                         alt=""
                         loading="lazy"
-                        className="h-10 w-16 shrink-0 rounded-lg bg-zinc-900 object-cover"
+                        className="h-10 w-16 shrink-0 rounded-lg bg-[#16181f] object-cover"
                       />
                     )}
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-xs font-medium">{label}</p>
                       {label !== ep.name && (
-                        <p className="mt-0.5 truncate text-[10px] text-zinc-500">{ep.name}</p>
+                        <p className="mt-0.5 truncate text-[11px] text-zinc-500">{ep.name}</p>
                       )}
                     </div>
                   </button>
@@ -1445,16 +1675,17 @@ export function PlayPage() {
               })}
             </div>
           ) : (
-            <div className="grid flex-1 auto-rows-max content-start grid-cols-3 gap-2 overflow-y-auto pr-1 sm:grid-cols-4 lg:grid-cols-3">
+            <div className="grid flex-1 auto-rows-max content-start grid-cols-4 gap-2 overflow-y-auto pr-1 sm:grid-cols-5 lg:grid-cols-3">
               {formattedEpisodes.map(({ ep, idx, label }) => {
                 const active = idx === epIdx;
                 return (
                   <button
                     key={`${ep.name}_${idx}`}
+                    ref={active ? activeEpisodeBtnRef : undefined}
                     type="button"
                     onClick={() => goToEpisode(sourceIdx, idx)}
                     title={ep.name}
-                    className={`truncate rounded-xl border px-2.5 py-2 text-center text-xs font-medium transition ${
+                    className={`min-h-[40px] truncate rounded-lg border px-2 py-2 text-center text-xs font-medium transition-colors ${
                       active
                         ? 'border-amber-400 bg-amber-400/20 text-amber-200'
                         : 'border-white/8 bg-white/[0.04] text-zinc-300 hover:border-white/20 hover:bg-white/10 hover:text-white'
@@ -1469,19 +1700,19 @@ export function PlayPage() {
         </aside>
       </div>
 
-      {/* 播放页内跨站切换片源弹窗 */}
+      {/* 播放页内跨站切换片源弹窗（手机端底部抽屉） */}
       {showSiteSwitcher && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           onClick={() => setShowSiteSwitcher(false)}
         >
           <div
-            className="flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#12141a] shadow-2xl"
+            className="safe-bottom flex max-h-[86dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
             onClick={e => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-white/8 px-5 py-4">
+            <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
               <div>
-                <h2 className="text-base font-semibold text-white">切换其他站点片源</h2>
+                <h2 className="text-base font-medium text-white">切换其他站点片源</h2>
                 <p className="mt-0.5 text-xs text-zinc-400">
                   自动对齐当前集数，无需退回详情页
                 </p>
@@ -1489,7 +1720,7 @@ export function PlayPage() {
               <button
                 type="button"
                 onClick={() => setShowSiteSwitcher(false)}
-                className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>

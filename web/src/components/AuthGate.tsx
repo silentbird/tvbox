@@ -26,13 +26,13 @@ export function AuthGate({ onSuccess }: { onSuccess: () => void }) {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#0b0c10] px-4">
+    <div className="safe-top safe-bottom flex min-h-[100dvh] items-center justify-center bg-[#0b0c10] px-4">
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-sm rounded-2xl border border-white/10 bg-zinc-950/90 p-7 shadow-2xl"
+        className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#12141a] p-6"
       >
         <div className="mb-6 flex items-center gap-3">
-          <BrandLogo className="h-10 w-10 shrink-0 drop-shadow-[0_4px_14px_rgba(245,158,11,0.25)]" />
+          <BrandLogo className="h-10 w-10 shrink-0" />
           <div>
             <h1 className="text-lg font-semibold text-white">{siteName}</h1>
             <p className="text-xs text-zinc-400">请输入访问密码继续观影</p>
@@ -40,16 +40,19 @@ export function AuthGate({ onSuccess }: { onSuccess: () => void }) {
         </div>
 
         <label className="block">
-          <span className="mb-1.5 block text-xs font-medium text-zinc-400">访问密码</span>
+          <span className="mb-2 block text-xs font-medium text-zinc-400">访问密码</span>
           <div className="relative">
-            <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+            <Lock
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
+              strokeWidth={1.75}
+            />
             <input
               type="password"
               autoFocus
               value={password}
               onChange={e => setPassword(e.target.value)}
-              placeholder="输入 TVBOX_PASSWORD"
-              className="w-full rounded-xl border border-white/10 bg-white/[0.05] py-2.5 pl-9 pr-3 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              placeholder="输入访问密码"
+              className="h-11 w-full rounded-lg border border-white/10 bg-white/[0.04] pl-9 pr-3 text-sm text-white placeholder:text-zinc-500 transition-colors focus:border-amber-400/60 focus:outline-none"
             />
           </div>
         </label>
@@ -59,7 +62,7 @@ export function AuthGate({ onSuccess }: { onSuccess: () => void }) {
         <button
           type="submit"
           disabled={submitting || !password}
-          className="mt-5 w-full rounded-xl bg-amber-400 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50"
+          className="mt-5 h-11 w-full rounded-lg bg-amber-400 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {submitting ? '验证中...' : '进入影院'}
         </button>

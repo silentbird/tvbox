@@ -208,7 +208,7 @@ export function SettingsPage() {
       const execCount = res.sites.filter(s => s.executable !== false && s.websiteBundleType !== 4).length;
       setMessage({
         type: 'ok',
-        text: `${mode === 'merge' ? '已并入多源池' : '已切换为单源'}！当前共 ${res.sites.length} 个站点（Web 可执行 ${execCount} 个${
+        text: `${mode === 'merge' ? '已并入多源池' : '已切换为单源'}，当前共 ${res.sites.length} 个站点（Web 可执行 ${execCount} 个${
           res.dedupRemovedCount ? `，已去重 ${res.dedupRemovedCount} 个` : ''
         }）${res.catNodeRunning ? ' · CatNode 已运行' : ''}`,
       });
@@ -288,7 +288,7 @@ export function SettingsPage() {
       const execCount = res.sites.filter(s => s.executable !== false && s.websiteBundleType !== 4).length;
       setMessage({
         type: 'ok',
-        text: `刷新成功！统一池共 ${res.sites.length} 站（Web 可执行 ${execCount} 站）`,
+        text: `刷新成功，统一池共 ${res.sites.length} 站（Web 可执行 ${execCount} 站）`,
       });
       await queryClient.invalidateQueries({ queryKey: ['config'] });
       await queryClient.invalidateQueries({ queryKey: ['system', 'info'] });
@@ -587,17 +587,17 @@ export function SettingsPage() {
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6 px-4 pb-16 pt-6 sm:px-6">
-      <h1 className="text-xl font-semibold text-white">设置与视频源管理</h1>
+    <div className="mx-auto max-w-4xl space-y-5 px-4 pb-10 pt-4 sm:space-y-6 sm:px-6 sm:pb-16 sm:pt-6">
+      <h1 className="text-lg font-semibold text-white sm:text-xl">设置与视频源管理</h1>
 
       {/* 站点名称与外观 */}
-      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-3.5 flex items-center gap-3">
           <BrandLogo className="h-9 w-9 shrink-0" />
           <div>
             <h2 className="text-base font-medium text-white">站点名称</h2>
             <p className="mt-0.5 text-xs text-zinc-400">
-              自定义导航栏、登录页与浏览器标签页显示的影院名称（留空恢复默认 CineBox）。
+              自定义导航栏、登录页与浏览器标签页显示的影院名称（留空恢复默认 CineBox）
             </p>
           </div>
         </div>
@@ -608,14 +608,14 @@ export function SettingsPage() {
             value={siteNameInput}
             onChange={e => setSiteNameInput(e.target.value)}
             placeholder="CineBox"
-            className="flex-1 rounded-xl border border-white/10 bg-black/30 px-3.5 py-2 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+            className="h-10 flex-1 rounded-lg border border-white/10 bg-black/30 px-3.5 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
           />
           <button
             type="submit"
             disabled={siteNameBusy}
-            className="rounded-xl bg-amber-400 px-5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-50"
+            className="h-10 rounded-lg bg-amber-400 px-5 text-xs font-medium text-zinc-950 transition-colors hover:bg-amber-300 disabled:opacity-50"
           >
-            {siteNameBusy ? '保存中...' : '保存名称'}
+            {siteNameBusy ? '保存中…' : '保存名称'}
           </button>
         </form>
         {siteNameMsg && (
@@ -632,15 +632,15 @@ export function SettingsPage() {
       </section>
 
       {/* 观影状态联动设置 */}
-      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-3.5 flex items-center gap-3">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/25">
-            <BookmarkCheck className="h-4.5 w-4.5" />
+            <BookmarkCheck className="h-4 w-4" strokeWidth={1.75} />
           </div>
           <div>
             <h2 className="text-base font-medium text-white">观影状态自动流转</h2>
             <p className="mt-0.5 text-xs text-zinc-400">
-              播放影片时自动联动更新「想看 / 正在追 / 已看」片单状态。
+              播放影片时自动联动更新「想看 / 正在追 / 已看」片单状态
             </p>
           </div>
         </div>
@@ -688,7 +688,7 @@ export function SettingsPage() {
       </section>
 
       {/* 配置源导入与多源统一聚合池 */}
-      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-base font-medium text-white">TVBox / CatNode 多源统一聚合池</h2>
@@ -942,7 +942,7 @@ export function SettingsPage() {
       />
 
       {/* TMDB 刮削设置 */}
-      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-amber-400" />
@@ -1050,7 +1050,7 @@ export function SettingsPage() {
       </section>
 
       {/* 多平台权威评分设置 */}
-      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Star className="h-4 w-4 text-amber-400" />
@@ -1140,7 +1140,7 @@ export function SettingsPage() {
       </section>
 
       {/* AI 辅助分集匹配设置（对应 iOS AIMatchSettings） */}
-      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-base font-medium text-white">AI 辅助分集匹配（可选）</h2>
@@ -1237,7 +1237,7 @@ export function SettingsPage() {
       </section>
 
       {/* 弹幕设置 */}
-      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <MessageSquareText className="h-4 w-4 text-amber-400" />
@@ -1490,7 +1490,7 @@ export function SettingsPage() {
       </section>
 
       {/* 数据备份与恢复 */}
-      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <HardDrive className="h-4 w-4 text-amber-400" />
@@ -1566,7 +1566,7 @@ export function SettingsPage() {
       </section>
 
       {/* Mac mini 服务器状态 */}
-      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex items-center gap-2">
           <Server className="h-4 w-4 text-amber-400" />
           <h2 className="text-base font-medium text-white">服务端运行状态</h2>

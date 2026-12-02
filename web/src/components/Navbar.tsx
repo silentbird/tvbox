@@ -1,6 +1,15 @@
 import { useState, type FormEvent } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
-import { Bookmark, Clock, LogOut, Search, Settings, SlidersHorizontal } from 'lucide-react';
+import {
+  Bookmark,
+  Clock,
+  Compass,
+  LogOut,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
 import { useSiteName } from '../lib/useDocumentTitle';
@@ -10,6 +19,8 @@ export function Navbar() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [keyword, setKeyword] = useState('');
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+
   const { data: config } = useQuery({
     queryKey: ['config'],
     queryFn: api.getConfig,
@@ -26,69 +37,103 @@ export function Navbar() {
     e.preventDefault();
     const q = keyword.trim();
     if (!q) return;
+    setMobileSearchOpen(false);
     navigate(`/search?q=${encodeURIComponent(q)}`);
   };
 
   const navClass = ({ isActive }: { isActive: boolean }) =>
-    `flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm font-medium transition-colors ${
+    `flex h-9 items-center gap-2 rounded-lg px-3 text-sm font-medium transition-colors ${
       isActive
-        ? 'bg-white/14 text-white'
-        : 'text-zinc-400 hover:bg-white/8 hover:text-zinc-100'
+        ? 'bg-white/12 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
+        : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100'
     }`;
 
   return (
-    <header className="sticky top-0 z-40 border-b border-white/8 bg-[#0b0c10]/80 backdrop-blur-xl">
-      <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-3 px-4 py-3 sm:px-6">
-        <Link to="/" className="group flex items-center gap-2.5 text-white">
-          <BrandLogo className="h-8 w-8 shrink-0 drop-shadow-[0_2px_10px_rgba(245,158,11,0.2)] transition-transform duration-200 group-hover:scale-105" />
-          <span className="max-w-[140px] truncate text-base font-semibold tracking-tight">
+    <header className="safe-top sticky top-0 z-40 border-b border-white/8 bg-[#0b0c10]/88 backdrop-blur-xl">
+      <div className="mx-auto flex h-14 max-w-[1440px] items-center gap-3 px-4 sm:h-15 sm:px-6">
+        <Link to="/" className="flex min-w-0 items-center gap-2.5 text-white">
+          <BrandLogo className="h-8 w-8 shrink-0" />
+          <span className="max-w-[160px] truncate text-base font-semibold tracking-tight">
             {siteName}
           </span>
         </Link>
 
-        <nav className="flex items-center gap-1 sm:ml-2">
+        {/* 桌面端主导航 */}
+        <nav className="ml-2 hidden items-center gap-1 sm:flex">
           <NavLink to="/" end className={navClass}>
             首页
           </NavLink>
           <NavLink to="/history" className={navClass}>
-            <Clock className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">历史</span>
+            <Clock className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+            <span>历史</span>
           </NavLink>
           <NavLink to="/favorites" className={navClass}>
-            <Bookmark className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">片单</span>
+            <Bookmark className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+            <span>片单</span>
           </NavLink>
           {config?.catNodeRunning && (
             <a
               href="/website"
               target="_blank"
               rel="noreferrer"
-              className="flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm font-medium text-amber-300/90 transition-colors hover:bg-amber-400/12 hover:text-amber-200"
+              className="flex h-9 items-center gap-2 rounded-lg px-3 text-sm font-medium text-amber-300/90 transition-colors hover:bg-amber-400/10 hover:text-amber-200"
               title="打开 CatNode 网盘与站点配置中心"
             >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <SlidersHorizontal className="h-4 w-4 shrink-0" strokeWidth={1.75} />
               <span className="hidden md:inline">配置中心</span>
             </a>
           )}
           <NavLink to="/settings" className={navClass}>
-            <Settings className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">设置</span>
+            <Settings className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+            <span>设置</span>
           </NavLink>
         </nav>
 
-        <div className="ml-auto flex w-full max-w-xs items-center gap-2 sm:w-auto sm:max-w-none">
-          <form onSubmit={handleSubmit} className="flex w-full items-center sm:w-64 md:w-72">
+        {/* 右侧：桌面搜索 + 手机快捷搜索/配置/退出 */}
+        <div className="ml-auto flex items-center gap-2">
+          <form onSubmit={handleSubmit} className="hidden w-56 items-center sm:flex md:w-72">
             <div className="relative w-full">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
+                strokeWidth={1.75}
+              />
               <input
                 type="search"
                 value={keyword}
                 onChange={e => setKeyword(e.target.value)}
-                placeholder="全站搜索影片、剧集..."
-                className="w-full rounded-full border border-white/10 bg-white/[0.05] py-1.5 pl-9 pr-4 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:bg-white/[0.08] focus:outline-none"
+                placeholder="搜索影片、剧集"
+                className="h-9 w-full rounded-lg border border-white/10 bg-white/[0.04] pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 transition-colors focus:border-amber-400/50 focus:bg-white/[0.07] focus:outline-none"
               />
             </div>
           </form>
+
+          {/* 手机端快捷入口 */}
+          {config?.catNodeRunning && (
+            <a
+              href="/website"
+              target="_blank"
+              rel="noreferrer"
+              title="CatNode 配置中心"
+              aria-label="CatNode 配置中心"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-amber-300 transition-colors hover:bg-white/10 sm:hidden"
+            >
+              <SlidersHorizontal className="h-4 w-4" strokeWidth={1.75} />
+            </a>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setMobileSearchOpen(v => !v)}
+            aria-label={mobileSearchOpen ? '收起搜索' : '搜索影片'}
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-300 transition-colors hover:bg-white/10 hover:text-white sm:hidden"
+          >
+            {mobileSearchOpen ? (
+              <X className="h-4 w-4" strokeWidth={1.75} />
+            ) : (
+              <Search className="h-4 w-4" strokeWidth={1.75} />
+            )}
+          </button>
+
           {auth?.passwordEnabled && (
             <button
               type="button"
@@ -97,13 +142,79 @@ export function Navbar() {
                 await queryClient.invalidateQueries({ queryKey: ['auth', 'status'] });
               }}
               title="退出登录"
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-zinc-400 transition hover:bg-white/10 hover:text-white"
+              aria-label="退出登录"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-400 transition-colors hover:bg-white/10 hover:text-white sm:h-9 sm:w-9"
             >
-              <LogOut className="h-3.5 w-3.5" />
+              <LogOut className="h-4 w-4" strokeWidth={1.75} />
             </button>
           )}
         </div>
       </div>
+
+      {/* 手机端展开的搜索栏 */}
+      {mobileSearchOpen && (
+        <div className="border-t border-white/8 px-4 py-2.5 sm:hidden">
+          <form onSubmit={handleSubmit} className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
+                strokeWidth={1.75}
+              />
+              <input
+                type="search"
+                autoFocus
+                value={keyword}
+                onChange={e => setKeyword(e.target.value)}
+                placeholder="搜索影片、剧集"
+                className="h-10 w-full rounded-lg border border-white/12 bg-white/[0.06] pl-9 pr-3 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              className="h-10 shrink-0 rounded-lg bg-amber-400 px-4 text-sm font-medium text-zinc-950 transition-colors active:scale-[0.98]"
+            >
+              搜索
+            </button>
+          </form>
+        </div>
+      )}
     </header>
+  );
+}
+
+export function MobileBottomNav() {
+  const tabClass = ({ isActive }: { isActive: boolean }) =>
+    `flex min-h-[48px] flex-1 flex-col items-center justify-center gap-1 py-1.5 text-[11px] font-medium transition-colors ${
+      isActive ? 'text-amber-400' : 'text-zinc-400 active:text-zinc-200'
+    }`;
+
+  return (
+    <nav
+      aria-label="底部导航"
+      className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-white/8 bg-[#0b0c10]/94 backdrop-blur-xl sm:hidden"
+    >
+      <div className="mx-auto flex max-w-lg items-center">
+        <NavLink to="/" end className={tabClass}>
+          <Compass className="h-5 w-5" strokeWidth={1.75} />
+          <span>发现</span>
+        </NavLink>
+        <NavLink to="/search" className={tabClass}>
+          <Search className="h-5 w-5" strokeWidth={1.75} />
+          <span>搜索</span>
+        </NavLink>
+        <NavLink to="/favorites" className={tabClass}>
+          <Bookmark className="h-5 w-5" strokeWidth={1.75} />
+          <span>片单</span>
+        </NavLink>
+        <NavLink to="/history" className={tabClass}>
+          <Clock className="h-5 w-5" strokeWidth={1.75} />
+          <span>历史</span>
+        </NavLink>
+        <NavLink to="/settings" className={tabClass}>
+          <Settings className="h-5 w-5" strokeWidth={1.75} />
+          <span>设置</span>
+        </NavLink>
+      </div>
+    </nav>
   );
 }

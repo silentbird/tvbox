@@ -203,19 +203,19 @@ export function DanmakuModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
-        className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#12141a] shadow-2xl"
+        className="safe-bottom flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
         onClick={e => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-white/8 px-5 py-4">
+        <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="flex min-w-0 items-center gap-2.5">
-            <MessageSquareText className="h-4 w-4 shrink-0 text-amber-400" />
+            <MessageSquareText className="h-4 w-4 shrink-0 text-amber-400" strokeWidth={1.75} />
             <div className="min-w-0">
-              <h2 className="text-base font-semibold text-white">弹幕设置与匹配切换</h2>
-              <p className="truncate text-xs text-zinc-400" title={sourceLabel || undefined}>
+              <h2 className="text-base font-medium text-white">弹幕设置与匹配切换</h2>
+              <p className="truncate text-xs text-zinc-400 tabular-nums" title={sourceLabel || undefined}>
                 {loadedCount > 0
                   ? `已加载 ${loadedCount} 条${sourceLabel ? ` · ${sourceLabel}` : ''}`
                   : '当前暂未加载弹幕'}
@@ -227,7 +227,7 @@ export function DanmakuModal({
               <button
                 type="button"
                 onClick={onClearDanmaku}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-rose-400/40 hover:text-rose-200"
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/10 px-2.5 text-xs text-zinc-300 hover:border-rose-400/40 hover:text-rose-200"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 清空
@@ -236,14 +236,14 @@ export function DanmakuModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-5">
+        <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
           {/* 1. 弹幕库选择与同剧锁定状态 */}
           <section className="space-y-3 rounded-xl border border-white/8 bg-white/[0.025] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">

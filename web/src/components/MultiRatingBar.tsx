@@ -216,10 +216,10 @@ function RatingBadge({ item }: { item: ExternalRatingItem }) {
       target="_blank"
       rel="noopener noreferrer"
       title={title}
-      className={`group inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.045] px-2.5 py-1 text-zinc-100 backdrop-blur-md transition duration-150 hover:-translate-y-0.5 ${hoverClassBySource[item.source]}`}
+      className={`group inline-flex h-7 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.045] px-2.5 text-zinc-100 backdrop-blur-sm transition-colors duration-150 ${hoverClassBySource[item.source]}`}
     >
       {renderInner()}
-      <ExternalLink className="h-2.5 w-2.5 shrink-0 text-zinc-500 transition group-hover:text-zinc-200" />
+      <ExternalLink className="h-2.5 w-2.5 shrink-0 text-zinc-500 transition-colors group-hover:text-zinc-200" />
     </a>
   );
 }
@@ -296,8 +296,8 @@ export function MultiRatingBar({
       ))}
 
       {isFetching && externalItems.length === 0 && (
-        <span className="inline-flex animate-pulse items-center gap-1.5 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-500">
-          正在获取多平台评分...
+        <span className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 text-[11px] text-zinc-500">
+          获取多平台评分…
         </span>
       )}
     </div>

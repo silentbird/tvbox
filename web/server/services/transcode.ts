@@ -121,19 +121,27 @@ class TranscodeService {
 
       const browserSafeAudio = ['aac', 'mp3', 'opus', 'flac', 'vorbis', ''].includes(aCodec);
       const browserSafeVideo = ['h264', 'hevc', 'h265', 'vp9', 'av1', ''].includes(vCodec);
-      const isMkvOrTs = container.includes('matroska') || container.includes('avi') || container.includes('mpegts');
+      const containerLower = container.toLowerCase();
+      const isDash = containerLower.includes('dash');
+      const isMkvOrTs =
+        containerLower.includes('matroska') ||
+        containerLower.includes('avi') ||
+        containerLower.includes('mpegts') ||
+        isDash;
 
       let recommendedMode: MediaProbeInfo['recommendedMode'] = 'direct';
       let reason: string | undefined;
 
       if (!browserSafeVideo) {
         recommendedMode = 'videotoolbox';
-        reason = `视频编码 ${vCodec} 浏览器不直接支持，建议硬件转码`;
+        reason = `视频编码 ${vCodec} 浏览器不直接支持，建议转码为 H.264`;
       } else if (!browserSafeAudio || isMkvOrTs) {
         recommendedMode = 'remux';
-        reason = !browserSafeAudio
-          ? `音轨 ${aCodec.toUpperCase()} 浏览器可能无声，建议无损转封装`
-          : `容器格式 ${container} 建议无损转封装为 HLS`;
+        reason = isDash
+          ? 'DASH 音视频分离流需要无损转封装为 HLS 播放'
+          : !browserSafeAudio
+            ? `音轨 ${aCodec.toUpperCase()} 浏览器可能无声，建议无损转封装`
+            : `容器格式 ${container} 建议无损转封装为 HLS`;
       }
 
       return {

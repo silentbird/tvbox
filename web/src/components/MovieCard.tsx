@@ -30,42 +30,42 @@ export function MovieCard({
     <button
       type="button"
       onClick={onClick}
-      className="group flex flex-col text-left focus:outline-none"
+      className="group flex flex-col text-left focus:outline-none active:scale-[0.98] transition-transform duration-150"
     >
-      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/8 transition-all duration-200 group-hover:-translate-y-0.5 group-hover:ring-amber-400/40 group-hover:shadow-xl group-hover:shadow-black/50">
+      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/8 transition-colors duration-150 group-hover:ring-amber-400/45">
         {src && !imgFailed ? (
           <img
             src={src}
             alt={title}
             loading="lazy"
             onError={() => setImgFailed(true)}
-            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+            className="h-full w-full object-cover"
           />
         ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-zinc-900 text-zinc-600">
-            <Film className="h-8 w-8" />
+          <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#16181f] text-zinc-600">
+            <Film className="h-8 w-8" strokeWidth={1.5} />
             <span className="max-w-[80%] truncate text-xs">{title}</span>
           </div>
         )}
 
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
 
         {badge && (
-          <span className="absolute left-2 top-2 max-w-[70%] truncate rounded-md bg-black/70 px-2 py-0.5 text-[11px] font-medium text-amber-300 backdrop-blur-md">
+          <span className="absolute left-2 top-2 max-w-[70%] truncate rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 backdrop-blur-sm">
             {badge}
           </span>
         )}
 
         {watchStatus && (
           <span
-            className={`absolute right-2 top-2 rounded-md px-1.5 py-0.5 text-[10px] font-semibold shadow-sm backdrop-blur-md ${WATCH_STATUS_META[watchStatus].badgeClass}`}
+            className={`absolute right-2 top-2 rounded px-1.5 py-0.5 text-[11px] font-medium backdrop-blur-sm ${WATCH_STATUS_META[watchStatus].badgeClass}`}
           >
             {WATCH_STATUS_META[watchStatus].shortLabel}
           </span>
         )}
 
         {remarks && (
-          <span className="absolute bottom-2 right-2 max-w-[85%] truncate rounded-md bg-black/65 px-2 py-0.5 text-[11px] font-medium text-zinc-200 backdrop-blur-md">
+          <span className="absolute bottom-2 right-2 max-w-[85%] truncate rounded bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200 backdrop-blur-sm">
             {remarks}
           </span>
         )}
