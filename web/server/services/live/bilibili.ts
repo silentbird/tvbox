@@ -1,3 +1,4 @@
+import { resilientFetch } from './http.js';
 import type {
   LiveQualityOption,
   LiveResolvedRoom,
@@ -44,9 +45,9 @@ async function ensureAnonymousBuvid(): Promise<CachedBuvid> {
     return cachedBuvid;
   }
   try {
-    const res = await fetch('https://api.bilibili.com/x/frontend/finger/spi', {
+    const res = await resilientFetch('https://api.bilibili.com/x/frontend/finger/spi', {
       headers: { 'User-Agent': BILI_UA, Referer: 'https://www.bilibili.com/' },
-      signal: AbortSignal.timeout(8_000),
+      timeoutMs: 4_500,
     });
     const json = (await res.json()) as { code?: number; data?: { b_3?: string; b_4?: string } };
     if (json.code === 0 && json.data?.b_3) {
@@ -93,11 +94,11 @@ async function fetchBiliJson<T = Record<string, unknown>>(
   referer = BILI_REFERER,
 ): Promise<T> {
   const headers = await buildHeaders(userCookie, referer);
-  const res = await fetch(url, {
+  const res = await resilientFetch(url, {
     headers,
-    signal: AbortSignal.timeout(12_000),
+    timeoutMs: 6_000,
   });
-  if (!res.ok) {
+  if (res.status < 200 || res.status >= 300) {
     throw new Error(`B 站接口 HTTP ${res.status}`);
   }
   const json = (await res.json()) as { code?: number; message?: string; msg?: string; data?: T };
@@ -112,11 +113,11 @@ async function ensureWbiKeys(userCookie?: string): Promise<WbiImgKeys> {
     return cachedWbi.keys;
   }
   const headers = await buildHeaders(userCookie, 'https://www.bilibili.com/');
-  const res = await fetch('https://api.bilibili.com/x/web-interface/nav', {
+  const res = await resilientFetch('https://api.bilibili.com/x/web-interface/nav', {
     headers,
-    signal: AbortSignal.timeout(10_000),
+    timeoutMs: 5_000,
   });
-  if (!res.ok) {
+  if (res.status < 200 || res.status >= 300) {
     throw new Error(`获取 B 站 WBI 密钥失败 (HTTP ${res.status})`);
   }
   const json = (await res.json()) as { data?: { wbi_img?: WbiImgKeys } };

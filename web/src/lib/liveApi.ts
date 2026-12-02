@@ -39,7 +39,7 @@ export const liveApi = {
 
   getRecommend: (platform: WebLivePlatform | 'all' = 'all', category = 'all', page = 1) => {
     const qs = new URLSearchParams({ platform, category, page: String(page) });
-    return liveRequest<{ items: LiveRoomCard[]; errors: Record<string, string> }>(
+    return liveRequest<{ items: LiveRoomCard[]; errors: Record<string, string>; hasMore?: boolean }>(
       `/api/live/recommend?${qs.toString()}`,
     );
   },

@@ -131,26 +131,61 @@ function getBiliCookie(): string {
   return store.getLiveSettings().bilibiliCookie;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise.finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label}请求超时`)), ms);
+    }),
+  ]);
+}
+
 export async function getLiveRecommend(
   platform: WebLivePlatform | 'all' = 'all',
   categoryId = 'all',
   page = 1,
-): Promise<{ items: LiveRoomCard[]; errors: Record<string, string> }> {
+): Promise<{ items: LiveRoomCard[]; errors: Record<string, string>; hasMore: boolean }> {
   const cat = LIVE_CATEGORIES.find(c => c.id === categoryId) || LIVE_CATEGORIES[0];
   const targets: WebLivePlatform[] =
     platform === 'all' ? ['bilibili', 'huya', 'douyu'] : [platform];
+  // 控制单页卡片数量避免 DOM 与图片代理过载：全部平台每平台 12 个（共 36 个），单平台 24 个
+  const perPlatform = targets.length > 1 ? 12 : 24;
+  const safePage = Math.max(1, page);
 
   const errors: Record<string, string> = {};
+  let hasMore = false;
+
   const results = await Promise.all(
     targets.map(async p => {
       try {
         if (p === 'bilibili') {
-          return await getBilibiliRecommend(cat.bilibili, page, getBiliCookie());
+          const biliUpPage = targets.length > 1 ? Math.floor((safePage - 1) / 2) + 1 : safePage;
+          const biliOffset = targets.length > 1 ? ((safePage - 1) % 2) * perPlatform : 0;
+          const raw = await withTimeout(
+            getBilibiliRecommend(cat.bilibili, biliUpPage, getBiliCookie()),
+            7_000,
+            p,
+          );
+          const sliced = raw.slice(biliOffset, biliOffset + perPlatform);
+          if (raw.length >= biliOffset + perPlatform) hasMore = true;
+          return sliced;
         }
-        if (p === 'huya') {
-          return await getHuyaRecommend(cat.huya?.gameId ?? 0, page);
-        }
-        return await getDouyuRecommend(cat.douyu?.cate2 ?? '', page);
+        // 虎牙/斗鱼单页上游通常返回 ~120 条，按 perPlatform 虚拟分页避免一次吐出 120 张卡片
+        const upstreamBlock = 120;
+        const startGlobal = (safePage - 1) * perPlatform;
+        const upPage = Math.floor(startGlobal / upstreamBlock) + 1;
+        const offset = startGlobal % upstreamBlock;
+        const task =
+          p === 'huya'
+            ? getHuyaRecommend(cat.huya?.gameId ?? 0, upPage)
+            : getDouyuRecommend(cat.douyu?.cate2 ?? '', upPage);
+        const raw = await withTimeout(task, 7_000, p);
+        const sliced = raw.slice(offset, offset + perPlatform);
+        if (raw.length > offset + perPlatform || raw.length >= 60) hasMore = true;
+        return sliced;
       } catch (err) {
         errors[p] = err instanceof Error ? err.message : String(err);
         return [] as LiveRoomCard[];
@@ -158,7 +193,7 @@ export async function getLiveRecommend(
     }),
   );
 
-  // 多平台聚合时交错合并，避免单一平台人气基数垄断首屏
+  // 多平台聚合时交错合并，保证首屏三平台均衡展示
   let merged: LiveRoomCard[] = [];
   if (targets.length === 1) {
     merged = results[0];
@@ -171,7 +206,7 @@ export async function getLiveRecommend(
     }
   }
 
-  return { items: merged, errors };
+  return { items: merged, errors, hasMore };
 }
 
 export async function searchLiveRooms(

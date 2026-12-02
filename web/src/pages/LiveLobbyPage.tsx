@@ -81,6 +81,7 @@ export function LiveLobbyPage() {
     data: feedData,
     isLoading: feedLoading,
     isFetching: feedFetching,
+    error: feedError,
     refetch: refetchFeed,
   } = useQuery({
     queryKey: ['live', isSearching ? 'search' : 'recommend', platform, isSearching ? searchKeyword : category, page],
@@ -89,6 +90,7 @@ export function LiveLobbyPage() {
         ? liveApi.searchRooms(searchKeyword, platform, page)
         : liveApi.getRecommend(platform, category, page),
     staleTime: 20_000,
+    retry: 1,
   });
 
   const favSet = useMemo(() => {
@@ -507,19 +509,39 @@ export function LiveLobbyPage() {
 
         {/* 直播房间卡片网格 */}
         {feedLoading ? (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {Array.from({ length: 8 }).map((_, i) => (
-              <div
-                key={i}
-                className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#12141a]"
-              >
-                <div className="aspect-video bg-[#191c24]" />
-                <div className="space-y-2 p-4">
-                  <div className="h-4 w-4/5 rounded bg-[#191c24]" />
-                  <div className="h-3 w-1/2 rounded bg-[#191c24]" />
+          <div className="space-y-3">
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" strokeWidth={1.75} />
+              <span>正在加载直播列表…</span>
+            </div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {Array.from({ length: 8 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#12141a]"
+                >
+                  <div className="aspect-video bg-[#191c24]" />
+                  <div className="space-y-2 p-4">
+                    <div className="h-4 w-4/5 rounded bg-[#191c24]" />
+                    <div className="h-3 w-1/2 rounded bg-[#191c24]" />
+                  </div>
                 </div>
-              </div>
-            ))}
+              ))}
+            </div>
+          </div>
+        ) : feedError ? (
+          <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-white/[0.08] bg-[#12141a] py-16 text-center">
+            <p className="text-sm text-red-400">
+              {feedError instanceof Error ? feedError.message : '加载直播列表失败'}
+            </p>
+            <button
+              type="button"
+              onClick={() => void refetchFeed()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-[#191c24] px-3 text-xs text-zinc-200 hover:bg-[#212530]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>重新加载</span>
+            </button>
           </div>
         ) : items.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-white/[0.08] bg-[#12141a] py-16 text-center">
@@ -570,6 +592,7 @@ export function LiveLobbyPage() {
                           src={coverSrc}
                           alt={room.title}
                           loading="lazy"
+                          decoding="async"
                           className="h-full w-full object-cover"
                         />
                       ) : (
@@ -599,6 +622,7 @@ export function LiveLobbyPage() {
                               src={avatarSrc}
                               alt={room.anchorName}
                               loading="lazy"
+                              decoding="async"
                               className="h-full w-full object-cover"
                             />
                           ) : (
@@ -679,7 +703,10 @@ export function LiveLobbyPage() {
               <button
                 type="button"
                 disabled={page <= 1 || feedFetching}
-                onClick={() => setPage(p => Math.max(1, p - 1))}
+                onClick={() => {
+                  setPage(p => Math.max(1, p - 1));
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
                 className="h-8 rounded-lg border border-white/[0.08] bg-[#12141a] px-3 text-xs text-zinc-300 transition-colors hover:bg-[#191c24] disabled:opacity-40"
               >
                 上一页
@@ -689,8 +716,14 @@ export function LiveLobbyPage() {
               </span>
               <button
                 type="button"
-                disabled={items.length < 10 || feedFetching}
-                onClick={() => setPage(p => p + 1)}
+                disabled={
+                  feedFetching ||
+                  (feedData && 'hasMore' in feedData ? feedData.hasMore === false : items.length < 10)
+                }
+                onClick={() => {
+                  setPage(p => p + 1);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
                 className="h-8 rounded-lg border border-white/[0.08] bg-[#12141a] px-3 text-xs text-zinc-300 transition-colors hover:bg-[#191c24] disabled:opacity-40"
               >
                 下一页
