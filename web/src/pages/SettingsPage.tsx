@@ -23,6 +23,7 @@ import { api } from '../lib/api';
 import { useDocumentTitle, useSiteName } from '../lib/useDocumentTitle';
 import { BrandLogo } from '../components/BrandLogo';
 import { JarBridgeSection } from '../components/JarBridgeSection';
+import { LiveSettingsSection } from '../components/live/LiveSettingsSection';
 import { SiteManagerSection } from '../components/SiteManagerSection';
 import type { DanmakuSourceConfig } from '../lib/types';
 
@@ -1488,6 +1489,9 @@ export function SettingsPage() {
           )}
         </form>
       </section>
+
+      {/* 网络直播配置 */}
+      <LiveSettingsSection />
 
       {/* 数据备份与恢复 */}
       <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">

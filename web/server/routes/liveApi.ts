@@ -1,0 +1,303 @@
+import type { FastifyInstance } from 'fastify';
+import { liveDanmakuHub } from '../services/live/danmakuHub.js';
+import {
+  checkFavoritesStatus,
+  getLiveRecommend,
+  getLiveRoomStatus,
+  LIVE_CATEGORIES,
+  parseLiveInput,
+  resolveLiveRoom,
+  searchLiveRooms,
+} from '../services/live/index.js';
+import type {
+  LiveDualPreset,
+  LiveMultiPreset,
+  LivePlatform,
+  LiveSettings,
+  WebLivePlatform,
+} from '../services/live/types.js';
+import { proxyService } from '../services/proxy.js';
+import { store } from '../services/store.js';
+
+function isWebPlatform(v: string): v is WebLivePlatform {
+  return v === 'bilibili' || v === 'huya' || v === 'douyu';
+}
+
+function isLivePlatform(v: string): v is LivePlatform {
+  return v === 'bilibili' || v === 'huya' || v === 'douyu' || v === 'iptv' || v === 'direct';
+}
+
+export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
+  // 直播长流反代（支持 FLV 持续长流与 HLS M3U8 重写）
+  app.route<{ Params: { sessionId: string }; Querystring: { u?: string } }>({
+    method: ['GET', 'HEAD'],
+    url: '/api/proxy/live/:sessionId',
+    handler: (req, reply) => proxyService.proxyLiveStream(req, reply),
+  });
+
+  // 分类元数据
+  app.get('/api/live/categories', async () => ({
+    categories: LIVE_CATEGORIES.map(({ id, label }) => ({ id, label })),
+  }));
+
+  // 热门聚合列表
+  app.get<{
+    Querystring: { platform?: string; category?: string; page?: string };
+  }>('/api/live/recommend', async req => {
+    const platRaw = (req.query.platform || 'all').toLowerCase();
+    const platform: WebLivePlatform | 'all' = isWebPlatform(platRaw) ? platRaw : 'all';
+    const category = (req.query.category || 'all').trim();
+    const page = Math.max(1, Number.parseInt(req.query.page || '1', 10) || 1);
+    return getLiveRecommend(platform, category, page);
+  });
+
+  // 聚合搜索
+  app.get<{
+    Querystring: { q?: string; platform?: string; page?: string };
+  }>('/api/live/search', async req => {
+    const keyword = (req.query.q || '').trim();
+    const platRaw = (req.query.platform || 'all').toLowerCase();
+    const platform: WebLivePlatform | 'all' = isWebPlatform(platRaw) ? platRaw : 'all';
+    const page = Math.max(1, Number.parseInt(req.query.page || '1', 10) || 1);
+    return searchLiveRooms(keyword, platform, page);
+  });
+
+  // 链接 / 房间号快捷解析
+  app.post('/api/live/parse', async (req, reply) => {
+    const body = (req.body ?? {}) as { input?: string };
+    try {
+      return parseLiveInput(String(body.input || ''));
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : '解析失败' });
+    }
+  });
+
+  // 获取可播放流与画质/线路列表
+  app.get<{
+    Querystring: { platform?: string; roomId?: string; quality?: string; line?: string };
+  }>('/api/live/resolve', async (req, reply) => {
+    const platform = (req.query.platform || '').toLowerCase();
+    const roomId = (req.query.roomId || '').trim();
+    if (!isLivePlatform(platform) || !roomId) {
+      reply.code(400).send({ error: '请提供有效的 platform 与 roomId' });
+      return;
+    }
+    const quality = req.query.quality !== undefined ? Number(req.query.quality) : undefined;
+    const line = typeof req.query.line === 'string' ? req.query.line : undefined;
+    try {
+      return await resolveLiveRoom(
+        platform,
+        roomId,
+        Number.isFinite(quality) ? quality : undefined,
+        line,
+      );
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : '解析直播流失败' });
+    }
+  });
+
+  // 单房间状态
+  app.get<{
+    Querystring: { platform?: string; roomId?: string; refresh?: string };
+  }>('/api/live/status', async (req, reply) => {
+    const platform = (req.query.platform || '').toLowerCase();
+    const roomId = (req.query.roomId || '').trim();
+    if (!isLivePlatform(platform) || !roomId) {
+      reply.code(400).send({ error: '缺少 platform 或 roomId' });
+      return;
+    }
+    try {
+      return await getLiveRoomStatus(platform, roomId, req.query.refresh === '1');
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : '查询状态失败' });
+    }
+  });
+
+  // 实时弹幕 SSE 流（后端共享连接，支持 B 站 / 虎牙 / 斗鱼）
+  app.get<{
+    Querystring: { platform?: string; roomId?: string };
+  }>('/api/live/danmaku/stream', async (req, reply) => {
+    const platform = (req.query.platform || '').toLowerCase();
+    const roomId = (req.query.roomId || '').trim();
+    if (!isWebPlatform(platform) || !roomId) {
+      reply.code(400).send({ error: '暂仅支持 bilibili / huya / douyu 实时弹幕' });
+      return;
+    }
+
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    const writeEvent = (data: unknown) => {
+      if (raw.writableEnded || raw.destroyed) return;
+      raw.write(`data: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const unsubscribe = liveDanmakuHub.subscribe(
+      platform,
+      roomId,
+      () => store.getLiveSettings().bilibiliCookie,
+      ev => writeEvent(ev),
+    );
+
+    const pingTimer = setInterval(() => {
+      if (raw.writableEnded || raw.destroyed) return;
+      raw.write(': ping\n\n');
+    }, 20_000);
+
+    const cleanup = () => {
+      clearInterval(pingTimer);
+      unsubscribe();
+      if (!raw.writableEnded) {
+        try {
+          raw.end();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    req.raw.on('close', cleanup);
+    req.raw.on('error', cleanup);
+  });
+
+  // 收藏主播管理
+  app.get<{ Querystring: { withStatus?: string; refresh?: string } }>(
+    '/api/live/favorites',
+    async req => {
+      const items = store.getLiveFavorites();
+      if (req.query.withStatus === '1') {
+        const statuses = await checkFavoritesStatus(items, req.query.refresh === '1');
+        return { items, statuses };
+      }
+      return { items };
+    },
+  );
+
+  app.post('/api/live/favorites', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      platform?: string;
+      roomId?: string;
+      anchorName?: string;
+      avatar?: string;
+      title?: string;
+    };
+    if (!body.platform || !isLivePlatform(body.platform) || !body.roomId?.trim()) {
+      reply.code(400).send({ error: '缺少有效的 platform 或 roomId' });
+      return;
+    }
+    const item = store.upsertLiveFavorite({
+      platform: body.platform,
+      roomId: body.roomId.trim(),
+      anchorName: body.anchorName || body.roomId.trim(),
+      avatar: body.avatar || '',
+      title: body.title || '',
+    });
+    return { item, items: store.getLiveFavorites() };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/live/favorites/:id', async req => {
+    const id = decodeURIComponent(req.params.id);
+    store.removeLiveFavorite(id);
+    return { ok: true, items: store.getLiveFavorites() };
+  });
+
+  // 双房合并组合预设
+  app.get('/api/live/presets/dual', async () => ({
+    items: store.getLiveDualPresets(),
+  }));
+
+  app.post('/api/live/presets/dual', async (req, reply) => {
+    const body = (req.body ?? {}) as Partial<LiveDualPreset>;
+    if (!body.name?.trim() || !body.roomA?.roomId || !body.roomB?.roomId || !body.mix) {
+      reply.code(400).send({ error: '双房组合参数不完整' });
+      return;
+    }
+    const saved = store.saveLiveDualPreset({
+      id: body.id,
+      name: body.name,
+      roomA: body.roomA,
+      roomB: body.roomB,
+      offset: Number.isFinite(body.offset) ? Number(body.offset) : 0,
+      baseBuffer: body.baseBuffer === 5 || body.baseBuffer === 8 ? body.baseBuffer : 3,
+      chatOffset: Number.isFinite(body.chatOffset) ? Number(body.chatOffset) : 0,
+      mix: body.mix,
+      miniCrop: body.miniCrop ?? {
+        a: { enabled: false, x: 0, y: 0, w: 1, h: 1 },
+        b: { enabled: false, x: 0, y: 0, w: 1, h: 1 },
+      },
+      miniTransparency: Number.isFinite(body.miniTransparency) ? Number(body.miniTransparency) : 0,
+    });
+    return { item: saved, items: store.getLiveDualPresets() };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/live/presets/dual/:id', async req => {
+    store.removeLiveDualPreset(decodeURIComponent(req.params.id));
+    return { ok: true, items: store.getLiveDualPresets() };
+  });
+
+  // 多屏同看布局预设
+  app.get('/api/live/presets/multi', async () => ({
+    items: store.getLiveMultiPresets(),
+  }));
+
+  app.post('/api/live/presets/multi', async (req, reply) => {
+    const body = (req.body ?? {}) as Partial<LiveMultiPreset>;
+    if (!body.name?.trim() || !Array.isArray(body.slots)) {
+      reply.code(400).send({ error: '多屏预设参数不完整' });
+      return;
+    }
+    const layout =
+      body.layout === '1+1' || body.layout === '1+3' || body.layout === '2x2' || body.layout === '3x3'
+        ? body.layout
+        : '2x2';
+    const saved = store.saveLiveMultiPreset({
+      id: body.id,
+      name: body.name,
+      layout,
+      slots: body.slots.slice(0, 9),
+    });
+    return { item: saved, items: store.getLiveMultiPresets() };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/live/presets/multi/:id', async req => {
+    store.removeLiveMultiPreset(decodeURIComponent(req.params.id));
+    return { ok: true, items: store.getLiveMultiPresets() };
+  });
+
+  // 直播设置（B 站可选 Cookie / 默认基础缓冲）
+  app.get('/api/live/settings', async () => {
+    const s = store.getLiveSettings();
+    return {
+      hasBilibiliCookie: Boolean(s.bilibiliCookie),
+      bilibiliCookieMasked: s.bilibiliCookie
+        ? `${s.bilibiliCookie.slice(0, 12)}…（已配置）`
+        : '',
+      defaultBaseBuffer: s.defaultBaseBuffer,
+    };
+  });
+
+  app.post('/api/live/settings', async req => {
+    const body = (req.body ?? {}) as Partial<LiveSettings>;
+    const patch: Partial<LiveSettings> = {};
+    if (typeof body.bilibiliCookie === 'string') {
+      patch.bilibiliCookie = body.bilibiliCookie;
+    }
+    if (body.defaultBaseBuffer === 3 || body.defaultBaseBuffer === 5 || body.defaultBaseBuffer === 8) {
+      patch.defaultBaseBuffer = body.defaultBaseBuffer;
+    }
+    const updated = store.updateLiveSettings(patch);
+    return {
+      hasBilibiliCookie: Boolean(updated.bilibiliCookie),
+      bilibiliCookieMasked: updated.bilibiliCookie
+        ? `${updated.bilibiliCookie.slice(0, 12)}…（已配置）`
+        : '',
+      defaultBaseBuffer: updated.defaultBaseBuffer,
+    };
+  });
+}

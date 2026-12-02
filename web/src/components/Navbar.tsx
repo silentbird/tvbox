@@ -5,6 +5,7 @@ import {
   Clock,
   Compass,
   LogOut,
+  Radio,
   Search,
   Settings,
   SlidersHorizontal,
@@ -62,6 +63,10 @@ export function Navbar() {
         <nav className="ml-2 hidden items-center gap-1 sm:flex">
           <NavLink to="/" end className={navClass}>
             首页
+          </NavLink>
+          <NavLink to="/live" className={navClass}>
+            <Radio className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+            <span>直播</span>
           </NavLink>
           <NavLink to="/history" className={navClass}>
             <Clock className="h-4 w-4 shrink-0" strokeWidth={1.75} />
@@ -198,9 +203,9 @@ export function MobileBottomNav() {
           <Compass className="h-5 w-5" strokeWidth={1.75} />
           <span>发现</span>
         </NavLink>
-        <NavLink to="/search" className={tabClass}>
-          <Search className="h-5 w-5" strokeWidth={1.75} />
-          <span>搜索</span>
+        <NavLink to="/live" className={tabClass}>
+          <Radio className="h-5 w-5" strokeWidth={1.75} />
+          <span>直播</span>
         </NavLink>
         <NavLink to="/favorites" className={tabClass}>
           <Bookmark className="h-5 w-5" strokeWidth={1.75} />

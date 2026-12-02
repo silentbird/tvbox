@@ -72,3 +72,14 @@
     padding-bottom: 0;
   }
 }
+
+@keyframes live-dm-slide {
+  0% {
+    transform: translateX(100%);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translateX(-160%);
+    opacity: 0.95;
+  }
+}

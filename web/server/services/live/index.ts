@@ -1,0 +1,343 @@
+import { proxyService } from '../proxy.js';
+import { store } from '../store.js';
+import {
+  getBilibiliRecommend,
+  getBilibiliRoomStatus,
+  normalizeBilibiliRoomId,
+  resolveBilibiliRoom,
+  searchBilibiliRooms,
+} from './bilibili.js';
+import {
+  getDouyuRecommend,
+  getDouyuRoomStatus,
+  normalizeDouyuRoomId,
+  resolveDouyuRoom,
+  searchDouyuRooms,
+} from './douyu.js';
+import {
+  getHuyaRecommend,
+  getHuyaRoomStatus,
+  normalizeHuyaRoomId,
+  resolveHuyaRoom,
+  searchHuyaRooms,
+} from './huya.js';
+import type {
+  LiveCategoryItem,
+  LiveFavoriteItem,
+  LivePlatform,
+  LiveResolvedRoom,
+  LiveRoomCard,
+  LiveRoomStatus,
+  WebLivePlatform,
+} from './types.js';
+
+export const LIVE_CATEGORIES: LiveCategoryItem[] = [
+  { id: 'all', label: '热门' },
+  {
+    id: 'lol',
+    label: '英雄联盟',
+    bilibili: { parentAreaId: 2, areaId: 86 },
+    huya: { gameId: 1 },
+    douyu: { cate2: '1' },
+  },
+  {
+    id: 'wzry',
+    label: '王者荣耀',
+    bilibili: { parentAreaId: 3, areaId: 35 },
+    huya: { gameId: 2336 },
+    douyu: { cate2: '181' },
+  },
+  {
+    id: 'dota2',
+    label: 'DOTA2',
+    bilibili: { parentAreaId: 2, areaId: 92 },
+    huya: { gameId: 7 },
+    douyu: { cate2: '3' },
+  },
+  {
+    id: 'valorant',
+    label: '无畏契约',
+    bilibili: { parentAreaId: 2, areaId: 329 },
+    huya: { gameId: 5937 },
+    douyu: { cate2: '1501' },
+  },
+  {
+    id: 'cs2',
+    label: 'CS2',
+    bilibili: { parentAreaId: 2, areaId: 89 },
+    huya: { gameId: 862 },
+    douyu: { cate2: '6' },
+  },
+  {
+    id: 'host',
+    label: '主机单机',
+    bilibili: { parentAreaId: 6, areaId: 0 },
+    huya: { gameId: 100002 },
+    douyu: { cate2: '19' },
+  },
+  {
+    id: 'ent',
+    label: '聊天娱乐',
+    bilibili: { parentAreaId: 1, areaId: 0 },
+    huya: { gameId: 1663 },
+    douyu: { cate2: '201' },
+  },
+];
+
+interface CachedStatus {
+  status: LiveRoomStatus;
+  at: number;
+}
+
+const statusCache = new Map<string, CachedStatus>();
+const STATUS_TTL_MS = 25_000;
+
+export function parseLiveInput(raw: string): { platform: LivePlatform; roomId: string } {
+  const text = raw.trim();
+  if (!text) {
+    throw new Error('请输入房间号或直播间链接');
+  }
+  if (/^\d+$/.test(text)) {
+    return { platform: 'bilibili', roomId: text };
+  }
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new Error('请输入 B 站房间号，或虎牙 / 斗鱼 / B 站直播间完整链接');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('仅支持 http / https 直播链接');
+  }
+  const host = url.hostname.toLowerCase();
+  const isDomain = (d: string) => host === d || host.endsWith('.' + d);
+
+  if (/\.(m3u8|flv)$/i.test(url.pathname)) {
+    return { platform: 'direct', roomId: url.href };
+  }
+  if (isDomain('bilibili.com')) {
+    return { platform: 'bilibili', roomId: normalizeBilibiliRoomId(url.href) };
+  }
+  if (isDomain('huya.com')) {
+    return { platform: 'huya', roomId: normalizeHuyaRoomId(url.href) };
+  }
+  if (isDomain('douyu.com')) {
+    return { platform: 'douyu', roomId: normalizeDouyuRoomId(url.href) };
+  }
+  throw new Error('暂仅支持哔哩哔哩、虎牙、斗鱼链接或 .flv/.m3u8 直链');
+}
+
+function getBiliCookie(): string {
+  return store.getLiveSettings().bilibiliCookie;
+}
+
+export async function getLiveRecommend(
+  platform: WebLivePlatform | 'all' = 'all',
+  categoryId = 'all',
+  page = 1,
+): Promise<{ items: LiveRoomCard[]; errors: Record<string, string> }> {
+  const cat = LIVE_CATEGORIES.find(c => c.id === categoryId) || LIVE_CATEGORIES[0];
+  const targets: WebLivePlatform[] =
+    platform === 'all' ? ['bilibili', 'huya', 'douyu'] : [platform];
+
+  const errors: Record<string, string> = {};
+  const results = await Promise.all(
+    targets.map(async p => {
+      try {
+        if (p === 'bilibili') {
+          return await getBilibiliRecommend(cat.bilibili, page, getBiliCookie());
+        }
+        if (p === 'huya') {
+          return await getHuyaRecommend(cat.huya?.gameId ?? 0, page);
+        }
+        return await getDouyuRecommend(cat.douyu?.cate2 ?? '', page);
+      } catch (err) {
+        errors[p] = err instanceof Error ? err.message : String(err);
+        return [] as LiveRoomCard[];
+      }
+    }),
+  );
+
+  // 多平台聚合时交错合并，避免单一平台人气基数垄断首屏
+  let merged: LiveRoomCard[] = [];
+  if (targets.length === 1) {
+    merged = results[0];
+  } else {
+    const maxLen = Math.max(...results.map(r => r.length), 0);
+    for (let i = 0; i < maxLen; i++) {
+      for (const arr of results) {
+        if (arr[i]) merged.push(arr[i]);
+      }
+    }
+  }
+
+  return { items: merged, errors };
+}
+
+export async function searchLiveRooms(
+  keyword: string,
+  platform: WebLivePlatform | 'all' = 'all',
+  page = 1,
+): Promise<{ items: LiveRoomCard[]; errors: Record<string, string> }> {
+  const kw = keyword.trim();
+  if (!kw) return { items: [], errors: {} };
+  const targets: WebLivePlatform[] =
+    platform === 'all' ? ['bilibili', 'huya', 'douyu'] : [platform];
+
+  const errors: Record<string, string> = {};
+  const results = await Promise.all(
+    targets.map(async p => {
+      try {
+        if (p === 'bilibili') return await searchBilibiliRooms(kw, page, getBiliCookie());
+        if (p === 'huya') return await searchHuyaRooms(kw, page);
+        return await searchDouyuRooms(kw, page);
+      } catch (err) {
+        errors[p] = err instanceof Error ? err.message : String(err);
+        return [] as LiveRoomCard[];
+      }
+    }),
+  );
+
+  // 开播中的排前面，再按平台交错
+  const liveItems: LiveRoomCard[] = [];
+  const offlineItems: LiveRoomCard[] = [];
+  const maxLen = Math.max(...results.map(r => r.length), 0);
+  for (let i = 0; i < maxLen; i++) {
+    for (const arr of results) {
+      const item = arr[i];
+      if (!item) continue;
+      if (item.isLive) liveItems.push(item);
+      else offlineItems.push(item);
+    }
+  }
+
+  return { items: [...liveItems, ...offlineItems], errors };
+}
+
+export async function resolveLiveRoom(
+  platform: LivePlatform,
+  roomId: string,
+  quality?: number,
+  line?: string,
+): Promise<LiveResolvedRoom> {
+  let resolved: LiveResolvedRoom;
+  if (platform === 'bilibili') {
+    resolved = await resolveBilibiliRoom(roomId, quality ?? 10000, getBiliCookie());
+  } else if (platform === 'huya') {
+    resolved = await resolveHuyaRoom(roomId, quality ?? 0);
+  } else if (platform === 'douyu') {
+    resolved = await resolveDouyuRoom(roomId, quality ?? 0, line ?? '');
+  } else if (platform === 'direct') {
+    const parsed = new URL(roomId);
+    const kind: 'flv' | 'hls' = /\.m3u8$/i.test(parsed.pathname) ? 'hls' : 'flv';
+    resolved = {
+      platform: 'direct',
+      roomId: parsed.href,
+      inputId: parsed.href,
+      title: `直播直链 · ${parsed.hostname}`,
+      anchorName: parsed.hostname,
+      anchorId: '',
+      avatar: '',
+      cover: '',
+      isLive: true,
+      online: 0,
+      qualities: [{ value: 0, label: '源画质' }],
+      requestedQuality: 0,
+      lines: [{ value: '0', label: '直链' }],
+      line: '0',
+      sources: [{ url: parsed.href, type: kind, quality: 0, line: '直链' }],
+    };
+  } else {
+    throw new Error('IPTV 频道源接入将在下一阶段开放');
+  }
+
+  // 为每条可用流创建长连接直播代理会话（自动注入平台 Referer/Origin，避免 CORS/防盗链与 25s 超时断流）
+  const proxiedSources = resolved.sources.map(src => {
+    const session = proxyService.createSession({
+      url: src.url,
+      headers: src.headers ?? {},
+      format: src.type,
+    });
+    return {
+      ...src,
+      proxyUrl: `/api/proxy/live/${session.id}`,
+    };
+  });
+
+  return {
+    ...resolved,
+    sources: proxiedSources,
+  };
+}
+
+export async function getLiveRoomStatus(
+  platform: LivePlatform,
+  roomId: string,
+  bypassCache = false,
+): Promise<LiveRoomStatus> {
+  const key = `${platform}:${roomId}`;
+  const cached = statusCache.get(key);
+  if (!bypassCache && cached && Date.now() - cached.at < STATUS_TTL_MS) {
+    return cached.status;
+  }
+
+  let status: LiveRoomStatus;
+  if (platform === 'bilibili') {
+    status = await getBilibiliRoomStatus(roomId, getBiliCookie());
+  } else if (platform === 'huya') {
+    status = await getHuyaRoomStatus(roomId);
+  } else if (platform === 'douyu') {
+    status = await getDouyuRoomStatus(roomId);
+  } else {
+    status = {
+      platform,
+      roomId,
+      isLive: false,
+      title: roomId,
+      anchorName: roomId,
+      avatar: '',
+      cover: '',
+      online: 0,
+    };
+  }
+
+  statusCache.set(key, { status, at: Date.now() });
+  if (statusCache.size > 200) {
+    const firstKey = statusCache.keys().next().value;
+    if (firstKey) statusCache.delete(firstKey);
+  }
+  return status;
+}
+
+export async function checkFavoritesStatus(
+  favorites: LiveFavoriteItem[],
+  bypassCache = false,
+): Promise<Record<string, LiveRoomStatus>> {
+  const result: Record<string, LiveRoomStatus> = {};
+  const queue = favorites.filter(f => f.platform === 'bilibili' || f.platform === 'huya' || f.platform === 'douyu');
+  let cursor = 0;
+  const concurrency = Math.min(5, Math.max(1, queue.length));
+
+  const worker = async () => {
+    while (cursor < queue.length) {
+      const item = queue[cursor++];
+      try {
+        result[item.id] = await getLiveRoomStatus(item.platform, item.roomId, bypassCache);
+      } catch {
+        result[item.id] = {
+          platform: item.platform,
+          roomId: item.roomId,
+          isLive: false,
+          title: item.title,
+          anchorName: item.anchorName,
+          avatar: item.avatar,
+          cover: '',
+          online: 0,
+        };
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return result;
+}

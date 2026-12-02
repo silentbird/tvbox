@@ -16,6 +16,7 @@ import { isAuthenticated } from './services/auth.js';
 import { catNodeRuntime } from './services/catnode.js';
 import { configService } from './services/config.js';
 import { jarBridgeService } from './services/jarBridge.js';
+import { liveDanmakuHub } from './services/live/danmakuHub.js';
 import { store } from './services/store.js';
 import { transcodeService } from './services/transcode.js';
 
@@ -143,6 +144,7 @@ async function main(): Promise<void> {
 
   const shutdown = () => {
     store.flushSync();
+    liveDanmakuHub.shutdownAll();
     transcodeService.shutdownAll();
     catNodeRuntime.shutdown();
     process.exit(0);

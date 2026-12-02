@@ -350,11 +350,11 @@ class ProxyService {
     return 'auto';
   }
 
-  rewriteM3u8(content: string, baseUrl: string, sessionId: string): string {
+  rewriteM3u8(content: string, baseUrl: string, sessionId: string, routePrefix = '/api/proxy/stream'): string {
     const toProxy = (rawRef: string): string => {
       try {
         const absolute = new URL(rawRef.trim(), baseUrl).toString();
-        return `/api/proxy/stream/${sessionId}?u=${encodeURIComponent(absolute)}`;
+        return `${routePrefix}/${sessionId}?u=${encodeURIComponent(absolute)}`;
       } catch {
         return rawRef;
       }
@@ -459,6 +459,118 @@ class ProxyService {
     }
 
     // Web ReadableStream -> Node Readable
+    const nodeStream = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream);
+    req.raw.on('close', () => {
+      nodeStream.destroy();
+    });
+    return reply.send(nodeStream);
+  }
+
+  /**
+   * 直播长流专用代理：仅在建立上游连接/等待响应头阶段设超时，
+   * 响应头返回后立即清除超时，避免 HTTP-FLV 持续直播流被 AbortSignal.timeout 在 25s 掐断。
+   */
+  async proxyLiveStream(
+    req: FastifyRequest<{ Params: { sessionId: string }; Querystring: { u?: string } }>,
+    reply: FastifyReply,
+  ): Promise<void> {
+    const { sessionId } = req.params;
+    const session = this.getSession(sessionId);
+    if (!session) {
+      reply.code(404).send({ error: '直播代理会话不存在或已过期，请刷新重连' });
+      return;
+    }
+
+    const targetUrl = req.query.u ? req.query.u : session.url;
+    if (!/^https?:\/\//i.test(targetUrl)) {
+      reply.code(400).send({ error: '无效的直播流地址' });
+      return;
+    }
+
+    const headers = this.buildUpstreamHeaders(session.headers);
+    const controller = new AbortController();
+    req.raw.on('close', () => {
+      controller.abort();
+    });
+
+    let currentUrl = targetUrl;
+    let upstream: Response | null = null;
+    try {
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        await assertSafeTargetUrl(currentUrl, false);
+        const connectTimer = setTimeout(() => controller.abort(), 18_000);
+        let res: Response;
+        try {
+          res = await fetch(currentUrl, {
+            method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+            headers,
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(connectTimer);
+        }
+
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get('location');
+          if (loc) {
+            try {
+              await res.body?.cancel();
+            } catch {
+              // ignore
+            }
+            currentUrl = new URL(loc, currentUrl).toString();
+            continue;
+          }
+        }
+        upstream = res;
+        break;
+      }
+      if (!upstream) {
+        throw new Error('直播源重定向次数过多');
+      }
+    } catch (err) {
+      if (req.raw.destroyed) return;
+      if (err instanceof SsrfBlockedError) {
+        reply.code(403).send({ error: err.message });
+        return;
+      }
+      reply.code(502).send({
+        error: `连接直播源失败: ${err instanceof Error ? err.message : '未知错误'}`,
+      });
+      return;
+    }
+
+    const contentType = upstream.headers.get('content-type') ?? 'video/x-flv';
+    const looksLikeM3u8 =
+      contentType.toLowerCase().includes('mpegurl') ||
+      currentUrl.toLowerCase().split('?')[0].endsWith('.m3u8');
+
+    if (looksLikeM3u8 && upstream.ok && req.method !== 'HEAD') {
+      const text = await upstream.text();
+      if (text.trimStart().startsWith('#EXTM3U')) {
+        const rewritten = this.rewriteM3u8(text, currentUrl, sessionId, '/api/proxy/live');
+        reply
+          .code(200)
+          .header('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8')
+          .header('Cache-Control', 'no-cache, no-store')
+          .send(rewritten);
+        return;
+      }
+      reply.code(upstream.status).header('Content-Type', contentType).send(text);
+      return;
+    }
+
+    reply.code(upstream.status);
+    reply.header('Content-Type', contentType);
+    reply.header('Cache-Control', 'no-cache, no-store');
+    reply.header('X-Accel-Buffering', 'no');
+
+    if (req.method === 'HEAD' || !upstream.body) {
+      reply.send();
+      return;
+    }
+
     const nodeStream = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream);
     req.raw.on('close', () => {
       nodeStream.destroy();

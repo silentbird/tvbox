@@ -1,0 +1,718 @@
+import zlib from 'node:zlib';
+import { getBilibiliDanmuConfig } from './bilibili.js';
+import { getDouyuDanmuConfig } from './douyu.js';
+import { getHuyaDanmuConfig } from './huya.js';
+import type { LiveDanmakuEvent, WebLivePlatform } from './types.js';
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const MAX_PACKET_BYTES = 4 * 1024 * 1024;
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+function normalizeColor(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffff) {
+    return `#${value.toString(16).padStart(6, '0')}`;
+  }
+  if (typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)) {
+    return value.toLowerCase();
+  }
+  return undefined;
+}
+
+// ==================== Bilibili Protocol ====================
+function biliPacket(op: number, body: string | Record<string, unknown> = ''): Uint8Array {
+  const data = encoder.encode(typeof body === 'string' ? body : JSON.stringify(body));
+  const out = new Uint8Array(16 + data.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, out.length);
+  view.setUint16(4, 16);
+  view.setUint16(6, 1);
+  view.setUint32(8, op);
+  view.setUint32(12, 1);
+  out.set(data, 16);
+  return out;
+}
+
+function decodeBiliPackets(buf: Uint8Array, depth = 0): Array<{ op: number; body: Record<string, unknown> | null }> {
+  if (depth > 4 || buf.byteLength > MAX_PACKET_BYTES) return [];
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const out: Array<{ op: number; body: Record<string, unknown> | null }> = [];
+  for (let i = 0; i + 16 <= buf.length; ) {
+    const n = view.getUint32(i);
+    const h = view.getUint16(i + 4);
+    const ver = view.getUint16(i + 6);
+    const op = view.getUint32(i + 8);
+    if (n < 16 || h < 16 || h > n || i + n > buf.length) break;
+    const body = buf.subarray(i + h, i + n);
+    if (ver === 2) {
+      try {
+        const inflated = zlib.inflateSync(body);
+        out.push(...decodeBiliPackets(new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength), depth + 1));
+      } catch {
+        // ignore bad deflate frame
+      }
+    } else if (ver === 3) {
+      try {
+        const brotli = zlib.brotliDecompressSync(body);
+        out.push(...decodeBiliPackets(new Uint8Array(brotli.buffer, brotli.byteOffset, brotli.byteLength), depth + 1));
+      } catch {
+        // ignore bad brotli frame
+      }
+    } else if (op === 3) {
+      out.push({ op, body: null });
+    } else if (op === 5 || op === 8) {
+      try {
+        out.push({ op, body: JSON.parse(decoder.decode(body)) as Record<string, unknown> });
+      } catch {
+        // ignore non-json frame
+      }
+    }
+    i += n;
+  }
+  return out;
+}
+
+function normalizeBiliMessage(body: Record<string, unknown>, roomId: string): LiveDanmakuEvent | null {
+  if (typeof body.cmd !== 'string') return null;
+  const cmd = body.cmd.split(':')[0];
+  const now = Date.now();
+  if (cmd === 'DANMU_MSG' && Array.isArray(body.info)) {
+    const info = body.info as unknown[];
+    const text = String(info[1] || '').trim().slice(0, 500);
+    if (!text) return null;
+    const meta0 = Array.isArray(info[0]) ? info[0] : [];
+    const meta2 = Array.isArray(info[2]) ? info[2] : [];
+    return {
+      type: 'message',
+      platform: 'bilibili',
+      roomId,
+      user: String(meta2[1] || '观众').slice(0, 64),
+      uid: String(meta2[0] || ''),
+      text,
+      color: normalizeColor(meta0[3]),
+      receivedAt: now,
+    };
+  }
+  if (cmd === 'SUPER_CHAT_MESSAGE' && body.data && typeof body.data === 'object') {
+    const d = body.data as Record<string, unknown>;
+    const userInfo = (d.user_info as Record<string, unknown>) || {};
+    const text = String(d.message || '').trim().slice(0, 500);
+    if (!text) return null;
+    return {
+      type: 'superchat',
+      platform: 'bilibili',
+      roomId,
+      id: String(d.id ?? ''),
+      user: String(userInfo.uname || '观众').slice(0, 64),
+      uid: String(d.uid || userInfo.uid || ''),
+      text,
+      color: normalizeColor(d.background_bottom_color) || normalizeColor(d.background_color),
+      price: Number(d.price) || 0,
+      duration: Number(d.time) || 60,
+      receivedAt: now,
+    };
+  }
+  return null;
+}
+
+// ==================== Douyu Protocol ====================
+function douyuPacket(fields: Record<string, string>): Uint8Array {
+  const esc = (x: string) => x.replaceAll('@', '@A').replaceAll('/', '@S');
+  const text = Object.entries(fields)
+    .map(([k, v]) => `${esc(k)}@=${esc(v)}/`)
+    .join('');
+  const b = encoder.encode(text);
+  const out = new Uint8Array(b.length + 13);
+  const v = new DataView(out.buffer);
+  v.setUint32(0, b.length + 9, true);
+  v.setUint32(4, b.length + 9, true);
+  v.setUint16(8, 689, true);
+  out.set(b, 12);
+  return out;
+}
+
+class DouyuDecoder {
+  private pending = new Uint8Array();
+
+  read(chunk: Uint8Array): Array<Record<string, string>> {
+    const b = concatBytes([this.pending, chunk]);
+    if (b.length > MAX_PACKET_BYTES) {
+      this.pending = new Uint8Array();
+      return [];
+    }
+    const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    const out: Array<Record<string, string>> = [];
+    let i = 0;
+    while (b.length - i >= 12) {
+      const n = v.getUint32(i, true);
+      if (n < 9 || n > MAX_PACKET_BYTES || n !== v.getUint32(i + 4, true)) {
+        this.pending = new Uint8Array();
+        return out;
+      }
+      if (i + n + 4 > b.length) break;
+      const obj: Record<string, string> = {};
+      const bodyStr = decoder.decode(b.subarray(i + 12, i + n + 3));
+      for (const part of bodyStr.split('/')) {
+        const at = part.indexOf('@=');
+        if (at < 0) continue;
+        const un = (s: string) => s.replaceAll('@S', '/').replaceAll('@A', '@');
+        obj[un(part.slice(0, at))] = un(part.slice(at + 2));
+      }
+      out.push(obj);
+      i += n + 4;
+    }
+    this.pending = b.slice(i);
+    return out;
+  }
+}
+
+const DOUYU_COLORS = ['#ff0000', '#1e87f0', '#7ac84b', '#ff7f00', '#9b39f4', '#ff69b4'];
+
+// ==================== Huya Tars Protocol ====================
+class TarsWriter {
+  private parts: Uint8Array[] = [];
+
+  head(tag: number, type: number): this {
+    this.parts.push(Uint8Array.from(tag < 15 ? [tag * 16 + type] : [240 + type, tag]));
+    return this;
+  }
+
+  int(tag: number, value: string | number | bigint): this {
+    const n = BigInt(value || 0);
+    if (n === 0n) return this.head(tag, 12);
+    const size =
+      n >= -128n && n <= 127n
+        ? 1
+        : n >= -32768n && n <= 32767n
+          ? 2
+          : n >= -2147483648n && n <= 2147483647n
+            ? 4
+            : 8;
+    const b = new Uint8Array(size);
+    const v = new DataView(b.buffer);
+    this.head(tag, { 1: 0, 2: 1, 4: 2, 8: 3 }[size] as number);
+    if (size === 8) v.setBigInt64(0, n);
+    else if (size === 4) v.setInt32(0, Number(n));
+    else if (size === 2) v.setInt16(0, Number(n));
+    else v.setInt8(0, Number(n));
+    this.parts.push(b);
+    return this;
+  }
+
+  string(tag: number, text: string): this {
+    const b = encoder.encode(text);
+    this.head(tag, b.length < 256 ? 6 : 7);
+    const len = new Uint8Array(b.length < 256 ? 1 : 4);
+    const v = new DataView(len.buffer);
+    if (len.length === 1) len[0] = b.length;
+    else v.setUint32(0, b.length);
+    this.parts.push(len, b);
+    return this;
+  }
+
+  data(tag: number, bytes: Uint8Array): this {
+    this.head(tag, 13).head(0, 0).int(0, bytes.length);
+    this.parts.push(bytes);
+    return this;
+  }
+
+  finish(): Uint8Array {
+    return concatBytes(this.parts);
+  }
+}
+
+function decodeTars(b: Uint8Array): Record<number, unknown> {
+  if (b.length > MAX_PACKET_BYTES) return {};
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let i = 0;
+  let nodes = 0;
+
+  const need = (n: number) => {
+    if (n < 0 || i + n > b.length) throw new Error('Tars truncated');
+  };
+  const head = () => {
+    need(1);
+    const x = b[i++];
+    let tag = x >> 4;
+    if (tag === 15) {
+      need(1);
+      tag = b[i++];
+    }
+    return { tag, type: x & 15 };
+  };
+  const count = (depth: number): number => {
+    const n = Number(read(head().type, depth));
+    if (!Number.isInteger(n) || n < 0 || n > 100000) throw new Error('Tars length invalid');
+    return n;
+  };
+
+  function read(type: number, depth: number): unknown {
+    if (depth > 20 || ++nodes > 100000) throw new Error('Tars overflow');
+    let n: number;
+    let x: unknown;
+    switch (type) {
+      case 12:
+        return 0;
+      case 0:
+        need(1);
+        return v.getInt8(i++);
+      case 1:
+        need(2);
+        x = v.getInt16(i);
+        i += 2;
+        return x;
+      case 2:
+        need(4);
+        x = v.getInt32(i);
+        i += 4;
+        return x;
+      case 3:
+        need(8);
+        x = v.getBigInt64(i).toString();
+        i += 8;
+        return x;
+      case 4:
+        need(4);
+        x = v.getFloat32(i);
+        i += 4;
+        return x;
+      case 5:
+        need(8);
+        x = v.getFloat64(i);
+        i += 8;
+        return x;
+      case 6:
+        need(1);
+        n = b[i++];
+        need(n);
+        x = decoder.decode(b.subarray(i, i + n));
+        i += n;
+        return x;
+      case 7:
+        need(4);
+        n = v.getUint32(i);
+        i += 4;
+        need(n);
+        x = decoder.decode(b.subarray(i, i + n));
+        i += n;
+        return x;
+      case 13:
+        if (head().type !== 0) throw new Error('Tars bytes type invalid');
+        n = count(depth + 1);
+        need(n);
+        x = b.slice(i, i + n);
+        i += n;
+        return x;
+      case 9: {
+        n = count(depth + 1);
+        const arr: unknown[] = [];
+        for (let k = 0; k < n; k++) arr.push(read(head().type, depth + 1));
+        return arr;
+      }
+      case 8: {
+        n = count(depth + 1);
+        const pairs: unknown[] = [];
+        for (let k = 0; k < n; k++) pairs.push([read(head().type, depth + 1), read(head().type, depth + 1)]);
+        return pairs;
+      }
+      case 10:
+        return fields(depth + 1, true);
+      default:
+        throw new Error('Tars unknown type');
+    }
+  }
+
+  function fields(depth: number, struct = false): Record<number, unknown> {
+    const out: Record<number, unknown> = {};
+    while (i < b.length) {
+      const h = head();
+      if (h.type === 11) {
+        if (!struct) throw new Error('Tars bad struct end');
+        return out;
+      }
+      out[h.tag] = read(h.type, depth);
+    }
+    return out;
+  }
+
+  return fields(0);
+}
+
+function huyaJoinPacket(cfg: { uid: string; tid: string; sid: string }): Uint8Array {
+  const inner = new TarsWriter()
+    .int(0, cfg.uid)
+    .int(1, 1)
+    .string(2, '')
+    .string(3, '')
+    .int(4, cfg.tid)
+    .int(5, cfg.sid)
+    .int(6, 0)
+    .int(7, 0)
+    .finish();
+  return new TarsWriter().int(0, 1).data(1, inner).finish();
+}
+
+const HUYA_HEARTBEAT = Uint8Array.from([0, 20, 29, 0, 12, 44, 54, 0, 76]);
+
+// ==================== Shared Room Channel ====================
+type Listener = (event: LiveDanmakuEvent) => void;
+
+class SharedRoomChannel {
+  readonly key: string;
+  private listeners = new Set<Listener>();
+  private ws: WebSocket | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private idleCloseTimer: NodeJS.Timeout | null = null;
+  private attempt = 0;
+  private closed = false;
+  private lastStatus = '正在连接弹幕…';
+
+  constructor(
+    readonly platform: WebLivePlatform,
+    readonly roomId: string,
+    private getBiliCookie: () => string,
+    private onDispose: () => void,
+  ) {
+    this.key = `${platform}:${roomId}`;
+  }
+
+  subscribe(listener: Listener): () => void {
+    if (this.idleCloseTimer) {
+      clearTimeout(this.idleCloseTimer);
+      this.idleCloseTimer = null;
+    }
+    this.listeners.add(listener);
+    listener({
+      type: 'status',
+      platform: this.platform,
+      roomId: this.roomId,
+      text: this.lastStatus,
+      receivedAt: Date.now(),
+    });
+    if (!this.ws && !this.reconnectTimer && !this.closed) {
+      void this.connect();
+    }
+    return () => {
+      this.listeners.delete(listener);
+      if (this.listeners.size === 0) {
+        this.idleCloseTimer = setTimeout(() => {
+          if (this.listeners.size === 0) {
+            this.close();
+            this.onDispose();
+          }
+        }, 10_000);
+      }
+    };
+  }
+
+  private emit(ev: LiveDanmakuEvent): void {
+    if (ev.type === 'status') {
+      this.lastStatus = ev.text;
+    }
+    for (const fn of this.listeners) {
+      try {
+        fn(ev);
+      } catch {
+        // ignore listener failure
+      }
+    }
+  }
+
+  private emitStatus(text: string): void {
+    this.emit({
+      type: 'status',
+      platform: this.platform,
+      roomId: this.roomId,
+      text,
+      receivedAt: Date.now(),
+    });
+  }
+
+  private clearTimers(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(reason: string): void {
+    if (this.closed || this.listeners.size === 0) return;
+    this.clearTimers();
+    const waitSec = Math.min(30, 2 ** Math.min(++this.attempt, 5));
+    this.emitStatus(`${reason} · ${waitSec}s 后重连`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect();
+    }, waitSec * 1000);
+  }
+
+  private async connect(): Promise<void> {
+    if (this.closed || this.listeners.size === 0) return;
+    this.clearTimers();
+    try {
+      this.ws?.close();
+    } catch {
+      // ignore
+    }
+    this.ws = null;
+    this.emitStatus('正在连接弹幕…');
+
+    try {
+      if (this.platform === 'bilibili') {
+        await this.connectBilibili();
+      } else if (this.platform === 'huya') {
+        await this.connectHuya();
+      } else {
+        await this.connectDouyu();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '弹幕连接失败';
+      this.scheduleReconnect(msg);
+    }
+  }
+
+  private async connectBilibili(): Promise<void> {
+    const cfg = await getBilibiliDanmuConfig(this.roomId, this.getBiliCookie());
+    if (this.closed || this.listeners.size === 0) return;
+    const host = cfg.hosts[this.attempt % cfg.hosts.length];
+    const ws = new WebSocket(`wss://${host}/sub`);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+
+    ws.addEventListener('open', () => {
+      if (this.ws !== ws) return;
+      ws.send(
+        biliPacket(7, {
+          uid: cfg.uid,
+          buvid: cfg.buvid,
+          roomid: cfg.roomId,
+          protover: 3,
+          platform: 'web',
+          type: 2,
+          key: cfg.token,
+        }),
+      );
+    });
+
+    ws.addEventListener('message', event => {
+      if (this.ws !== ws) return;
+      const raw = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : null;
+      if (!raw) return;
+      for (const p of decodeBiliPackets(raw)) {
+        if (p.op === 8) {
+          if (Number(p.body?.code) !== 0) {
+            ws.close();
+            this.scheduleReconnect('B 站弹幕鉴权失败');
+            return;
+          }
+          this.attempt = 0;
+          this.emitStatus('弹幕已连接');
+          ws.send(biliPacket(2, '[object Object]'));
+          this.heartbeatTimer = setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(biliPacket(2, '[object Object]'));
+            }
+          }, 25_000);
+        } else if (p.op === 5 && p.body) {
+          const msg = normalizeBiliMessage(p.body, this.roomId);
+          if (msg) this.emit(msg);
+        }
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      if (this.ws !== ws) return;
+      this.scheduleReconnect('B 站弹幕线路异常');
+    });
+    ws.addEventListener('close', () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.scheduleReconnect('弹幕连接中断');
+    });
+  }
+
+  private async connectHuya(): Promise<void> {
+    const cfg = await getHuyaDanmuConfig(this.roomId);
+    if (this.closed || this.listeners.size === 0) return;
+    const ws = new WebSocket(cfg.url);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+
+    ws.addEventListener('open', () => {
+      if (this.ws !== ws) return;
+      ws.send(huyaJoinPacket(cfg));
+      ws.send(HUYA_HEARTBEAT);
+      this.attempt = 0;
+      this.emitStatus('弹幕已连接');
+      this.heartbeatTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(HUYA_HEARTBEAT);
+        }
+      }, 25_000);
+    });
+
+    ws.addEventListener('message', event => {
+      if (this.ws !== ws) return;
+      const raw = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : null;
+      if (!raw) return;
+      try {
+        const command = decodeTars(raw);
+        const type = Number(command[0]);
+        if (type === 7 && command[1] instanceof Uint8Array) {
+          const push = decodeTars(command[1]);
+          if (Number(push[1]) === 1400 && push[2] instanceof Uint8Array) {
+            const chat = decodeTars(push[2]);
+            const userObj = (chat[0] as Record<number, unknown>) || {};
+            const text = String(chat[3] || '').trim().slice(0, 500);
+            if (!text) return;
+            const colorObj = (chat[6] as Record<number, unknown>) || (chat[5] as Record<number, unknown>) || {};
+            this.emit({
+              type: 'message',
+              platform: 'huya',
+              roomId: this.roomId,
+              user: String(userObj[2] || '观众').slice(0, 64),
+              uid: String(userObj[0] || ''),
+              text,
+              color: normalizeColor(colorObj[0]),
+              receivedAt: Date.now(),
+            });
+          }
+        }
+      } catch {
+        // ignore malformed tars packet
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      if (this.ws !== ws) return;
+      this.scheduleReconnect('虎牙弹幕线路异常');
+    });
+    ws.addEventListener('close', () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.scheduleReconnect('弹幕连接中断');
+    });
+  }
+
+  private async connectDouyu(): Promise<void> {
+    const cfg = await getDouyuDanmuConfig(this.roomId);
+    if (this.closed || this.listeners.size === 0) return;
+    const url = cfg.urls[this.attempt % cfg.urls.length];
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    const dec = new DouyuDecoder();
+
+    ws.addEventListener('open', () => {
+      if (this.ws !== ws) return;
+      ws.send(douyuPacket({ type: 'loginreq', roomid: cfg.roomId, ver: '20190610' }));
+      ws.send(douyuPacket({ type: 'mrkl' }));
+      this.heartbeatTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(douyuPacket({ type: 'mrkl' }));
+        }
+      }, 25_000);
+    });
+
+    ws.addEventListener('message', event => {
+      if (this.ws !== ws) return;
+      const raw = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : null;
+      if (!raw) return;
+      for (const item of dec.read(raw)) {
+        if (item.type === 'loginres') {
+          ws.send(douyuPacket({ type: 'joingroup', rid: cfg.roomId, gid: '-9999' }));
+          this.attempt = 0;
+          this.emitStatus('弹幕已连接');
+        } else if (item.type === 'chatmsg') {
+          const text = String(item.txt || '').trim().slice(0, 500);
+          if (!text) continue;
+          const colIdx = Number(item.col);
+          this.emit({
+            type: 'message',
+            platform: 'douyu',
+            roomId: this.roomId,
+            id: item.cid || '',
+            user: String(item.nn || '观众').slice(0, 64),
+            uid: String(item.uid || ''),
+            text,
+            color: colIdx >= 1 && colIdx <= 6 ? DOUYU_COLORS[colIdx - 1] : undefined,
+            receivedAt: Date.now(),
+          });
+        }
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      if (this.ws !== ws) return;
+      this.scheduleReconnect('斗鱼弹幕线路异常');
+    });
+    ws.addEventListener('close', () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.scheduleReconnect('弹幕连接中断');
+    });
+  }
+
+  close(): void {
+    this.closed = true;
+    this.clearTimers();
+    if (this.idleCloseTimer) {
+      clearTimeout(this.idleCloseTimer);
+      this.idleCloseTimer = null;
+    }
+    try {
+      this.ws?.close();
+    } catch {
+      // ignore
+    }
+    this.ws = null;
+    this.listeners.clear();
+  }
+}
+
+class LiveDanmakuHub {
+  private channels = new Map<string, SharedRoomChannel>();
+
+  subscribe(
+    platform: WebLivePlatform,
+    roomId: string,
+    getBiliCookie: () => string,
+    listener: Listener,
+  ): () => void {
+    const key = `${platform}:${roomId}`;
+    let ch = this.channels.get(key);
+    if (!ch) {
+      ch = new SharedRoomChannel(platform, roomId, getBiliCookie, () => {
+        if (this.channels.get(key) === ch) {
+          this.channels.delete(key);
+        }
+      });
+      this.channels.set(key, ch);
+    }
+    return ch.subscribe(listener);
+  }
+
+  shutdownAll(): void {
+    for (const ch of this.channels.values()) {
+      ch.close();
+    }
+    this.channels.clear();
+  }
+}
+
+export const liveDanmakuHub = new LiveDanmakuHub();

@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  LiveDualPreset,
+  LiveFavoriteItem,
+  LiveMultiPreset,
+  LiveSettings,
+} from './live/types.js';
+import type {
   AIMatchSettings,
   DanmakuSettings,
   DanmakuShowBinding,
@@ -95,6 +101,84 @@ const DEFAULT_WATCH_STATUS_SETTINGS: WatchStatusSettings = {
   autoMarkWatched: true,
 };
 
+const DEFAULT_LIVE_SETTINGS: LiveSettings = {
+  bilibiliCookie: '',
+  defaultBaseBuffer: 3,
+};
+
+function normalizeLiveSettings(raw: Partial<LiveSettings> | undefined): LiveSettings {
+  const buf = raw?.defaultBaseBuffer;
+  return {
+    bilibiliCookie: typeof raw?.bilibiliCookie === 'string' ? raw.bilibiliCookie.trim().slice(0, 4096) : '',
+    defaultBaseBuffer: buf === 5 || buf === 8 ? buf : 3,
+  };
+}
+
+function sanitizeLiveFavorites(raw: unknown): LiveFavoriteItem[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: LiveFavoriteItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const f = item as Partial<LiveFavoriteItem>;
+    const platform = f.platform;
+    if (
+      platform !== 'bilibili' &&
+      platform !== 'huya' &&
+      platform !== 'douyu' &&
+      platform !== 'iptv' &&
+      platform !== 'direct'
+    ) {
+      continue;
+    }
+    const roomId = typeof f.roomId === 'string' ? f.roomId.trim() : '';
+    if (!roomId) continue;
+    const id = `${platform}:${roomId}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      platform,
+      roomId,
+      anchorName: typeof f.anchorName === 'string' && f.anchorName.trim() ? f.anchorName.trim().slice(0, 100) : roomId,
+      avatar: typeof f.avatar === 'string' ? f.avatar.trim().slice(0, 1024) : '',
+      title: typeof f.title === 'string' ? f.title.trim().slice(0, 200) : '',
+      addedAt: typeof f.addedAt === 'number' && Number.isFinite(f.addedAt) ? f.addedAt : Date.now(),
+    });
+  }
+  return out.slice(0, 200);
+}
+
+function sanitizeLiveDualPresets(raw: unknown): LiveDualPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: LiveDualPreset[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Partial<LiveDualPreset>;
+    if (!p.id || !p.name || !p.roomA?.roomId || !p.roomB?.roomId || !p.mix) continue;
+    if (seen.has(p.id)) continue;
+    seen.add(p.id);
+    out.push(p as LiveDualPreset);
+  }
+  return out.slice(0, 50);
+}
+
+function sanitizeLiveMultiPresets(raw: unknown): LiveMultiPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: LiveMultiPreset[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Partial<LiveMultiPreset>;
+    if (!p.id || !p.name || !Array.isArray(p.slots)) continue;
+    if (seen.has(p.id)) continue;
+    seen.add(p.id);
+    out.push(p as LiveMultiPreset);
+  }
+  return out.slice(0, 50);
+}
+
 const DEFAULT_SITE_NAME = (process.env.TVBOX_SITE_NAME || '').trim() || 'CineBox';
 
 const DEFAULT_STATE: StoredState = {
@@ -114,6 +198,10 @@ const DEFAULT_STATE: StoredState = {
   danmaku: { ...DEFAULT_DANMAKU_SETTINGS },
   skipConfigs: {},
   watchStatusSettings: { ...DEFAULT_WATCH_STATUS_SETTINGS },
+  liveFavorites: [],
+  liveDualPresets: [],
+  liveMultiPresets: [],
+  liveSettings: { ...DEFAULT_LIVE_SETTINGS },
 };
 
 function normalizeJarBridgeSettings(
@@ -583,6 +671,10 @@ class StoreService {
         danmaku: normalizeDanmakuSettings(rawDanmaku),
         skipConfigs: sanitizeSkipConfigs(parsed.skipConfigs),
         watchStatusSettings: normalizeWatchStatusSettings(parsed.watchStatusSettings),
+        liveFavorites: sanitizeLiveFavorites(parsed.liveFavorites),
+        liveDualPresets: sanitizeLiveDualPresets(parsed.liveDualPresets),
+        liveMultiPresets: sanitizeLiveMultiPresets(parsed.liveMultiPresets),
+        liveSettings: normalizeLiveSettings(parsed.liveSettings),
       };
     } catch (err) {
       console.warn('[store] 读取 state.json 失败，使用默认状态:', err);
@@ -1257,6 +1349,10 @@ class StoreService {
         danmaku: normalizeDanmakuSettings(incomingRaw.danmaku),
         skipConfigs: sanitizeSkipConfigs(incomingRaw.skipConfigs),
         watchStatusSettings: normalizeWatchStatusSettings(incomingRaw.watchStatusSettings),
+        liveFavorites: sanitizeLiveFavorites(incomingRaw.liveFavorites),
+        liveDualPresets: sanitizeLiveDualPresets(incomingRaw.liveDualPresets),
+        liveMultiPresets: sanitizeLiveMultiPresets(incomingRaw.liveMultiPresets),
+        liveSettings: normalizeLiveSettings(incomingRaw.liveSettings),
       };
     } else {
       // merge: 保留现有数据，按 ID 合并（保留更新时间较新的记录）
@@ -1369,6 +1465,30 @@ class StoreService {
           ...this.state.skipConfigs,
         };
       }
+      if (Array.isArray(incomingRaw.liveFavorites) && incomingRaw.liveFavorites.length > 0) {
+        this.state.liveFavorites = sanitizeLiveFavorites([
+          ...this.state.liveFavorites,
+          ...incomingRaw.liveFavorites,
+        ]);
+      }
+      if (Array.isArray(incomingRaw.liveDualPresets) && incomingRaw.liveDualPresets.length > 0) {
+        this.state.liveDualPresets = sanitizeLiveDualPresets([
+          ...this.state.liveDualPresets,
+          ...incomingRaw.liveDualPresets,
+        ]);
+      }
+      if (Array.isArray(incomingRaw.liveMultiPresets) && incomingRaw.liveMultiPresets.length > 0) {
+        this.state.liveMultiPresets = sanitizeLiveMultiPresets([
+          ...this.state.liveMultiPresets,
+          ...incomingRaw.liveMultiPresets,
+        ]);
+      }
+      if (incomingRaw.liveSettings) {
+        this.state.liveSettings = normalizeLiveSettings({
+          ...this.state.liveSettings,
+          ...incomingRaw.liveSettings,
+        });
+      }
     }
 
     this.save();
@@ -1379,6 +1499,124 @@ class StoreService {
       apiHistoryCount: this.state.apiHistory.length,
       tmdbOverridesCount: Object.keys(this.state.tmdb.overrides).length,
     };
+  }
+
+  // Live Favorites, Presets & Settings
+  getLiveFavorites(): LiveFavoriteItem[] {
+    return this.state.liveFavorites.map(item => ({ ...item }));
+  }
+
+  upsertLiveFavorite(input: Omit<LiveFavoriteItem, 'id' | 'addedAt'>): LiveFavoriteItem {
+    const id = `${input.platform}:${input.roomId.trim()}`;
+    const existing = this.state.liveFavorites.find(f => f.id === id);
+    const next: LiveFavoriteItem = {
+      id,
+      platform: input.platform,
+      roomId: input.roomId.trim(),
+      anchorName: input.anchorName.trim().slice(0, 100) || input.roomId.trim(),
+      avatar: (input.avatar || '').trim().slice(0, 1024),
+      title: (input.title || '').trim().slice(0, 200),
+      addedAt: existing?.addedAt ?? Date.now(),
+    };
+    this.state.liveFavorites = [
+      next,
+      ...this.state.liveFavorites.filter(f => f.id !== id),
+    ].slice(0, 200);
+    this.save();
+    return next;
+  }
+
+  removeLiveFavorite(id: string): boolean {
+    const before = this.state.liveFavorites.length;
+    this.state.liveFavorites = this.state.liveFavorites.filter(f => f.id !== id);
+    if (this.state.liveFavorites.length !== before) {
+      this.save();
+      return true;
+    }
+    return false;
+  }
+
+  getLiveDualPresets(): LiveDualPreset[] {
+    return this.state.liveDualPresets.map(p => ({ ...p }));
+  }
+
+  saveLiveDualPreset(
+    preset: Omit<LiveDualPreset, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+  ): LiveDualPreset {
+    const now = Date.now();
+    const id = preset.id?.trim() || `dual_${crypto.randomBytes(6).toString('hex')}`;
+    const existing = this.state.liveDualPresets.find(p => p.id === id);
+    const saved: LiveDualPreset = {
+      ...preset,
+      id,
+      name: preset.name.trim().slice(0, 60) || '未命名组合',
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.state.liveDualPresets = [
+      saved,
+      ...this.state.liveDualPresets.filter(p => p.id !== id),
+    ].slice(0, 50);
+    this.save();
+    return saved;
+  }
+
+  removeLiveDualPreset(id: string): boolean {
+    const before = this.state.liveDualPresets.length;
+    this.state.liveDualPresets = this.state.liveDualPresets.filter(p => p.id !== id);
+    if (this.state.liveDualPresets.length !== before) {
+      this.save();
+      return true;
+    }
+    return false;
+  }
+
+  getLiveMultiPresets(): LiveMultiPreset[] {
+    return this.state.liveMultiPresets.map(p => ({ ...p }));
+  }
+
+  saveLiveMultiPreset(
+    preset: Omit<LiveMultiPreset, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+  ): LiveMultiPreset {
+    const now = Date.now();
+    const id = preset.id?.trim() || `multi_${crypto.randomBytes(6).toString('hex')}`;
+    const existing = this.state.liveMultiPresets.find(p => p.id === id);
+    const saved: LiveMultiPreset = {
+      ...preset,
+      id,
+      name: preset.name.trim().slice(0, 60) || '未命名多屏布局',
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.state.liveMultiPresets = [
+      saved,
+      ...this.state.liveMultiPresets.filter(p => p.id !== id),
+    ].slice(0, 50);
+    this.save();
+    return saved;
+  }
+
+  removeLiveMultiPreset(id: string): boolean {
+    const before = this.state.liveMultiPresets.length;
+    this.state.liveMultiPresets = this.state.liveMultiPresets.filter(p => p.id !== id);
+    if (this.state.liveMultiPresets.length !== before) {
+      this.save();
+      return true;
+    }
+    return false;
+  }
+
+  getLiveSettings(): LiveSettings {
+    return { ...this.state.liveSettings };
+  }
+
+  updateLiveSettings(patch: Partial<LiveSettings>): LiveSettings {
+    this.state.liveSettings = normalizeLiveSettings({
+      ...this.state.liveSettings,
+      ...patch,
+    });
+    this.save();
+    return this.getLiveSettings();
   }
 }
 

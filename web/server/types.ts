@@ -1,3 +1,10 @@
+import type {
+  LiveDualPreset,
+  LiveFavoriteItem,
+  LiveMultiPreset,
+  LiveSettings,
+} from './services/live/types.js';
+
 export type SiteRuntime =
   | 'catnode'
   | 'cms-json'
@@ -459,6 +466,10 @@ export interface StoredState {
   danmaku: DanmakuSettings;
   skipConfigs: Record<string, SkipConfig>;
   watchStatusSettings: WatchStatusSettings;
+  liveFavorites: LiveFavoriteItem[];
+  liveDualPresets: LiveDualPreset[];
+  liveMultiPresets: LiveMultiPreset[];
+  liveSettings: LiveSettings;
 }
 
 export interface ConfigSnapshot {

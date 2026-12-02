@@ -1,0 +1,179 @@
+import type {
+  LiveCategoryItem,
+  LiveDanmakuEvent,
+  LiveDualPreset,
+  LiveFavoriteItem,
+  LiveMultiPreset,
+  LivePlatform,
+  LiveResolvedRoom,
+  LiveRoomCard,
+  LiveRoomStatus,
+  LiveSettingsResponse,
+  WebLivePlatform,
+} from './liveTypes';
+
+async function liveRequest<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers: {
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...init?.headers,
+    },
+    ...init,
+  });
+  if (!res.ok) {
+    let msg = `请求失败 (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const liveApi = {
+  getCategories: () => liveRequest<{ categories: LiveCategoryItem[] }>('/api/live/categories'),
+
+  getRecommend: (platform: WebLivePlatform | 'all' = 'all', category = 'all', page = 1) => {
+    const qs = new URLSearchParams({ platform, category, page: String(page) });
+    return liveRequest<{ items: LiveRoomCard[]; errors: Record<string, string> }>(
+      `/api/live/recommend?${qs.toString()}`,
+    );
+  },
+
+  searchRooms: (q: string, platform: WebLivePlatform | 'all' = 'all', page = 1) => {
+    const qs = new URLSearchParams({ q, platform, page: String(page) });
+    return liveRequest<{ items: LiveRoomCard[]; errors: Record<string, string> }>(
+      `/api/live/search?${qs.toString()}`,
+    );
+  },
+
+  parseInput: (input: string) =>
+    liveRequest<{ platform: LivePlatform; roomId: string }>('/api/live/parse', {
+      method: 'POST',
+      body: JSON.stringify({ input }),
+    }),
+
+  resolveRoom: (platform: LivePlatform, roomId: string, quality?: number, line?: string) => {
+    const qs = new URLSearchParams({ platform, roomId });
+    if (quality !== undefined) qs.set('quality', String(quality));
+    if (line) qs.set('line', line);
+    return liveRequest<LiveResolvedRoom>(`/api/live/resolve?${qs.toString()}`);
+  },
+
+  getRoomStatus: (platform: LivePlatform, roomId: string, refresh = false) => {
+    const qs = new URLSearchParams({ platform, roomId });
+    if (refresh) qs.set('refresh', '1');
+    return liveRequest<LiveRoomStatus>(`/api/live/status?${qs.toString()}`);
+  },
+
+  // Favorites
+  getFavorites: (withStatus = false, refresh = false) => {
+    const qs = new URLSearchParams();
+    if (withStatus) qs.set('withStatus', '1');
+    if (refresh) qs.set('refresh', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return liveRequest<{ items: LiveFavoriteItem[]; statuses?: Record<string, LiveRoomStatus> }>(
+      `/api/live/favorites${suffix}`,
+    );
+  },
+
+  addFavorite: (payload: {
+    platform: LivePlatform;
+    roomId: string;
+    anchorName: string;
+    avatar?: string;
+    title?: string;
+  }) =>
+    liveRequest<{ item: LiveFavoriteItem; items: LiveFavoriteItem[] }>('/api/live/favorites', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  removeFavorite: (id: string) =>
+    liveRequest<{ ok: boolean; items: LiveFavoriteItem[] }>(
+      `/api/live/favorites/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  // Dual Presets
+  getDualPresets: () => liveRequest<{ items: LiveDualPreset[] }>('/api/live/presets/dual'),
+
+  saveDualPreset: (
+    preset: Omit<LiveDualPreset, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+  ) =>
+    liveRequest<{ item: LiveDualPreset; items: LiveDualPreset[] }>('/api/live/presets/dual', {
+      method: 'POST',
+      body: JSON.stringify(preset),
+    }),
+
+  removeDualPreset: (id: string) =>
+    liveRequest<{ ok: boolean; items: LiveDualPreset[] }>(
+      `/api/live/presets/dual/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  // Multi Presets
+  getMultiPresets: () => liveRequest<{ items: LiveMultiPreset[] }>('/api/live/presets/multi'),
+
+  saveMultiPreset: (
+    preset: Omit<LiveMultiPreset, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+  ) =>
+    liveRequest<{ item: LiveMultiPreset; items: LiveMultiPreset[] }>('/api/live/presets/multi', {
+      method: 'POST',
+      body: JSON.stringify(preset),
+    }),
+
+  removeMultiPreset: (id: string) =>
+    liveRequest<{ ok: boolean; items: LiveMultiPreset[] }>(
+      `/api/live/presets/multi/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  // Settings
+  getSettings: () => liveRequest<LiveSettingsResponse>('/api/live/settings'),
+
+  updateSettings: (patch: { bilibiliCookie?: string; defaultBaseBuffer?: 3 | 5 | 8 }) =>
+    liveRequest<LiveSettingsResponse>('/api/live/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+};
+
+/** 订阅后端聚合的实时弹幕 SSE 流 */
+export function subscribeLiveDanmaku(
+  platform: WebLivePlatform,
+  roomId: string,
+  onEvent: (event: LiveDanmakuEvent) => void,
+): () => void {
+  const qs = new URLSearchParams({ platform, roomId });
+  const es = new EventSource(`/api/live/danmaku/stream?${qs.toString()}`, {
+    withCredentials: true,
+  });
+
+  es.onmessage = ev => {
+    try {
+      const data = JSON.parse(ev.data) as LiveDanmakuEvent;
+      onEvent(data);
+    } catch {
+      // ignore parse error
+    }
+  };
+
+  es.onerror = () => {
+    onEvent({
+      type: 'status',
+      platform,
+      roomId,
+      text: '弹幕连接重连中…',
+      receivedAt: Date.now(),
+    });
+  };
+
+  return () => {
+    es.close();
+  };
+}

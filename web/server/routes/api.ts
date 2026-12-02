@@ -29,6 +29,7 @@ import { sourceStore, type SourceStoreEntry } from '../services/sourceStore.js';
 import { spiderService } from '../services/spider.js';
 import { store } from '../services/store.js';
 import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
+import { registerLiveRoutes } from './liveApi.js';
 import { transcodeService, type TranscodeMode } from '../services/transcode.js';
 import type {
   DanmakuSettings,
@@ -149,6 +150,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       urlPath === '/api/health' ||
       urlPath.startsWith('/api/auth/') ||
       urlPath.startsWith('/api/proxy/stream/') ||
+      urlPath.startsWith('/api/proxy/live/') ||
       urlPath.startsWith('/api/proxy/subtitle/') ||
       urlPath === '/api/proxy/image' ||
       urlPath === '/api/fonts/cjk' ||
@@ -1802,4 +1804,6 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     });
     return { matches };
   });
+
+  await registerLiveRoutes(app);
 }

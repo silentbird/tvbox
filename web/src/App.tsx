@@ -20,6 +20,21 @@ const FavoritesPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then(m => ({ default: m.SettingsPage })),
 );
+const LiveLobbyPage = lazy(() =>
+  import('./pages/LiveLobbyPage').then(m => ({ default: m.LiveLobbyPage })),
+);
+const LiveWatchPage = lazy(() =>
+  import('./pages/LiveWatchPage').then(m => ({ default: m.LiveWatchPage })),
+);
+const LiveDualStudioPage = lazy(() =>
+  import('./pages/LiveDualStudioPage').then(m => ({ default: m.LiveDualStudioPage })),
+);
+const LiveMultiPage = lazy(() =>
+  import('./pages/LiveMultiPage').then(m => ({ default: m.LiveMultiPage })),
+);
+const LiveIptvPlaceholderPage = lazy(() =>
+  import('./pages/LiveIptvPlaceholderPage').then(m => ({ default: m.LiveIptvPlaceholderPage })),
+);
 
 function RouteFallback() {
   return (
@@ -31,7 +46,10 @@ function RouteFallback() {
 
 function AppShell() {
   const { pathname } = useLocation();
-  const isPlayRoute = pathname.startsWith('/play/');
+  const isPlayRoute =
+    pathname.startsWith('/play/') ||
+    pathname.startsWith('/live/watch/') ||
+    pathname.startsWith('/live/studio');
 
   return (
     <div className="min-h-[100dvh] bg-[#0b0c10] text-zinc-100">
@@ -44,6 +62,11 @@ function AppShell() {
             <Route path="/detail/:siteKey/:vodId" element={<DetailPage />} />
             <Route path="/tmdb/:mediaType/:id" element={<TMDBDetailPage />} />
             <Route path="/play/:siteKey/:vodId" element={<PlayPage />} />
+            <Route path="/live" element={<LiveLobbyPage />} />
+            <Route path="/live/watch/:platform/:roomId" element={<LiveWatchPage />} />
+            <Route path="/live/studio" element={<LiveDualStudioPage />} />
+            <Route path="/live/multi" element={<LiveMultiPage />} />
+            <Route path="/live/iptv" element={<LiveIptvPlaceholderPage />} />
             <Route path="/history" element={<HistoryPage />} />
             <Route path="/favorites" element={<FavoritesPage />} />
             <Route path="/settings" element={<SettingsPage />} />
