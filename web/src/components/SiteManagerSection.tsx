@@ -20,13 +20,38 @@ interface ProbeResult {
   error?: string;
 }
 
-type SiteFilterTab = 'all' | 'enabled' | 'disabled' | 'pinned' | 'failed';
+type SiteFilterTab = 'all' | 'enabled' | 'disabled' | 'pinned' | 'failed' | 'unsupported';
 
 function isManageableSite(site: SiteBean): boolean {
+  if (typeof site.executable === 'boolean') return site.executable;
   if (site.type === 8) {
     return Boolean(site.catNodeApi) && site.websiteBundleType !== 4;
   }
-  return site.type === 1;
+  return site.type === 1 || site.type === 0 || site.type === 4;
+}
+
+function getRuntimeBadge(site: SiteBean): { label: string; cls: string } {
+  const rt = site.runtime ?? (site.type === 8 ? 'catnode' : site.type === 1 ? 'cms-json' : 'unsupported');
+  switch (rt) {
+    case 'catnode':
+      return { label: 'CatNode', cls: 'bg-sky-500/15 text-sky-300' };
+    case 'cms-json':
+      return { label: 'JSON', cls: 'bg-emerald-500/15 text-emerald-300' };
+    case 'cms-xml':
+      return { label: 'XML', cls: 'bg-teal-500/15 text-teal-300' };
+    case 'xbpq':
+      return { label: 'XBPQ', cls: 'bg-amber-500/15 text-amber-300' };
+    case 'python':
+      return { label: 'Python', cls: 'bg-violet-500/15 text-violet-300' };
+    case 'remote-http':
+      return { label: '远程HTTP', cls: 'bg-cyan-500/15 text-cyan-300' };
+    case 'android-jar':
+      return site.executable
+        ? { label: '安卓JAR', cls: 'bg-orange-500/15 text-orange-300' }
+        : { label: '仅安卓JAR', cls: 'bg-zinc-700/60 text-zinc-400' };
+    default:
+      return { label: `type=${site.type}`, cls: 'bg-white/8 text-zinc-400' };
+  }
 }
 
 export function SiteManagerSection({
@@ -40,6 +65,10 @@ export function SiteManagerSection({
 }) {
   const queryClient = useQueryClient();
   const manageableSites = useMemo(() => sites.filter(isManageableSite), [sites]);
+  const unsupportedSites = useMemo(
+    () => sites.filter(s => !isManageableSite(s) && s.websiteBundleType !== 4),
+    [sites],
+  );
   const disabledSet = useMemo(() => new Set(disabledKeys), [disabledKeys]);
   const pinnedSet = useMemo(() => new Set(pinnedKeys), [pinnedKeys]);
 
@@ -69,8 +98,14 @@ export function SiteManagerSection({
 
   const filteredSites = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return manageableSites.filter(site => {
-      if (q && !site.name.toLowerCase().includes(q) && !site.key.toLowerCase().includes(q)) {
+    const pool = filterTab === 'unsupported' ? unsupportedSites : manageableSites;
+    return pool.filter(site => {
+      if (
+        q &&
+        !site.name.toLowerCase().includes(q) &&
+        !site.key.toLowerCase().includes(q) &&
+        !(site.fromSubscriptions ?? []).some(sub => sub.toLowerCase().includes(q))
+      ) {
         return false;
       }
       if (filterTab === 'enabled') return !disabledSet.has(site.key);
@@ -79,9 +114,9 @@ export function SiteManagerSection({
       if (filterTab === 'failed') return probeMap[site.key]?.ok === false;
       return true;
     });
-  }, [manageableSites, search, filterTab, disabledSet, pinnedSet, probeMap]);
+  }, [manageableSites, unsupportedSites, search, filterTab, disabledSet, pinnedSet, probeMap]);
 
-  if (manageableSites.length === 0) return null;
+  if (manageableSites.length === 0 && unsupportedSites.length === 0) return null;
 
   const persistPrefs = async (nextDisabled: string[], nextPinned: string[]) => {
     setSaving(true);
@@ -169,8 +204,10 @@ export function SiteManagerSection({
           <div>
             <h2 className="text-base font-medium text-white">站点管理与健康度体检</h2>
             <p className="mt-0.5 text-xs text-zinc-400">
-              共 {manageableSites.length} 个站点 · 启用 {enabledCount} · 置顶 {pinnedCount} · 禁用{' '}
-              {disabledCount}（禁用后首页与聚合搜索自动跳过）
+              Web 可执行 {manageableSites.length} 个 · 启用 {enabledCount} · 置顶 {pinnedCount} · 禁用{' '}
+              {disabledCount}
+              {unsupportedSites.length > 0 ? ` · 仅安卓/不可用 ${unsupportedSites.length}` : ''}
+              （禁用后首页与聚合搜索自动跳过）
             </p>
           </div>
         </div>
@@ -259,11 +296,14 @@ export function SiteManagerSection({
         <div className="flex flex-wrap gap-1">
           {(
             [
-              { id: 'all', label: `全部 (${manageableSites.length})` },
+              { id: 'all', label: `可执行 (${manageableSites.length})` },
               { id: 'enabled', label: `启用 (${enabledCount})` },
               { id: 'pinned', label: `置顶 (${pinnedCount})` },
               { id: 'disabled', label: `禁用 (${disabledCount})` },
               ...(failedKeys.length > 0 ? [{ id: 'failed' as const, label: `异常 (${failedKeys.length})` }] : []),
+              ...(unsupportedSites.length > 0
+                ? [{ id: 'unsupported' as const, label: `仅安卓/不可用 (${unsupportedSites.length})` }]
+                : []),
             ] as Array<{ id: SiteFilterTab; label: string }>
           ).map(tab => (
             <button
@@ -288,84 +328,104 @@ export function SiteManagerSection({
           <p className="py-8 text-center text-xs text-zinc-500">没有符合条件的站点</p>
         ) : (
           filteredSites.map(site => {
+            const isExec = isManageableSite(site);
             const isDisabled = disabledSet.has(site.key);
             const isPinned = pinnedSet.has(site.key);
             const probe = probeMap[site.key];
+            const badge = getRuntimeBadge(site);
             return (
               <div
                 key={site.key}
                 className={`flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition ${
-                  isDisabled ? 'opacity-50' : ''
+                  isDisabled || !isExec ? 'opacity-60' : ''
                 }`}
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate font-medium text-zinc-100">{site.name}</span>
-                    <span className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                      {site.type === 8 ? 'CatNode' : 'JSON'}
+                    <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
+                      {badge.label}
                     </span>
                     {isPinned && (
                       <span className="shrink-0 rounded bg-amber-400/15 px-1.5 py-0.5 text-[10px] text-amber-300">
                         置顶
                       </span>
                     )}
+                    {site.fromSubscriptions && site.fromSubscriptions.length > 0 && (
+                      <span
+                        title={`来源订阅：${site.fromSubscriptions.join('、')}`}
+                        className="max-w-[180px] truncate rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-zinc-400"
+                      >
+                        {site.fromSubscriptions.length > 1
+                          ? `${site.fromSubscriptions[0]} +${site.fromSubscriptions.length - 1}`
+                          : site.fromSubscriptions[0]}
+                      </span>
+                    )}
                   </div>
-                  <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-500">{site.key}</p>
+                  <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+                    {!isExec && site.unavailableReason ? site.unavailableReason : site.key}
+                  </p>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
-                  {probe && (
-                    <span
-                      title={probe.error || `返回 ${probe.count} 条分类/视频`}
-                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] tabular-nums ${
-                        probe.ok
-                          ? probe.latencyMs < 1500
-                            ? 'bg-emerald-500/15 text-emerald-300'
-                            : 'bg-amber-500/15 text-amber-300'
-                          : 'bg-rose-500/15 text-rose-300'
+                {isExec ? (
+                  <div className="flex shrink-0 items-center gap-2">
+                    {probe && (
+                      <span
+                        title={probe.error || `返回 ${probe.count} 条分类/视频`}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] tabular-nums ${
+                          probe.ok
+                            ? probe.latencyMs < 1500
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-amber-500/15 text-amber-300'
+                            : 'bg-rose-500/15 text-rose-300'
+                        }`}
+                      >
+                        {probe.ok ? (
+                          <>
+                            <CheckCircle2 className="h-3 w-3" />
+                            {probe.latencyMs}ms
+                          </>
+                        ) : (
+                          <>
+                            <XCircle className="h-3 w-3" />
+                            异常
+                          </>
+                        )}
+                      </span>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => togglePin(site.key)}
+                      title={isPinned ? '取消置顶' : '置顶此站点（首页与搜索优先）'}
+                      className={`rounded-lg p-1.5 transition ${
+                        isPinned
+                          ? 'bg-amber-400/20 text-amber-300 hover:bg-amber-400/30'
+                          : 'text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
                       }`}
                     >
-                      {probe.ok ? (
-                        <>
-                          <CheckCircle2 className="h-3 w-3" />
-                          {probe.latencyMs}ms
-                        </>
-                      ) : (
-                        <>
-                          <XCircle className="h-3 w-3" />
-                          异常
-                        </>
-                      )}
-                    </span>
-                  )}
+                      <Pin className="h-3.5 w-3.5" />
+                    </button>
 
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => togglePin(site.key)}
-                    title={isPinned ? '取消置顶' : '置顶此站点（首页与搜索优先）'}
-                    className={`rounded-lg p-1.5 transition ${
-                      isPinned
-                        ? 'bg-amber-400/20 text-amber-300 hover:bg-amber-400/30'
-                        : 'text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
-                    }`}
-                  >
-                    <Pin className="h-3.5 w-3.5" />
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => toggleDisable(site.key)}
-                    className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-                      isDisabled
-                        ? 'border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white'
-                        : 'bg-emerald-500/15 text-emerald-300 hover:bg-rose-500/20 hover:text-rose-200'
-                    }`}
-                  >
-                    {isDisabled ? '已禁用' : '已启用'}
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => toggleDisable(site.key)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                        isDisabled
+                          ? 'border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white'
+                          : 'bg-emerald-500/15 text-emerald-300 hover:bg-rose-500/20 hover:text-rose-200'
+                      }`}
+                    >
+                      {isDisabled ? '已禁用' : '已启用'}
+                    </button>
+                  </div>
+                ) : (
+                  <span className="shrink-0 rounded-lg border border-white/8 bg-white/[0.03] px-2 py-1 text-[10px] text-zinc-500">
+                    已留档去重
+                  </span>
+                )}
               </div>
             );
           })

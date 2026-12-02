@@ -12,8 +12,12 @@ import type {
   VodPlaySource,
 } from '../types.js';
 import { catNodeRuntime } from './catnode.js';
-import { configService } from './config.js';
+import { cmsXmlCategory, cmsXmlDetail, cmsXmlHome, cmsXmlSearch } from './cmsXml.js';
+import { configService, isSiteExecutable } from './config.js';
+import { jarBridgeService } from './jarBridge.js';
+import { runPythonSpider } from './pythonSpider.js';
 import { store } from './store.js';
+import { xbpqCategory, xbpqDetail, xbpqHome, xbpqPlay, xbpqSearch } from './xbpq.js';
 
 const DYNAMIC_HOST_PREFIX = 'js2p://_WEB_';
 const DEFAULT_UA =
@@ -220,6 +224,70 @@ class SpiderService {
     return JSON.parse(text) as Record<string, unknown>;
   }
 
+  private async fetchRemoteSpider(
+    baseUrl: string,
+    params?: Record<string, string>,
+  ): Promise<Record<string, unknown>> {
+    const url = new URL(baseUrl);
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== '') url.searchParams.set(k, v);
+      }
+    }
+    const res = await fetch(url, {
+      headers: { 'User-Agent': DEFAULT_UA },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) {
+      throw new Error(`远程爬虫接口请求失败 (HTTP ${res.status})`);
+    }
+    const text = await res.text();
+    return JSON.parse(text) as Record<string, unknown>;
+  }
+
+  private normalizePlayResult(
+    data: Record<string, unknown>,
+    flag: string,
+    replaceHost?: (u: string) => string,
+  ): PlayerContent {
+    const mapUrl = replaceHost ?? ((u: string) => u);
+    let header: Record<string, string> | undefined;
+    if (data.header && typeof data.header === 'object' && !Array.isArray(data.header)) {
+      header = {};
+      for (const [k, v] of Object.entries(data.header as Record<string, unknown>)) {
+        header[k] = String(v);
+      }
+    }
+
+    const subs: SubtitleInfo[] = [];
+    if (typeof data.subt === 'string' && data.subt.trim()) {
+      subs.push({ name: '默认字幕', url: mapUrl(data.subt.trim()) });
+    }
+    if (Array.isArray(data.subs)) {
+      for (const rawSub of data.subs as Array<Record<string, unknown>>) {
+        if (typeof rawSub?.url === 'string' && rawSub.url.trim()) {
+          subs.push({
+            name: typeof rawSub.name === 'string' && rawSub.name ? rawSub.name : '外挂字幕',
+            url: mapUrl(rawSub.url.trim()),
+            lang: typeof rawSub.lang === 'string' ? rawSub.lang : undefined,
+            format: typeof rawSub.format === 'string' ? rawSub.format : undefined,
+          });
+        }
+      }
+    }
+
+    const rawUrl = extractPlayUrl(data.url);
+    return {
+      url: mapUrl(rawUrl),
+      header,
+      parse: Number(data.parse ?? 0),
+      flag,
+      danmaku: typeof data.danmaku === 'string' ? data.danmaku : undefined,
+      format: typeof data.format === 'string' ? data.format : undefined,
+      subs,
+    };
+  }
+
   async home(siteKey: string, filter = true): Promise<HomeContent> {
     const site = this.requireSite(siteKey);
 
@@ -245,7 +313,53 @@ class SpiderService {
       };
     }
 
-    throw new Error(`站点 "${site.name}" (type=${site.type}) 暂不支持，当前支持 CatNode(type=8) 与 JSON(type=1) 站点`);
+    if (site.type === 0 || site.runtime === 'cms-xml') {
+      return cmsXmlHome(site);
+    }
+
+    if (site.type === 4 || site.runtime === 'remote-http') {
+      const params: Record<string, string> = { filter: filter ? 'true' : 'false' };
+      if (site.ext) params.ext = site.ext;
+      const data = await this.fetchRemoteSpider(site.api, params);
+      return {
+        categories: normalizeCategories(data.class),
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        filters: normalizeFilters(data.filters),
+      };
+    }
+
+    if (site.runtime === 'xbpq') {
+      return xbpqHome(site);
+    }
+
+    if (site.runtime === 'python') {
+      const data = await runPythonSpider(site, 'home', { filter });
+      return {
+        categories: normalizeCategories(data.class),
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        filters: normalizeFilters(data.filters),
+      };
+    }
+
+    if (site.runtime === 'android-jar') {
+      const { data } = await jarBridgeService.callSpider(site, 'home', { filter });
+      return {
+        categories: normalizeCategories(data.class),
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        filters: normalizeFilters(data.filters),
+      };
+    }
+
+    throw new Error(
+      site.unavailableReason ||
+        `站点 "${site.name}" (type=${site.type}) 暂不支持，当前支持 CatNode / JSON / XML / XBPQ / Python / 远程 HTTP`,
+    );
   }
 
   async category(
@@ -292,11 +406,71 @@ class SpiderService {
       };
     }
 
-    throw new Error(`站点 "${site.name}" (type=${site.type}) 暂不支持分类查询`);
+    if (site.type === 0 || site.runtime === 'cms-xml') {
+      return cmsXmlCategory(site, tid, page, extend);
+    }
+
+    if (site.type === 4 || site.runtime === 'remote-http') {
+      const params: Record<string, string> = {
+        ac: 'detail',
+        t: tid,
+        pg: String(page),
+      };
+      if (Object.keys(extend).length > 0) {
+        params.ext = Buffer.from(JSON.stringify(extend), 'utf8').toString('base64');
+      }
+      const data = await this.fetchRemoteSpider(site.api, params);
+      return {
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        page: Number(data.page ?? page),
+        pageCount: Number(data.pagecount ?? 1),
+        total: Number(data.total ?? 0),
+      };
+    }
+
+    if (site.runtime === 'xbpq') {
+      return xbpqCategory(site, tid, page, extend);
+    }
+
+    if (site.runtime === 'python') {
+      const data = await runPythonSpider(site, 'category', { tid, page, filter, extend });
+      return {
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        page: Number(data.page ?? page),
+        pageCount: Number(data.pagecount ?? 1),
+        total: Number(data.total ?? 0),
+      };
+    }
+
+    if (site.runtime === 'android-jar') {
+      const { data } = await jarBridgeService.callSpider(site, 'category', { tid, page, filter, extend });
+      return {
+        videos: Array.isArray(data.list)
+          ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+          : [],
+        page: Number(data.page ?? page),
+        pageCount: Number(data.pagecount ?? 1),
+        total: Number(data.total ?? 0),
+      };
+    }
+
+    throw new Error(site.unavailableReason || `站点 "${site.name}" (type=${site.type}) 暂不支持分类查询`);
   }
 
   async detail(siteKey: string, id: string): Promise<VodInfo> {
     const site = this.requireSite(siteKey);
+
+    if (site.type === 0 || site.runtime === 'cms-xml') {
+      return cmsXmlDetail(site, id);
+    }
+
+    if (site.runtime === 'xbpq') {
+      return xbpqDetail(site, id);
+    }
 
     let list: Array<Record<string, unknown>> = [];
     if (site.type === 8 && site.catNodeApi) {
@@ -305,8 +479,17 @@ class SpiderService {
     } else if (site.type === 1) {
       const data = await this.fetchJsonApi(site.api, { ac: 'detail', ids: id });
       list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
+    } else if (site.type === 4 || site.runtime === 'remote-http') {
+      const data = await this.fetchRemoteSpider(site.api, { ac: 'detail', ids: id });
+      list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
+    } else if (site.runtime === 'python') {
+      const data = await runPythonSpider(site, 'detail', { id });
+      list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
+    } else if (site.runtime === 'android-jar') {
+      const { data } = await jarBridgeService.callSpider(site, 'detail', { id });
+      list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
     } else {
-      throw new Error(`站点 "${site.name}" (type=${site.type}) 暂不支持详情查询`);
+      throw new Error(site.unavailableReason || `站点 "${site.name}" (type=${site.type}) 暂不支持详情查询`);
     }
 
     if (list.length === 0) {
@@ -332,20 +515,52 @@ class SpiderService {
         : [];
     }
 
+    if (site.type === 0 || site.runtime === 'cms-xml') {
+      return cmsXmlSearch(site, keyword, page);
+    }
+
+    if (site.type === 4 || site.runtime === 'remote-http') {
+      const data = await this.fetchRemoteSpider(site.api, {
+        wd: keyword,
+        quick: quick ? 'true' : 'false',
+        pg: String(page),
+      });
+      return Array.isArray(data.list)
+        ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+        : [];
+    }
+
+    if (site.runtime === 'xbpq') {
+      return xbpqSearch(site, keyword, page);
+    }
+
+    if (site.runtime === 'python') {
+      const data = await runPythonSpider(site, 'search', { keyword, quick, page });
+      return Array.isArray(data.list)
+        ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+        : [];
+    }
+
+    if (site.runtime === 'android-jar') {
+      const { data } = await jarBridgeService.callSpider(site, 'search', { keyword, quick, page });
+      return Array.isArray(data.list)
+        ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
+        : [];
+    }
+
     return [];
   }
 
   getSearchableSites(): SiteBean[] {
     const disabled = new Set(store.getSitePrefs().disabledKeys);
+    const jarReady = jarBridgeService.isReadyForSearch();
     return configService
       .getSites()
-      .filter(
-        s =>
-          !disabled.has(s.key) &&
-          s.searchable === 1 &&
-          (s.type === 1 || (s.type === 8 && Boolean(s.catNodeApi))) &&
-          s.websiteBundleType !== 4,
-      );
+      .filter(s => {
+        if (disabled.has(s.key) || s.searchable !== 1) return false;
+        if (s.runtime === 'android-jar') return jarReady;
+        return isSiteExecutable(s);
+      });
   }
 
   async aggregateSearch(keyword: string, limitPerSite = 12): Promise<Array<{ siteKey: string; siteName: string; items: MovieItem[]; error?: string }>> {
@@ -385,46 +600,10 @@ class SpiderService {
     if (site.type === 8 && site.catNodeApi) {
       const data = await this.callCatNode(site, 'play', { flag, id });
       const baseURL = catNodeRuntime.baseURL ?? '';
-      const replaceHost = (u: string) => u.replaceAll(DYNAMIC_HOST_PREFIX, baseURL);
-
-      let header: Record<string, string> | undefined;
-      if (data.header && typeof data.header === 'object' && !Array.isArray(data.header)) {
-        header = {};
-        for (const [k, v] of Object.entries(data.header as Record<string, unknown>)) {
-          header[k] = String(v);
-        }
-      }
-
-      const subs: SubtitleInfo[] = [];
-      if (typeof data.subt === 'string' && data.subt.trim()) {
-        subs.push({ name: '默认字幕', url: replaceHost(data.subt.trim()) });
-      }
-      if (Array.isArray(data.subs)) {
-        for (const rawSub of data.subs as Array<Record<string, unknown>>) {
-          if (typeof rawSub?.url === 'string' && rawSub.url.trim()) {
-            subs.push({
-              name: typeof rawSub.name === 'string' && rawSub.name ? rawSub.name : '外挂字幕',
-              url: replaceHost(rawSub.url.trim()),
-              lang: typeof rawSub.lang === 'string' ? rawSub.lang : undefined,
-              format: typeof rawSub.format === 'string' ? rawSub.format : undefined,
-            });
-          }
-        }
-      }
-
-      const rawUrl = extractPlayUrl(data.url);
-      return {
-        url: replaceHost(rawUrl),
-        header,
-        parse: Number(data.parse ?? 0),
-        flag,
-        danmaku: typeof data.danmaku === 'string' ? data.danmaku : undefined,
-        format: typeof data.format === 'string' ? data.format : undefined,
-        subs,
-      };
+      return this.normalizePlayResult(data, flag, u => u.replaceAll(DYNAMIC_HOST_PREFIX, baseURL));
     }
 
-    if (site.type === 1) {
+    if (site.type === 1 || site.type === 0 || site.runtime === 'cms-xml') {
       return {
         url: id,
         parse: site.playerUrl ? 1 : 0,
@@ -434,7 +613,30 @@ class SpiderService {
       };
     }
 
-    throw new Error(`站点 "${site.name}" (type=${site.type}) 暂不支持解析播放地址`);
+    if (site.type === 4 || site.runtime === 'remote-http') {
+      const data = await this.fetchRemoteSpider(site.api, { play: id, flag });
+      return this.normalizePlayResult(data, flag);
+    }
+
+    if (site.runtime === 'xbpq') {
+      return xbpqPlay(site, flag, id);
+    }
+
+    if (site.runtime === 'python') {
+      const data = await runPythonSpider(site, 'play', { flag, id });
+      return this.normalizePlayResult(data, flag);
+    }
+
+    if (site.runtime === 'android-jar') {
+      const { data, bridgeUrl, proxyPort } = await jarBridgeService.callSpider(site, 'play', { flag, id });
+      const localOrigin = `http://127.0.0.1:${proxyPort}`;
+      const localhostOrigin = `http://localhost:${proxyPort}`;
+      return this.normalizePlayResult(data, flag, u =>
+        u.replaceAll(localOrigin, bridgeUrl).replaceAll(localhostOrigin, bridgeUrl),
+      );
+    }
+
+    throw new Error(site.unavailableReason || `站点 "${site.name}" (type=${site.type}) 暂不支持解析播放地址`);
   }
 }
 

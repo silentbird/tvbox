@@ -28,7 +28,7 @@ RUN if [ -n "$APT_MIRROR" ]; then \
         /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true; \
     fi \
   && apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
+  && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl python3 adb \
   && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production
@@ -42,6 +42,7 @@ RUN npm config set registry "${NPM_REGISTRY}" && npm ci --omit=dev && npm cache 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-server ./dist-server
 COPY server/catnode-bootstrap.cjs ./server/catnode-bootstrap.cjs
+COPY server/py-spider-runner.py ./server/py-spider-runner.py
 
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]

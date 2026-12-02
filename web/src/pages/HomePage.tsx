@@ -44,10 +44,11 @@ import { RandomPickCard, type RandomPickTarget } from '../components/RandomPickC
 import type { MovieItem, SiteBean, TMDBDiscoverCategory, TMDBSearchItem, WatchHistoryItem } from '../lib/types';
 
 function isContentSite(site: SiteBean): boolean {
+  if (typeof site.executable === 'boolean') return site.executable;
   if (site.type === 8) {
     return Boolean(site.catNodeApi) && site.websiteBundleType !== 4;
   }
-  return site.type === 1;
+  return site.type === 1 || site.type === 0 || site.type === 4;
 }
 
 const TMDB_DISCOVER_TABS: Array<{ id: TMDBDiscoverCategory; label: string }> = [

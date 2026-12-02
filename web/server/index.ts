@@ -15,6 +15,7 @@ import { registerApiRoutes } from './routes/api.js';
 import { isAuthenticated } from './services/auth.js';
 import { catNodeRuntime } from './services/catnode.js';
 import { configService } from './services/config.js';
+import { jarBridgeService } from './services/jarBridge.js';
 import { store } from './services/store.js';
 import { transcodeService } from './services/transcode.js';
 
@@ -137,6 +138,8 @@ async function main(): Promise<void> {
 
   // 启动时异步恢复上次配置（不阻塞 HTTP 监听）
   void configService.initFromSaved();
+  // Docker / Redroid 模式下自动通过 ADB 安装 APK 并拉起 SpiderBridgeService
+  jarBridgeService.initAutoBootstrap();
 
   const shutdown = () => {
     store.flushSync();

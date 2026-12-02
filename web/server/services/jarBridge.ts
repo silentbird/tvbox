@@ -1,0 +1,770 @@
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
+import type { JarBridgeSettings, JarBridgeStatus, SiteBean } from '../types.js';
+import { store } from './store.js';
+
+const execFileAsync = promisify(execFile);
+
+const ANDROID_PACKAGE = 'com.github.tvbox.osc.jun';
+const BRIDGE_SERVICE = `${ANDROID_PACKAGE}/com.github.tvbox.osc.server.SpiderBridgeService`;
+const EMULATOR_CONSOLE_PORT = 5560;
+const EMULATOR_SERIAL = `emulator-${EMULATOR_CONSOLE_PORT}`;
+const LOCAL_FORWARD_PORT = Number(process.env.JAR_BRIDGE_PORT || 19978);
+const DEVICE_SERVER_PORT = 9978;
+const DEFAULT_RELEASE_APK_URL =
+  'https://github.com/silentbird/tvbox/releases/download/bridge-apk-v1/TVBox_debug-java64.apk';
+
+function resolveRemoteAdbTarget(): string {
+  const raw = (process.env.JAR_BRIDGE_ADB || '').trim();
+  if (!raw) return '';
+  // macOS 本机非 Docker 环境下忽略默认的 Docker 内网 redroid:5555
+  if (process.platform === 'darwin' && /^redroid(?::\d+)?$/i.test(raw)) {
+    return '';
+  }
+  return raw;
+}
+
+const REMOTE_ADB_TARGET = resolveRemoteAdbTarget();
+const APK_DOWNLOAD_URL = (process.env.JAR_BRIDGE_APK_URL || DEFAULT_RELEASE_APK_URL).trim();
+
+interface BridgeHealthPayload {
+  ok?: boolean;
+  port?: number;
+  loadedJars?: number;
+  loadedSpiders?: number;
+  androidVersion?: string;
+  sdkInt?: number;
+  abi?: string;
+}
+
+function resolveSdkRoot(): string {
+  if (process.env.ANDROID_HOME) return process.env.ANDROID_HOME;
+  if (process.env.ANDROID_SDK_ROOT) return process.env.ANDROID_SDK_ROOT;
+  const candidates = [
+    path.join(os.homedir(), 'Library/Android/sdk'),
+    path.join(os.homedir(), 'Android/Sdk'),
+    '/opt/android-sdk',
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
+function resolveEmulatorBin(): string | null {
+  const candidate = path.join(resolveSdkRoot(), 'emulator', 'emulator');
+  return fs.existsSync(candidate) ? candidate : null;
+}
+
+function resolveAdbBin(): string | null {
+  const candidates = [
+    path.join(resolveSdkRoot(), 'platform-tools', 'adb'),
+    '/usr/bin/adb',
+    '/usr/local/bin/adb',
+    '/opt/homebrew/bin/adb',
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+function resolveBridgeApkPath(): string | null {
+  const candidates = [
+    process.env.JAR_BRIDGE_APK,
+    path.resolve(process.cwd(), '../android/app/build/outputs/apk/java64/debug/TVBox_debug-java64.apk'),
+    path.resolve(process.cwd(), 'android/app/build/outputs/apk/java64/debug/TVBox_debug-java64.apk'),
+    path.resolve(store.dataDir, 'TVBox_debug-java64.apk'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const p of candidates) {
+    if (fs.existsSync(p) && fs.statSync(p).size > 1024 * 1024) return p;
+  }
+  return null;
+}
+
+async function ensureBridgeApkPath(): Promise<string> {
+  const existing = resolveBridgeApkPath();
+  if (existing) return existing;
+
+  if (!APK_DOWNLOAD_URL || !/^https?:\/\//i.test(APK_DOWNLOAD_URL)) {
+    throw new Error('找不到本地 TVBox_debug-java64.apk，且未配置 JAR_BRIDGE_APK_URL');
+  }
+
+  fs.mkdirSync(store.dataDir, { recursive: true });
+  const targetPath = path.resolve(store.dataDir, 'TVBox_debug-java64.apk');
+  const candidates = [APK_DOWNLOAD_URL];
+  if (APK_DOWNLOAD_URL.startsWith('https://github.com/')) {
+    candidates.push(`https://gh-proxy.com/${APK_DOWNLOAD_URL}`);
+  }
+
+  let lastErr = '';
+  for (const url of candidates) {
+    const tmpPath = `${targetPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      console.log(`[jar-bridge] 本地未找到 APK，正在自动下载: ${url}`);
+      const res = await fetch(url, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!res.ok) {
+        lastErr = `HTTP ${res.status} (${url})`;
+        continue;
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      // 校验 ZIP/APK 文件头 (PK\x03\x04) 与体积 (> 1 MB)
+      if (buf.length < 1024 * 1024 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+        lastErr = `下载的文件不是有效 APK (${buf.length} bytes)`;
+        continue;
+      }
+      fs.writeFileSync(tmpPath, buf);
+      fs.renameSync(tmpPath, targetPath);
+      console.log(
+        `[jar-bridge] SpiderBridge APK 自动下载完成 (${(buf.length / (1024 * 1024)).toFixed(1)} MB) -> ${targetPath}`,
+      );
+      return targetPath;
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  throw new Error(`自动下载 SpiderBridge APK 失败: ${lastErr}`);
+}
+
+function checkAvdExists(avdName: string): boolean {
+  const iniPath = path.join(os.homedir(), '.android', 'avd', `${avdName}.ini`);
+  return fs.existsSync(iniPath);
+}
+
+class JarBridgeService {
+  private state: JarBridgeStatus['state'] = 'stopped';
+  private child: ChildProcess | null = null;
+  private startedAt: number | null = null;
+  private lastUsedAt: number | null = null;
+  private lastError: string | null = null;
+  private lastHealth: BridgeHealthPayload | null = null;
+  private startPromise: Promise<JarBridgeStatus> | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private activeSerial: string | null = null;
+
+  constructor() {
+    this.startIdleMonitor();
+    process.on('exit', () => {
+      if (this.child && !this.child.killed) {
+        try {
+          this.child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+    });
+  }
+
+  private startIdleMonitor(): void {
+    if (this.idleTimer) return;
+    this.idleTimer = setInterval(() => {
+      const cfg = store.getJarBridgeSettings();
+      if (cfg.mode !== 'emulator' || this.state !== 'running') return;
+      if (cfg.idleShutdownMinutes <= 0) return;
+      const last = this.lastUsedAt ?? this.startedAt;
+      if (!last) return;
+      if (Date.now() - last >= cfg.idleShutdownMinutes * 60_000) {
+        console.log(
+          `[jar-bridge] 无头安卓模拟器已空闲 ${cfg.idleShutdownMinutes} 分钟，自动关机释放内存`,
+        );
+        void this.stop().catch(err => {
+          console.warn('[jar-bridge] 空闲自动关机失败:', err);
+        });
+      }
+    }, 30_000);
+    this.idleTimer.unref();
+  }
+
+  getSettings(): JarBridgeSettings {
+    return store.getJarBridgeSettings();
+  }
+
+  updateSettings(patch: Partial<JarBridgeSettings>): JarBridgeSettings {
+    const updated = store.updateJarBridgeSettings(patch);
+    if (!updated.enabled && this.state === 'running' && updated.mode === 'emulator') {
+      void this.stop().catch(() => {});
+    }
+    return updated;
+  }
+
+  private getEffectiveBridgeUrl(cfg: JarBridgeSettings): string | null {
+    if (cfg.mode === 'external') {
+      return cfg.externalUrl ? cfg.externalUrl.replace(/\/+$/, '') : null;
+    }
+    return `http://127.0.0.1:${LOCAL_FORWARD_PORT}`;
+  }
+
+  /**
+   * 聚合搜索时仅在桥接已就绪（外部模式或模拟器已运行）时纳入 JAR 站点，
+   * 避免日常搜片意外冷启动模拟器拖慢搜索。
+   */
+  isReadyForSearch(): boolean {
+    const cfg = store.getJarBridgeSettings();
+    if (!cfg.enabled) return false;
+    if (cfg.mode === 'external') return Boolean(cfg.externalUrl);
+    return this.state === 'running';
+  }
+
+  private async probeHealth(baseUrl: string, timeoutMs = 2500): Promise<BridgeHealthPayload | null> {
+    try {
+      const res = await fetch(`${baseUrl}/bridge/health`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as BridgeHealthPayload;
+      return data?.ok ? data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async getStatus(refreshHealth = true): Promise<JarBridgeStatus> {
+    const cfg = store.getJarBridgeSettings();
+    const bridgeUrl = this.getEffectiveBridgeUrl(cfg);
+    const emulatorBin = resolveEmulatorBin();
+    const adbBin = resolveAdbBin();
+    const apkPath = resolveBridgeApkPath();
+    const avdExists = checkAvdExists(cfg.avdName);
+
+    if (refreshHealth && bridgeUrl && (this.state === 'running' || cfg.mode === 'external' || this.state === 'stopped')) {
+      const health = await this.probeHealth(bridgeUrl, 1800);
+      if (health) {
+        this.lastHealth = health;
+        if (this.state !== 'starting') {
+          this.state = 'running';
+          if (!this.startedAt) this.startedAt = Date.now();
+          this.lastError = null;
+        }
+      } else if (this.state === 'running' && cfg.mode === 'external') {
+        this.state = 'stopped';
+        this.lastHealth = null;
+      } else if (this.state === 'running' && cfg.mode === 'emulator' && (!this.child || this.child.killed)) {
+        this.state = 'stopped';
+        this.lastHealth = null;
+        this.startedAt = null;
+      }
+    }
+
+    let idleRemainingSec: number | null = null;
+    if (cfg.mode === 'emulator' && this.state === 'running' && cfg.idleShutdownMinutes > 0) {
+      const last = this.lastUsedAt ?? this.startedAt ?? Date.now();
+      const remainMs = Math.max(0, cfg.idleShutdownMinutes * 60_000 - (Date.now() - last));
+      idleRemainingSec = Math.ceil(remainMs / 1000);
+    }
+
+    return {
+      enabled: cfg.enabled,
+      mode: cfg.mode,
+      state: this.state,
+      bridgeUrl,
+      avdName: cfg.avdName,
+      avdExists,
+      emulatorAvailable: Boolean(emulatorBin && adbBin),
+      apkBuilt: Boolean(apkPath),
+      pid: this.child?.pid ?? null,
+      memoryMb: cfg.memoryMb,
+      idleShutdownMinutes: cfg.idleShutdownMinutes,
+      autoStart: cfg.autoStart,
+      startedAt: this.startedAt,
+      lastUsedAt: this.lastUsedAt,
+      idleRemainingSec,
+      loadedJars: this.lastHealth?.loadedJars ?? 0,
+      loadedSpiders: this.lastHealth?.loadedSpiders ?? 0,
+      androidVersion: this.lastHealth?.androidVersion,
+      abi: this.lastHealth?.abi,
+      lastError: this.lastError,
+    };
+  }
+
+  private async runAdb(adbBin: string, args: string[], timeoutMs = 20_000): Promise<string> {
+    const { stdout } = await execFileAsync(adbBin, args, { timeout: timeoutMs });
+    return stdout.trim();
+  }
+
+  private async findBootedEmulatorSerial(adbBin: string): Promise<string | null> {
+    try {
+      const out = await this.runAdb(adbBin, ['devices'], 8_000);
+      const lines = out.split(/\r?\n/).slice(1);
+      for (const line of lines) {
+        const [serial, status] = line.trim().split(/\s+/);
+        if (serial === EMULATOR_SERIAL && status === 'device') {
+          return serial;
+        }
+      }
+      for (const line of lines) {
+        const [serial, status] = line.trim().split(/\s+/);
+        if (serial?.startsWith('emulator-') && status === 'device') {
+          return serial;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  /**
+   * Docker / Linux Redroid 模式：服务端启动时自动通过 ADB 等待 Redroid 就绪、安装 APK 并拉起 SpiderBridgeService，
+   * 无需手工运行外部脚本，且 VPS / Redroid 重启后会自动自愈。
+   */
+  initAutoBootstrap(): void {
+    const cfg = store.getJarBridgeSettings();
+    if (!cfg.enabled || cfg.mode !== 'external' || !REMOTE_ADB_TARGET) return;
+    void (async () => {
+      // 若 redroid 容器未启用（DNS 无法解析），静默保持 stopped，不报错不刷屏
+      const host = REMOTE_ADB_TARGET.split(':')[0];
+      if (host && !/^\d+\.\d+\.\d+\.\d+$/.test(host) && host !== 'localhost') {
+        try {
+          await dns.lookup(host);
+        } catch {
+          console.log(`[jar-bridge] 未检测到 ${host} 容器，跳过 Redroid 自动初始化`);
+          return;
+        }
+      }
+      console.log(
+        `[jar-bridge] 检测到 JAR_BRIDGE_ADB=${REMOTE_ADB_TARGET}，后台自动初始化 Redroid SpiderBridge...`,
+      );
+      await this.start();
+    })().catch(err => {
+      console.warn('[jar-bridge] 自动初始化 Redroid SpiderBridge 失败（后续访问时仍会自动重试）:', err);
+    });
+  }
+
+  private async doBootstrapRemoteAdb(bridgeUrl: string): Promise<JarBridgeStatus> {
+    // 1. 若桥接已健康，直接复用
+    const existing = await this.probeHealth(bridgeUrl, 2000);
+    if (existing) {
+      this.state = 'running';
+      this.lastHealth = existing;
+      this.startedAt = this.startedAt ?? Date.now();
+      this.lastUsedAt = Date.now();
+      this.lastError = null;
+      return this.getStatus(false);
+    }
+
+    const adbBin = resolveAdbBin();
+    if (!adbBin) {
+      throw new Error('容器内未安装 adb，无法自动初始化 Redroid SpiderBridge');
+    }
+
+    this.state = 'starting';
+    this.lastError = null;
+
+    try {
+      // 等待 Redroid 完成 Android 系统启动
+      const deadline = Date.now() + 120_000;
+      let booted = false;
+      while (Date.now() < deadline) {
+        try {
+          await this.runAdb(adbBin, ['connect', REMOTE_ADB_TARGET], 6_000);
+          const prop = await this.runAdb(
+            adbBin,
+            ['-s', REMOTE_ADB_TARGET, 'shell', 'getprop', 'sys.boot_completed'],
+            5_000,
+          );
+          if (prop.trim() === '1') {
+            booted = true;
+            break;
+          }
+        } catch {
+          // 仍在启动中
+        }
+        await new Promise(r => setTimeout(r, 2000));
+      }
+      if (!booted) {
+        throw new Error(`等待远程 Android (${REMOTE_ADB_TARGET}) 启动超时`);
+      }
+
+      // 未安装 APK 时自动安装
+      let installed = false;
+      try {
+        const pmOut = await this.runAdb(
+          adbBin,
+          ['-s', REMOTE_ADB_TARGET, 'shell', 'pm', 'path', ANDROID_PACKAGE],
+          8_000,
+        );
+        installed = pmOut.includes('package:');
+      } catch {
+        installed = false;
+      }
+
+      if (!installed) {
+        const apkPath = await ensureBridgeApkPath();
+        console.log(`[jar-bridge] 正在通过 ADB (${REMOTE_ADB_TARGET}) 自动安装 ${apkPath}...`);
+        await this.runAdb(adbBin, ['-s', REMOTE_ADB_TARGET, 'install', '-r', '-g', apkPath], 90_000);
+      }
+
+      // 拉起无界面前台 SpiderBridgeService
+      try {
+        await this.runAdb(
+          adbBin,
+          ['-s', REMOTE_ADB_TARGET, 'shell', 'am', 'start-foreground-service', '-n', BRIDGE_SERVICE],
+          10_000,
+        );
+      } catch {
+        await this.runAdb(
+          adbBin,
+          ['-s', REMOTE_ADB_TARGET, 'shell', 'am', 'startservice', '-n', BRIDGE_SERVICE],
+          10_000,
+        );
+      }
+
+      let health: BridgeHealthPayload | null = null;
+      for (let i = 0; i < 20; i++) {
+        health = await this.probeHealth(bridgeUrl, 2000);
+        if (health) break;
+        await new Promise(r => setTimeout(r, 1000));
+      }
+      if (!health) {
+        throw new Error(`已拉起 SpiderBridgeService，但 ${bridgeUrl}/bridge/health 暂未响应`);
+      }
+
+      this.state = 'running';
+      this.lastHealth = health;
+      this.startedAt = Date.now();
+      this.lastUsedAt = Date.now();
+      this.lastError = null;
+      console.log(
+        `[jar-bridge] Redroid SpiderBridge 自动就绪 (${bridgeUrl}, Android ${health.androidVersion}, ${health.abi})`,
+      );
+      return this.getStatus(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.state = 'error';
+      this.lastError = msg;
+      throw err;
+    }
+  }
+
+  async start(): Promise<JarBridgeStatus> {
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+
+    const cfg = store.getJarBridgeSettings();
+    if (cfg.mode === 'external') {
+      const url = this.getEffectiveBridgeUrl(cfg);
+      if (!url) {
+        this.state = 'error';
+        this.lastError = '请先填写外部安卓设备的桥接地址（如 http://192.168.1.50:9978）';
+        throw new Error(this.lastError);
+      }
+      if (REMOTE_ADB_TARGET) {
+        this.startPromise = this.doBootstrapRemoteAdb(url).finally(() => {
+          this.startPromise = null;
+        });
+        return this.startPromise;
+      }
+      const health = await this.probeHealth(url, 4000);
+      if (!health) {
+        this.state = 'error';
+        this.lastError = `无法连接到外部 Android Spider Bridge (${url}/bridge/health)`;
+        throw new Error(this.lastError);
+      }
+      this.state = 'running';
+      this.lastHealth = health;
+      this.startedAt = Date.now();
+      this.lastUsedAt = Date.now();
+      this.lastError = null;
+      return this.getStatus(false);
+    }
+
+    this.startPromise = this.doStartEmulator(cfg).finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  private async doStartEmulator(cfg: JarBridgeSettings): Promise<JarBridgeStatus> {
+    const bridgeUrl = `http://127.0.0.1:${LOCAL_FORWARD_PORT}`;
+
+    // 1. 已运行则直接复用
+    const existingHealth = await this.probeHealth(bridgeUrl, 1500);
+    if (existingHealth) {
+      this.state = 'running';
+      this.lastHealth = existingHealth;
+      this.startedAt = this.startedAt ?? Date.now();
+      this.lastUsedAt = Date.now();
+      this.lastError = null;
+      return this.getStatus(false);
+    }
+
+    const emulatorBin = resolveEmulatorBin();
+    const adbBin = resolveAdbBin();
+    if (!emulatorBin || !adbBin) {
+      this.state = 'error';
+      this.lastError = '未找到 Android SDK emulator 或 adb，请检查 ANDROID_HOME';
+      throw new Error(this.lastError);
+    }
+    if (!checkAvdExists(cfg.avdName)) {
+      this.state = 'error';
+      this.lastError = `未找到 AVD "${cfg.avdName}"，请先创建对应 ARM64 AVD`;
+      throw new Error(this.lastError);
+    }
+
+    this.state = 'starting';
+    this.lastError = null;
+
+    try {
+      let serial = await this.findBootedEmulatorSerial(adbBin);
+
+      if (!serial) {
+        const sdkRoot = resolveSdkRoot();
+        const emuArgs = [
+          '-avd',
+          cfg.avdName,
+          '-port',
+          String(EMULATOR_CONSOLE_PORT),
+          '-no-window',
+          '-no-audio',
+          '-no-boot-anim',
+          '-no-metrics',
+          '-gpu',
+          'swiftshader_indirect',
+          '-memory',
+          String(cfg.memoryMb),
+        ];
+
+        const child = spawn(emulatorBin, emuArgs, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            ANDROID_HOME: sdkRoot,
+            ANDROID_SDK_ROOT: sdkRoot,
+          },
+        });
+        this.child = child;
+        child.on('exit', code => {
+          console.log(`[jar-bridge] 无头安卓模拟器已退出 (code=${code})`);
+          if (this.child === child) {
+            this.child = null;
+            this.activeSerial = null;
+            if (this.state !== 'starting') {
+              this.state = 'stopped';
+              this.startedAt = null;
+              this.lastHealth = null;
+            }
+          }
+        });
+        serial = EMULATOR_SERIAL;
+      }
+
+      this.activeSerial = serial;
+
+      // 等待设备上线并完成系统启动
+      const deadline = Date.now() + 150_000;
+      let booted = false;
+      while (Date.now() < deadline) {
+        try {
+          const prop = await this.runAdb(adbBin, ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'], 5_000);
+          if (prop.trim() === '1') {
+            booted = true;
+            break;
+          }
+        } catch {
+          // 仍在启动中
+        }
+        await new Promise(r => setTimeout(r, 2000));
+      }
+      if (!booted) {
+        throw new Error('无头安卓模拟器启动超时 (>150s)');
+      }
+
+      // 确保 SpiderBridge APK 已安装
+      let installed = false;
+      try {
+        const pmOut = await this.runAdb(adbBin, ['-s', serial, 'shell', 'pm', 'path', ANDROID_PACKAGE], 8_000);
+        installed = pmOut.includes('package:');
+      } catch {
+        installed = false;
+      }
+
+      if (!installed) {
+        const apkPath = await ensureBridgeApkPath();
+        console.log(`[jar-bridge] 正在安装 SpiderBridge APK (${apkPath})...`);
+        await this.runAdb(adbBin, ['-s', serial, 'install', '-r', '-g', apkPath], 90_000);
+      }
+
+      // 启动无界面前台 Service 并转发端口
+      try {
+        await this.runAdb(
+          adbBin,
+          ['-s', serial, 'shell', 'am', 'start-foreground-service', '-n', BRIDGE_SERVICE],
+          10_000,
+        );
+      } catch {
+        await this.runAdb(adbBin, ['-s', serial, 'shell', 'am', 'startservice', '-n', BRIDGE_SERVICE], 10_000);
+      }
+
+      await this.runAdb(
+        adbBin,
+        ['-s', serial, 'forward', `tcp:${LOCAL_FORWARD_PORT}`, `tcp:${DEVICE_SERVER_PORT}`],
+        10_000,
+      );
+
+      // 轮询 /bridge/health 确认 NanoHTTPD 就绪
+      let health: BridgeHealthPayload | null = null;
+      for (let i = 0; i < 20; i++) {
+        health = await this.probeHealth(bridgeUrl, 2000);
+        if (health) break;
+        await new Promise(r => setTimeout(r, 1000));
+      }
+      if (!health) {
+        throw new Error('SpiderBridgeService 已启动但 /bridge/health 无响应');
+      }
+
+      this.state = 'running';
+      this.lastHealth = health;
+      this.startedAt = Date.now();
+      this.lastUsedAt = Date.now();
+      this.lastError = null;
+      console.log(
+        `[jar-bridge] 无头安卓模拟器已就绪 (${bridgeUrl}, Android ${health.androidVersion}, ${health.abi})`,
+      );
+      return this.getStatus(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.state = 'error';
+      this.lastError = msg;
+      throw err;
+    }
+  }
+
+  async stop(): Promise<JarBridgeStatus> {
+    const adbBin = resolveAdbBin();
+    const serial = this.activeSerial || (adbBin ? await this.findBootedEmulatorSerial(adbBin) : null);
+
+    if (adbBin && serial) {
+      try {
+        await this.runAdb(adbBin, ['-s', serial, 'emu', 'kill'], 8_000);
+      } catch {
+        // ignore
+      }
+      try {
+        await this.runAdb(adbBin, ['-s', serial, 'forward', '--remove', `tcp:${LOCAL_FORWARD_PORT}`], 5_000);
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.child && !this.child.killed) {
+      try {
+        this.child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+
+    this.child = null;
+    this.activeSerial = null;
+    this.state = 'stopped';
+    this.startedAt = null;
+    this.lastUsedAt = null;
+    this.lastHealth = null;
+    this.lastError = null;
+    return this.getStatus(false);
+  }
+
+  async ensureReady(): Promise<string> {
+    const cfg = store.getJarBridgeSettings();
+    if (!cfg.enabled) {
+      throw new Error('Android JAR 桥接未启用，请在设置页开启');
+    }
+    const bridgeUrl = this.getEffectiveBridgeUrl(cfg);
+    if (!bridgeUrl) {
+      throw new Error('Android JAR 桥接地址未配置');
+    }
+
+    if (cfg.mode === 'external') {
+      if (this.state !== 'running' && REMOTE_ADB_TARGET) {
+        await this.start();
+      }
+      this.lastUsedAt = Date.now();
+      return bridgeUrl;
+    }
+
+    if (this.state === 'running') {
+      this.lastUsedAt = Date.now();
+      return bridgeUrl;
+    }
+
+    if (!cfg.autoStart) {
+      throw new Error('无头安卓模拟器未运行，请在设置页点击「启动模拟器」或开启自动唤醒');
+    }
+
+    await this.start();
+    this.lastUsedAt = Date.now();
+    return bridgeUrl;
+  }
+
+  async callSpider(
+    site: SiteBean,
+    method: 'home' | 'category' | 'detail' | 'search' | 'play',
+    args: Record<string, unknown>,
+  ): Promise<{ data: Record<string, unknown>; bridgeUrl: string; proxyPort: number }> {
+    const bridgeUrl = await this.ensureReady();
+    this.lastUsedAt = Date.now();
+
+    const res = await fetch(`${bridgeUrl}/bridge/spider`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        method,
+        site: {
+          key: site.key,
+          api: site.api,
+          ext: site.ext ?? '',
+          jar: site.jar ?? '',
+        },
+        args,
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
+
+    const payload = (await res.json()) as {
+      ok?: boolean;
+      data?: Record<string, unknown>;
+      raw?: string;
+      proxyPort?: number;
+      error?: string;
+    };
+
+    if (!res.ok || !payload.ok) {
+      throw new Error(payload.error || `Android JAR Bridge 请求失败 (HTTP ${res.status})`);
+    }
+
+    let data: Record<string, unknown> = {};
+    if (payload.data && typeof payload.data === 'object') {
+      data = payload.data;
+    } else if (typeof payload.raw === 'string') {
+      try {
+        data = JSON.parse(payload.raw) as Record<string, unknown>;
+      } catch {
+        data = {};
+      }
+    }
+
+    return {
+      data,
+      bridgeUrl,
+      proxyPort: payload.proxyPort || DEVICE_SERVER_PORT,
+    };
+  }
+}
+
+export const jarBridgeService = new JarBridgeService();

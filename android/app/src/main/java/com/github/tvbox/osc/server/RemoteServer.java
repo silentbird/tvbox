@@ -78,6 +78,7 @@ public class RemoteServer extends NanoHTTPD {
     }
 
     private void addGetRequestProcess() {
+        getRequestList.add(new SpiderBridgeProcess());
         getRequestList.add(new RawRequestProcess(this.mContext, "/", R.raw.index, NanoHTTPD.MIME_HTML));
         getRequestList.add(new RawRequestProcess(this.mContext, "/index.html", R.raw.index, NanoHTTPD.MIME_HTML));
         getRequestList.add(new RawRequestProcess(this.mContext, "/style.css", R.raw.style, "text/css"));
@@ -89,6 +90,7 @@ public class RemoteServer extends NanoHTTPD {
     }
 
     private void addPostRequestProcess() {
+        postRequestList.add(new SpiderBridgeProcess());
         postRequestList.add(new InputRequestProcess(this));
         postRequestList.add(new CacheRequestProcess());
     }

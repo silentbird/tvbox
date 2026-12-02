@@ -126,6 +126,10 @@ public class ApiConfig {
         return instance;
     }
 
+    public JarLoader getJarLoader() {
+        return jarLoader;
+    }
+
     public static String FindResult(String json, String configKey) {
         String content = json;
         try {

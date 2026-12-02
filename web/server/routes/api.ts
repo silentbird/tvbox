@@ -14,7 +14,8 @@ import {
   verifyPassword,
 } from '../services/auth.js';
 import { catNodeRuntime } from '../services/catnode.js';
-import { configService } from '../services/config.js';
+import { configService, isSiteExecutable } from '../services/config.js';
+import { jarBridgeService } from '../services/jarBridge.js';
 import { danmakuService } from '../services/danmaku.js';
 import {
   fetchDoubanCategory,
@@ -32,6 +33,7 @@ import { transcodeService, type TranscodeMode } from '../services/transcode.js';
 import type {
   DanmakuSettings,
   DoubanSortBy,
+  JarBridgeSettings,
   SitePrefs,
   StoredState,
   TMDBDiscoverSortBy,
@@ -153,14 +155,15 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   }));
 
   app.post('/api/config/load', async (req, reply) => {
-    const body = (req.body ?? {}) as { url?: string };
+    const body = (req.body ?? {}) as { url?: string; mode?: 'replace' | 'merge' };
     if (!body.url?.trim()) {
       reply.code(400).send({ error: '请提供配置源 URL' });
       return;
     }
     try {
       spiderService.resetCache();
-      const snapshot = await configService.loadConfig(body.url);
+      const mode = body.mode === 'merge' ? 'merge' : 'replace';
+      const snapshot = await configService.loadConfig(body.url, mode);
       return {
         ...snapshot,
         apiHistory: store.getState().apiHistory,
@@ -169,6 +172,135 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
+
+  // 多源订阅聚合池：支持批量粘贴链接（自动提取每行 URL 及名称）、解码、统一转化与去重
+  app.post('/api/config/subscriptions', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      entries?: Array<{ url: string; name?: string }>;
+      urlsText?: string;
+    };
+    const entries: Array<{ url: string; name?: string }> = [];
+    if (Array.isArray(body.entries)) {
+      for (const e of body.entries) {
+        if (e && typeof e.url === 'string' && e.url.trim()) {
+          entries.push({ url: e.url.trim(), name: typeof e.name === 'string' ? e.name.trim() : undefined });
+        }
+      }
+    }
+    if (typeof body.urlsText === 'string' && body.urlsText.trim()) {
+      for (const rawLine of body.urlsText.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+        const match = line.match(/https?:\/\/[^\s"'<>]+/i);
+        if (!match) continue;
+        const url = match[0].trim();
+        const prefix = line
+          .slice(0, match.index ?? 0)
+          .replace(/[:：\-|｜]+$/g, '')
+          .trim();
+        entries.push({ url, name: prefix || undefined });
+      }
+    }
+    if (entries.length === 0) {
+      reply.code(400).send({ error: '未解析到有效的配置源 URL（请粘贴以 http:// 或 https:// 开头的链接）' });
+      return;
+    }
+    try {
+      spiderService.resetCache();
+      const { results, snapshot } = await configService.addSubscriptions(entries);
+      return {
+        results,
+        config: {
+          ...snapshot,
+          apiHistory: store.getState().apiHistory,
+        },
+      };
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/config/subscriptions/:id/toggle', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { enabled?: boolean };
+    try {
+      spiderService.resetCache();
+      const snapshot = await configService.toggleSubscription(id, Boolean(body.enabled));
+      return {
+        ...snapshot,
+        apiHistory: store.getState().apiHistory,
+      };
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/config/subscriptions/:id/sync', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    try {
+      spiderService.resetCache();
+      const snapshot = await configService.syncSubscription(id);
+      return {
+        ...snapshot,
+        apiHistory: store.getState().apiHistory,
+      };
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/config/subscriptions/sync-all', async (_req, reply) => {
+    try {
+      spiderService.resetCache();
+      const { results, snapshot } = await configService.syncAllSubscriptions();
+      return {
+        results,
+        config: {
+          ...snapshot,
+          apiHistory: store.getState().apiHistory,
+        },
+      };
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/config/subscriptions/:id', async req => {
+    const { id } = req.params as { id: string };
+    spiderService.resetCache();
+    const snapshot = configService.removeSubscription(id);
+    return {
+      ...snapshot,
+      apiHistory: store.getState().apiHistory,
+    };
+  });
+
+  app.get('/api/config/unified/export', async (_req, reply) => {
+    const payload = configService.exportUnifiedFormat();
+    const dateStr = new Date().toISOString().slice(0, 10);
+    reply.header('Content-Type', 'application/json; charset=utf-8');
+    reply.header('Content-Disposition', `attachment; filename="tvbox-unified-sources-${dateStr}.json"`);
+    return payload;
+  });
+
+  // Android JAR Bridge（本机无头 ARM64 模拟器按需托管 / 外部局域网设备）
+  app.get('/api/jar-bridge/status', async () => jarBridgeService.getStatus(true));
+
+  app.post('/api/jar-bridge/settings', async req => {
+    const body = (req.body ?? {}) as Partial<JarBridgeSettings>;
+    jarBridgeService.updateSettings(body);
+    return jarBridgeService.getStatus(true);
+  });
+
+  app.post('/api/jar-bridge/start', async (_req, reply) => {
+    try {
+      return await jarBridgeService.start();
+    } catch (err) {
+      reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/jar-bridge/stop', async () => jarBridgeService.stop());
 
   app.post('/api/config/site', async req => {
     const body = (req.body ?? {}) as { siteKey?: string | null };
@@ -1522,9 +1654,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       raw.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
+    const jarReady = jarBridgeService.isReadyForSearch();
     const sites = configService
       .getSites()
-      .filter(s => (s.type === 1 || (s.type === 8 && Boolean(s.catNodeApi))) && s.websiteBundleType !== 4);
+      .filter(s => (s.runtime === 'android-jar' ? jarReady : isSiteExecutable(s)));
     const total = sites.length;
     sendEvent({ type: 'start', total });
 

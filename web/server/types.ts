@@ -1,7 +1,17 @@
+export type SiteRuntime =
+  | 'catnode'
+  | 'cms-json'
+  | 'cms-xml'
+  | 'xbpq'
+  | 'python'
+  | 'remote-http'
+  | 'android-jar'
+  | 'unsupported';
+
 export interface SiteBean {
   key: string;
   name: string;
-  /** 0: xml, 1: json, 3: js/jar, 4: remote, 8: CatNode / WebsiteBundle */
+  /** 0: xml, 1: json, 3: js/jar/xbpq/py, 4: remote, 8: CatNode / WebsiteBundle */
   type: number;
   api: string;
   searchable: number;
@@ -15,6 +25,30 @@ export interface SiteBean {
   catNodeApi?: string;
   /** CatNode 内部站点类型，4 通常为 baseset/push 配置类 */
   websiteBundleType?: number;
+  /** 统一后的执行引擎类型 */
+  runtime?: SiteRuntime;
+  /** 当前 Web 端是否可直接执行 */
+  executable?: boolean;
+  /** 不可执行时的原因说明 */
+  unavailableReason?: string;
+  /** 去重指纹（用于跨订阅合并） */
+  fingerprint?: string;
+  /** 该站点所属的订阅源名称列表 */
+  fromSubscriptions?: string[];
+  /** 原始配置基地址（用于解析相对路径） */
+  sourceUrl?: string;
+}
+
+export interface SubscriptionSource {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  sourceType?: 'catnode' | 'json' | 'config-center' | 'multi-repo' | 'unknown';
+  siteCount?: number;
+  executableCount?: number;
+  lastSyncAt?: number | null;
+  lastError?: string | null;
 }
 
 export interface MovieFilterValue {
@@ -330,6 +364,39 @@ export interface SitePrefs {
   pinnedKeys: string[];
 }
 
+export interface JarBridgeSettings {
+  enabled: boolean;
+  mode: 'emulator' | 'external';
+  externalUrl: string;
+  avdName: string;
+  memoryMb: number;
+  idleShutdownMinutes: number;
+  autoStart: boolean;
+}
+
+export interface JarBridgeStatus {
+  enabled: boolean;
+  mode: 'emulator' | 'external';
+  state: 'stopped' | 'starting' | 'running' | 'error';
+  bridgeUrl: string | null;
+  avdName: string;
+  avdExists: boolean;
+  emulatorAvailable: boolean;
+  apkBuilt: boolean;
+  pid: number | null;
+  memoryMb: number;
+  idleShutdownMinutes: number;
+  autoStart: boolean;
+  startedAt: number | null;
+  lastUsedAt: number | null;
+  idleRemainingSec: number | null;
+  loadedJars: number;
+  loadedSpiders: number;
+  androidVersion?: string;
+  abi?: string;
+  lastError: string | null;
+}
+
 export interface DanmakuSourceConfig {
   id: string;
   name: string;
@@ -379,6 +446,7 @@ export interface StoredState {
   apiUrl: string;
   currentSiteKey: string | null;
   apiHistory: string[];
+  subscriptions: SubscriptionSource[];
   searchHistory: string[];
   watchHistory: WatchHistoryItem[];
   favorites: FavoriteItem[];
@@ -386,6 +454,7 @@ export interface StoredState {
   ratings: RatingsSettings;
   aiMatch: AIMatchSettings;
   sitePrefs: SitePrefs;
+  jarBridge: JarBridgeSettings;
   danmaku: DanmakuSettings;
   skipConfigs: Record<string, SkipConfig>;
   watchStatusSettings: WatchStatusSettings;
@@ -398,8 +467,10 @@ export interface ConfigSnapshot {
   parses: ParseBean[];
   disabledSiteKeys: string[];
   pinnedSiteKeys: string[];
+  subscriptions: SubscriptionSource[];
+  dedupRemovedCount: number;
   catNodeRunning: boolean;
   catNodeConfigCenterPath: string | null;
   loadedAt: number | null;
-  sourceType: 'none' | 'catnode' | 'json' | 'config-center';
+  sourceType: 'none' | 'catnode' | 'json' | 'config-center' | 'unified';
 }

@@ -7,10 +7,12 @@ import type {
   DanmakuShowBinding,
   DanmakuSourceConfig,
   FavoriteItem,
+  JarBridgeSettings,
   RatingsSettings,
   SitePrefs,
   SkipConfig,
   StoredState,
+  SubscriptionSource,
   TMDBMediaType,
   TMDBSettings,
   WatchHistoryItem,
@@ -48,6 +50,28 @@ const DEFAULT_SITE_PREFS: SitePrefs = {
   pinnedKeys: [],
 };
 
+function resolveEnvJarBridgeUrl(): string {
+  const raw = (process.env.JAR_BRIDGE_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  // macOS 本机非 Docker 环境下忽略默认的 Docker 内网 redroid 地址，避免误配覆盖本机模拟器模式
+  if (process.platform === 'darwin' && /^https?:\/\/redroid(?::\d+)?$/i.test(raw)) {
+    return '';
+  }
+  return raw;
+}
+
+const ENV_JAR_BRIDGE_URL = resolveEnvJarBridgeUrl();
+
+const DEFAULT_JAR_BRIDGE_SETTINGS: JarBridgeSettings = {
+  enabled: Boolean(ENV_JAR_BRIDGE_URL),
+  mode: ENV_JAR_BRIDGE_URL ? 'external' : 'emulator',
+  externalUrl: ENV_JAR_BRIDGE_URL,
+  avdName: 'tvbox_bridge',
+  memoryMb: 1024,
+  idleShutdownMinutes: 20,
+  autoStart: true,
+};
+
 const DEFAULT_DANMAKU_SETTINGS: DanmakuSettings = {
   enabled: true,
   opacity: 0.85,
@@ -78,6 +102,7 @@ const DEFAULT_STATE: StoredState = {
   apiUrl: '',
   currentSiteKey: null,
   apiHistory: [],
+  subscriptions: [],
   searchHistory: [],
   watchHistory: [],
   favorites: [],
@@ -85,10 +110,35 @@ const DEFAULT_STATE: StoredState = {
   ratings: { ...DEFAULT_RATINGS_SETTINGS },
   aiMatch: { ...DEFAULT_AI_SETTINGS },
   sitePrefs: { disabledKeys: [], pinnedKeys: [] },
+  jarBridge: { ...DEFAULT_JAR_BRIDGE_SETTINGS },
   danmaku: { ...DEFAULT_DANMAKU_SETTINGS },
   skipConfigs: {},
   watchStatusSettings: { ...DEFAULT_WATCH_STATUS_SETTINGS },
 };
+
+function normalizeJarBridgeSettings(
+  raw: Partial<JarBridgeSettings> | undefined,
+): JarBridgeSettings {
+  if (!raw && ENV_JAR_BRIDGE_URL) {
+    return { ...DEFAULT_JAR_BRIDGE_SETTINGS };
+  }
+  const mode = raw?.mode === 'external' ? 'external' : raw?.mode === 'emulator' ? 'emulator' : DEFAULT_JAR_BRIDGE_SETTINGS.mode;
+  const mem = Number(raw?.memoryMb ?? DEFAULT_JAR_BRIDGE_SETTINGS.memoryMb);
+  const idle = Number(raw?.idleShutdownMinutes ?? DEFAULT_JAR_BRIDGE_SETTINGS.idleShutdownMinutes);
+  const rawExtUrl = typeof raw?.externalUrl === 'string' ? raw.externalUrl.trim().replace(/\/+$/, '') : '';
+  return {
+    enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : DEFAULT_JAR_BRIDGE_SETTINGS.enabled,
+    mode,
+    externalUrl: rawExtUrl || ENV_JAR_BRIDGE_URL,
+    avdName:
+      typeof raw?.avdName === 'string' && raw.avdName.trim()
+        ? raw.avdName.trim().slice(0, 64)
+        : DEFAULT_JAR_BRIDGE_SETTINGS.avdName,
+    memoryMb: Number.isFinite(mem) ? Math.min(4096, Math.max(768, Math.round(mem))) : 1024,
+    idleShutdownMinutes: Number.isFinite(idle) ? Math.min(240, Math.max(0, Math.round(idle))) : 20,
+    autoStart: typeof raw?.autoStart === 'boolean' ? raw.autoStart : DEFAULT_JAR_BRIDGE_SETTINGS.autoStart,
+  };
+}
 
 function normalizeWatchStatusSettings(
   raw: Partial<WatchStatusSettings> | undefined,
@@ -351,6 +401,70 @@ function normalizeDanmakuSettings(raw: Partial<DanmakuSettings> | undefined): Da
   };
 }
 
+function inferSubscriptionName(url: string): string {
+  try {
+    const cleaned = url.split(';pk;')[0].trim();
+    const u = new URL(/^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`);
+    const host = u.hostname.replace(/^www\./i, '');
+    const seg = u.pathname
+      .split('/')
+      .filter(Boolean)
+      .slice(-2)
+      .join('/');
+    if (!seg) return host;
+    const decoded = decodeURIComponent(seg);
+    return `${host}/${decoded}`.slice(0, 48);
+  } catch {
+    return url.slice(0, 48) || '未命名订阅';
+  }
+}
+
+function sanitizeSubscriptions(raw: unknown): SubscriptionSource[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SubscriptionSource[] = [];
+  const seenUrls = new Set<string>();
+  const seenIds = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Partial<SubscriptionSource>;
+    const url = typeof s.url === 'string' ? s.url.trim() : '';
+    if (!url) continue;
+    const urlKey = url.toLowerCase();
+    if (seenUrls.has(urlKey)) continue;
+    seenUrls.add(urlKey);
+    const id =
+      typeof s.id === 'string' && s.id.trim() && !seenIds.has(s.id.trim())
+        ? s.id.trim()
+        : `sub_${crypto.createHash('md5').update(url).digest('hex').slice(0, 10)}`;
+    seenIds.add(id);
+    const name =
+      typeof s.name === 'string' && s.name.trim()
+        ? s.name.trim().slice(0, 60)
+        : inferSubscriptionName(url);
+    out.push({
+      id,
+      name,
+      url,
+      enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
+      sourceType:
+        s.sourceType === 'catnode' ||
+        s.sourceType === 'json' ||
+        s.sourceType === 'config-center' ||
+        s.sourceType === 'multi-repo'
+          ? s.sourceType
+          : 'unknown',
+      siteCount: typeof s.siteCount === 'number' && Number.isFinite(s.siteCount) ? s.siteCount : undefined,
+      executableCount:
+        typeof s.executableCount === 'number' && Number.isFinite(s.executableCount)
+          ? s.executableCount
+          : undefined,
+      lastSyncAt: typeof s.lastSyncAt === 'number' && Number.isFinite(s.lastSyncAt) ? s.lastSyncAt : null,
+      lastError: typeof s.lastError === 'string' ? s.lastError : null,
+    });
+  }
+  return out.slice(0, 50);
+}
+
 class StoreService {
   private state: StoredState;
   private saveTimer: NodeJS.Timeout | null = null;
@@ -389,6 +503,7 @@ class StoreService {
         apiUrl: typeof parsed.apiUrl === 'string' ? parsed.apiUrl : '',
         currentSiteKey: typeof parsed.currentSiteKey === 'string' ? parsed.currentSiteKey : null,
         apiHistory: Array.isArray(parsed.apiHistory) ? parsed.apiHistory : [],
+        subscriptions: sanitizeSubscriptions(parsed.subscriptions),
         searchHistory: Array.isArray(parsed.searchHistory) ? parsed.searchHistory : [],
         watchHistory,
         favorites: sanitizeFavorites(parsed.favorites, watchHistory),
@@ -423,6 +538,7 @@ class StoreService {
           disabledKeys: sanitizeStringList(rawSitePrefs.disabledKeys),
           pinnedKeys: sanitizeStringList(rawSitePrefs.pinnedKeys),
         },
+        jarBridge: normalizeJarBridgeSettings(parsed.jarBridge),
         danmaku: normalizeDanmakuSettings(rawDanmaku),
         skipConfigs: sanitizeSkipConfigs(parsed.skipConfigs),
         watchStatusSettings: normalizeWatchStatusSettings(parsed.watchStatusSettings),
@@ -517,6 +633,65 @@ class StoreService {
   removeApiHistory(url: string): void {
     this.state.apiHistory = this.state.apiHistory.filter(u => u !== url);
     this.save();
+  }
+
+  getSubscriptions(): SubscriptionSource[] {
+    return this.state.subscriptions.map(s => ({ ...s }));
+  }
+
+  setSubscriptions(list: SubscriptionSource[]): SubscriptionSource[] {
+    this.state.subscriptions = sanitizeSubscriptions(list);
+    this.save();
+    return this.getSubscriptions();
+  }
+
+  upsertSubscription(input: {
+    id?: string;
+    name?: string;
+    url: string;
+    enabled?: boolean;
+    sourceType?: SubscriptionSource['sourceType'];
+    siteCount?: number;
+    executableCount?: number;
+    lastSyncAt?: number | null;
+    lastError?: string | null;
+  }): SubscriptionSource {
+    const trimmedUrl = input.url.trim();
+    const existingIdx = this.state.subscriptions.findIndex(
+      s => (input.id && s.id === input.id) || s.url.toLowerCase() === trimmedUrl.toLowerCase(),
+    );
+    const id =
+      existingIdx >= 0
+        ? this.state.subscriptions[existingIdx].id
+        : input.id?.trim() || `sub_${crypto.createHash('md5').update(trimmedUrl).digest('hex').slice(0, 10)}`;
+    const prev = existingIdx >= 0 ? this.state.subscriptions[existingIdx] : undefined;
+    const record: SubscriptionSource = {
+      id,
+      name: (input.name?.trim() || prev?.name || inferSubscriptionName(trimmedUrl)).slice(0, 60),
+      url: trimmedUrl,
+      enabled: input.enabled ?? prev?.enabled ?? true,
+      sourceType: input.sourceType ?? prev?.sourceType ?? 'unknown',
+      siteCount: input.siteCount ?? prev?.siteCount,
+      executableCount: input.executableCount ?? prev?.executableCount,
+      lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : prev?.lastSyncAt ?? null,
+      lastError: input.lastError !== undefined ? input.lastError : prev?.lastError ?? null,
+    };
+    if (existingIdx >= 0) {
+      this.state.subscriptions[existingIdx] = record;
+    } else {
+      this.state.subscriptions = [...this.state.subscriptions, record].slice(0, 50);
+    }
+    if (trimmedUrl) {
+      this.state.apiHistory = [trimmedUrl, ...this.state.apiHistory.filter(u => u !== trimmedUrl)].slice(0, 30);
+    }
+    this.save();
+    return { ...record };
+  }
+
+  removeSubscription(id: string): SubscriptionSource[] {
+    this.state.subscriptions = this.state.subscriptions.filter(s => s.id !== id);
+    this.save();
+    return this.getSubscriptions();
   }
 
   setCurrentSiteKey(key: string | null): void {
@@ -861,6 +1036,19 @@ class StoreService {
     return this.getSitePrefs();
   }
 
+  getJarBridgeSettings(): JarBridgeSettings {
+    return { ...this.state.jarBridge };
+  }
+
+  updateJarBridgeSettings(patch: Partial<JarBridgeSettings>): JarBridgeSettings {
+    this.state.jarBridge = normalizeJarBridgeSettings({
+      ...this.state.jarBridge,
+      ...patch,
+    });
+    this.save();
+    return this.getJarBridgeSettings();
+  }
+
   // Danmaku Settings
   getDanmakuSettings(): DanmakuSettings {
     return {
@@ -984,6 +1172,7 @@ class StoreService {
         apiUrl: typeof incomingRaw.apiUrl === 'string' ? incomingRaw.apiUrl.trim() : '',
         currentSiteKey: typeof incomingRaw.currentSiteKey === 'string' ? incomingRaw.currentSiteKey : null,
         apiHistory: incomingApiHistory,
+        subscriptions: sanitizeSubscriptions(incomingRaw.subscriptions),
         searchHistory: incomingSearchHistory,
         watchHistory: incomingHistory.slice(0, 200),
         favorites: incomingFavorites.slice(0, 500),
@@ -1018,6 +1207,7 @@ class StoreService {
           disabledKeys: sanitizeStringList(rawSitePrefs.disabledKeys),
           pinnedKeys: sanitizeStringList(rawSitePrefs.pinnedKeys),
         },
+        jarBridge: normalizeJarBridgeSettings(incomingRaw.jarBridge),
         danmaku: normalizeDanmakuSettings(incomingRaw.danmaku),
         skipConfigs: sanitizeSkipConfigs(incomingRaw.skipConfigs),
         watchStatusSettings: normalizeWatchStatusSettings(incomingRaw.watchStatusSettings),
@@ -1035,6 +1225,12 @@ class StoreService {
         this.state.siteName = incomingRaw.siteName.trim().slice(0, 32);
       }
       this.state.apiHistory = sanitizeStringList([...this.state.apiHistory, ...incomingApiHistory], 20);
+      if (Array.isArray(incomingRaw.subscriptions) && incomingRaw.subscriptions.length > 0) {
+        this.state.subscriptions = sanitizeSubscriptions([
+          ...this.state.subscriptions,
+          ...incomingRaw.subscriptions,
+        ]);
+      }
       this.state.searchHistory = sanitizeStringList([...this.state.searchHistory, ...incomingSearchHistory], 20);
 
       const historyMap = new Map<string, WatchHistoryItem>();
@@ -1095,6 +1291,12 @@ class StoreService {
             ...(incomingRaw.sitePrefs.pinnedKeys ?? []),
           ]),
         };
+      }
+      if (incomingRaw.jarBridge) {
+        this.state.jarBridge = normalizeJarBridgeSettings({
+          ...this.state.jarBridge,
+          ...incomingRaw.jarBridge,
+        });
       }
       if (incomingRaw.danmaku) {
         const mergedSources = sanitizeCustomSources([

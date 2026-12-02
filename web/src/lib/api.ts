@@ -11,6 +11,8 @@ import type {
   ExternalRatingsResponse,
   FavoriteItem,
   HomeContent,
+  JarBridgeSettings,
+  JarBridgeStatus,
   MediaProbeInfo,
   MovieItem,
   PlayResolveResponse,
@@ -96,10 +98,64 @@ export const api = {
   // System & Config
   systemInfo: () => request<SystemInfo>('/api/system/info'),
   getConfig: () => request<ConfigResponse>('/api/config'),
-  loadConfig: (url: string) =>
+  loadConfig: (url: string, mode: 'replace' | 'merge' = 'replace') =>
     request<ConfigResponse>('/api/config/load', {
       method: 'POST',
-      body: JSON.stringify({ url }),
+      body: JSON.stringify({ url, mode }),
+    }),
+  addSubscriptions: (payload: { entries?: Array<{ url: string; name?: string }>; urlsText?: string }) =>
+    request<{
+      results: Array<{
+        id: string;
+        url: string;
+        name: string;
+        ok: boolean;
+        siteCount: number;
+        executableCount: number;
+        sourceType?: string;
+        error?: string;
+      }>;
+      config: ConfigResponse;
+    }>('/api/config/subscriptions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleSubscription: (id: string, enabled: boolean) =>
+    request<ConfigResponse>(`/api/config/subscriptions/${encodeURIComponent(id)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+  syncSubscription: (id: string) =>
+    request<ConfigResponse>(`/api/config/subscriptions/${encodeURIComponent(id)}/sync`, {
+      method: 'POST',
+    }),
+  syncAllSubscriptions: () =>
+    request<{
+      results: Array<{ id: string; name: string; ok: boolean; error?: string }>;
+      config: ConfigResponse;
+    }>('/api/config/subscriptions/sync-all', {
+      method: 'POST',
+    }),
+  removeSubscription: (id: string) =>
+    request<ConfigResponse>(`/api/config/subscriptions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  exportUnifiedSourcesUrl: () => '/api/config/unified/export',
+
+  // Android JAR Bridge
+  getJarBridgeStatus: () => request<JarBridgeStatus>('/api/jar-bridge/status'),
+  updateJarBridgeSettings: (patch: Partial<JarBridgeSettings>) =>
+    request<JarBridgeStatus>('/api/jar-bridge/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  startJarBridge: () =>
+    request<JarBridgeStatus>('/api/jar-bridge/start', {
+      method: 'POST',
+    }),
+  stopJarBridge: () =>
+    request<JarBridgeStatus>('/api/jar-bridge/stop', {
+      method: 'POST',
     }),
   setCurrentSite: (siteKey: string | null) =>
     request<ConfigResponse>('/api/config/site', {

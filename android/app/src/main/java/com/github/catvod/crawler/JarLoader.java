@@ -79,6 +79,14 @@ public class JarLoader {
         recent = MAIN_KEY;
     }
 
+    public int getLoadedJarCount() {
+        return loaders.size();
+    }
+
+    public int getLoadedSpiderCount() {
+        return spiders.size();
+    }
+
     private boolean load(String key, File file) {
         if (Thread.interrupted()) return false;
         if (!exists(file)) return false;

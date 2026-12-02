@@ -22,6 +22,7 @@ import {
 import { api } from '../lib/api';
 import { useDocumentTitle, useSiteName } from '../lib/useDocumentTitle';
 import { BrandLogo } from '../components/BrandLogo';
+import { JarBridgeSection } from '../components/JarBridgeSection';
 import { SiteManagerSection } from '../components/SiteManagerSection';
 import type { DanmakuSourceConfig } from '../lib/types';
 
@@ -88,7 +89,10 @@ export function SettingsPage() {
   const [siteNameMsg, setSiteNameMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [urlInput, setUrlInput] = useState('');
+  const [batchUrlsInput, setBatchUrlsInput] = useState('');
+  const [showBatchImport, setShowBatchImport] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [subBusyId, setSubBusyId] = useState<string | null>(null);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // TMDB 表单状态
@@ -192,20 +196,21 @@ export function SettingsPage() {
     }
   };
 
-  const handleLoad = async (e?: FormEvent, overrideUrl?: string) => {
+  const handleLoad = async (e?: FormEvent, overrideUrl?: string, mode: 'replace' | 'merge' = 'merge') => {
     e?.preventDefault();
     const target = (overrideUrl ?? urlInput).trim();
     if (!target) return;
     setLoading(true);
     setMessage(null);
     try {
-      const res = await api.loadConfig(target);
+      const res = await api.loadConfig(target, mode);
       setUrlInput(target);
+      const execCount = res.sites.filter(s => s.executable !== false && s.websiteBundleType !== 4).length;
       setMessage({
         type: 'ok',
-        text: `配置加载成功！共解析出 ${res.sites.length} 个站点${
-          res.catNodeRunning ? '（CatNode 配置包已在 Mac mini 后台启动）' : ''
-        }`,
+        text: `${mode === 'merge' ? '已并入多源池' : '已切换为单源'}！当前共 ${res.sites.length} 个站点（Web 可执行 ${execCount} 个${
+          res.dedupRemovedCount ? `，已去重 ${res.dedupRemovedCount} 个` : ''
+        }）${res.catNodeRunning ? ' · CatNode 已运行' : ''}`,
       });
       await queryClient.invalidateQueries({ queryKey: ['config'] });
       await queryClient.invalidateQueries({ queryKey: ['system', 'info'] });
@@ -216,6 +221,118 @@ export function SettingsPage() {
       });
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleBatchImport = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!batchUrlsInput.trim()) return;
+    setLoading(true);
+    setMessage(null);
+    try {
+      const res = await api.addSubscriptions({ urlsText: batchUrlsInput });
+      const okItems = res.results.filter(r => r.ok);
+      const failItems = res.results.filter(r => !r.ok);
+      const execTotal = res.config.sites.filter(
+        s => s.executable !== false && s.websiteBundleType !== 4,
+      ).length;
+      const summaryParts = [
+        `成功导入 ${okItems.length}/${res.results.length} 条订阅`,
+        `统一池共 ${res.config.sites.length} 站（Web 可执行 ${execTotal} 站）`,
+      ];
+      if (res.config.dedupRemovedCount) {
+        summaryParts.push(`已自动去重 ${res.config.dedupRemovedCount} 站`);
+      }
+      if (failItems.length > 0) {
+        summaryParts.push(`失败 ${failItems.length} 条（已在订阅列表标出原因）`);
+      }
+      setMessage({
+        type: okItems.length > 0 ? 'ok' : 'err',
+        text: summaryParts.join(' · '),
+      });
+      if (okItems.length > 0) {
+        setBatchUrlsInput('');
+        setShowBatchImport(false);
+      }
+      await queryClient.invalidateQueries({ queryKey: ['config'] });
+      await queryClient.invalidateQueries({ queryKey: ['system', 'info'] });
+    } catch (err) {
+      setMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : '批量导入失败',
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleToggleSubscription = async (id: string, enabled: boolean) => {
+    setSubBusyId(id);
+    setMessage(null);
+    try {
+      await api.toggleSubscription(id, enabled);
+      await queryClient.invalidateQueries({ queryKey: ['config'] });
+      await queryClient.invalidateQueries({ queryKey: ['system', 'info'] });
+    } catch (err) {
+      setMessage({ type: 'err', text: err instanceof Error ? err.message : '切换失败' });
+    } finally {
+      setSubBusyId(null);
+    }
+  };
+
+  const handleSyncSubscription = async (id: string) => {
+    setSubBusyId(id);
+    setMessage(null);
+    try {
+      const res = await api.syncSubscription(id);
+      const execCount = res.sites.filter(s => s.executable !== false && s.websiteBundleType !== 4).length;
+      setMessage({
+        type: 'ok',
+        text: `刷新成功！统一池共 ${res.sites.length} 站（Web 可执行 ${execCount} 站）`,
+      });
+      await queryClient.invalidateQueries({ queryKey: ['config'] });
+      await queryClient.invalidateQueries({ queryKey: ['system', 'info'] });
+    } catch (err) {
+      setMessage({ type: 'err', text: err instanceof Error ? err.message : '刷新失败' });
+    } finally {
+      setSubBusyId(null);
+    }
+  };
+
+  const handleSyncAllSubscriptions = async () => {
+    setLoading(true);
+    setMessage(null);
+    try {
+      const res = await api.syncAllSubscriptions();
+      const okCount = res.results.filter(r => r.ok).length;
+      const execCount = res.config.sites.filter(
+        s => s.executable !== false && s.websiteBundleType !== 4,
+      ).length;
+      setMessage({
+        type: okCount > 0 ? 'ok' : 'err',
+        text: `已同步 ${okCount}/${res.results.length} 条启用订阅 · 当前 Web 可执行 ${execCount} 站${
+          res.config.dedupRemovedCount ? ` · 已去重 ${res.config.dedupRemovedCount} 站` : ''
+        }`,
+      });
+      await queryClient.invalidateQueries({ queryKey: ['config'] });
+      await queryClient.invalidateQueries({ queryKey: ['system', 'info'] });
+    } catch (err) {
+      setMessage({ type: 'err', text: err instanceof Error ? err.message : '全部刷新失败' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRemoveSubscription = async (id: string) => {
+    setSubBusyId(id);
+    setMessage(null);
+    try {
+      await api.removeSubscription(id);
+      await queryClient.invalidateQueries({ queryKey: ['config'] });
+    } catch (err) {
+      setMessage({ type: 'err', text: err instanceof Error ? err.message : '移除失败' });
+    } finally {
+      setSubBusyId(null);
     }
   };
 
@@ -570,45 +687,108 @@ export function SettingsPage() {
         )}
       </section>
 
-      {/* 配置源导入 */}
+      {/* 配置源导入与多源统一聚合池 */}
       <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-medium text-white">TVBox / CatNode 配置源</h2>
+            <h2 className="text-base font-medium text-white">TVBox / CatNode 多源统一聚合池</h2>
             <p className="mt-0.5 text-xs text-zinc-400">
-              支持 CatNode 配置包（index.js / index.js.md5）、配置中心地址以及标准 JSON 采集源。
+              支持 CatNode、明文/隐写/AES 加密配置、XBPQ 短剧、JSON/XML/远程 HTTP 与 Python 源，自动解码、转化并跨源去重留档。
             </p>
           </div>
-          {config?.catNodeRunning && (
-            <a
-              href="/website"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400/15 px-3.5 py-2 text-xs font-medium text-amber-300 ring-1 ring-amber-400/30 hover:bg-amber-400/25"
+          <div className="flex flex-wrap items-center gap-2">
+            {config?.catNodeRunning && (
+              <a
+                href="/website"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400/15 px-3 py-1.5 text-xs font-medium text-amber-300 ring-1 ring-amber-400/30 hover:bg-amber-400/25"
+              >
+                CatNode 配置中心
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            )}
+            {(config?.sites.length ?? 0) > 0 && (
+              <a
+                href={api.exportUnifiedSourcesUrl()}
+                download
+                className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-200 hover:bg-white/10"
+              >
+                <Download className="h-3.5 w-3.5" />
+                导出统一 JSON
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowBatchImport(v => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-200 hover:bg-white/10"
             >
-              打开 CatNode 配置中心（配网盘 Cookie）
-              <ExternalLink className="h-3.5 w-3.5" />
-            </a>
-          )}
+              <Plus className="h-3.5 w-3.5" />
+              {showBatchImport ? '收起批量导入' : '批量粘贴多条链接'}
+            </button>
+          </div>
         </div>
 
-        <form onSubmit={handleLoad} className="flex flex-col gap-2.5 sm:flex-row">
+        <form onSubmit={e => void handleLoad(e, undefined, 'merge')} className="flex flex-col gap-2.5 sm:flex-row">
           <input
             type="text"
             value={urlInput}
             onChange={e => setUrlInput(e.target.value)}
-            placeholder="https://example.com/index.js.md5 或 TVBox JSON 地址"
+            placeholder="https://example.com/index.js.md5 或 TVBox JSON / 加密配置地址"
             className="flex-1 rounded-xl border border-white/10 bg-black/30 px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
           />
           <button
             type="submit"
             disabled={loading || !urlInput.trim()}
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-5 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-            {loading ? '加载中...' : '加载配置'}
+            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+            {loading ? '同步中...' : '并入源池'}
+          </button>
+          <button
+            type="button"
+            disabled={loading || !urlInput.trim()}
+            onClick={() => void handleLoad(undefined, undefined, 'replace')}
+            title="仅启用此单一配置源（停用其他已订阅源）"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            仅用此源
           </button>
         </form>
+
+        {/* 批量多行导入 */}
+        {showBatchImport && (
+          <form onSubmit={handleBatchImport} className="mt-3 space-y-2.5 rounded-xl border border-white/8 bg-black/25 p-3.5">
+            <div className="flex items-center justify-between text-xs text-zinc-400">
+              <span>每行粘贴一个链接（可直接粘贴带中文名称的清单，自动识别 http/https 链接、解码并去重）</span>
+            </div>
+            <textarea
+              rows={5}
+              value={batchUrlsInput}
+              onChange={e => setBatchUrlsInput(e.target.value)}
+              placeholder={'例如：\n魔力云播 https://9280.kstore.vip/cat/index.js.md5\n综合采集 https://szyyds.cn/tv/x.json\n夫子短剧 http://box.ufuzi.com/tv/qq/%E7%9F%AD%E5%89%A7%E9%A2%91%E9%81%93/api.json'}
+              className="w-full rounded-xl border border-white/10 bg-black/40 p-3 font-mono text-xs text-white placeholder:text-zinc-600 focus:border-amber-400/60 focus:outline-none"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowBatchImport(false)}
+                className="rounded-xl border border-white/10 px-3.5 py-1.5 text-xs text-zinc-400 hover:text-white"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={loading || !batchUrlsInput.trim()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
+              >
+                {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                批量导入并去重
+              </button>
+            </div>
+          </form>
+        )}
 
         {message && (
           <div
@@ -619,6 +799,99 @@ export function SettingsPage() {
             }`}
           >
             {message.text}
+          </div>
+        )}
+
+        {/* 已订阅源列表 */}
+        {(config?.subscriptions?.length ?? 0) > 0 && (
+          <div className="mt-5">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-medium text-zinc-400">
+                已接入订阅源 ({config!.subscriptions!.length})
+                {config?.dedupRemovedCount ? ` · 跨源已自动去重 ${config.dedupRemovedCount} 站` : ''}
+              </h3>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void handleSyncAllSubscriptions()}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+                全部刷新同步
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              {config!.subscriptions!.map(sub => {
+                const busy = subBusyId === sub.id;
+                return (
+                  <div
+                    key={sub.id}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/6 bg-black/25 px-3 py-2.5 text-xs transition ${
+                      sub.enabled ? '' : 'opacity-55'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate font-medium text-zinc-100">{sub.name}</span>
+                        {sub.sourceType && sub.sourceType !== 'unknown' && (
+                          <span className="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                            {sub.sourceType}
+                          </span>
+                        )}
+                        {typeof sub.siteCount === 'number' && (
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                            可执行 {sub.executableCount ?? 0} / {sub.siteCount} 站
+                          </span>
+                        )}
+                        {sub.lastError && (
+                          <span
+                            title={sub.lastError}
+                            className="max-w-[220px] truncate rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300"
+                          >
+                            异常: {sub.lastError}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-500" title={sub.url}>
+                        {sub.url}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy || loading}
+                        onClick={() => void handleSyncSubscription(sub.id)}
+                        title="重新拉取同步"
+                        className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-amber-300 disabled:opacity-40"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || loading}
+                        onClick={() => void handleToggleSubscription(sub.id, !sub.enabled)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                          sub.enabled
+                            ? 'bg-emerald-500/15 text-emerald-300 hover:bg-rose-500/20 hover:text-rose-200'
+                            : 'border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white'
+                        }`}
+                      >
+                        {sub.enabled ? '已启用' : '已停用'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || loading}
+                        onClick={() => void handleRemoveSubscription(sub.id)}
+                        title="移除订阅"
+                        className="rounded-lg p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -634,9 +907,9 @@ export function SettingsPage() {
                 >
                   <button
                     type="button"
-                    onClick={() => void handleLoad(undefined, histUrl)}
+                    onClick={() => void handleLoad(undefined, histUrl, 'merge')}
                     className="min-w-0 flex-1 truncate text-left text-zinc-300 hover:text-amber-300"
-                    title={histUrl}
+                    title={`${histUrl}（点击并入多源池）`}
                   >
                     {histUrl}
                   </button>
@@ -657,6 +930,9 @@ export function SettingsPage() {
           </div>
         )}
       </section>
+
+      {/* Android JAR 桥接（无头模拟器状态监控与启停） */}
+      <JarBridgeSection />
 
       {/* 站点管理与健康度体检 */}
       <SiteManagerSection

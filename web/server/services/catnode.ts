@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { store } from './store.js';
+import { fetchAuthSafe } from './tvboxDecode.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -265,9 +266,8 @@ class CatNodeRuntimeService {
     if (cfgUrl) {
       try {
         const timeoutMs = fs.existsSync(configFile) ? 5000 : 15000;
-        const res = await fetch(cfgUrl, { signal: AbortSignal.timeout(timeoutMs) });
+        const { res, text } = await fetchAuthSafe(cfgUrl, { timeoutMs });
         if (res.ok) {
-          const text = await res.text();
           if (text.trim().length > 0) {
             fs.writeFileSync(configFile, text, 'utf8');
             return dir;

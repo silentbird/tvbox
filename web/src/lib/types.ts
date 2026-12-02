@@ -1,3 +1,13 @@
+export type SiteRuntime =
+  | 'catnode'
+  | 'cms-json'
+  | 'cms-xml'
+  | 'xbpq'
+  | 'python'
+  | 'remote-http'
+  | 'android-jar'
+  | 'unsupported';
+
 export interface SiteBean {
   key: string;
   name: string;
@@ -12,6 +22,24 @@ export interface SiteBean {
   categories?: string[];
   catNodeApi?: string;
   websiteBundleType?: number;
+  runtime?: SiteRuntime;
+  executable?: boolean;
+  unavailableReason?: string;
+  fingerprint?: string;
+  fromSubscriptions?: string[];
+  sourceUrl?: string;
+}
+
+export interface SubscriptionSource {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  sourceType?: 'catnode' | 'json' | 'config-center' | 'multi-repo' | 'unknown';
+  siteCount?: number;
+  executableCount?: number;
+  lastSyncAt?: number | null;
+  lastError?: string | null;
 }
 
 export interface ParseBean {
@@ -28,10 +56,12 @@ export interface ConfigResponse {
   parses: ParseBean[];
   disabledSiteKeys: string[];
   pinnedSiteKeys: string[];
+  subscriptions?: SubscriptionSource[];
+  dedupRemovedCount?: number;
   catNodeRunning: boolean;
   catNodeConfigCenterPath: string | null;
   loadedAt: number | null;
-  sourceType: 'none' | 'catnode' | 'json' | 'config-center';
+  sourceType: 'none' | 'catnode' | 'json' | 'config-center' | 'unified';
   apiHistory: string[];
 }
 
@@ -475,6 +505,39 @@ export interface DanmakuAutoMatchResponse {
 export interface SitePrefs {
   disabledKeys: string[];
   pinnedKeys: string[];
+}
+
+export interface JarBridgeSettings {
+  enabled: boolean;
+  mode: 'emulator' | 'external';
+  externalUrl: string;
+  avdName: string;
+  memoryMb: number;
+  idleShutdownMinutes: number;
+  autoStart: boolean;
+}
+
+export interface JarBridgeStatus {
+  enabled: boolean;
+  mode: 'emulator' | 'external';
+  state: 'stopped' | 'starting' | 'running' | 'error';
+  bridgeUrl: string | null;
+  avdName: string;
+  avdExists: boolean;
+  emulatorAvailable: boolean;
+  apkBuilt: boolean;
+  pid: number | null;
+  memoryMb: number;
+  idleShutdownMinutes: number;
+  autoStart: boolean;
+  startedAt: number | null;
+  lastUsedAt: number | null;
+  idleRemainingSec: number | null;
+  loadedJars: number;
+  loadedSpiders: number;
+  androidVersion?: string;
+  abi?: string;
+  lastError: string | null;
 }
 
 export interface BackupImportResult {
