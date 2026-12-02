@@ -69,3 +69,14 @@ spider-samples/
 | **Node.js Web 后端能否直接运行** | 否 | 否 |
 | **桌面 JVM（`dex2jar`）能否完整运行** | 仅部分无系统/WebView 依赖的站点可能勉强运行，稳定性差 | 否（无法加载 Android `.so`） |
 | **完整兼容方案** | 通过 Android 运行环境（旧安卓机/盒或 Mac mini 无头 ARM64 模拟器）运行本仓库 `android/` 的 `JarLoader` 并暴露 HTTP Spider Bridge 给 Web 端 | 同左（唯一 100% 兼容方案） |
+
+---
+
+## 逆向分析结果
+
+三份样本的保护壳还原、真实爬虫清单与核心算法拆解见 [ANALYSIS.md](./ANALYSIS.md)：
+
+* 饭太硬 / 王二小的 `.guard` 解包算法与校验值；
+* 配置解码、字符串 XOR、App99/App3Q/WexAppV7/WexAi\* 签名与加密协议；
+* 可复现脚本 `tools/unpack_guard.py`、`tools/deobf_feimao.py`；
+* 核心类反编译节选 `decompiled/`（完整反编译按 ANALYSIS 第 6 节命令重建）。
