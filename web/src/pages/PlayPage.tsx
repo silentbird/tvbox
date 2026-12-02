@@ -841,6 +841,7 @@ export function PlayPage() {
         const autoDm = await api.autoDanmaku({
           title: info.vod_name,
           episode: currentEpisodeName,
+          episodeTitle: currentMatchedTmdbEp?.name,
           tmdbTitle: tmdbMeta?.title,
           originalTitle: tmdbMeta?.originalTitle,
           year: tmdbMeta?.releaseDate?.slice(0, 4) || info.vod_year,
@@ -883,6 +884,7 @@ export function PlayPage() {
       tmdbMeta?.releaseDate,
       tmdbType,
       tmdbSeason,
+      currentMatchedTmdbEp?.name,
       currentMatchedTmdbEp?.number,
       currentSource?.episodes.length,
       skipKey,

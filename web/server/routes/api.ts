@@ -1548,6 +1548,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     const query = req.query as {
       title?: string;
       episode?: string;
+      episodeTitle?: string;
       tmdbTitle?: string;
       originalTitle?: string;
       year?: string;
@@ -1583,6 +1584,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       const res = await danmakuService.autoMatch({
         title,
         episode: query.episode,
+        episodeTitle: query.episodeTitle,
         tmdbTitle: query.tmdbTitle,
         originalTitle: query.originalTitle,
         year: query.year,

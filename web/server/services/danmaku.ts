@@ -51,6 +51,7 @@ export interface DanmakuCandidate {
 export interface DanmakuAutoMatchInput {
   title: string;
   episode?: string;
+  episodeTitle?: string;
   tmdbTitle?: string;
   originalTitle?: string;
   year?: string;
@@ -85,6 +86,7 @@ interface ResolvedProvider {
 interface ParsedTarget {
   rawTitle: string;
   rawEpisode: string;
+  episodeTitle: string;
   targetTitles: string[];
   searchKeywords: string[];
   year: number | null;
@@ -92,7 +94,9 @@ interface ParsedTarget {
   episodeNumber: number | null;
   airDate: string | null;
   partSuffix: string | null;
+  specialTag: string | null;
   isSpecialEpisode: boolean;
+  isVarietyEpisode: boolean;
   preferCantonese: boolean;
   isMovie: boolean;
 }
@@ -131,6 +135,25 @@ const JUNK_EPISODE_RE =
 
 const SPECIAL_EPISODE_RE =
   /预告|預告|花絮|片花|彩蛋|加更|纯享|純享|特辑|特輯|特别篇|特別篇|番外|先导|先導|超前|未播|衍生|陪看|抢先|搶先|vlog|\b(?:sp|ova|oad|pv)\b/i;
+
+const SPECIAL_TAG_PATTERNS: Array<{ tag: string; re: RegExp }> = [
+  { tag: '还有加更', re: /还有加更|再加更/ },
+  { tag: '加更', re: /加更/ },
+  { tag: '纯享', re: /纯享|純享/ },
+  { tag: '先导', re: /先导|先導/ },
+  { tag: '超前', re: /超前/ },
+  { tag: '陪看', re: /陪看/ },
+  { tag: '未播', re: /未播/ },
+  { tag: '番外', re: /番外/ },
+  { tag: '特别篇', re: /特别篇|特別篇|\bsp\b/i },
+  { tag: '特辑', re: /特辑|特輯/ },
+  { tag: '衍生', re: /衍生/ },
+  { tag: 'vlog', re: /\bvlog\b/i },
+  { tag: '花絮', re: /花絮|片花|幕后|幕後/ },
+  { tag: '预告', re: /预告|預告|\b(?:pv|teaser|trailer)\b/i },
+  { tag: '彩蛋', re: /彩蛋/ },
+  { tag: '抢先', re: /抢先|搶先/ },
+];
 
 const TITLE_NOISE_RE =
   /\b(?:4k|8k|2160p|1440p|1080p|720p|480p|uhd|fhd|hd|bd|tc|ts|hdr|sdr|dv|hevc|h\.?265|h\.?264|x265|x264|web-?dl|remux|bluray|blu-ray|aac|dts|ddp|60fps|120fps)\b|国语版|國語版|粤语版|粵語版|日语版|日語版|英语版|英語版|国配|國配|中配|日配|台配|粤配|粵配|国语|國語|粤语|粵語|中字|双语|雙語|原声|原聲|未删减|未刪減|完整版|无修|無修|修复版|修復版|抢先版|搶先版|加长版|加長版|导演剪辑版|導演剪輯版|蓝光|藍光|超清|高清|标清|標清|更新至\s*\d+\s*[集期话話]?|全\s*\d+\s*[集期话話]|已完结|已完結|完结|完結|连载中|連載中/gi;
@@ -388,8 +411,43 @@ function extractAirDate(text: string): string | null {
   return `${m[1]}${m[2]}${m[3]}`;
 }
 
-function extractPartSuffix(text: string): string | null {
-  const m = text.match(/(?:[（(\[【\s]|^|\d)([上中下])(?:[）)\]】\s篇部集期]|$)/);
+function getEpisodeMetaSegment(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  const colonIdx = trimmed.search(/[：:]/);
+  if (colonIdx > 0) {
+    const head = trimmed.slice(0, colonIdx).trim();
+    if (
+      /第\s*(?:\d{1,4}|[一二两兩三四五六七八九十]+)\s*[集期话話]/.test(head) ||
+      extractAirDate(head) !== null ||
+      JUNK_EPISODE_RE.test(head) ||
+      SPECIAL_EPISODE_RE.test(head)
+    ) {
+      return head;
+    }
+  }
+  return trimmed;
+}
+
+function extractSpecialTag(text: string): string | null {
+  if (!text) return null;
+  for (const item of SPECIAL_TAG_PATTERNS) {
+    if (item.re.test(text)) return item.tag;
+  }
+  return null;
+}
+
+export function extractPartSuffix(text: string): string | null {
+  if (!text) return null;
+  // 优先匹配紧跟在「第X期/集/话」后的上/中/下，支持「第1期下：xxx」「第2期上：xxx」「第1期(下篇)」等写法
+  const afterEp = text.match(
+    /第\s*(?:\d{1,4}|[一二两兩三四五六七八九十百零〇]+)\s*[集期话話]\s*[（(\[【]?\s*([上中下])(?:[篇部集期版])?(?=[）)\]】(\[（【\s：:·\-_—–/|]|$)/,
+  );
+  if (afterEp?.[1]) return afterEp[1];
+
+  const m = text.match(
+    /(?:[（(\[【\s]|^|\d|[集期话話])([上中下])(?:[篇部集期版])?(?=[）)\]】(\[（【\s：:·\-_—–/|]|$)/,
+  );
   return m?.[1] ?? null;
 }
 
@@ -404,14 +462,31 @@ function cleanEpisodeForNum(text: string): string {
     .trim();
 }
 
-function extractEpNum(text: string): number | null {
+function extractExplicitEpNum(text: string): number | null {
   if (!text) return null;
   const cleaned = cleanEpisodeForNum(text);
   const patterns: RegExp[] = [
-    /第\s*0*(\d{1,4})\s*[集期话話]/,
+    /第\s*0*([0-9]{1,4}|[一二两兩三四五六七八九十]+)\s*[集期话話]/,
     /(?<![a-z])s\d{1,2}\s*e0*(\d{1,4})(?!\d)/i,
     /episode\s*0*(\d{1,4})(?!\d)/i,
     /(?<![a-z])ep?\s*0*(\d{1,4})(?!\d)/i,
+  ];
+  for (const re of patterns) {
+    const m = cleaned.match(re);
+    if (m?.[1]) {
+      const n = parseChineseOrArabicNumber(m[1]);
+      if (n !== null && n > 0 && n <= 2000) return n;
+    }
+  }
+  return null;
+}
+
+function extractEpNum(text: string): number | null {
+  if (!text) return null;
+  const explicit = extractExplicitEpNum(text);
+  if (explicit !== null) return explicit;
+  const cleaned = cleanEpisodeForNum(text);
+  const patterns: RegExp[] = [
     /^\s*0*(\d{1,4})\s*$/,
     /^0*(\d{1,3})(?=[\s._\-])/,
     /(?:^|[\u4e00-\u9fa5\s._\-])0*(\d{1,3})\s*$/,
@@ -449,9 +524,10 @@ function diceSimilarity(a: string, b: string): number {
   return (2 * overlap) / (a.length - 1 + (b.length - 1));
 }
 
-function parseAutoMatchTarget(input: DanmakuAutoMatchInput): ParsedTarget {
+export function parseAutoMatchTarget(input: DanmakuAutoMatchInput): ParsedTarget {
   const rawTitle = (input.title || '').trim();
   const rawEpisode = (input.episode || '').trim();
+  const episodeTitle = (input.episodeTitle || '').trim();
   const tmdbTitle = (input.tmdbTitle || '').trim();
   const originalTitle = (input.originalTitle || '').trim();
 
@@ -503,17 +579,43 @@ function parseAutoMatchTarget(input: DanmakuAutoMatchInput): ParsedTarget {
   const colonBase = (cleanedTmdbBase || cleanedRawBase).split(/[：:]/)[0]?.trim();
   if (colonBase && colonBase.length >= 2) pushKeyword(colonBase);
 
-  const airDate = extractAirDate(rawEpisode);
-  const partSuffix = extractPartSuffix(rawEpisode);
-  const isSpecialEpisode = SPECIAL_EPISODE_RE.test(rawEpisode);
-  const preferCantonese = /粤语|粵語/.test(rawEpisode) || /粤语|粵語/.test(rawTitle);
+  const rawEpMeta = getEpisodeMetaSegment(rawEpisode);
+  const titleEpMeta = getEpisodeMetaSegment(episodeTitle);
+  const airDate = extractAirDate(rawEpisode) ?? extractAirDate(episodeTitle);
+  const partSuffix = extractPartSuffix(rawEpMeta) ?? extractPartSuffix(titleEpMeta);
+  const specialTag = extractSpecialTag(rawEpMeta) ?? extractSpecialTag(titleEpMeta);
+  const isSpecialEpisode =
+    specialTag !== null || SPECIAL_EPISODE_RE.test(rawEpMeta) || SPECIAL_EPISODE_RE.test(titleEpMeta);
+  const isVarietyEpisode =
+    /第\s*(?:\d{1,4}|[一二两兩三四五六七八九十]+)\s*期/.test(rawEpisode) ||
+    /第\s*(?:\d{1,4}|[一二两兩三四五六七八九十]+)\s*期/.test(episodeTitle) ||
+    airDate !== null ||
+    partSuffix !== null;
+  const preferCantonese =
+    /粤语|粵語/.test(rawEpisode) || /粤语|粵語/.test(episodeTitle) || /粤语|粵語/.test(rawTitle);
 
   const explicitEpNum =
     typeof input.episodeNumber === 'number' && Number.isFinite(input.episodeNumber) && input.episodeNumber > 0
       ? Math.floor(input.episodeNumber)
       : null;
-  const parsedEpNum = extractEpNum(rawEpisode);
-  const episodeNumber = input.mediaType === 'movie' ? null : (explicitEpNum ?? parsedEpNum);
+  const explicitRawEpNum = extractExplicitEpNum(rawEpisode);
+  const explicitTitleEpNum = extractExplicitEpNum(episodeTitle);
+  const parsedRawEpNum = extractEpNum(rawEpisode);
+
+  // 综艺常把「第1期上 / 第1期下 / 第1期加更」在 TMDB 中顺排为 E01 / E02 / E03：
+  // 当 TMDB 分集名或综艺源集名本身带有明确的「第X期/集」时，优先采信语义期号，避免用顺序集号错配到第 2 期。
+  let episodeNumber: number | null = null;
+  if (input.mediaType !== 'movie') {
+    if (explicitTitleEpNum !== null) {
+      episodeNumber = explicitTitleEpNum;
+    } else if (isVarietyEpisode && explicitRawEpNum !== null) {
+      episodeNumber = explicitRawEpNum;
+    } else if (isSpecialEpisode && explicitRawEpNum === null) {
+      episodeNumber = null;
+    } else {
+      episodeNumber = explicitEpNum ?? parsedRawEpNum;
+    }
+  }
 
   const isMovie =
     input.mediaType === 'movie' ||
@@ -521,11 +623,13 @@ function parseAutoMatchTarget(input: DanmakuAutoMatchInput): ParsedTarget {
       input.episodeCount === 1 &&
       episodeNumber === null &&
       airDate === null &&
-      !/第\s*\d+\s*[集期话話]/.test(rawEpisode));
+      !isSpecialEpisode &&
+      !/第\s*(?:\d+|[一二两兩三四五六七八九十]+)\s*[集期话話]/.test(`${rawEpisode} ${episodeTitle}`));
 
   return {
     rawTitle,
     rawEpisode,
+    episodeTitle,
     targetTitles,
     searchKeywords,
     year,
@@ -533,7 +637,9 @@ function parseAutoMatchTarget(input: DanmakuAutoMatchInput): ParsedTarget {
     episodeNumber,
     airDate,
     partSuffix,
+    specialTag,
     isSpecialEpisode,
+    isVarietyEpisode,
     preferCantonese,
     isMovie,
   };
@@ -589,6 +695,58 @@ function scoreTitleMatch(targetTitles: string[], candNormBase: string, candNormF
   return { score: bestScore, reason: bestReason };
 }
 
+function scoreSpecialAndPart(
+  target: ParsedTarget,
+  candPart: string | null,
+  candSpecialTag: string | null,
+  candIsSpecial: boolean,
+): { score: number; reasons: string[]; mismatch: boolean } {
+  let score = 0;
+  const reasons: string[] = [];
+  let mismatch = false;
+
+  if (!target.isSpecialEpisode && candIsSpecial) {
+    score -= 240;
+    mismatch = true;
+  } else if (target.isSpecialEpisode && !candIsSpecial) {
+    score -= 220;
+    mismatch = true;
+  } else if (target.isSpecialEpisode && candIsSpecial) {
+    if (target.specialTag && candSpecialTag) {
+      if (target.specialTag === candSpecialTag) {
+        score += 120;
+        reasons.push(target.specialTag);
+      } else if (
+        target.specialTag.includes(candSpecialTag) ||
+        candSpecialTag.includes(target.specialTag)
+      ) {
+        score += 20;
+      } else {
+        score -= 160;
+        mismatch = true;
+      }
+    } else {
+      score += 60;
+    }
+  }
+
+  if (target.partSuffix) {
+    if (candPart === target.partSuffix) {
+      score += 90;
+      reasons.push(`${target.partSuffix}篇`);
+    } else if (candPart && candPart !== target.partSuffix) {
+      score -= 200;
+      mismatch = true;
+    } else {
+      score -= 40;
+    }
+  } else if (!target.isSpecialEpisode && candPart) {
+    score -= 15;
+  }
+
+  return { score, reasons, mismatch };
+}
+
 function scoreEpisodeOnly(
   epTitle: string,
   target: ParsedTarget,
@@ -599,16 +757,22 @@ function scoreEpisodeOnly(
   const reasons: string[] = [];
   let score = 0;
 
-  // 若目标不是花絮/预告，大幅惩罚候选里的花絮/预告/彩蛋
-  if (!target.isSpecialEpisode && JUNK_EPISODE_RE.test(epTitle)) {
+  const candMeta = getEpisodeMetaSegment(epTitle);
+  const candSpecialTag = extractSpecialTag(candMeta);
+  const candIsSpecial = candSpecialTag !== null || SPECIAL_EPISODE_RE.test(candMeta);
+
+  // 若目标不是花絮/预告，大幅惩罚候选里的花絮/预告/彩蛋（仅检查分集前缀，避免误伤正片副标题）
+  if (!target.isSpecialEpisode && JUNK_EPISODE_RE.test(candMeta)) {
     return { score: -320, reason: null };
   }
 
   const candNorm = normalizeEpisodeText(epTitle);
-  const targetNorm = rawEp ? normalizeEpisodeText(rawEp) : '';
+  const targetNorms = [rawEp, target.episodeTitle]
+    .map(s => (s ? normalizeEpisodeText(s) : ''))
+    .filter(Boolean);
   const candDate = extractAirDate(epTitle);
   const candNum = extractEpNum(epTitle);
-  const candPart = extractPartSuffix(epTitle);
+  const candPart = extractPartSuffix(candMeta);
 
   if (target.isMovie) {
     if (candAnimeIsMovie || animeEpisodeCount === 1) {
@@ -627,13 +791,13 @@ function scoreEpisodeOnly(
     } else if (/粤语|粵語/.test(epTitle)) {
       score -= 30;
     }
-    if (targetNorm && candNorm && (candNorm === targetNorm || candNorm.includes(targetNorm))) {
+    if (candNorm && targetNorms.some(tn => candNorm === tn || candNorm.includes(tn))) {
       score += 80;
     }
     return { score, reason: reasons[0] ?? (candAnimeIsMovie ? '电影匹配' : null) };
   }
 
-  if (targetNorm && candNorm && candNorm === targetNorm) {
+  if (candNorm && targetNorms.some(tn => candNorm === tn)) {
     return { score: 450, reason: '集名精确' };
   }
 
@@ -641,15 +805,15 @@ function scoreEpisodeOnly(
     if (candDate === target.airDate) {
       score += 420;
       reasons.push('日期一致');
-      if (target.partSuffix) {
-        if (candPart === target.partSuffix) {
-          score += 80;
-          reasons.push(`${target.partSuffix}篇`);
-        } else if (candPart && candPart !== target.partSuffix) {
-          score -= 160;
-        }
+      const sp = scoreSpecialAndPart(target, candPart, candSpecialTag, candIsSpecial);
+      score += sp.score;
+      reasons.push(...sp.reasons);
+      let epMismatch = false;
+      if (target.episodeNumber !== null && candNum !== null && candNum !== target.episodeNumber) {
+        score -= 220;
+        epMismatch = true;
       }
-      return { score, reason: reasons.join('·') };
+      return { score, reason: sp.mismatch || epMismatch ? null : reasons.join('·') };
     }
     // 同为日期类节目但日期不对，直接降分
     score -= 220;
@@ -659,15 +823,19 @@ function scoreEpisodeOnly(
     if (candNum !== null) {
       if (candNum === target.episodeNumber) {
         score += 380;
-        reasons.push(`第${target.episodeNumber}集`);
-        if (target.partSuffix) {
-          if (candPart === target.partSuffix) {
-            score += 60;
-          } else if (candPart && candPart !== target.partSuffix) {
-            score -= 160;
+        const sp = scoreSpecialAndPart(target, candPart, candSpecialTag, candIsSpecial);
+        score += sp.score;
+        if (!sp.mismatch) {
+          const unit = target.isVarietyEpisode ? '期' : '集';
+          if (target.partSuffix && candPart === target.partSuffix) {
+            reasons.push(`第${target.episodeNumber}${unit}${target.partSuffix}`);
+          } else if (target.specialTag && candSpecialTag === target.specialTag) {
+            reasons.push(`第${target.episodeNumber}${unit}${target.specialTag}`);
+          } else {
+            reasons.push(`第${target.episodeNumber}${unit}`);
           }
         }
-        return { score, reason: reasons[0] };
+        return { score, reason: reasons[0] ?? null };
       }
       return { score: -380, reason: null };
     }
@@ -675,22 +843,39 @@ function scoreEpisodeOnly(
     score -= 140;
   }
 
-  if (targetNorm && candNorm && (candNorm.includes(targetNorm) || targetNorm.includes(candNorm))) {
-    const ratio = Math.min(candNorm.length, targetNorm.length) / Math.max(candNorm.length, targetNorm.length);
-    if (ratio >= 0.4) {
-      score += Math.round(180 + ratio * 150);
+  if (target.isSpecialEpisode && target.specialTag && candSpecialTag) {
+    if (candSpecialTag === target.specialTag) {
+      score += 340;
+      return { score, reason: target.specialTag };
+    }
+    if (candSpecialTag.includes(target.specialTag) || target.specialTag.includes(candSpecialTag)) {
+      score += 180;
+      return { score, reason: candSpecialTag };
+    }
+  }
+
+  if (candNorm && targetNorms.length > 0 && candIsSpecial === target.isSpecialEpisode) {
+    let bestRatio = 0;
+    for (const tn of targetNorms) {
+      if (candNorm.includes(tn) || tn.includes(candNorm)) {
+        const ratio = Math.min(candNorm.length, tn.length) / Math.max(candNorm.length, tn.length);
+        if (ratio > bestRatio) bestRatio = ratio;
+      }
+    }
+    if (bestRatio >= 0.4) {
+      score += Math.round(180 + bestRatio * 150);
       return { score, reason: '集名相近' };
     }
   }
 
-  if (!rawEp) {
+  if (!rawEp && !target.episodeTitle) {
     return { score: 40, reason: null };
   }
 
   return { score, reason: null };
 }
 
-function scoreCandidate(
+export function scoreCandidate(
   anime: DanmakuSearchAnime,
   ep: { episodeId: string; episodeTitle: string },
   target: ParsedTarget,
@@ -1033,12 +1218,19 @@ class DanmakuService {
     let fileName = primaryTitle;
     if (target.isMovie) {
       fileName = target.year ? `${primaryTitle} (${target.year})` : primaryTitle;
+    } else if (target.partSuffix || target.isSpecialEpisode) {
+      const seasonPart = target.season && target.season > 1 ? ` 第${target.season}季` : '';
+      const epLabel =
+        target.episodeNumber !== null
+          ? `第${target.episodeNumber}${target.isVarietyEpisode ? '期' : '集'}${target.partSuffix ?? ''}${target.specialTag ?? ''}`
+          : target.episodeTitle || target.rawEpisode;
+      fileName = `${primaryTitle}${seasonPart} ${epLabel}`.trim();
     } else if (target.episodeNumber !== null) {
       const sTag = `S${String(target.season ?? 1).padStart(2, '0')}`;
       const eTag = `E${String(target.episodeNumber).padStart(2, '0')}`;
       fileName = `${primaryTitle} ${sTag}${eTag}`;
-    } else if (target.rawEpisode) {
-      fileName = `${primaryTitle} ${target.rawEpisode}`;
+    } else if (target.episodeTitle || target.rawEpisode) {
+      fileName = `${primaryTitle} ${target.episodeTitle || target.rawEpisode}`;
     }
 
     try {
@@ -1082,7 +1274,20 @@ class DanmakuService {
             },
           ],
         };
-        out.push(scoreCandidate(anime, anime.episodes[0], target, 120, ['精准匹配接口']));
+        const epTitle = anime.episodes[0].episodeTitle;
+        const candMeta = getEpisodeMetaSegment(epTitle);
+        const candPart = extractPartSuffix(candMeta);
+        const candSpecial = extractSpecialTag(candMeta) !== null || SPECIAL_EPISODE_RE.test(candMeta);
+        const partMismatch = Boolean(target.partSuffix && candPart && candPart !== target.partSuffix);
+        const specialMismatch = candSpecial !== target.isSpecialEpisode;
+        const animeMeta = parseCandidateAnimeMeta(anime.animeTitle, anime.typeDescription, anime.episodes.length);
+        const epOnly = scoreEpisodeOnly(epTitle, target, animeMeta.isMovie, anime.episodes.length);
+        const allowMatchBonus = epOnly.score > 0 && !partMismatch && !specialMismatch;
+        out.push(
+          allowMatchBonus
+            ? scoreCandidate(anime, anime.episodes[0], target, 120, ['精准匹配接口'])
+            : scoreCandidate(anime, anime.episodes[0], target, 0, []),
+        );
       }
       return out;
     } catch {
