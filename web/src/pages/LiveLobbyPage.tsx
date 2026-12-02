@@ -11,6 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { LiveFavoritesPanel } from '../components/live/LiveFavoritesPanel';
 import { LiveShell } from '../components/live/LiveShell';
 import { proxyImageUrl } from '../lib/api';
 import { liveApi } from '../lib/liveApi';
@@ -19,6 +20,7 @@ import {
   assignDualSlot,
   formatOnlineCount,
   PLATFORM_META,
+  saveMultiSlots,
   type LiveFavoriteItem,
   type LiveRoomCard,
   type WebLivePlatform,
@@ -99,21 +101,13 @@ export function LiveLobbyPage() {
     return s;
   }, [favData?.items]);
 
-  const sortedFavorites = useMemo(() => {
-    const items = favData?.items ?? [];
-    const statuses = favData?.statuses ?? {};
-    return [...items].sort((a, b) => {
-      const aLive = statuses[a.id]?.isLive ? 1 : 0;
-      const bLive = statuses[b.id]?.isLive ? 1 : 0;
-      if (aLive !== bLive) return bLive - aLive;
-      return b.addedAt - a.addedAt;
-    });
-  }, [favData]);
-
-  const onlineFavCount = useMemo(() => {
-    const statuses = favData?.statuses ?? {};
-    return (favData?.items ?? []).filter(f => statuses[f.id]?.isLive).length;
-  }, [favData]);
+  const removeFavoriteMut = useMutation({
+    mutationFn: (fav: LiveFavoriteItem) => liveApi.removeFavorite(fav.id).then(() => fav.anchorName),
+    onSuccess: name => {
+      void queryClient.invalidateQueries({ queryKey: ['live', 'favorites'] });
+      showToast(`已取消收藏 ${name}`);
+    },
+  });
 
   const toggleFavoriteMut = useMutation({
     mutationFn: async (room: LiveRoomCard) => {
@@ -164,14 +158,14 @@ export function LiveLobbyPage() {
     setSearchKeyword(searchDraft.trim());
   };
 
-  const handleAddToMulti = (room: { platform: LiveRoomCard['platform']; roomId: string; anchorName: string; avatar?: string; title?: string }) => {
+  const handleAddToMulti = (room: { platform: LiveFavoriteItem['platform']; roomId: string; anchorName: string; avatar?: string; title?: string }) => {
     addRoomToMultiSlots(room);
     showToast(`已将 ${room.anchorName} 加入多屏列表`);
   };
 
   const handleAssignDual = (
     slot: 'a' | 'b',
-    room: { platform: LiveRoomCard['platform']; roomId: string; anchorName: string; avatar?: string; title?: string },
+    room: { platform: LiveFavoriteItem['platform']; roomId: string; anchorName: string; avatar?: string; title?: string },
   ) => {
     assignDualSlot(slot, room);
     showToast(`已将 ${room.anchorName} 设为合并 ${slot.toUpperCase()} 路`);
@@ -248,97 +242,27 @@ export function LiveLobbyPage() {
           </div>
         </form>
 
-        {/* 收藏主播 + 双房组合预设 */}
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.55fr_1fr]">
-          {/* 收藏主播 */}
-          <section className="rounded-xl border border-white/[0.08] bg-[#12141a] p-4">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm font-medium text-zinc-100">收藏主播</h2>
-                <span className="font-mono text-xs tabular-nums text-zinc-500">
-                  {onlineFavCount} 直播中 / {sortedFavorites.length}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={async () => {
-                  await liveApi.getFavorites(true, true);
-                  await refetchFavs();
-                  showToast('已刷新收藏主播开播状态');
-                }}
-                disabled={favRefreshing}
-                className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-zinc-400 transition-colors hover:bg-[#191c24] hover:text-zinc-100 disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${favRefreshing ? 'animate-spin' : ''}`}
-                  strokeWidth={1.5}
-                />
-                <span>刷新状态</span>
-              </button>
-            </div>
-
-            {sortedFavorites.length === 0 ? (
-              <div className="flex h-16 items-center justify-center rounded-lg border border-dashed border-white/[0.08] text-xs text-zinc-500">
-                在下方直播卡片或直播间内点击书签即可收藏常看主播
-              </div>
-            ) : (
-              <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1">
-                {sortedFavorites.map(fav => {
-                  const st = favData?.statuses?.[fav.id];
-                  const isLive = Boolean(st?.isLive);
-                  const meta = PLATFORM_META[fav.platform];
-                  const avatarSrc = proxyImageUrl(st?.avatar || fav.avatar);
-                  return (
-                    <div
-                      key={fav.id}
-                      onClick={() => openFavorite(fav)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter' || e.key === ' ') openFavorite(fav);
-                      }}
-                      className="group flex shrink-0 cursor-pointer items-center gap-2.5 rounded-lg border border-white/[0.08] bg-[#191c24] py-2 pl-2 pr-3 transition-colors hover:border-white/15 hover:bg-[#212530]"
-                    >
-                      <div className="relative h-8 w-8 shrink-0 overflow-hidden rounded-lg border border-white/[0.08] bg-[#08090d]">
-                        {avatarSrc ? (
-                          <img
-                            src={avatarSrc}
-                            alt={fav.anchorName}
-                            className="h-full w-full object-cover"
-                            loading="lazy"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center text-xs font-medium text-zinc-400">
-                            {fav.anchorName.slice(0, 1)}
-                          </div>
-                        )}
-                        <span
-                          className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#191c24] ${
-                            isLive ? 'bg-[#4cc38a]' : 'bg-zinc-600'
-                          }`}
-                        />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="max-w-[120px] truncate text-[13px] font-medium text-zinc-100">
-                          {st?.anchorName || fav.anchorName}
-                        </div>
-                        <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
-                          <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{ backgroundColor: meta.dotColor }}
-                          />
-                          <span>{meta.short}</span>
-                          <span className="font-mono tabular-nums text-zinc-500">
-                            {isLive ? formatOnlineCount(st?.online) : '未开播'}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+        {/* 收藏主播 + 双房组合预设（顶部对齐，消除底部空洞） */}
+        <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[1.65fr_1fr]">
+          <LiveFavoritesPanel
+            mode="lobby"
+            favorites={favData?.items ?? []}
+            statuses={favData?.statuses}
+            isRefreshing={favRefreshing}
+            onRefresh={async () => {
+              await liveApi.getFavorites(true, true);
+              await refetchFavs();
+              showToast('已刷新收藏主播开播状态');
+            }}
+            onOpenWatch={openFavorite}
+            onAddToMulti={handleAddToMulti}
+            onAssignDual={handleAssignDual}
+            onRemoveFavorite={fav => removeFavoriteMut.mutate(fav)}
+            onOpenTop4Multi={refs => {
+              saveMultiSlots(refs);
+              navigate('/live/multi');
+            }}
+          />
 
           {/* 双房组合预设 */}
           <section className="rounded-xl border border-white/[0.08] bg-[#12141a] p-4">

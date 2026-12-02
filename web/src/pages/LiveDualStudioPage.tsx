@@ -28,6 +28,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { LiveFavoritesPanel } from '../components/live/LiveFavoritesPanel';
 import { LivePlayer, type LivePlayerHandle } from '../components/live/LivePlayer';
 import { LiveShell } from '../components/live/LiveShell';
 import { liveApi, subscribeLiveDanmaku } from '../lib/liveApi';
@@ -43,7 +44,6 @@ import {
   DEFAULT_DUAL_MIX,
   FULL_CROP,
   loadDualDraft,
-  PLATFORM_META,
   saveDualDraft,
   type LiveCropRect,
   type LiveDanmakuEvent,
@@ -127,9 +127,10 @@ export function LiveDualStudioPage() {
   const [blockWord, setBlockWord] = useState('');
   const [blockedWords, setBlockedWords] = useState<string[]>([]);
 
-  // Save preset dialog
+  // Save preset dialog & favorites picker
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [presetName, setPresetName] = useState('');
+  const [favPickerOpen, setFavPickerOpen] = useState(() => !initialDraft.roomA || !initialDraft.roomB);
 
   // Refs for sync engine & DOM
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -169,10 +170,14 @@ export function LiveDualStudioPage() {
     window.setTimeout(() => setToast(curr => (curr === msg ? null : curr)), 2400);
   }, []);
 
-  const { data: favData } = useQuery({
-    queryKey: ['live', 'favorites'],
-    queryFn: () => liveApi.getFavorites(false),
-    staleTime: 30_000,
+  const {
+    data: favData,
+    isFetching: favRefreshing,
+    refetch: refetchFavs,
+  } = useQuery({
+    queryKey: ['live', 'favorites', 'status'],
+    queryFn: () => liveApi.getFavorites(true, false),
+    staleTime: 25_000,
   });
 
   const { data: presetsData } = useQuery({
@@ -318,6 +323,7 @@ export function LiveDualStudioPage() {
         setStageBullets([]);
         setPaused(false);
         setRunning(true);
+        setFavPickerOpen(false);
         setPlayStatus('缓冲对齐中…');
         showToast('两路已连接，可按 ← / → 键以 0.1s 微调偏移');
       } catch (err) {
@@ -791,27 +797,6 @@ export function LiveDualStudioPage() {
               placeholder="A 路（如二路解说：B站房间号或虎牙/斗鱼链接）"
               className="h-7 w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
-            {(favData?.items ?? []).length > 0 && (
-              <select
-                aria-label="从收藏选择 A 路"
-                value=""
-                onChange={e => {
-                  const f = favData?.items.find(x => x.id === e.target.value);
-                  if (f) {
-                    setInputA(sourceToInput(f));
-                    setRoomA(f);
-                  }
-                }}
-                className="h-6 max-w-[96px] rounded border border-white/[0.08] bg-[#191c24] px-1.5 text-[11px] text-zinc-300 focus:outline-none"
-              >
-                <option value="">选收藏</option>
-                {favData?.items.map(f => (
-                  <option key={f.id} value={f.id}>
-                    {PLATFORM_META[f.platform].short} · {f.anchorName}
-                  </option>
-                ))}
-              </select>
-            )}
           </div>
 
           {/* B 路输入 */}
@@ -826,28 +811,22 @@ export function LiveDualStudioPage() {
               placeholder="B 路（如官方赛事流：B站房间号或虎牙/斗鱼链接）"
               className="h-7 w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
-            {(favData?.items ?? []).length > 0 && (
-              <select
-                aria-label="从收藏选择 B 路"
-                value=""
-                onChange={e => {
-                  const f = favData?.items.find(x => x.id === e.target.value);
-                  if (f) {
-                    setInputB(sourceToInput(f));
-                    setRoomB(f);
-                  }
-                }}
-                className="h-6 max-w-[96px] rounded border border-white/[0.08] bg-[#191c24] px-1.5 text-[11px] text-zinc-300 focus:outline-none"
-              >
-                <option value="">选收藏</option>
-                {favData?.items.map(f => (
-                  <option key={f.id} value={f.id}>
-                    {PLATFORM_META[f.platform].short} · {f.anchorName}
-                  </option>
-                ))}
-              </select>
-            )}
           </div>
+
+          {(favData?.items ?? []).length > 0 && (
+            <button
+              type="button"
+              onClick={() => setFavPickerOpen(v => !v)}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                favPickerOpen
+                  ? 'border-amber-400/40 bg-amber-400/12 text-amber-300'
+                  : 'border-white/[0.08] bg-[#12141a] text-zinc-200 hover:bg-[#191c24]'
+              }`}
+            >
+              <Bookmark className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{favPickerOpen ? '收起收藏' : '从收藏选房'}</span>
+            </button>
+          )}
 
           {/* 快捷载入预设 */}
           {(presetsData?.items ?? []).length > 0 && (
@@ -908,6 +887,35 @@ export function LiveDualStudioPage() {
             )}
           </div>
         </div>
+
+        {favPickerOpen && (favData?.items ?? []).length > 0 && (
+          <div className="border-b border-white/[0.08] bg-[#0b0c10] p-3">
+            <LiveFavoritesPanel
+              mode="dual"
+              favorites={favData?.items ?? []}
+              statuses={favData?.statuses}
+              isRefreshing={favRefreshing}
+              onRefresh={async () => {
+                await liveApi.getFavorites(true, true);
+                await refetchFavs();
+                showToast('已刷新收藏主播开播状态');
+              }}
+              dualKeyA={roomA ? `${roomA.platform}:${roomA.roomId}` : undefined}
+              dualKeyB={roomB ? `${roomB.platform}:${roomB.roomId}` : undefined}
+              onAssignDual={(slot, ref) => {
+                if (slot === 'a') {
+                  setRoomA(ref);
+                  setInputA(sourceToInput(ref));
+                } else {
+                  setRoomB(ref);
+                  setInputB(sourceToInput(ref));
+                }
+                showToast(`已将 ${ref.anchorName} 填入 ${slot.toUpperCase()} 路`);
+              }}
+              collapsedLimit={8}
+            />
+          </div>
+        )}
 
         {errorMsg && (
           <div className="border-b border-red-500/20 bg-red-500/10 px-4 py-2 text-xs text-red-300">

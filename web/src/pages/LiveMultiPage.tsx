@@ -13,6 +13,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { LiveFavoritesPanel } from '../components/live/LiveFavoritesPanel';
 import { LivePlayer } from '../components/live/LivePlayer';
 import { LiveShell } from '../components/live/LiveShell';
 import { liveApi } from '../lib/liveApi';
@@ -211,6 +212,7 @@ export function LiveMultiPage() {
   const [slots, setSlots] = useState<LiveSourceRef[]>(() => loadMultiSlots());
   const [layout, setLayout] = useState<LiveMultiLayout>(() => loadMultiLayout());
   const [soloIndex, setSoloIndex] = useState(0);
+  const [pickerOpen, setPickerOpen] = useState(() => loadMultiSlots().length < 2);
   const [addInput, setAddInput] = useState('');
   const [addError, setAddError] = useState('');
   const [saveOpen, setSaveOpen] = useState(false);
@@ -230,10 +232,14 @@ export function LiveMultiPage() {
     saveMultiLayout(layout);
   }, [layout]);
 
-  const { data: favData } = useQuery({
-    queryKey: ['live', 'favorites'],
-    queryFn: () => liveApi.getFavorites(false),
-    staleTime: 30_000,
+  const {
+    data: favData,
+    isFetching: favRefreshing,
+    refetch: refetchFavs,
+  } = useQuery({
+    queryKey: ['live', 'favorites', 'status'],
+    queryFn: () => liveApi.getFavorites(true, false),
+    staleTime: 25_000,
   });
 
   const { data: presetsData } = useQuery({
@@ -311,12 +317,49 @@ export function LiveMultiPage() {
     }
   };
 
-  const addFromFavorite = (fav: LiveSourceRef) => {
-    if (slots.some(s => s.platform === fav.platform && s.roomId === fav.roomId)) {
-      showToast(`${fav.anchorName} 已在多屏列表中`);
+  const activeLayoutMeta = LAYOUT_OPTIONS.find(l => l.id === layout) ?? LAYOUT_OPTIONS[2];
+  const visibleSlots = slots.slice(0, activeLayoutMeta.maxSlots);
+  const selectedMultiKeys = useMemo(
+    () => visibleSlots.map(s => `${s.platform}:${s.roomId}`),
+    [visibleSlots],
+  );
+
+  const toggleFromFavorite = (fav: LiveSourceRef) => {
+    const key = `${fav.platform}:${fav.roomId}`;
+    const existingIdx = slots.findIndex(s => `${s.platform}:${s.roomId}` === key);
+    if (existingIdx >= 0) {
+      setSlots(prev => prev.filter((_, i) => i !== existingIdx));
+      if (soloIndex >= existingIdx && soloIndex > 0) setSoloIndex(s => s - 1);
+      return;
+    }
+    if (slots.length >= activeLayoutMeta.maxSlots) {
+      showToast(`当前 ${activeLayoutMeta.label} 布局已满，请先移出一屏或切换更大布局`);
       return;
     }
     setSlots(prev => [...prev, fav].slice(0, 9));
+  };
+
+  const quickFillLiveFavs = () => {
+    const statuses = favData?.statuses ?? {};
+    const liveFavs = (favData?.items ?? [])
+      .filter(f => statuses[f.id]?.isLive)
+      .sort((a, b) => (statuses[b.id]?.online ?? 0) - (statuses[a.id]?.online ?? 0))
+      .slice(0, activeLayoutMeta.maxSlots)
+      .map(f => ({
+        platform: f.platform,
+        roomId: f.roomId,
+        anchorName: statuses[f.id]?.anchorName || f.anchorName,
+        avatar: statuses[f.id]?.avatar || f.avatar,
+        title: statuses[f.id]?.title || f.title,
+      }));
+    if (liveFavs.length === 0) {
+      showToast('当前暂无正在开播的收藏主播');
+      return;
+    }
+    setSlots(liveFavs);
+    setSoloIndex(0);
+    setPickerOpen(false);
+    showToast(`已一键载入 ${liveFavs.length} 个开播收藏`);
   };
 
   const handleSendFirstTwoToDual = () => {
@@ -328,9 +371,6 @@ export function LiveMultiPage() {
     assignDualSlot('b', slots[1]);
     navigate('/live/studio');
   };
-
-  const activeLayoutMeta = LAYOUT_OPTIONS.find(l => l.id === layout) ?? LAYOUT_OPTIONS[2];
-  const visibleSlots = slots.slice(0, activeLayoutMeta.maxSlots);
 
   const gridClass =
     layout === '1+1'
@@ -346,6 +386,19 @@ export function LiveMultiPage() {
       fullBleed
       rightSlot={
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setPickerOpen(v => !v)}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+              pickerOpen
+                ? 'border-amber-400/40 bg-amber-400/12 text-amber-300'
+                : 'border-white/[0.08] bg-[#191c24] text-zinc-200 hover:bg-[#212530]'
+            }`}
+          >
+            <Bookmark className="h-3.5 w-3.5" strokeWidth={1.5} />
+            <span>{pickerOpen ? '收起选房栏' : '从收藏选房'}</span>
+          </button>
+
           <div className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#12141a] p-1">
             {LAYOUT_OPTIONS.map(opt => (
               <button
@@ -389,7 +442,7 @@ export function LiveMultiPage() {
       }
     >
       <div className="mx-auto flex max-w-[1600px] flex-col gap-4 p-4">
-        {/* 快捷添加与预设恢复栏 */}
+        {/* 快捷添加、预设恢复与一键填满栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#12141a] p-3">
           <form onSubmit={handleAddByInput} className="flex min-w-[260px] flex-1 items-center gap-2">
             <input
@@ -414,22 +467,13 @@ export function LiveMultiPage() {
 
           <div className="flex flex-wrap items-center gap-2">
             {(favData?.items ?? []).length > 0 && (
-              <select
-                aria-label="从收藏添加直播间"
-                value=""
-                onChange={e => {
-                  const found = favData?.items.find(f => f.id === e.target.value);
-                  if (found) addFromFavorite(found);
-                }}
-                className="h-8 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-2.5 text-xs text-zinc-300 focus:outline-none"
+              <button
+                type="button"
+                onClick={quickFillLiveFavs}
+                className="h-8 rounded-lg border border-white/[0.08] bg-[#191c24] px-2.5 text-xs text-zinc-200 hover:bg-[#212530]"
               >
-                <option value="">+ 从收藏添加</option>
-                {favData?.items.map(f => (
-                  <option key={f.id} value={f.id}>
-                    {PLATFORM_META[f.platform].short} · {f.anchorName}
-                  </option>
-                ))}
-              </select>
+                一键填满开播收藏
+              </button>
             )}
 
             {(presetsData?.items ?? []).map(p => (
@@ -443,6 +487,7 @@ export function LiveMultiPage() {
                     setLayout(p.layout);
                     setSlots(p.slots);
                     setSoloIndex(0);
+                    setPickerOpen(false);
                     showToast(`已载入多屏预设：${p.name}`);
                   }}
                   className="px-2.5 text-xs text-zinc-200 hover:bg-[#212530]"
@@ -463,7 +508,10 @@ export function LiveMultiPage() {
             {slots.length > 0 && (
               <button
                 type="button"
-                onClick={() => setSlots([])}
+                onClick={() => {
+                  setSlots([]);
+                  setPickerOpen(true);
+                }}
                 className="h-8 rounded-lg px-2 text-xs text-zinc-400 hover:bg-[#191c24] hover:text-red-300"
               >
                 清空
@@ -471,6 +519,24 @@ export function LiveMultiPage() {
             )}
           </div>
         </div>
+
+        {/* 可折叠可视化收藏选房面板（含搜索、开播状态、点击勾选/移出） */}
+        {pickerOpen && (
+          <LiveFavoritesPanel
+            mode="multi"
+            favorites={favData?.items ?? []}
+            statuses={favData?.statuses}
+            isRefreshing={favRefreshing}
+            onRefresh={async () => {
+              await liveApi.getFavorites(true, true);
+              await refetchFavs();
+              showToast('已刷新收藏主播开播状态');
+            }}
+            selectedMultiKeys={selectedMultiKeys}
+            onToggleMultiSlot={toggleFromFavorite}
+            collapsedLimit={8}
+          />
+        )}
 
         {slots.length > 4 && layout === '3x3' && (
           <div className="rounded-lg border border-amber-400/20 bg-amber-400/10 px-3 py-2 text-xs text-amber-200">
@@ -516,6 +582,31 @@ export function LiveMultiPage() {
                   }
                 />
               </div>
+            ))}
+
+            {/* 柔和空屏占位槽（填补未满屏位，点击直接打开选房栏） */}
+            {Array.from({
+              length:
+                layout === '3x3'
+                  ? visibleSlots.length < 9
+                    ? 1
+                    : 0
+                  : Math.max(0, activeLayoutMeta.maxSlots - visibleSlots.length),
+            }).map((_, emptyIdx) => (
+              <button
+                key={`empty-${emptyIdx}`}
+                type="button"
+                onClick={() => setPickerOpen(true)}
+                className="flex aspect-video flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-white/[0.1] bg-[#12141a]/45 text-zinc-500 transition-colors hover:border-white/20 hover:bg-[#12141a] hover:text-zinc-300"
+              >
+                <Plus className="h-4 w-4" strokeWidth={1.5} />
+                <span className="font-mono text-xs">
+                  空屏位 #{visibleSlots.length + emptyIdx + 1}
+                </span>
+                <span className="text-[11px]">
+                  {pickerOpen ? '点击上方收藏主播快速填入' : '点击展开收藏选房栏'}
+                </span>
+              </button>
             ))}
           </div>
         )}
