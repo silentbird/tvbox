@@ -36,6 +36,8 @@ import type {
   StoredState,
   TMDBDiscoverSortBy,
   TMDBMediaType,
+  WatchStatus,
+  WatchStatusSettings,
 } from '../types.js';
 
 function getLanAddresses(port: number): string[] {
@@ -278,9 +280,11 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     }
     try {
       const info = await spiderService.detail(query.siteKey, query.id);
+      const favorite = store.findFavorite(query.siteKey, query.id) ?? null;
       return {
         info,
-        favorited: store.isFavorite(query.siteKey, query.id),
+        favorited: Boolean(favorite),
+        favorite,
         history: store.getWatchHistoryItem(query.siteKey, query.id) ?? null,
       };
     } catch (err) {
@@ -707,10 +711,94 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     return { ok: true };
   });
 
-  // 收藏
-  app.get('/api/favorites', async () => ({
-    items: store.getFavorites(),
-  }));
+  // 收藏 / 观影清单（想看 / 正在追 / 已看）
+  app.get('/api/favorites', async req => {
+    const query = req.query as { status?: string; mediaType?: string };
+    const status: WatchStatus | undefined =
+      query.status === 'want' || query.status === 'watching' || query.status === 'watched'
+        ? query.status
+        : undefined;
+    const mediaType: TMDBMediaType | undefined =
+      query.mediaType === 'movie' || query.mediaType === 'tv' ? query.mediaType : undefined;
+    return {
+      items: store.getFavorites({ status, mediaType }),
+      counts: store.getFavoriteCounts(),
+    };
+  });
+
+  app.post('/api/favorites', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      siteKey?: string;
+      siteName?: string;
+      vodId?: string;
+      vodName?: string;
+      vodPic?: string;
+      vodRemarks?: string;
+      status?: WatchStatus;
+      personalRating?: number | null;
+      note?: string | null;
+      mediaType?: TMDBMediaType;
+      totalEpisodes?: number | null;
+      tmdbType?: TMDBMediaType;
+      tmdbId?: number;
+      tmdbSeason?: number;
+    };
+    if (!body.siteKey || !body.vodId || !body.vodName) {
+      reply.code(400).send({ error: '缺少片单必填字段' });
+      return;
+    }
+    const status: WatchStatus | undefined =
+      body.status === 'want' || body.status === 'watching' || body.status === 'watched'
+        ? body.status
+        : undefined;
+    const tmdbType = body.tmdbType === 'movie' || body.tmdbType === 'tv' ? body.tmdbType : undefined;
+    const mediaType =
+      body.mediaType === 'movie' || body.mediaType === 'tv' ? body.mediaType : tmdbType;
+    const tmdbId = Number.isFinite(body.tmdbId) ? Number(body.tmdbId) : undefined;
+    const tmdbSeason = Number.isFinite(body.tmdbSeason) ? Number(body.tmdbSeason) : undefined;
+    const item = store.upsertFavorite({
+      siteKey: body.siteKey,
+      siteName: body.siteName,
+      vodId: body.vodId,
+      vodName: body.vodName,
+      vodPic: body.vodPic,
+      vodRemarks: body.vodRemarks,
+      status,
+      personalRating: body.personalRating,
+      note: body.note,
+      mediaType,
+      totalEpisodes: body.totalEpisodes,
+      ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
+    });
+    return { item, counts: store.getFavoriteCounts() };
+  });
+
+  app.patch('/api/favorites/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as {
+      status?: WatchStatus;
+      personalRating?: number | null;
+      note?: string | null;
+      totalEpisodes?: number | null;
+      tmdbSeason?: number;
+    };
+    const status: WatchStatus | undefined =
+      body.status === 'want' || body.status === 'watching' || body.status === 'watched'
+        ? body.status
+        : undefined;
+    const updated = store.updateFavorite(decodeURIComponent(id), {
+      status,
+      personalRating: body.personalRating,
+      note: body.note,
+      totalEpisodes: body.totalEpisodes,
+      tmdbSeason: Number.isFinite(body.tmdbSeason) ? Number(body.tmdbSeason) : undefined,
+    });
+    if (!updated) {
+      reply.code(404).send({ error: '片单条目不存在' });
+      return;
+    }
+    return { item: updated, counts: store.getFavoriteCounts() };
+  });
 
   app.post('/api/favorites/toggle', async (req, reply) => {
     const body = (req.body ?? {}) as {
@@ -720,6 +808,9 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       vodName?: string;
       vodPic?: string;
       vodRemarks?: string;
+      status?: WatchStatus;
+      mediaType?: TMDBMediaType;
+      totalEpisodes?: number;
       tmdbType?: TMDBMediaType;
       tmdbId?: number;
       tmdbSeason?: number;
@@ -728,7 +819,13 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       reply.code(400).send({ error: '缺少收藏必填字段' });
       return;
     }
+    const status: WatchStatus | undefined =
+      body.status === 'want' || body.status === 'watching' || body.status === 'watched'
+        ? body.status
+        : undefined;
     const tmdbType = body.tmdbType === 'movie' || body.tmdbType === 'tv' ? body.tmdbType : undefined;
+    const mediaType =
+      body.mediaType === 'movie' || body.mediaType === 'tv' ? body.mediaType : tmdbType;
     const tmdbId = Number.isFinite(body.tmdbId) ? Number(body.tmdbId) : undefined;
     const tmdbSeason = Number.isFinite(body.tmdbSeason) ? Number(body.tmdbSeason) : undefined;
     return store.toggleFavorite({
@@ -738,6 +835,9 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       vodName: body.vodName,
       vodPic: body.vodPic,
       vodRemarks: body.vodRemarks,
+      status,
+      mediaType,
+      totalEpisodes: Number.isFinite(body.totalEpisodes) ? Number(body.totalEpisodes) : undefined,
       ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
     });
   });
@@ -745,7 +845,88 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   app.delete('/api/favorites/:id', async req => {
     const { id } = req.params as { id: string };
     store.removeFavorite(decodeURIComponent(id));
-    return { ok: true };
+    return { ok: true, counts: store.getFavoriteCounts() };
+  });
+
+  // 观影状态联动设置
+  app.get('/api/watchlist/settings', async () => store.getWatchStatusSettings());
+
+  app.post('/api/watchlist/settings', async req => {
+    const body = (req.body ?? {}) as Partial<WatchStatusSettings>;
+    return store.updateWatchStatusSettings(body);
+  });
+
+  // 「正在追」剧集更新检测（基于 TMDB 缓存/接口 + 本地片源缓存统计已播最新集数）
+  app.get('/api/watchlist/updates', async () => {
+    const watchingTv = store
+      .getFavorites({ status: 'watching' })
+      .filter(f => (f.tmdbType ?? f.mediaType) === 'tv' && f.tmdbId)
+      .slice(0, 20);
+
+    const updates: Record<
+      string,
+      {
+        id: string;
+        airedEpisodes: number;
+        totalEpisodes: number;
+        latestEpisodeName?: string;
+        latestAirDate?: string;
+      }
+    > = {};
+
+    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    let cursor = 0;
+    const concurrency = Math.min(4, Math.max(1, watchingTv.length));
+
+    const worker = async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= watchingTv.length) return;
+        const fav = watchingTv[idx];
+        if (!fav.tmdbId) continue;
+        const season = fav.tmdbSeason || 1;
+        try {
+          const meta = await Promise.race([
+            tmdbService.loadById('tv', fav.tmdbId, season),
+            new Promise<null>(resolve => setTimeout(() => resolve(null), 4_000)),
+          ]);
+          if (meta) {
+            const eps = meta.episodes ?? [];
+            let airedEpisodes = 0;
+            let latestEp: (typeof eps)[number] | undefined;
+            let hasAnyDate = false;
+            for (const ep of eps) {
+              if (ep.airDate && /^\d{4}-\d{2}-\d{2}/.test(ep.airDate)) {
+                hasAnyDate = true;
+                if (ep.airDate.slice(0, 10) <= tomorrow) {
+                  airedEpisodes += 1;
+                  latestEp = ep;
+                }
+              }
+            }
+            if (!hasAnyDate) {
+              airedEpisodes = eps.length || meta.episodeCount || 0;
+              latestEp = eps[eps.length - 1];
+            }
+            const totalEpisodes = Math.max(airedEpisodes, meta.episodeCount || eps.length || 0);
+            if (airedEpisodes > 0) {
+              updates[fav.id] = {
+                id: fav.id,
+                airedEpisodes,
+                totalEpisodes,
+                latestEpisodeName: latestEp?.name,
+                latestAirDate: latestEp?.airDate,
+              };
+            }
+          }
+        } catch {
+          // 忽略单个作品拉取异常
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    return { updates };
   });
 
   // TMDB 刮削设置与元数据接口

@@ -14,6 +14,11 @@ import {
 import { api, subscribeSiteSearch, tmdbImageUrl } from '../lib/api';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { containsKeyword, matchSource, parseTitle } from '../lib/tmdbMatcher';
+import {
+  buildWatchStatusIndex,
+  lookupWatchFavorite,
+  WATCH_STATUS_META,
+} from '../lib/watchStatus';
 import { MovieCard } from '../components/MovieCard';
 import type { MovieItem, TMDBMediaType, TMDBSearchItem } from '../lib/types';
 
@@ -42,6 +47,17 @@ export function SearchPage() {
     queryFn: api.getTmdbSettings,
     staleTime: 60_000,
   });
+
+  const { data: favoritesData } = useQuery({
+    queryKey: ['favorites'],
+    queryFn: () => api.getFavorites(),
+    staleTime: 30_000,
+  });
+
+  const watchStatusIndex = useMemo(
+    () => buildWatchStatusIndex(favoritesData?.items ?? []),
+    [favoritesData?.items],
+  );
 
   const { data: history } = useQuery({
     queryKey: ['search', 'history'],
@@ -396,6 +412,11 @@ export function SearchPage() {
                     const count = sureSitesByTmdb[id]?.size ?? 0;
                     const isEmpty = count === 0 && !isSearchingSites;
                     const poster = tmdbImageUrl(item.imageBase, item.posterPath, 'w342');
+                    const fav = lookupWatchFavorite(watchStatusIndex, {
+                      tmdbType: item.mediaType,
+                      tmdbId: item.tmdbID,
+                      title: item.title,
+                    });
                     return (
                       <button
                         key={id}
@@ -423,6 +444,14 @@ export function SearchPage() {
                           )}
 
                           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+
+                          {fav && (
+                            <span
+                              className={`absolute right-2 top-2 rounded-md px-1.5 py-0.5 text-[10px] font-semibold shadow-sm backdrop-blur-md ${WATCH_STATUS_META[fav.status].badgeClass}`}
+                            >
+                              {WATCH_STATUS_META[fav.status].shortLabel}
+                            </span>
+                          )}
 
                           {/* 左下角实时资源数角标：查找中 → 🟢 N 源 → 无源 */}
                           <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded-full bg-black/70 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-md tabular-nums">
@@ -535,21 +564,29 @@ export function SearchPage() {
                     </span>
                   </div>
                   <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                    {group.items.map((item, idx) => (
-                      <MovieCard
-                        key={`${group.siteKey}_${item.vod_id}_${idx}`}
-                        title={item.vod_name}
-                        pic={item.vod_pic}
-                        remarks={item.vod_remarks}
-                        badge={group.siteName}
-                        subtitle={item.vod_year || item.type_name}
-                        onClick={() =>
-                          navigate(
-                            `/detail/${encodeURIComponent(group.siteKey)}/${encodeURIComponent(item.vod_id)}`,
-                          )
-                        }
-                      />
-                    ))}
+                    {group.items.map((item, idx) => {
+                      const fav = lookupWatchFavorite(watchStatusIndex, {
+                        siteKey: group.siteKey,
+                        vodId: item.vod_id,
+                        title: item.vod_name,
+                      });
+                      return (
+                        <MovieCard
+                          key={`${group.siteKey}_${item.vod_id}_${idx}`}
+                          title={item.vod_name}
+                          pic={item.vod_pic}
+                          remarks={item.vod_remarks}
+                          badge={group.siteName}
+                          watchStatus={fav?.status ?? null}
+                          subtitle={item.vod_year || item.type_name}
+                          onClick={() =>
+                            navigate(
+                              `/detail/${encodeURIComponent(group.siteKey)}/${encodeURIComponent(item.vod_id)}`,
+                            )
+                          }
+                        />
+                      );
+                    })}
                   </div>
                 </section>
               ))}

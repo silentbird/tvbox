@@ -183,6 +183,21 @@ export function PlayPage() {
     staleTime: 60_000,
   });
 
+  const { data: watchStatusSettings } = useQuery({
+    queryKey: ['watchlist', 'settings'],
+    queryFn: api.getWatchStatusSettings,
+    staleTime: 60_000,
+  });
+
+  const { data: favoritesData } = useQuery({
+    queryKey: ['favorites'],
+    queryFn: () => api.getFavorites(),
+    staleTime: 30_000,
+  });
+
+  const autoWatchingFiredRef = useRef<string>('');
+  const autoWatchedFiredRef = useRef<string>('');
+
   const [danmakuSettings, setDanmakuSettings] = useState<DanmakuSettings>({
     enabled: true,
     opacity: 0.85,
@@ -542,6 +557,111 @@ export function PlayPage() {
   const hasPrev = epIdx > 0;
   const hasNext = Boolean(currentSource && epIdx + 1 < currentSource.episodes.length);
 
+  const matchedFavorite = useMemo(() => {
+    const list = favoritesData?.items ?? [];
+    if (list.length === 0) return null;
+    return (
+      list.find(
+        f =>
+          (tmdbType && tmdbId && f.tmdbType === tmdbType && f.tmdbId === tmdbId) ||
+          Boolean(info && f.siteKey === decodedSiteKey && f.vodId === info.vod_id),
+      ) ?? null
+    );
+  }, [favoritesData?.items, tmdbType, tmdbId, info, decodedSiteKey]);
+
+  const buildFavoriteBasePayload = useCallback(() => {
+    if (!info) return null;
+    const epCount = currentSource?.episodes.length ?? 1;
+    const inferredMediaType = tmdbType ?? (epCount > 1 ? 'tv' : 'movie');
+    return {
+      siteKey: decodedSiteKey,
+      siteName,
+      vodId: info.vod_id,
+      vodName: tmdbMeta?.title || info.vod_name,
+      vodPic: tmdbMeta?.posterPath
+        ? `${(tmdbMeta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${tmdbMeta.posterPath}`
+        : info.vod_pic,
+      vodRemarks: info.vod_remarks,
+      mediaType: inferredMediaType,
+      totalEpisodes:
+        inferredMediaType === 'tv'
+          ? tmdbMeta?.episodeCount ?? (epCount > 1 ? epCount : undefined)
+          : undefined,
+      ...(tmdbType && tmdbId
+        ? { tmdbType, tmdbId, tmdbSeason: tmdbType === 'tv' ? tmdbSeason : undefined }
+        : {}),
+    };
+  }, [info, currentSource?.episodes.length, tmdbType, decodedSiteKey, siteName, tmdbMeta, tmdbId, tmdbSeason]);
+
+  const tryAutoMarkWatching = useCallback(() => {
+    if (watchStatusSettings && !watchStatusSettings.autoMarkWatching) return;
+    if (!matchedFavorite || matchedFavorite.status !== 'want') return;
+    const key = `${decodedSiteKey}|${info?.vod_id ?? ''}|${tmdbType ?? ''}|${tmdbId ?? ''}`;
+    if (autoWatchingFiredRef.current === key) return;
+    const base = buildFavoriteBasePayload();
+    if (!base) return;
+    autoWatchingFiredRef.current = key;
+    void api
+      .upsertFavorite({ ...base, status: 'watching' })
+      .then(() => {
+        void queryClient.invalidateQueries({ queryKey: ['favorites'] });
+        setPlayerNotice('已自动将本片从「想看」移入「正在追」');
+      })
+      .catch(() => {
+        autoWatchingFiredRef.current = '';
+      });
+  }, [
+    watchStatusSettings,
+    matchedFavorite,
+    decodedSiteKey,
+    info?.vod_id,
+    tmdbType,
+    tmdbId,
+    buildFavoriteBasePayload,
+    queryClient,
+  ]);
+
+  const tryAutoMarkWatched = useCallback(() => {
+    if (watchStatusSettings && !watchStatusSettings.autoMarkWatched) return;
+    if (hasNext) return;
+    // 若是剧集且 TMDB 已知总集数，仅当当前集已到最后一集（避免 1 集坏源误标整部剧已看）
+    if (tmdbMeta?.mediaType === 'tv') {
+      const expectedTotal = tmdbMeta.episodeCount ?? tmdbMeta.episodes.length;
+      if (expectedTotal > 1 && epIdx + 1 < expectedTotal) return;
+    }
+    if (matchedFavorite?.status === 'watched') return;
+    const key = `${decodedSiteKey}|${info?.vod_id ?? ''}|${epIdx}`;
+    if (autoWatchedFiredRef.current === key) return;
+    const base = buildFavoriteBasePayload();
+    if (!base) return;
+    autoWatchedFiredRef.current = key;
+    void api
+      .upsertFavorite({ ...base, status: 'watched' })
+      .then(() => {
+        void queryClient.invalidateQueries({ queryKey: ['favorites'] });
+        setPlayerNotice(
+          (tmdbMeta?.mediaType ?? (currentSource && currentSource.episodes.length > 1 ? 'tv' : 'movie')) ===
+            'tv'
+            ? '本季最后一集已播完，已自动标记为「已看」'
+            : '本片已播完，已自动标记为「已看」',
+        );
+      })
+      .catch(() => {
+        autoWatchedFiredRef.current = '';
+      });
+  }, [
+    watchStatusSettings,
+    hasNext,
+    tmdbMeta,
+    epIdx,
+    matchedFavorite?.status,
+    decodedSiteKey,
+    info?.vod_id,
+    buildFavoriteBasePayload,
+    queryClient,
+    currentSource,
+  ]);
+
   const goToEpisode = useCallback(
     (sIdx: number, eIdx: number) => {
       setSelectedParseName('');
@@ -613,6 +733,13 @@ export function PlayPage() {
         knownDurationRef.current = effectiveDuration;
       }
 
+      if (effectiveTime >= 5) {
+        tryAutoMarkWatching();
+      }
+      if (effectiveDuration > 60 && effectiveTime >= effectiveDuration * 0.95) {
+        tryAutoMarkWatched();
+      }
+
       if (
         skipConfig.autoNext &&
         skipConfig.outroSec > 0 &&
@@ -625,14 +752,15 @@ export function PlayPage() {
         setNextCountdown(5);
       }
     },
-    [skipConfig.autoNext, skipConfig.outroSec, hasNext],
+    [skipConfig.autoNext, skipConfig.outroSec, hasNext, tryAutoMarkWatching, tryAutoMarkWatched],
   );
 
   const handleEnded = useCallback(() => {
+    tryAutoMarkWatched();
     if (!hasNext || !skipConfig.autoNext) return;
     outroTriggeredRef.current = true;
     setNextCountdown(prev => (prev !== null ? prev : 5));
-  }, [hasNext, skipConfig.autoNext]);
+  }, [hasNext, skipConfig.autoNext, tryAutoMarkWatched]);
 
   // 5 秒倒计时自动切下一集
   useEffect(() => {

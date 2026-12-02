@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   Check,
   Clock,
-  Heart,
   Layers,
   Loader2,
   Play,
@@ -34,6 +33,7 @@ import {
 } from '../lib/sourceRanking';
 import { EpisodeShelf, TMDBPlaceholderShelf } from '../components/EpisodeShelf';
 import { MultiRatingBar } from '../components/MultiRatingBar';
+import { WatchStatusControl } from '../components/WatchStatusControl';
 import type {
   MovieItem,
   SourceStoreEntry,
@@ -42,6 +42,7 @@ import type {
   TMDBMediaType,
   TMDBSearchItem,
   VodInfo,
+  WatchStatus,
 } from '../lib/types';
 
 interface RouterState {
@@ -689,20 +690,25 @@ export function TMDBDetailPage() {
     setEpisodeOverrides(res.overrides);
   };
 
-  // 收藏与历史状态
-  const { data: favData } = useQuery({ queryKey: ['favorites'], queryFn: api.getFavorites });
+  // 观影清单与历史状态
+  const { data: favData } = useQuery({
+    queryKey: ['favorites'],
+    queryFn: () => api.getFavorites(),
+  });
   const { data: historyData } = useQuery({ queryKey: ['history'], queryFn: api.getHistory });
 
-  const isFavorited = Boolean(
-    favData?.items.some(
-      f =>
-        (f.tmdbType === mediaType && f.tmdbId === tmdbId) ||
-        Boolean(
-          activeVodSource &&
-            f.siteKey === activeVodSource.siteKey &&
-            f.vodId === activeVodSource.vodInfo.vod_id,
-        ),
-    ),
+  const currentFavorite = useMemo(
+    () =>
+      favData?.items.find(
+        f =>
+          (f.tmdbType === mediaType && f.tmdbId === tmdbId) ||
+          Boolean(
+            activeVodSource &&
+              f.siteKey === activeVodSource.siteKey &&
+              f.vodId === activeVodSource.vodInfo.vod_id,
+          ),
+      ) ?? null,
+    [favData?.items, mediaType, tmdbId, activeVodSource],
   );
 
   const activeHistory = useMemo(() => {
@@ -714,23 +720,46 @@ export function TMDBDetailPage() {
     );
   }, [historyData, activeVodSource]);
 
-  const handleToggleFavorite = async () => {
-    if (!activeVodSource || !meta) return;
+  const handleSetWatchStatus = async (status: WatchStatus) => {
+    if (!meta) return;
     setTogglingFav(true);
     try {
-      await api.toggleFavorite({
-        siteKey: activeVodSource.siteKey,
-        siteName: activeVodSource.siteName,
-        vodId: activeVodSource.vodInfo.vod_id,
+      await api.upsertFavorite({
+        siteKey: activeVodSource?.siteKey ?? 'tmdb',
+        siteName: activeVodSource?.siteName ?? 'TMDB',
+        vodId: activeVodSource?.vodInfo.vod_id ?? `${meta.mediaType}_${meta.tmdbID}`,
         vodName: meta.title,
         vodPic: meta.posterPath
           ? `${(meta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${meta.posterPath}`
-          : activeVodSource.vodInfo.vod_pic,
-        vodRemarks: activeVodSource.vodInfo.vod_remarks,
+          : activeVodSource?.vodInfo.vod_pic,
+        vodRemarks: activeVodSource?.vodInfo.vod_remarks,
+        status,
+        mediaType: meta.mediaType,
+        totalEpisodes:
+          meta.mediaType === 'tv'
+            ? meta.episodeCount ?? (meta.episodes.length > 0 ? meta.episodes.length : undefined)
+            : undefined,
         tmdbType: meta.mediaType,
         tmdbId: meta.tmdbID,
         tmdbSeason: meta.mediaType === 'tv' ? season : undefined,
       });
+      await queryClient.invalidateQueries({ queryKey: ['favorites'] });
+    } finally {
+      setTogglingFav(false);
+    }
+  };
+
+  const handleSaveWatchMeta = async (patch: { personalRating: number | null; note: string | null }) => {
+    if (!currentFavorite) return;
+    await api.updateFavorite(currentFavorite.id, patch);
+    await queryClient.invalidateQueries({ queryKey: ['favorites'] });
+  };
+
+  const handleRemoveWatchStatus = async () => {
+    if (!currentFavorite) return;
+    setTogglingFav(true);
+    try {
+      await api.deleteFavorite(currentFavorite.id);
       await queryClient.invalidateQueries({ queryKey: ['favorites'] });
     } finally {
       setTogglingFav(false);
@@ -965,21 +994,13 @@ export function TMDBDetailPage() {
                 {isFindingSources && <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />}
               </button>
 
-              {activeVodSource && (
-                <button
-                  type="button"
-                  disabled={togglingFav}
-                  onClick={() => void handleToggleFavorite()}
-                  className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-medium transition ${
-                    isFavorited
-                      ? 'border-rose-400/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
-                      : 'border-white/12 bg-white/[0.06] text-zinc-200 hover:bg-white/12'
-                  }`}
-                >
-                  <Heart className={`h-4 w-4 ${isFavorited ? 'fill-current text-rose-400' : ''}`} />
-                  {isFavorited ? '已收藏' : '收藏'}
-                </button>
-              )}
+              <WatchStatusControl
+                favorite={currentFavorite}
+                busy={togglingFav}
+                onSelectStatus={handleSetWatchStatus}
+                onSaveMeta={handleSaveWatchMeta}
+                onRemove={handleRemoveWatchStatus}
+              />
             </div>
           </div>
         </div>

@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronUp,
   Dices,
+  EyeOff,
   RotateCcw,
   Sparkles,
   X,
@@ -40,6 +41,9 @@ interface TMDBFilterPanelProps {
   totalResults?: number;
   pickingRandom: boolean;
   onPickRandom: () => void;
+  hideWatched?: boolean;
+  watchedCount?: number;
+  onToggleHideWatched?: () => void;
 }
 
 interface DoubanFilterPanelProps {
@@ -49,6 +53,9 @@ interface DoubanFilterPanelProps {
   totalResults?: number;
   pickingRandom: boolean;
   onPickRandom: () => void;
+  hideWatched?: boolean;
+  watchedCount?: number;
+  onToggleHideWatched?: () => void;
 }
 
 export type DiscoverFilterPanelProps = TMDBFilterPanelProps | DoubanFilterPanelProps;
@@ -64,7 +71,16 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
   const yearOptions = useMemo(() => buildYearOptions(), []);
 
   if (props.mode === 'tmdb') {
-    const { value, onChange, totalResults, pickingRandom, onPickRandom } = props;
+    const {
+      value,
+      onChange,
+      totalResults,
+      pickingRandom,
+      onPickRandom,
+      hideWatched = false,
+      watchedCount = 0,
+      onToggleHideWatched,
+    } = props;
     const genreOptions = value.mediaType === 'tv' ? TMDB_TV_GENRES : TMDB_MOVIE_GENRES;
     const activeCount = countTmdbActiveFilters(value);
     const activePreset = TMDB_PRESETS.find(p => isSameTmdbFilter(p.state, value));
@@ -282,7 +298,27 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {onToggleHideWatched && (
+              <button
+                type="button"
+                onClick={onToggleHideWatched}
+                title="隐藏已标记为「已看」的影片（随机抽签也会自动跳过）"
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                  hideWatched
+                    ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                    : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                <EyeOff className="h-3 w-3" />
+                隐藏已看
+                {watchedCount > 0 && (
+                  <span className="rounded bg-white/10 px-1 text-[10px] tabular-nums">
+                    {watchedCount}
+                  </span>
+                )}
+              </button>
+            )}
             {activeCount > 0 && (
               <button
                 type="button"
@@ -326,7 +362,15 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
   }
 
   // ===== Douban mode =====
-  const { value, onChange, pickingRandom, onPickRandom } = props;
+  const {
+    value,
+    onChange,
+    pickingRandom,
+    onPickRandom,
+    hideWatched = false,
+    watchedCount = 0,
+    onToggleHideWatched,
+  } = props;
   const activeCount = countDoubanActiveFilters(value);
   const activePreset = DOUBAN_PRESETS.find(p => isSameDoubanFilter(p.state, value));
 
@@ -510,7 +554,27 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {onToggleHideWatched && (
+            <button
+              type="button"
+              onClick={onToggleHideWatched}
+              title="隐藏已标记为「已看」的影片（随机抽签也会自动跳过）"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                hideWatched
+                  ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                  : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <EyeOff className="h-3 w-3" />
+              隐藏已看
+              {watchedCount > 0 && (
+                <span className="rounded bg-white/10 px-1 text-[10px] tabular-nums">
+                  {watchedCount}
+                </span>
+              )}
+            </button>
+          )}
           {activeCount > 0 && (
             <button
               type="button"

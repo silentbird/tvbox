@@ -6,6 +6,7 @@ import {
   Clock,
   Compass,
   Dices,
+  EyeOff,
   Film,
   Flame,
   Loader2,
@@ -32,10 +33,15 @@ import {
 } from '../lib/discoverFilters';
 import { formatDuration } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import {
+  buildWatchStatusIndex,
+  lookupWatchFavorite,
+  WATCH_STATUS_META,
+} from '../lib/watchStatus';
 import { DiscoverFilterPanel } from '../components/DiscoverFilterPanel';
 import { MovieCard } from '../components/MovieCard';
 import { RandomPickCard, type RandomPickTarget } from '../components/RandomPickCard';
-import type { SiteBean, TMDBDiscoverCategory, TMDBSearchItem, WatchHistoryItem } from '../lib/types';
+import type { MovieItem, SiteBean, TMDBDiscoverCategory, TMDBSearchItem, WatchHistoryItem } from '../lib/types';
 
 function isContentSite(site: SiteBean): boolean {
   if (site.type === 8) {
@@ -80,6 +86,25 @@ export function HomePage() {
     queryFn: api.getHistory,
     staleTime: 15_000,
   });
+
+  const { data: favoritesData } = useQuery({
+    queryKey: ['favorites'],
+    queryFn: () => api.getFavorites(),
+    staleTime: 30_000,
+  });
+
+  const watchStatusIndex = useMemo(
+    () => buildWatchStatusIndex(favoritesData?.items ?? []),
+    [favoritesData?.items],
+  );
+  const watchedCount = useMemo(
+    () =>
+      favoritesData?.counts?.watched ??
+      (favoritesData?.items ?? []).filter(i => i.status === 'watched').length,
+    [favoritesData],
+  );
+
+  const hideWatched = searchParams.get('hw') === '1';
 
   const continueWatching = useMemo(() => {
     const items = historyData?.items ?? [];
@@ -152,6 +177,10 @@ export function HomePage() {
       else next.set(k, v);
     }
     setSearchParams(next, { replace });
+  };
+
+  const toggleHideWatched = () => {
+    updateUrlParams({ hw: hideWatched ? null : '1' }, true);
   };
 
   const {
@@ -242,20 +271,35 @@ export function HomePage() {
   const seenPickKeysRef = useRef<Set<string>>(new Set());
 
   const randomContextKey = useMemo(() => {
+    const hwKey = hideWatched ? ':hw1' : ':hw0';
     if (isTmdbView) {
-      return isTmdbFilter ? `tmdb:filter:${JSON.stringify(tmdbFilter)}` : `tmdb:${tmdbTab}`;
+      return (isTmdbFilter ? `tmdb:filter:${JSON.stringify(tmdbFilter)}` : `tmdb:${tmdbTab}`) + hwKey;
     }
     if (isDoubanView) {
-      return isDoubanFilter ? `douban:filter:${JSON.stringify(doubanFilter)}` : `douban:${doubanCat}`;
+      return (isDoubanFilter ? `douban:filter:${JSON.stringify(doubanFilter)}` : `douban:${doubanCat}`) + hwKey;
     }
-    return `site:${activeSite?.key ?? ''}`;
-  }, [isTmdbView, isTmdbFilter, tmdbFilter, tmdbTab, isDoubanView, isDoubanFilter, doubanFilter, doubanCat, activeSite?.key]);
+    return `site:${activeSite?.key ?? ''}${hwKey}`;
+  }, [isTmdbView, isTmdbFilter, tmdbFilter, tmdbTab, isDoubanView, isDoubanFilter, doubanFilter, doubanCat, activeSite?.key, hideWatched]);
 
   useEffect(() => {
     setRandomPick(null);
     setRandomTip(null);
     seenPickKeysRef.current.clear();
   }, [randomContextKey]);
+
+  const isTmdbItemWatched = (item: TMDBSearchItem): boolean =>
+    lookupWatchFavorite(watchStatusIndex, {
+      tmdbType: item.mediaType,
+      tmdbId: item.tmdbID,
+      title: item.title,
+    })?.status === 'watched';
+
+  const isMovieItemWatched = (item: MovieItem, siteKey?: string): boolean =>
+    lookupWatchFavorite(watchStatusIndex, {
+      siteKey: siteKey || item.sourceKey,
+      vodId: item.vod_id,
+      title: item.vod_name,
+    })?.status === 'watched';
 
   const handlePickRandom = async () => {
     if (pickingRandom) return;
@@ -264,30 +308,37 @@ export function HomePage() {
 
     try {
       if (isTmdbView) {
+        const filterPool = (items: TMDBSearchItem[]) =>
+          hideWatched ? items.filter(it => !isTmdbItemWatched(it)) : items;
         const currentItems = activeTmdbData?.items ?? [];
         const maxSamplePages = Math.max(1, Math.min(8, activeTmdbData?.totalPages ?? 1));
         const shouldExploreOtherPage =
-          maxSamplePages > 1 && (seenPickKeysRef.current.size >= 2 || currentItems.length === 0);
+          maxSamplePages > 1 &&
+          (seenPickKeysRef.current.size >= 2 || filterPool(currentItems).length === 0);
 
-        let pool: TMDBSearchItem[] = currentItems;
+        let pool: TMDBSearchItem[] = filterPool(currentItems);
         if (shouldExploreOtherPage) {
-          const candidatePages = Array.from({ length: maxSamplePages }, (_, i) => i + 1);
-          const randomPage = candidatePages[Math.floor(Math.random() * candidatePages.length)];
-          const fetched = isTmdbFilter
-            ? await queryClient.fetchQuery({
-                queryKey: ['tmdb', 'filter', tmdbFilter, randomPage],
-                queryFn: () => api.filterTmdb(tmdbFilterToApiParams(tmdbFilter, randomPage)),
-                staleTime: 10 * 60_000,
-              })
-            : await queryClient.fetchQuery({
-                queryKey: ['tmdb', 'discover', tmdbTab, randomPage],
-                queryFn: () => api.discoverTmdb(tmdbTab as TMDBDiscoverCategory, randomPage),
-                staleTime: 10 * 60_000,
-              });
-          if (fetched.items.length > 0) {
-            pool = fetched.items;
+          const attempts = Math.min(3, maxSamplePages);
+          for (let attempt = 0; attempt < attempts; attempt += 1) {
+            const randomPage = Math.floor(Math.random() * maxSamplePages) + 1;
+            const fetched = isTmdbFilter
+              ? await queryClient.fetchQuery({
+                  queryKey: ['tmdb', 'filter', tmdbFilter, randomPage],
+                  queryFn: () => api.filterTmdb(tmdbFilterToApiParams(tmdbFilter, randomPage)),
+                  staleTime: 10 * 60_000,
+                })
+              : await queryClient.fetchQuery({
+                  queryKey: ['tmdb', 'discover', tmdbTab, randomPage],
+                  queryFn: () => api.discoverTmdb(tmdbTab as TMDBDiscoverCategory, randomPage),
+                  staleTime: 10 * 60_000,
+                });
+            const filtered = filterPool(fetched.items);
+            if (filtered.length > 0) {
+              pool = filtered;
+              break;
+            }
           }
-        } else if (pool.length === 0) {
+        } else if (pool.length === 0 && currentItems.length === 0) {
           const fetched = isTmdbFilter
             ? await queryClient.fetchQuery({
                 queryKey: ['tmdb', 'filter', tmdbFilter, 1],
@@ -299,11 +350,15 @@ export function HomePage() {
                 queryFn: () => api.discoverTmdb(tmdbTab as TMDBDiscoverCategory, 1),
                 staleTime: 10 * 60_000,
               });
-          pool = fetched.items;
+          pool = filterPool(fetched.items);
         }
 
         if (pool.length === 0) {
-          setRandomTip('当前筛选条件下暂无可推荐作品，试试放宽评分或减少题材条件。');
+          setRandomTip(
+            hideWatched
+              ? '当前条件下抽样到的作品都已标记为「已看」，试试放宽条件或关闭「隐藏已看」。'
+              : '当前筛选条件下暂无可推荐作品，试试放宽评分或减少题材条件。',
+          );
           return;
         }
 
@@ -321,31 +376,29 @@ export function HomePage() {
       }
 
       if (isDoubanView) {
+        const filterPool = (items: MovieItem[]) =>
+          hideWatched ? items.filter(it => !isMovieItemWatched(it)) : items;
         // 豆瓣接口频率较敏感：优先从已加载列表抽签，抽完本页再请求下一页
-        let pool = isDoubanFilter ? doubanFiltered?.items ?? [] : doubanData?.items ?? [];
-        if (pool.length === 0) {
+        let rawPool = isDoubanFilter ? doubanFiltered?.items ?? [] : doubanData?.items ?? [];
+        if (rawPool.length === 0) {
           if (isDoubanFilter) {
             const fetched = await queryClient.fetchQuery({
               queryKey: ['douban', 'filter', doubanFilter, page],
               queryFn: () => api.filterDouban(doubanFilterToApiParams(doubanFilter, page)),
               staleTime: 10 * 60_000,
             });
-            pool = fetched.items;
+            rawPool = fetched.items;
           } else {
             const fetched = await queryClient.fetchQuery({
               queryKey: ['douban', 'list', doubanCat, page],
               queryFn: () => api.doubanList(doubanCat, page),
               staleTime: 10 * 60_000,
             });
-            pool = fetched.items;
+            rawPool = fetched.items;
           }
         }
 
-        if (pool.length === 0) {
-          setRandomTip('当前筛选条件下暂无可推荐作品，试试放宽评分或减少标签条件。');
-          return;
-        }
-
+        let pool = filterPool(rawPool);
         let unseen = pool.filter(item => !seenPickKeysRef.current.has(item.vod_id || item.vod_name));
         if (unseen.length === 0) {
           const canFetchNext = isDoubanFilter ? Boolean(doubanFiltered?.hasMore) && page < 5 : page < 5;
@@ -362,17 +415,27 @@ export function HomePage() {
                   queryFn: () => api.doubanList(doubanCat, nextPage),
                   staleTime: 10 * 60_000,
                 });
-            const nextUnseen = fetched.items.filter(
-              item => !seenPickKeysRef.current.has(item.vod_id || item.vod_name),
-            );
-            if (nextUnseen.length > 0) {
-              unseen = nextUnseen;
+            const nextFiltered = filterPool(fetched.items);
+            if (nextFiltered.length > 0) {
+              pool = nextFiltered;
+              unseen = nextFiltered.filter(
+                item => !seenPickKeysRef.current.has(item.vod_id || item.vod_name),
+              );
             }
           }
-          if (unseen.length === 0) {
+          if (unseen.length === 0 && pool.length > 0) {
             seenPickKeysRef.current.clear();
             unseen = pool;
           }
+        }
+
+        if (unseen.length === 0) {
+          setRandomTip(
+            hideWatched
+              ? '当前列表中的作品都已标记为「已看」，试试翻页、放宽条件或关闭「隐藏已看」。'
+              : '当前筛选条件下暂无可推荐作品，试试放宽评分或减少标签条件。',
+          );
+          return;
         }
 
         const chosen = unseen[Math.floor(Math.random() * unseen.length)];
@@ -408,7 +471,7 @@ export function HomePage() {
   };
 
   const activeFilters = selectedTid ? siteHome?.filters?.[selectedTid] ?? [] : [];
-  const videos = activeSite
+  const rawVideos = activeSite
     ? selectedTid
       ? siteCategory?.videos ?? []
       : siteHome?.videos ?? []
@@ -417,6 +480,18 @@ export function HomePage() {
         ? doubanFiltered?.items ?? []
         : doubanData?.items ?? []
       : [];
+
+  const rawTmdbItems = activeTmdbData?.items ?? [];
+  const displayedTmdbItems = hideWatched
+    ? rawTmdbItems.filter(it => !isTmdbItemWatched(it))
+    : rawTmdbItems;
+  const hiddenTmdbCount = rawTmdbItems.length - displayedTmdbItems.length;
+
+  const videos =
+    hideWatched && (isDoubanView || activeSite)
+      ? rawVideos.filter(it => !isMovieItemWatched(it, activeSite?.key))
+      : rawVideos;
+  const hiddenVideoCount = rawVideos.length - videos.length;
 
   const isLoading =
     configLoading ||
@@ -615,16 +690,16 @@ export function HomePage() {
       {isTmdbView ? (
         <div className="mb-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
+            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto py-1">
               {TMDB_DISCOVER_TABS.map(tab => (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => updateUrlParams({ view: 'tmdb', tcat: tab.id, page: null })}
-                  className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                  className={`shrink-0 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
                     tmdbTab === tab.id
-                      ? 'bg-white/15 text-white ring-1 ring-white/20'
-                      : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
+                      ? 'border-white/20 bg-white/15 text-white'
+                      : 'border-transparent text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
                   }`}
                 >
                   {tab.label}
@@ -633,10 +708,10 @@ export function HomePage() {
               <button
                 type="button"
                 onClick={() => updateUrlParams({ view: 'tmdb', tcat: 'filter', page: null })}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
                   isTmdbFilter
-                    ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40'
-                    : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:text-amber-200'
+                    ? 'border-amber-400/45 bg-amber-400/20 text-amber-300'
+                    : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:text-amber-200'
                 }`}
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -650,15 +725,32 @@ export function HomePage() {
             </div>
 
             {!isTmdbFilter && (
-              <button
-                type="button"
-                disabled={pickingRandom}
-                onClick={() => void handlePickRandom()}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-400/22 disabled:opacity-50"
-              >
-                <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} />
-                随便挑一部
-              </button>
+              <div className="flex items-center gap-2">
+                {(watchedCount > 0 || hideWatched) && (
+                  <button
+                    type="button"
+                    onClick={toggleHideWatched}
+                    title="隐藏已标记为「已看」的影片（随机抽签也会跳过）"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                      hideWatched
+                        ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                        : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    <EyeOff className="h-3.5 w-3.5" />
+                    隐藏已看
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={pickingRandom}
+                  onClick={() => void handlePickRandom()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-400/22 disabled:opacity-50"
+                >
+                  <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} />
+                  随便挑一部
+                </button>
+              </div>
             )}
           </div>
 
@@ -670,22 +762,25 @@ export function HomePage() {
               totalResults={tmdbFiltered?.totalResults}
               pickingRandom={pickingRandom}
               onPickRandom={() => void handlePickRandom()}
+              hideWatched={hideWatched}
+              watchedCount={watchedCount}
+              onToggleHideWatched={toggleHideWatched}
             />
           )}
         </div>
       ) : isDoubanView ? (
         <div className="mb-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
+            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto py-1">
               {(doubanCats?.categories ?? []).map(cat => (
                 <button
                   key={cat.id}
                   type="button"
                   onClick={() => updateUrlParams({ view: 'douban', dcat: cat.id, page: null })}
-                  className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                  className={`shrink-0 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
                     doubanCat === cat.id
-                      ? 'bg-white/15 text-white ring-1 ring-white/20'
-                      : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
+                      ? 'border-white/20 bg-white/15 text-white'
+                      : 'border-transparent text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
                   }`}
                 >
                   {cat.name}
@@ -694,10 +789,10 @@ export function HomePage() {
               <button
                 type="button"
                 onClick={() => updateUrlParams({ view: 'douban', dcat: 'filter', page: null })}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
                   isDoubanFilter
-                    ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40'
-                    : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:text-amber-200'
+                    ? 'border-amber-400/45 bg-amber-400/20 text-amber-300'
+                    : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:text-amber-200'
                 }`}
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -711,15 +806,32 @@ export function HomePage() {
             </div>
 
             {!isDoubanFilter && (
-              <button
-                type="button"
-                disabled={pickingRandom}
-                onClick={() => void handlePickRandom()}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-400/22 disabled:opacity-50"
-              >
-                <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} />
-                随便挑一部
-              </button>
+              <div className="flex items-center gap-2">
+                {(watchedCount > 0 || hideWatched) && (
+                  <button
+                    type="button"
+                    onClick={toggleHideWatched}
+                    title="隐藏已标记为「已看」的影片（随机抽签也会跳过）"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                      hideWatched
+                        ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                        : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    <EyeOff className="h-3.5 w-3.5" />
+                    隐藏已看
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={pickingRandom}
+                  onClick={() => void handlePickRandom()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-400/22 disabled:opacity-50"
+                >
+                  <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} />
+                  随便挑一部
+                </button>
+              </div>
             )}
           </div>
 
@@ -730,6 +842,9 @@ export function HomePage() {
               onChange={next => updateUrlParams(doubanFilterToUrlPatch(next))}
               pickingRandom={pickingRandom}
               onPickRandom={() => void handlePickRandom()}
+              hideWatched={hideWatched}
+              watchedCount={watchedCount}
+              onToggleHideWatched={toggleHideWatched}
             />
           )}
         </div>
@@ -737,14 +852,14 @@ export function HomePage() {
         siteHome &&
         siteHome.categories.length > 0 && (
           <div className="mb-5 space-y-3">
-            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
+            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto py-1">
               <button
                 type="button"
                 onClick={() => updateUrlParams({ tid: null, page: null, ext: null })}
-                className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                className={`shrink-0 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
                   selectedTid === ''
-                    ? 'bg-white/15 text-white ring-1 ring-white/20'
-                    : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
+                    ? 'border-white/20 bg-white/15 text-white'
+                    : 'border-transparent text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
                 }`}
               >
                 推荐
@@ -754,10 +869,10 @@ export function HomePage() {
                   key={cat.type_id}
                   type="button"
                   onClick={() => updateUrlParams({ tid: cat.type_id, page: null, ext: null })}
-                  className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-medium transition ${
+                  className={`shrink-0 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition ${
                     selectedTid === cat.type_id
-                      ? 'bg-white/15 text-white ring-1 ring-white/20'
-                      : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
+                      ? 'border-white/20 bg-white/15 text-white'
+                      : 'border-transparent text-zinc-400 hover:bg-white/6 hover:text-zinc-200'
                   }`}
                 >
                   {cat.type_name}
@@ -871,19 +986,47 @@ export function HomePage() {
           </button>
         </div>
       ) : isTmdbView ? (
-        (activeTmdbData?.items.length ?? 0) === 0 ? (
-          <div className="flex min-h-[280px] flex-col items-center justify-center gap-2 rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
+        displayedTmdbItems.length === 0 ? (
+          <div className="flex min-h-[280px] flex-col items-center justify-center gap-3 rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
             <p>
-              {isTmdbFilter
-                ? '没有符合当前筛选条件的作品，试试减少题材组合或适当放宽评分/年代。'
-                : '暂无 TMDB 推荐内容，请检查设置页中的 TMDB 连接。'}
+              {hiddenTmdbCount > 0
+                ? `本页 ${hiddenTmdbCount} 部影片均已标记为「已看」。`
+                : isTmdbFilter
+                  ? '没有符合当前筛选条件的作品，试试减少题材组合或适当放宽评分/年代。'
+                  : '暂无 TMDB 推荐内容，请检查设置页中的 TMDB 连接。'}
             </p>
+            {hiddenTmdbCount > 0 && (
+              <button
+                type="button"
+                onClick={toggleHideWatched}
+                className="rounded-xl border border-white/12 bg-white/8 px-4 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/14"
+              >
+                显示已看影片
+              </button>
+            )}
           </div>
         ) : (
           <>
+            {hiddenTmdbCount > 0 && (
+              <div className="mb-3 flex items-center justify-between rounded-xl border border-violet-400/20 bg-violet-500/[0.07] px-3.5 py-2 text-xs text-violet-200">
+                <span>已隐藏本页 {hiddenTmdbCount} 部已看影片</span>
+                <button
+                  type="button"
+                  onClick={toggleHideWatched}
+                  className="underline decoration-violet-300/60 underline-offset-2 hover:text-white"
+                >
+                  显示全部
+                </button>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-5 xl:gap-5">
-              {activeTmdbData!.items.map(item => {
+              {displayedTmdbItems.map(item => {
                 const poster = tmdbImageUrl(item.imageBase, item.posterPath, 'w342');
+                const fav = lookupWatchFavorite(watchStatusIndex, {
+                  tmdbType: item.mediaType,
+                  tmdbId: item.tmdbID,
+                  title: item.title,
+                });
                 return (
                   <button
                     key={`${item.mediaType}_${item.tmdbID}`}
@@ -913,6 +1056,13 @@ export function HomePage() {
                       <span className="absolute left-2 top-2 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 backdrop-blur-md">
                         {item.mediaType === 'tv' ? '剧集' : '电影'}
                       </span>
+                      {fav && (
+                        <span
+                          className={`absolute right-2 top-2 rounded-md px-1.5 py-0.5 text-[10px] font-semibold shadow-sm backdrop-blur-md ${WATCH_STATUS_META[fav.status].badgeClass}`}
+                        >
+                          {WATCH_STATUS_META[fav.status].shortLabel}
+                        </span>
+                      )}
                       {item.rating && (
                         <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300 backdrop-blur-md">
                           <Star className="h-3 w-3 fill-current" />
@@ -964,32 +1114,65 @@ export function HomePage() {
           </>
         )
       ) : videos.length === 0 ? (
-        <div className="flex min-h-[280px] flex-col items-center justify-center rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
-          {isDoubanFilter
-            ? '没有符合当前筛选条件的豆瓣条目，试试减少标签组合或放宽评分/年代。'
-            : '当前分类暂无内容，请切换其他分类或站点试试。'}
+        <div className="flex min-h-[280px] flex-col items-center justify-center gap-3 rounded-2xl border border-white/8 bg-white/[0.02] p-8 text-center text-sm text-zinc-400">
+          <p>
+            {hiddenVideoCount > 0
+              ? `本页 ${hiddenVideoCount} 部影片均已标记为「已看」。`
+              : isDoubanFilter
+                ? '没有符合当前筛选条件的豆瓣条目，试试减少标签组合或放宽评分/年代。'
+                : '当前分类暂无内容，请切换其他分类或站点试试。'}
+          </p>
+          {hiddenVideoCount > 0 && (
+            <button
+              type="button"
+              onClick={toggleHideWatched}
+              className="rounded-xl border border-white/12 bg-white/8 px-4 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/14"
+            >
+              显示已看影片
+            </button>
+          )}
         </div>
       ) : (
         <>
+          {hiddenVideoCount > 0 && (
+            <div className="mb-3 flex items-center justify-between rounded-xl border border-violet-400/20 bg-violet-500/[0.07] px-3.5 py-2 text-xs text-violet-200">
+              <span>已隐藏本页 {hiddenVideoCount} 部已看影片</span>
+              <button
+                type="button"
+                onClick={toggleHideWatched}
+                className="underline decoration-violet-300/60 underline-offset-2 hover:text-white"
+              >
+                显示全部
+              </button>
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-5 xl:gap-5">
-            {videos.map((item, idx) => (
-              <MovieCard
-                key={`${item.sourceKey || activeSite?.key || 'douban'}_${item.vod_id}_${idx}`}
-                title={item.vod_name}
-                pic={item.vod_pic}
-                remarks={item.vod_remarks}
-                subtitle={activeSite ? item.vod_year || item.type_name : undefined}
-                onClick={() => {
-                  if (!activeSite) {
-                    navigate(`/search?q=${encodeURIComponent(item.vod_name)}`);
-                  } else {
-                    navigate(
-                      `/detail/${encodeURIComponent(activeSite.key)}/${encodeURIComponent(item.vod_id)}`,
-                    );
-                  }
-                }}
-              />
-            ))}
+            {videos.map((item, idx) => {
+              const fav = lookupWatchFavorite(watchStatusIndex, {
+                siteKey: activeSite?.key || item.sourceKey,
+                vodId: item.vod_id,
+                title: item.vod_name,
+              });
+              return (
+                <MovieCard
+                  key={`${item.sourceKey || activeSite?.key || 'douban'}_${item.vod_id}_${idx}`}
+                  title={item.vod_name}
+                  pic={item.vod_pic}
+                  remarks={item.vod_remarks}
+                  watchStatus={fav?.status ?? null}
+                  subtitle={activeSite ? item.vod_year || item.type_name : undefined}
+                  onClick={() => {
+                    if (!activeSite) {
+                      navigate(`/search?q=${encodeURIComponent(item.vod_name)}`);
+                    } else {
+                      navigate(
+                        `/detail/${encodeURIComponent(activeSite.key)}/${encodeURIComponent(item.vod_id)}`,
+                      );
+                    }
+                  }}
+                />
+              );
+            })}
           </div>
 
           {/* 分页控件 */}

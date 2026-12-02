@@ -182,6 +182,28 @@ export interface WatchHistoryItem {
   tmdbSeason?: number;
 }
 
+export type WatchStatus = 'want' | 'watching' | 'watched';
+
+export interface WatchStatusSettings {
+  autoMarkWatching: boolean;
+  autoMarkWatched: boolean;
+}
+
+export interface WatchlistCounts {
+  all: number;
+  want: number;
+  watching: number;
+  watched: number;
+}
+
+export interface WatchlistUpdateInfo {
+  id: string;
+  airedEpisodes: number;
+  totalEpisodes: number;
+  latestEpisodeName?: string;
+  latestAirDate?: string;
+}
+
 export interface FavoriteItem {
   id: string;
   siteKey: string;
@@ -190,7 +212,13 @@ export interface FavoriteItem {
   vodName: string;
   vodPic?: string;
   vodRemarks?: string;
+  status: WatchStatus;
+  personalRating?: number;
+  note?: string;
+  mediaType?: TMDBMediaType;
+  totalEpisodes?: number;
   createdAt: number;
+  updatedAt: number;
   tmdbType?: TMDBMediaType;
   tmdbId?: number;
   tmdbSeason?: number;

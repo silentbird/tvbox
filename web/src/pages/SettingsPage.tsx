@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  BookmarkCheck,
   CheckCircle2,
   Cpu,
   Download,
@@ -58,6 +59,28 @@ export function SettingsPage() {
     queryKey: ['danmaku', 'settings'],
     queryFn: api.getDanmakuSettings,
   });
+
+  const { data: watchStatusSettings } = useQuery({
+    queryKey: ['watchlist', 'settings'],
+    queryFn: api.getWatchStatusSettings,
+  });
+  const [watchSettingsBusy, setWatchSettingsBusy] = useState(false);
+  const [watchSettingsMsg, setWatchSettingsMsg] = useState<string | null>(null);
+
+  const handleToggleWatchStatusSetting = async (
+    key: 'autoMarkWatching' | 'autoMarkWatched',
+    nextVal: boolean,
+  ) => {
+    setWatchSettingsBusy(true);
+    setWatchSettingsMsg(null);
+    try {
+      await api.updateWatchStatusSettings({ [key]: nextVal });
+      await queryClient.invalidateQueries({ queryKey: ['watchlist', 'settings'] });
+      setWatchSettingsMsg('观影状态联动设置已保存');
+    } finally {
+      setWatchSettingsBusy(false);
+    }
+  };
 
   // 站点名称表单状态
   const [siteNameInput, setSiteNameInput] = useState('');
@@ -487,6 +510,62 @@ export function SettingsPage() {
             }`}
           >
             {siteNameMsg.text}
+          </div>
+        )}
+      </section>
+
+      {/* 观影状态联动设置 */}
+      <section className="rounded-2xl border border-white/8 bg-white/[0.03] p-5">
+        <div className="mb-3.5 flex items-center gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/25">
+            <BookmarkCheck className="h-4.5 w-4.5" />
+          </div>
+          <div>
+            <h2 className="text-base font-medium text-white">观影状态自动流转</h2>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              播放影片时自动联动更新「想看 / 正在追 / 已看」片单状态。
+            </p>
+          </div>
+        </div>
+        <div className="space-y-3">
+          <label className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-white/6 bg-black/20 px-4 py-3">
+            <div>
+              <div className="text-sm font-medium text-zinc-100">起播「想看」自动转为「正在追」</div>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                开始播放片单中标记为「想看」的影片后，自动将其移入「正在追」。
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              disabled={watchSettingsBusy}
+              checked={watchStatusSettings?.autoMarkWatching ?? true}
+              onChange={e =>
+                void handleToggleWatchStatusSetting('autoMarkWatching', e.target.checked)
+              }
+              className="h-4 w-4 accent-amber-400"
+            />
+          </label>
+          <label className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-white/6 bg-black/20 px-4 py-3">
+            <div>
+              <div className="text-sm font-medium text-zinc-100">播完自动标记为「已看」</div>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                电影自然播完或剧集最后一集播完（进度 ≥95%）时，自动标记为「已看」。
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              disabled={watchSettingsBusy}
+              checked={watchStatusSettings?.autoMarkWatched ?? true}
+              onChange={e =>
+                void handleToggleWatchStatusSetting('autoMarkWatched', e.target.checked)
+              }
+              className="h-4 w-4 accent-amber-400"
+            />
+          </label>
+        </div>
+        {watchSettingsMsg && (
+          <div className="mt-3 rounded-xl border border-emerald-400/30 bg-emerald-400/10 px-3.5 py-2 text-xs text-emerald-200">
+            {watchSettingsMsg}
           </div>
         )}
       </section>

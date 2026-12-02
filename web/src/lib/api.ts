@@ -29,6 +29,10 @@ import type {
   VodInfo,
   VodMetadata,
   WatchHistoryItem,
+  WatchStatus,
+  WatchStatusSettings,
+  WatchlistCounts,
+  WatchlistUpdateInfo,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -142,7 +146,12 @@ export const api = {
     return request<CategoryContent>(`/api/spider/category?${params.toString()}`);
   },
   spiderDetail: (siteKey: string, id: string) =>
-    request<{ info: VodInfo; favorited: boolean; history: WatchHistoryItem | null }>(
+    request<{
+      info: VodInfo;
+      favorited: boolean;
+      favorite: FavoriteItem | null;
+      history: WatchHistoryItem | null;
+    }>(
       `/api/spider/detail?siteKey=${encodeURIComponent(siteKey)}&id=${encodeURIComponent(id)}`,
     ),
   spiderSearch: (keyword: string, siteKey?: string, page = 1) => {
@@ -188,14 +197,73 @@ export const api = {
     request<{ ok: boolean }>(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   clearHistory: () => request<{ ok: boolean }>('/api/history', { method: 'DELETE' }),
 
-  getFavorites: () => request<{ items: FavoriteItem[] }>('/api/favorites'),
-  toggleFavorite: (payload: Omit<FavoriteItem, 'id' | 'createdAt'>) =>
+  getFavorites: (params?: { status?: WatchStatus; mediaType?: TMDBMediaType }) => {
+    const sp = new URLSearchParams();
+    if (params?.status) sp.set('status', params.status);
+    if (params?.mediaType) sp.set('mediaType', params.mediaType);
+    const qs = sp.toString();
+    return request<{ items: FavoriteItem[]; counts: WatchlistCounts }>(
+      `/api/favorites${qs ? `?${qs}` : ''}`,
+    );
+  },
+  upsertFavorite: (payload: {
+    siteKey: string;
+    siteName?: string;
+    vodId: string;
+    vodName: string;
+    vodPic?: string;
+    vodRemarks?: string;
+    status?: WatchStatus;
+    personalRating?: number | null;
+    note?: string | null;
+    mediaType?: TMDBMediaType;
+    totalEpisodes?: number | null;
+    tmdbType?: TMDBMediaType;
+    tmdbId?: number;
+    tmdbSeason?: number;
+  }) =>
+    request<{ item: FavoriteItem; counts: WatchlistCounts }>('/api/favorites', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateFavorite: (
+    id: string,
+    patch: {
+      status?: WatchStatus;
+      personalRating?: number | null;
+      note?: string | null;
+      totalEpisodes?: number | null;
+      tmdbSeason?: number;
+    },
+  ) =>
+    request<{ item: FavoriteItem; counts: WatchlistCounts }>(
+      `/api/favorites/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ),
+  toggleFavorite: (
+    payload: Omit<FavoriteItem, 'id' | 'createdAt' | 'updatedAt' | 'status'> & {
+      status?: WatchStatus;
+    },
+  ) =>
     request<{ favorited: boolean; item?: FavoriteItem }>('/api/favorites/toggle', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   deleteFavorite: (id: string) =>
-    request<{ ok: boolean }>(`/api/favorites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    request<{ ok: boolean; counts: WatchlistCounts }>(`/api/favorites/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  getWatchStatusSettings: () => request<WatchStatusSettings>('/api/watchlist/settings'),
+  updateWatchStatusSettings: (patch: Partial<WatchStatusSettings>) =>
+    request<WatchStatusSettings>('/api/watchlist/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  getWatchlistUpdates: () =>
+    request<{ updates: Record<string, WatchlistUpdateInfo> }>('/api/watchlist/updates'),
 
   // TMDB
   getTmdbSettings: () => request<TMDBSettingsResponse>('/api/tmdb/settings'),

@@ -1,17 +1,28 @@
 import { useState } from 'react';
 import { Film } from 'lucide-react';
 import { proxyImageUrl } from '../lib/api';
+import { WATCH_STATUS_META } from '../lib/watchStatus';
+import type { WatchStatus } from '../lib/types';
 
 interface MovieCardProps {
   title: string;
   pic?: string;
   remarks?: string;
   badge?: string;
+  watchStatus?: WatchStatus | null;
   subtitle?: string;
   onClick: () => void;
 }
 
-export function MovieCard({ title, pic, remarks, badge, subtitle, onClick }: MovieCardProps) {
+export function MovieCard({
+  title,
+  pic,
+  remarks,
+  badge,
+  watchStatus,
+  subtitle,
+  onClick,
+}: MovieCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const src = proxyImageUrl(pic);
 
@@ -40,8 +51,16 @@ export function MovieCard({ title, pic, remarks, badge, subtitle, onClick }: Mov
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
 
         {badge && (
-          <span className="absolute left-2 top-2 max-w-[80%] truncate rounded-md bg-black/70 px-2 py-0.5 text-[11px] font-medium text-amber-300 backdrop-blur-md">
+          <span className="absolute left-2 top-2 max-w-[70%] truncate rounded-md bg-black/70 px-2 py-0.5 text-[11px] font-medium text-amber-300 backdrop-blur-md">
             {badge}
+          </span>
+        )}
+
+        {watchStatus && (
+          <span
+            className={`absolute right-2 top-2 rounded-md px-1.5 py-0.5 text-[10px] font-semibold shadow-sm backdrop-blur-md ${WATCH_STATUS_META[watchStatus].badgeClass}`}
+          >
+            {WATCH_STATUS_META[watchStatus].shortLabel}
           </span>
         )}
 

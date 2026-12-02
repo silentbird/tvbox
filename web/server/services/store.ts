@@ -11,8 +11,11 @@ import type {
   SitePrefs,
   SkipConfig,
   StoredState,
+  TMDBMediaType,
   TMDBSettings,
   WatchHistoryItem,
+  WatchStatus,
+  WatchStatusSettings,
 } from '../types.js';
 
 const DATA_DIR = path.resolve(process.env.TVBOX_DATA_DIR || path.join(process.cwd(), 'data'));
@@ -63,6 +66,11 @@ const DEFAULT_SKIP_CONFIG: SkipConfig = {
   autoNext: true,
 };
 
+const DEFAULT_WATCH_STATUS_SETTINGS: WatchStatusSettings = {
+  autoMarkWatching: true,
+  autoMarkWatched: true,
+};
+
 const DEFAULT_SITE_NAME = (process.env.TVBOX_SITE_NAME || '').trim() || 'CineBox';
 
 const DEFAULT_STATE: StoredState = {
@@ -79,7 +87,128 @@ const DEFAULT_STATE: StoredState = {
   sitePrefs: { disabledKeys: [], pinnedKeys: [] },
   danmaku: { ...DEFAULT_DANMAKU_SETTINGS },
   skipConfigs: {},
+  watchStatusSettings: { ...DEFAULT_WATCH_STATUS_SETTINGS },
 };
+
+function normalizeWatchStatusSettings(
+  raw: Partial<WatchStatusSettings> | undefined,
+): WatchStatusSettings {
+  return {
+    autoMarkWatching:
+      typeof raw?.autoMarkWatching === 'boolean'
+        ? raw.autoMarkWatching
+        : DEFAULT_WATCH_STATUS_SETTINGS.autoMarkWatching,
+    autoMarkWatched:
+      typeof raw?.autoMarkWatched === 'boolean'
+        ? raw.autoMarkWatched
+        : DEFAULT_WATCH_STATUS_SETTINGS.autoMarkWatched,
+  };
+}
+
+function isValidWatchStatus(val: unknown): val is WatchStatus {
+  return val === 'want' || val === 'watching' || val === 'watched';
+}
+
+function normalizePersonalRating(raw: unknown): number | undefined {
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.round(Math.min(10, Math.max(1, n)));
+}
+
+function normalizeNote(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().slice(0, 300);
+  return trimmed || undefined;
+}
+
+function normalizeTotalEpisodes(raw: unknown): number | undefined {
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  const n = Math.round(Number(raw));
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function inferFavoriteMediaType(f: {
+  tmdbType?: TMDBMediaType;
+  mediaType?: TMDBMediaType;
+  totalEpisodes?: number | null;
+  vodRemarks?: string;
+}): TMDBMediaType | undefined {
+  if (f.tmdbType === 'movie' || f.tmdbType === 'tv') return f.tmdbType;
+  if (f.mediaType === 'movie' || f.mediaType === 'tv') return f.mediaType;
+  if (typeof f.totalEpisodes === 'number' && f.totalEpisodes > 1) return 'tv';
+  if (f.vodRemarks && /更新至|全\d+[集期]|第\d+[集期季]/.test(f.vodRemarks)) return 'tv';
+  return undefined;
+}
+
+function inferLegacyStatus(
+  raw: Partial<FavoriteItem>,
+  historyList: WatchHistoryItem[],
+): WatchStatus {
+  if (isValidWatchStatus(raw.status)) return raw.status;
+  const id = raw.id || (raw.siteKey && raw.vodId ? `${raw.siteKey}_${raw.vodId}` : '');
+  const hit = historyList.find(
+    h =>
+      (id && h.id === id) ||
+      Boolean(raw.tmdbType && raw.tmdbId && h.tmdbType === raw.tmdbType && h.tmdbId === raw.tmdbId),
+  );
+  if (!hit) return 'want';
+  const mediaType = inferFavoriteMediaType(raw);
+  if (mediaType === 'movie' && hit.duration > 0 && hit.progress >= hit.duration * 0.9) {
+    return 'watched';
+  }
+  return 'watching';
+}
+
+function sanitizeFavorites(raw: unknown, historyList: WatchHistoryItem[]): FavoriteItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: FavoriteItem[] = [];
+  const seenIds = new Set<string>();
+  const seenTmdb = new Set<string>();
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const f = item as Partial<FavoriteItem>;
+    if (typeof f.siteKey !== 'string' || typeof f.vodId !== 'string' || typeof f.vodName !== 'string') {
+      continue;
+    }
+    const id = typeof f.id === 'string' && f.id.trim() ? f.id.trim() : `${f.siteKey}_${f.vodId}`;
+    const tmdbType = f.tmdbType === 'movie' || f.tmdbType === 'tv' ? f.tmdbType : undefined;
+    const tmdbId = Number.isFinite(f.tmdbId) ? Number(f.tmdbId) : undefined;
+    const tmdbSeason = Number.isFinite(f.tmdbSeason) ? Number(f.tmdbSeason) : undefined;
+    const tmdbKey = tmdbType && tmdbId ? `${tmdbType}:${tmdbId}` : null;
+
+    if (seenIds.has(id) || (tmdbKey && seenTmdb.has(tmdbKey))) continue;
+    seenIds.add(id);
+    if (tmdbKey) seenTmdb.add(tmdbKey);
+
+    const createdAt =
+      typeof f.createdAt === 'number' && Number.isFinite(f.createdAt) ? f.createdAt : Date.now();
+    const updatedAt =
+      typeof f.updatedAt === 'number' && Number.isFinite(f.updatedAt) ? f.updatedAt : createdAt;
+
+    out.push({
+      id,
+      siteKey: f.siteKey,
+      siteName: typeof f.siteName === 'string' ? f.siteName : undefined,
+      vodId: f.vodId,
+      vodName: f.vodName,
+      vodPic: typeof f.vodPic === 'string' ? f.vodPic : undefined,
+      vodRemarks: typeof f.vodRemarks === 'string' ? f.vodRemarks : undefined,
+      status: inferLegacyStatus(f, historyList),
+      personalRating: normalizePersonalRating(f.personalRating),
+      note: normalizeNote(f.note),
+      mediaType: inferFavoriteMediaType(f),
+      totalEpisodes: normalizeTotalEpisodes(f.totalEpisodes),
+      createdAt,
+      updatedAt,
+      ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
+    });
+    if (out.length >= 500) break;
+  }
+
+  return out;
+}
 
 function normalizeSkipConfig(raw: Partial<SkipConfig> | undefined): SkipConfig {
   return {
@@ -251,6 +380,7 @@ class StoreService {
       const rawDanmaku = (parsed.danmaku ?? {}) as Partial<DanmakuSettings>;
       const lang =
         rawTmdb.language === 'zh-TW' || rawTmdb.language === 'en-US' ? rawTmdb.language : 'zh-CN';
+      const watchHistory = Array.isArray(parsed.watchHistory) ? parsed.watchHistory : [];
       return {
         siteName:
           typeof parsed.siteName === 'string' && parsed.siteName.trim()
@@ -260,8 +390,8 @@ class StoreService {
         currentSiteKey: typeof parsed.currentSiteKey === 'string' ? parsed.currentSiteKey : null,
         apiHistory: Array.isArray(parsed.apiHistory) ? parsed.apiHistory : [],
         searchHistory: Array.isArray(parsed.searchHistory) ? parsed.searchHistory : [],
-        watchHistory: Array.isArray(parsed.watchHistory) ? parsed.watchHistory : [],
-        favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
+        watchHistory,
+        favorites: sanitizeFavorites(parsed.favorites, watchHistory),
         tmdb: {
           enabled: typeof rawTmdb.enabled === 'boolean' ? rawTmdb.enabled : true,
           apiKey: typeof rawTmdb.apiKey === 'string' ? rawTmdb.apiKey : '',
@@ -295,6 +425,7 @@ class StoreService {
         },
         danmaku: normalizeDanmakuSettings(rawDanmaku),
         skipConfigs: sanitizeSkipConfigs(parsed.skipConfigs),
+        watchStatusSettings: normalizeWatchStatusSettings(parsed.watchStatusSettings),
       };
     } catch (err) {
       console.warn('[store] 读取 state.json 失败，使用默认状态:', err);
@@ -440,17 +571,176 @@ class StoreService {
     this.save();
   }
 
-  // Favorites
-  getFavorites(): FavoriteItem[] {
-    return [...this.state.favorites].sort((a, b) => b.createdAt - a.createdAt);
+  // Favorites / Watchlist (想看 / 正在追 / 已看)
+  getFavorites(filter?: { status?: WatchStatus; mediaType?: TMDBMediaType }): FavoriteItem[] {
+    let list = [...this.state.favorites];
+    if (filter?.status) {
+      list = list.filter(f => f.status === filter.status);
+    }
+    if (filter?.mediaType) {
+      list = list.filter(f => (f.tmdbType ?? f.mediaType) === filter.mediaType);
+    }
+    return list.sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt));
   }
 
-  isFavorite(siteKey: string, vodId: string): boolean {
+  getFavoriteCounts(): { all: number; want: number; watching: number; watched: number } {
+    let want = 0;
+    let watching = 0;
+    let watched = 0;
+    for (const f of this.state.favorites) {
+      if (f.status === 'watching') watching += 1;
+      else if (f.status === 'watched') watched += 1;
+      else want += 1;
+    }
+    return { all: this.state.favorites.length, want, watching, watched };
+  }
+
+  findFavorite(
+    siteKey: string,
+    vodId: string,
+    tmdbType?: TMDBMediaType,
+    tmdbId?: number,
+  ): FavoriteItem | undefined {
     const id = `${siteKey}_${vodId}`;
-    return this.state.favorites.some(f => f.id === id);
+    return this.state.favorites.find(
+      f =>
+        f.id === id ||
+        Boolean(tmdbType && tmdbId && f.tmdbType === tmdbType && f.tmdbId === tmdbId),
+    );
   }
 
-  toggleFavorite(item: Omit<FavoriteItem, 'id' | 'createdAt'>): { favorited: boolean; item?: FavoriteItem } {
+  isFavorite(siteKey: string, vodId: string, tmdbType?: TMDBMediaType, tmdbId?: number): boolean {
+    return Boolean(this.findFavorite(siteKey, vodId, tmdbType, tmdbId));
+  }
+
+  upsertFavorite(input: {
+    siteKey: string;
+    siteName?: string;
+    vodId: string;
+    vodName: string;
+    vodPic?: string;
+    vodRemarks?: string;
+    status?: WatchStatus;
+    personalRating?: number | null;
+    note?: string | null;
+    mediaType?: TMDBMediaType;
+    totalEpisodes?: number | null;
+    tmdbType?: TMDBMediaType;
+    tmdbId?: number;
+    tmdbSeason?: number;
+  }): FavoriteItem {
+    const now = Date.now();
+    const id = `${input.siteKey}_${input.vodId}`;
+    const existing = this.findFavorite(input.siteKey, input.vodId, input.tmdbType, input.tmdbId);
+
+    const nextRating =
+      input.personalRating === null
+        ? undefined
+        : input.personalRating !== undefined
+          ? normalizePersonalRating(input.personalRating)
+          : existing?.personalRating;
+    const nextNote =
+      input.note === null
+        ? undefined
+        : input.note !== undefined
+          ? normalizeNote(input.note)
+          : existing?.note;
+    const nextTotalEp =
+      input.totalEpisodes === null
+        ? undefined
+        : input.totalEpisodes !== undefined
+          ? normalizeTotalEpisodes(input.totalEpisodes)
+          : existing?.totalEpisodes;
+
+    const tmdbType = input.tmdbType ?? existing?.tmdbType;
+    const tmdbId = input.tmdbId ?? existing?.tmdbId;
+    const tmdbSeason = input.tmdbSeason ?? existing?.tmdbSeason;
+
+    // 若原本是占位 'tmdb' 源而本次传入真实播放站点，则升级 siteKey/vodId，保持原 ID 或平滑替换
+    const useNewSite = existing && existing.siteKey === 'tmdb' && input.siteKey !== 'tmdb';
+    const recordId = useNewSite ? id : existing?.id ?? id;
+    const recordSiteKey = useNewSite ? input.siteKey : existing?.siteKey ?? input.siteKey;
+    const recordSiteName = useNewSite
+      ? input.siteName
+      : input.siteName ?? existing?.siteName;
+    const recordVodId = useNewSite ? input.vodId : existing?.vodId ?? input.vodId;
+
+    const record: FavoriteItem = {
+      id: recordId,
+      siteKey: recordSiteKey,
+      siteName: recordSiteName,
+      vodId: recordVodId,
+      vodName: input.vodName || existing?.vodName || '',
+      vodPic: input.vodPic ?? existing?.vodPic,
+      vodRemarks: input.vodRemarks ?? existing?.vodRemarks,
+      status: isValidWatchStatus(input.status) ? input.status : existing?.status ?? 'want',
+      personalRating: nextRating,
+      note: nextNote,
+      mediaType: input.mediaType ?? tmdbType ?? existing?.mediaType ?? inferFavoriteMediaType(input),
+      totalEpisodes: nextTotalEp,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
+    };
+
+    this.state.favorites = [
+      record,
+      ...this.state.favorites.filter(
+        f =>
+          f.id !== record.id &&
+          f.id !== existing?.id &&
+          !(tmdbType && tmdbId && f.tmdbType === tmdbType && f.tmdbId === tmdbId),
+      ),
+    ].slice(0, 500);
+    this.save();
+    return record;
+  }
+
+  updateFavorite(
+    id: string,
+    patch: {
+      status?: WatchStatus;
+      personalRating?: number | null;
+      note?: string | null;
+      totalEpisodes?: number | null;
+      tmdbSeason?: number;
+    },
+  ): FavoriteItem | null {
+    const idx = this.state.favorites.findIndex(f => f.id === id);
+    if (idx < 0) return null;
+    const prev = this.state.favorites[idx];
+    const next: FavoriteItem = {
+      ...prev,
+      status: isValidWatchStatus(patch.status) ? patch.status : prev.status,
+      personalRating:
+        patch.personalRating === null
+          ? undefined
+          : patch.personalRating !== undefined
+            ? normalizePersonalRating(patch.personalRating)
+            : prev.personalRating,
+      note:
+        patch.note === null
+          ? undefined
+          : patch.note !== undefined
+            ? normalizeNote(patch.note)
+            : prev.note,
+      totalEpisodes:
+        patch.totalEpisodes === null
+          ? undefined
+          : patch.totalEpisodes !== undefined
+            ? normalizeTotalEpisodes(patch.totalEpisodes)
+            : prev.totalEpisodes,
+      tmdbSeason: Number.isFinite(patch.tmdbSeason) ? Number(patch.tmdbSeason) : prev.tmdbSeason,
+      updatedAt: Date.now(),
+    };
+    this.state.favorites = [next, ...this.state.favorites.filter((_, i) => i !== idx)];
+    this.save();
+    return next;
+  }
+
+  toggleFavorite(
+    item: Omit<FavoriteItem, 'id' | 'createdAt' | 'updatedAt' | 'status'> & { status?: WatchStatus },
+  ): { favorited: boolean; item?: FavoriteItem } {
     const id = `${item.siteKey}_${item.vodId}`;
     const matchesTarget = (f: FavoriteItem) =>
       f.id === id ||
@@ -461,19 +751,27 @@ class StoreService {
       this.save();
       return { favorited: false };
     }
-    const record: FavoriteItem = {
-      ...item,
-      id,
-      createdAt: Date.now(),
-    };
-    this.state.favorites = [record, ...this.state.favorites].slice(0, 500);
-    this.save();
+    const record = this.upsertFavorite({ ...item, status: item.status ?? 'want' });
     return { favorited: true, item: record };
   }
 
   removeFavorite(id: string): void {
     this.state.favorites = this.state.favorites.filter(f => f.id !== id);
     this.save();
+  }
+
+  // Watch Status Auto-Flow Settings
+  getWatchStatusSettings(): WatchStatusSettings {
+    return { ...this.state.watchStatusSettings };
+  }
+
+  updateWatchStatusSettings(patch: Partial<WatchStatusSettings>): WatchStatusSettings {
+    this.state.watchStatusSettings = normalizeWatchStatusSettings({
+      ...this.state.watchStatusSettings,
+      ...patch,
+    });
+    this.save();
+    return this.getWatchStatusSettings();
   }
 
   // TMDB Settings
@@ -669,12 +967,7 @@ class StoreService {
             Boolean(h && typeof h.siteKey === 'string' && typeof h.vodId === 'string' && typeof h.vodName === 'string'),
         )
       : [];
-    const incomingFavorites = Array.isArray(incomingRaw.favorites)
-      ? incomingRaw.favorites.filter(
-          (f): f is FavoriteItem =>
-            Boolean(f && typeof f.siteKey === 'string' && typeof f.vodId === 'string' && typeof f.vodName === 'string'),
-        )
-      : [];
+    const incomingFavorites = sanitizeFavorites(incomingRaw.favorites, incomingHistory);
 
     if (mode === 'replace') {
       const rawTmdb = (incomingRaw.tmdb ?? {}) as Partial<TMDBSettings>;
@@ -727,6 +1020,7 @@ class StoreService {
         },
         danmaku: normalizeDanmakuSettings(incomingRaw.danmaku),
         skipConfigs: sanitizeSkipConfigs(incomingRaw.skipConfigs),
+        watchStatusSettings: normalizeWatchStatusSettings(incomingRaw.watchStatusSettings),
       };
     } else {
       // merge: 保留现有数据，按 ID 合并（保留更新时间较新的记录）
@@ -757,16 +1051,26 @@ class StoreService {
         .slice(0, 200);
 
       const favMap = new Map<string, FavoriteItem>();
-      for (const f of this.state.favorites) favMap.set(f.id, f);
+      const favKeyOf = (f: FavoriteItem) =>
+        f.tmdbType && f.tmdbId ? `tmdb:${f.tmdbType}:${f.tmdbId}` : f.id;
+      for (const f of this.state.favorites) favMap.set(favKeyOf(f), f);
       for (const f of incomingFavorites) {
-        const id = f.id || `${f.siteKey}_${f.vodId}`;
-        if (!favMap.has(id)) {
-          favMap.set(id, { ...f, id });
+        const k = favKeyOf(f);
+        const prev = favMap.get(k);
+        if (!prev || (f.updatedAt ?? f.createdAt ?? 0) > (prev.updatedAt ?? prev.createdAt ?? 0)) {
+          favMap.set(k, f);
         }
       }
       this.state.favorites = [...favMap.values()]
-        .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+        .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
         .slice(0, 500);
+
+      if (incomingRaw.watchStatusSettings) {
+        this.state.watchStatusSettings = normalizeWatchStatusSettings({
+          ...this.state.watchStatusSettings,
+          ...incomingRaw.watchStatusSettings,
+        });
+      }
 
       if (incomingRaw.tmdb?.overrides && typeof incomingRaw.tmdb.overrides === 'object') {
         this.state.tmdb.overrides = { ...incomingRaw.tmdb.overrides, ...this.state.tmdb.overrides };

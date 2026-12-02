@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
-import { Clock, Heart, LogOut, Search, Settings, SlidersHorizontal } from 'lucide-react';
+import { Bookmark, Clock, LogOut, Search, Settings, SlidersHorizontal } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
 import { useSiteName } from '../lib/useDocumentTitle';
@@ -55,8 +55,8 @@ export function Navbar() {
             <span className="hidden sm:inline">历史</span>
           </NavLink>
           <NavLink to="/favorites" className={navClass}>
-            <Heart className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">收藏</span>
+            <Bookmark className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">片单</span>
           </NavLink>
           {config?.catNodeRunning && (
             <a

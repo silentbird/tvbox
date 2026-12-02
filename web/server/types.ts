@@ -129,6 +129,15 @@ export interface WatchHistoryItem {
   tmdbSeason?: number;
 }
 
+export type WatchStatus = 'want' | 'watching' | 'watched';
+
+export interface WatchStatusSettings {
+  /** 起播「想看」影片时自动转为「正在追」 */
+  autoMarkWatching: boolean;
+  /** 电影或剧集最后一集播完时自动标记为「已看」 */
+  autoMarkWatched: boolean;
+}
+
 export interface FavoriteItem {
   id: string; // `${siteKey}_${vodId}`
   siteKey: string;
@@ -137,7 +146,17 @@ export interface FavoriteItem {
   vodName: string;
   vodPic?: string;
   vodRemarks?: string;
+  status: WatchStatus;
+  /** 个人评分（1 ~ 10 分） */
+  personalRating?: number;
+  /** 个人短评（最多 300 字） */
+  note?: string;
+  /** 电影/剧集类型（便于片单筛选） */
+  mediaType?: TMDBMediaType;
+  /** 剧集总集数或已播集数快照 */
+  totalEpisodes?: number;
   createdAt: number;
+  updatedAt: number;
   tmdbType?: TMDBMediaType;
   tmdbId?: number;
   tmdbSeason?: number;
@@ -369,6 +388,7 @@ export interface StoredState {
   sitePrefs: SitePrefs;
   danmaku: DanmakuSettings;
   skipConfigs: Record<string, SkipConfig>;
+  watchStatusSettings: WatchStatusSettings;
 }
 
 export interface ConfigSnapshot {
