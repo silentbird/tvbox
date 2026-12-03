@@ -13,6 +13,7 @@ export type PanProvider =
   | '123'
   | 'yidong'
   | 'xunlei'
+  | 'guangya'
   | 'other_pan';
 
 export interface PanInfo {
@@ -85,6 +86,7 @@ const PAN_META: Record<PanProvider, { label: string; priority: number }> = {
   '123': { label: '123盘', priority: 55 },
   yidong: { label: '移动', priority: 50 },
   xunlei: { label: '迅雷', priority: 45 },
+  guangya: { label: '光鸭', priority: 42 },
   other_pan: { label: '网盘', priority: 40 },
 };
 
@@ -156,32 +158,47 @@ function tryDecodeBase64Snippet(raw: string): string {
   }
 }
 
-function detectPanProviderFromFlag(text: string): PanProvider | null {
+export function detectPanProviderFromFlag(text: string): PanProvider | null {
   if (!text) return null;
-  if (/夸克|quark/i.test(text)) return 'quark';
-  if (/百度|度盘|bdpan|baidu/i.test(text)) return 'baidu';
-  if (/(?:^|[^a-z])uc(?:[^a-z]|$)/i.test(text) || /优视/.test(text)) return 'uc';
-  if (/(?:^|[^0-9])115(?:[^0-9]|$)/.test(text)) return '115';
-  if (/阿里|alipan|aliyundrive/i.test(text)) return 'ali';
-  if (/天翼|tianyi|189云/i.test(text)) return 'tianyi';
+  if (/夸克|夸父|quark/i.test(text)) return 'quark';
+  if (/百度|度盘|嘟嘟|度度|bdpan|baidu/i.test(text)) return 'baidu';
+  if (/(?:^|[^a-z])uc(?:[^a-z]|$)/i.test(text) || /优视|优汐/.test(text)) return 'uc';
+  if (/(?:^|[^0-9])115(?:[^0-9]|$)/.test(text) || /pan115/i.test(text)) return '115';
+  if (/阿里|阿狸|小纸条|alipan|aliyundrive/i.test(text)) return 'ali';
+  if (/天翼|天意|189云|tianyi|pan189/i.test(text)) return 'tianyi';
   if (/123盘|123云|123pan|pan123/i.test(text)) return '123';
-  if (/移动|和彩云|caiyun|yidong|139云/i.test(text)) return 'yidong';
-  if (/迅雷|xunlei/i.test(text)) return 'xunlei';
+  if (/移动|和彩云|caiyun|yidong|139云|new139/i.test(text)) return 'yidong';
+  if (/迅雷|xunlei|thunder/i.test(text)) return 'xunlei';
+  if (/光鸭|guangya/i.test(text)) return 'guangya';
   if (/网盘|云盘/.test(text)) return 'other_pan';
   return null;
 }
 
-function detectPanProviderFromUrlOrToken(text: string): PanProvider | null {
+export function detectPanProviderFromUrlOrToken(text: string): PanProvider | null {
   if (!text) return null;
-  if (/pan\.quark\.cn|"providerId"\s*:\s*"quark"/i.test(text)) return 'quark';
-  if (/(?:pan|yun)\.baidu\.com|"providerId"\s*:\s*"baidu"/i.test(text)) return 'baidu';
+  if (
+    /pan\.quark\.cn|"providerId"\s*:\s*"quark"|"(?:share_fid_token|pdir_fid)"\s*:|"flag"\s*:\s*"夸父/i.test(
+      text,
+    )
+  ) {
+    return 'quark';
+  }
+  if (
+    /(?:pan|yun)\.baidu\.com|"providerId"\s*:\s*"baidu"/i.test(text) ||
+    (/"share_id"\s*:/i.test(text) && /"(?:surl|fs_id|seKey)"\s*:/i.test(text))
+  ) {
+    return 'baidu';
+  }
   if (/(?:drive|fast)\.uc\.cn|"providerId"\s*:\s*"uc"/i.test(text)) return 'uc';
-  if (/(?:115\.com|115cdn\.com|anxia\.com)|"providerId"\s*:\s*"115"/i.test(text)) return '115';
+  if (/(?:115\.com|115cdn\.com|anxia\.com)|"providerId"\s*:\s*"(?:115|pan115)"/i.test(text)) return '115';
   if (/(?:alipan|aliyundrive)\.com|"providerId"\s*:\s*"ali"/i.test(text)) return 'ali';
-  if (/cloud\.189\.cn|"providerId"\s*:\s*"tianyi"/i.test(text)) return 'tianyi';
-  if (/(?:123pan|123684|123865|123912)\.(?:com|cn)|"providerId"\s*:\s*"123"/i.test(text)) return '123';
-  if (/(?:caiyun|yun)\.139\.com|"providerId"\s*:\s*"yidong"/i.test(text)) return 'yidong';
-  if (/pan\.xunlei\.com|"providerId"\s*:\s*"xunlei"/i.test(text)) return 'xunlei';
+  if (/cloud\.189\.cn|"providerId"\s*:\s*"(?:tianyi|pan189)"/i.test(text)) return 'tianyi';
+  if (/(?:123pan|123684|123865|123912)\.(?:com|cn)|"providerId"\s*:\s*"(?:123|pan123)"/i.test(text)) {
+    return '123';
+  }
+  if (/(?:caiyun|yun)\.139\.com|"providerId"\s*:\s*"(?:yidong|new139)"/i.test(text)) return 'yidong';
+  if (/pan\.xunlei\.com|"providerId"\s*:\s*"(?:xunlei|thunder)"/i.test(text)) return 'xunlei';
+  if (/"providerId"\s*:\s*"guangya"/i.test(text)) return 'guangya';
   return null;
 }
 

@@ -3,6 +3,7 @@ import path from 'node:path';
 import type {
   TMDBDiscoverSortBy,
   TMDBEpisode,
+  TMDBEpisodeBrief,
   TMDBFilterParams,
   TMDBMediaType,
   TMDBPerson,
@@ -14,6 +15,7 @@ import { store } from './store.js';
 
 const BUILT_IN_API_KEY = '18ecaade61d81dcfbcfd19966163bd7b';
 const MATCHED_TTL_MS = 7 * 24 * 3600 * 1000;
+const AIRING_TTL_MS = 6 * 3600 * 1000;
 const UNMATCHED_TTL_MS = 24 * 3600 * 1000;
 
 interface CacheEntry {
@@ -727,6 +729,64 @@ class TMDBService {
     };
   }
 
+  private makeEpisodeBrief(raw?: {
+    season_number?: number;
+    episode_number?: number;
+    name?: string;
+    overview?: string;
+    air_date?: string | null;
+    still_path?: string | null;
+    runtime?: number | null;
+    episode_type?: string | null;
+  } | null): TMDBEpisodeBrief | undefined {
+    if (
+      !raw ||
+      typeof raw.season_number !== 'number' ||
+      typeof raw.episode_number !== 'number'
+    ) {
+      return undefined;
+    }
+    return {
+      seasonNumber: raw.season_number,
+      episodeNumber: raw.episode_number,
+      name: isPlaceholderEpisodeName(raw.name) ? undefined : raw.name?.trim() || undefined,
+      overview: raw.overview?.trim() ? raw.overview.trim() : undefined,
+      airDate: raw.air_date || undefined,
+      stillPath: raw.still_path || undefined,
+      runtime: raw.runtime && raw.runtime > 0 ? raw.runtime : undefined,
+      episodeType: raw.episode_type || undefined,
+    };
+  }
+
+  private isCacheFresh(entry: CacheEntry): boolean {
+    const age = Date.now() - entry.date;
+    if (!entry.metadata) {
+      return age < UNMATCHED_TTL_MS;
+    }
+    if (entry.metadata.mediaType === 'tv') {
+      // 旧版缓存缺少 status 字段时触发一次刷新以补齐连载状态与下集预告
+      if (entry.metadata.status === undefined) {
+        return false;
+      }
+      const nextAirDate = entry.metadata.nextEpisodeToAir?.airDate;
+      if (nextAirDate) {
+        const now = new Date();
+        const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        if (nextAirDate < today) {
+          return false;
+        }
+      }
+      const isOngoing =
+        entry.metadata.inProduction === true ||
+        Boolean(entry.metadata.nextEpisodeToAir) ||
+        entry.metadata.status === 'Returning Series' ||
+        entry.metadata.status === 'In Production' ||
+        entry.metadata.status === 'Planned';
+      return age < (isOngoing ? AIRING_TTL_MS : MATCHED_TTL_MS);
+    }
+    return age < MATCHED_TTL_MS;
+  }
+
   private async loadTV(id: number, season: number): Promise<VodMetadata> {
     const settings = this.getEffectiveSettings();
     const imageLanguages = `${settings.language.slice(0, 2)},en,ja,null`;
@@ -743,6 +803,30 @@ class TMDBService {
       first_air_date?: string;
       episode_run_time?: number[];
       number_of_episodes?: number;
+      number_of_seasons?: number;
+      status?: string;
+      in_production?: boolean;
+      last_episode_to_air?: {
+        season_number?: number;
+        episode_number?: number;
+        name?: string;
+        overview?: string;
+        air_date?: string | null;
+        still_path?: string | null;
+        runtime?: number | null;
+        episode_type?: string | null;
+      } | null;
+      next_episode_to_air?: {
+        season_number?: number;
+        episode_number?: number;
+        name?: string;
+        overview?: string;
+        air_date?: string | null;
+        still_path?: string | null;
+        runtime?: number | null;
+        episode_type?: string | null;
+      } | null;
+      networks?: Array<{ name?: string }>;
       original_language?: string;
       external_ids?: {
         imdb_id?: string | null;
@@ -904,6 +988,21 @@ class TMDBService {
       releaseDate: seasons.find(s => s.number === season)?.airDate || detail.first_air_date || undefined,
       runtime: detail.episode_run_time?.[0] ?? episodes[0]?.runtime,
       episodeCount,
+      status: detail.status || undefined,
+      inProduction: typeof detail.in_production === 'boolean' ? detail.in_production : undefined,
+      numberOfSeasons:
+        typeof detail.number_of_seasons === 'number' && detail.number_of_seasons > 0
+          ? detail.number_of_seasons
+          : seasons.length || undefined,
+      numberOfEpisodes:
+        typeof detail.number_of_episodes === 'number' && detail.number_of_episodes > 0
+          ? detail.number_of_episodes
+          : undefined,
+      lastEpisodeToAir: this.makeEpisodeBrief(detail.last_episode_to_air),
+      nextEpisodeToAir: this.makeEpisodeBrief(detail.next_episode_to_air),
+      networks: (detail.networks ?? [])
+        .map(n => n.name?.trim())
+        .filter((n): n is string => Boolean(n)),
       episodes,
       specials,
       cast: [...directors, ...actors],
@@ -1013,7 +1112,7 @@ class TMDBService {
     if (!this.isConfigured()) return null;
     const key = `tmdb|${type}:${id}|${type === 'tv' ? season : 0}|${this.getEffectiveSettings().language}`;
     const cached = this.readCache(key);
-    if (cached?.metadata && Date.now() - cached.date < MATCHED_TTL_MS) {
+    if (cached?.metadata && this.isCacheFresh(cached)) {
       return { ...cached.metadata, imageBase: this.getEffectiveSettings().imageBase };
     }
     try {
@@ -1041,13 +1140,10 @@ class TMDBService {
         : `${baseKey}|${this.getEffectiveSettings().language}`;
 
     const cached = this.readCache(cacheKeyWithSeason);
-    if (cached) {
-      const ttl = cached.metadata ? MATCHED_TTL_MS : UNMATCHED_TTL_MS;
-      if (Date.now() - cached.date < ttl) {
-        return cached.metadata
-          ? { ...cached.metadata, imageBase: this.getEffectiveSettings().imageBase }
-          : null;
-      }
+    if (cached && this.isCacheFresh(cached)) {
+      return cached.metadata
+        ? { ...cached.metadata, imageBase: this.getEffectiveSettings().imageBase }
+        : null;
     }
 
     const parsed = parseTitle(input.vodName);

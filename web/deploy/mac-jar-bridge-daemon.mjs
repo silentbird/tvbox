@@ -53,6 +53,236 @@ let lastUsedAt = null;
 let lastError = null;
 let lastHealth = null;
 let startPromise = null;
+const forwardedEmuPorts = new Map();
+
+function xmlEscape(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function readCatNodePanCookies() {
+  const cfgPath = path.join(DATA_DIR, 'catnode', 'wexfnwconfig.json');
+  if (!fs.existsSync(cfgPath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const pan = raw?.pan ?? {};
+    const quark = typeof pan.quark?.cookie === 'string' ? pan.quark.cookie.trim() : '';
+    const baidu = typeof pan.baidu?.cookie === 'string' ? pan.baidu.cookie.trim() : '';
+    const ucCookie = typeof pan.uc?.cookie === 'string' ? pan.uc.cookie.trim() : '';
+    const ucToken = typeof pan.uc?.token === 'string' ? pan.uc.token.trim() : '';
+    if (!quark && !baidu && !ucCookie && !ucToken) return null;
+    return { quark, baidu, ucCookie, ucToken };
+  } catch {
+    return null;
+  }
+}
+
+async function syncCatNodePanCookies(adbBin, serial) {
+  const cookies = readCatNodePanCookies();
+  if (!cookies) return { synced: false, providers: [] };
+
+  const providers = [];
+  if (cookies.quark) providers.push('quark');
+  if (cookies.baidu) providers.push('baidu');
+  if (cookies.ucCookie || cookies.ucToken) providers.push('uc');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tvbox-pan-sync-'));
+  try {
+    const pushText = async (remotePath, content) => {
+      if (!content) return;
+      const localFile = path.join(tmpDir, `${crypto.randomBytes(4).toString('hex')}.txt`);
+      fs.writeFileSync(localFile, content, 'utf8');
+      const remoteDir = path.posix.dirname(remotePath);
+      await runAdb(adbBin, ['-s', serial, 'shell', `mkdir -p "${remoteDir}"`], 5_000).catch(() => {});
+      await runAdb(adbBin, ['-s', serial, 'push', localFile, remotePath], 10_000).catch(() => {});
+    };
+
+    const kvLines = [];
+    if (cookies.quark) kvLines.push(`quark=${cookies.quark}`);
+    if (cookies.ucCookie) kvLines.push(`uc=${cookies.ucCookie}`);
+    if (cookies.baidu) kvLines.push(`baidu=${cookies.baidu}`);
+    if (kvLines.length > 0) {
+      const cloudDriveText = `${kvLines.join('\n')}\n`;
+      await pushText('/sdcard/tvfan/Cloud-drive.txt', cloudDriveText);
+      await pushText('/sdcard/TV/tvfan/Cloud-drive.txt', cloudDriveText);
+      await pushText('/sdcard/TVBox/tvfan/Cloud-drive.txt', cloudDriveText);
+    }
+
+    await pushText('/sdcard/TVBox/quark_cookie.txt', cookies.quark);
+    await pushText('/sdcard/TV/quark_cookie.txt', cookies.quark);
+    await pushText('/sdcard/TVBox/baidu.txt', cookies.baidu);
+    await pushText('/sdcard/TV/baidu_cookie.txt', cookies.baidu);
+    await pushText('/sdcard/TVBox/uc_cookie.txt', cookies.ucCookie);
+    await pushText('/sdcard/TV/uc_cookie.txt', cookies.ucCookie);
+    await pushText('/sdcard/TVBox/uc_token.txt', cookies.ucToken);
+    await pushText('/sdcard/TV/uc_token.txt', cookies.ucToken);
+
+    // 同步至 spUtils.xml（饭太硬系 JAR 爬虫读取 quark_ck 等配置）
+    try {
+      let xml = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n</map>\n";
+      try {
+        const existing = await runAdb(
+          adbBin,
+          ['-s', serial, 'shell', `run-as ${ANDROID_PACKAGE} cat shared_prefs/spUtils.xml`],
+          5_000,
+        );
+        if (existing.includes('<map')) xml = existing;
+      } catch {
+        await runAdb(
+          adbBin,
+          ['-s', serial, 'shell', `run-as ${ANDROID_PACKAGE} mkdir -p shared_prefs`],
+          5_000,
+        ).catch(() => {});
+      }
+      const updates = {
+        quark_ck: cookies.quark,
+        quark_cookie: cookies.quark,
+        uc_ck: cookies.ucCookie,
+        uc_cookie: cookies.ucCookie,
+        baidu_ck: cookies.baidu,
+        baidu_cookie: cookies.baidu,
+        bd_ck: cookies.baidu,
+        bd_cookie: cookies.baidu,
+        dudu_ck: cookies.baidu,
+      };
+      for (const [k, v] of Object.entries(updates)) {
+        if (!v) continue;
+        const escaped = xmlEscape(v);
+        const re = new RegExp(`<string name="${k}">[\\s\\S]*?</string>`);
+        if (re.test(xml)) {
+          xml = xml.replace(re, `<string name="${k}">${escaped}</string>`);
+        } else {
+          xml = xml.replace('</map>', `    <string name="${k}">${escaped}</string>\n</map>`);
+        }
+      }
+      const b64 = Buffer.from(xml, 'utf8').toString('base64');
+      await runAdb(
+        adbBin,
+        [
+          '-s',
+          serial,
+          'shell',
+          `run-as ${ANDROID_PACKAGE} sh -c "echo ${b64} | base64 -d > shared_prefs/spUtils.xml"`,
+        ],
+        8_000,
+      );
+    } catch {
+      // ignore if app data dir not yet created
+    }
+
+    console.log(`[mac-jar-daemon] 已同步 CatNode 网盘 Cookie 到模拟器 (${providers.join(', ')})`);
+    return { synced: true, providers };
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function ensureEmuPortForward(emuPort) {
+  if (!Number.isInteger(emuPort) || emuPort < 1024 || emuPort > 65535) {
+    throw new Error(`Invalid emulator port: ${emuPort}`);
+  }
+  if (emuPort === DEVICE_SERVER_PORT) return LOCAL_FORWARD_PORT;
+  const cached = forwardedEmuPorts.get(emuPort);
+  if (cached) return cached;
+  const adbBin = resolveAdbBin();
+  const serial = activeSerial || (adbBin ? await findBootedEmulatorSerial(adbBin) : null);
+  if (!adbBin || !serial) {
+    throw new Error('无头模拟器未就绪，无法建立端口转发');
+  }
+  const localPort = 20000 + (emuPort % 10000);
+  await runAdb(adbBin, ['-s', serial, 'forward', `tcp:${localPort}`, `tcp:${emuPort}`], 8_000);
+  forwardedEmuPorts.set(emuPort, localPort);
+  return localPort;
+}
+
+function guessContentTypeFromPath(reqPath, rawType) {
+  const lowerType = String(rawType || '').toLowerCase();
+  if (lowerType && !lowerType.includes('oct-stream') && !lowerType.includes('octet-stream')) {
+    return rawType;
+  }
+  let cleanPath = reqPath.split('?')[0];
+  try {
+    cleanPath = decodeURIComponent(cleanPath);
+  } catch {
+    // ignore
+  }
+  cleanPath = cleanPath.toLowerCase();
+  if (cleanPath.endsWith('.mp4') || cleanPath.endsWith('.m4v')) return 'video/mp4';
+  if (cleanPath.endsWith('.mkv')) return 'video/x-matroska';
+  if (cleanPath.endsWith('.webm')) return 'video/webm';
+  if (cleanPath.endsWith('.m3u8')) return 'application/vnd.apple.mpegurl';
+  if (cleanPath.endsWith('.ts')) return 'video/mp2t';
+  return 'application/octet-stream';
+}
+
+function streamProxyToLocalPort(localPort, targetPath, req, res) {
+  const reqHeaders = {};
+  for (const key of ['range', 'accept', 'user-agent', 'referer', 'cookie']) {
+    if (req.headers[key]) reqHeaders[key] = req.headers[key];
+  }
+  const upstreamReq = http.request(
+    {
+      hostname: '127.0.0.1',
+      port: localPort,
+      path: targetPath,
+      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+      headers: reqHeaders,
+      insecureHTTPParser: true,
+    },
+    upstreamRes => {
+      const outHeaders = {};
+      const hasTransferEncoding = Boolean(upstreamRes.headers['transfer-encoding']);
+      for (const [k, v] of Object.entries(upstreamRes.headers)) {
+        if (v === undefined) continue;
+        const lk = k.toLowerCase();
+        if (lk === 'transfer-encoding' || lk === 'connection') continue;
+        // GoProxy 有时同时输出 Content-Length 与 Transfer-Encoding: chunked，按规范仅保留实际分片长度或去掉冲突的 Content-Length
+        if (lk === 'content-length' && hasTransferEncoding) {
+          const cr = upstreamRes.headers['content-range'];
+          const m = typeof cr === 'string' ? cr.match(/bytes\s+(\d+)-(\d+)\//i) : null;
+          if (m) {
+            outHeaders['content-length'] = String(Number(m[2]) - Number(m[1]) + 1);
+          }
+          continue;
+        }
+        outHeaders[k] = v;
+      }
+      outHeaders['content-type'] = guessContentTypeFromPath(
+        targetPath,
+        outHeaders['content-type'] || upstreamRes.headers['content-type'],
+      );
+      let statusCode = upstreamRes.statusCode || 200;
+      if (statusCode === 200 && req.headers.range && upstreamRes.headers['content-range']) {
+        statusCode = 206;
+      }
+      res.writeHead(statusCode, outHeaders);
+      if (req.method === 'HEAD') {
+        upstreamRes.resume();
+        res.end();
+        return;
+      }
+      upstreamRes.pipe(res);
+    },
+  );
+  upstreamReq.on('error', err => {
+    if (!res.headersSent) {
+      sendJson(res, 502, { ok: false, error: `模拟器流代理连接失败: ${err.message}` });
+    } else {
+      res.destroy();
+    }
+  });
+  req.on('close', () => {
+    if (!res.writableEnded) upstreamReq.destroy();
+  });
+  upstreamReq.end();
+}
 
 function resolveSdkRoot() {
   if (process.env.ANDROID_HOME) return process.env.ANDROID_HOME;
@@ -326,6 +556,8 @@ async function doStartEmulator() {
       await runAdb(adbBin, ['-s', serial, 'install', '-r', '-g', apk], 90_000);
     }
 
+    await syncCatNodePanCookies(adbBin, serial).catch(() => {});
+
     try {
       await runAdb(adbBin, ['-s', serial, 'shell', 'am', 'start-foreground-service', '-n', BRIDGE_SERVICE], 10_000);
     } catch {
@@ -384,6 +616,7 @@ async function stopEmulator() {
   }
   child = null;
   activeSerial = null;
+  forwardedEmuPorts.clear();
   state = 'stopped';
   startedAt = null;
   lastUsedAt = null;
@@ -487,7 +720,7 @@ const server = http.createServer(async (req, res) => {
       lastUsedAt = Date.now();
       const upstream = await fetch(`http://127.0.0.1:${LOCAL_FORWARD_PORT}/bridge/spider`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(45_000),
       });
@@ -497,21 +730,33 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 透明转发 Android 模拟器内爬虫的 /proxy* 流媒体代理请求
+    if (req.method === 'POST' && pathname === '/sync-pan-cookies') {
+      const adbBin = resolveAdbBin();
+      const serial = activeSerial || (adbBin ? await findBootedEmulatorSerial(adbBin) : null);
+      if (!adbBin || !serial) {
+        sendJson(res, 503, { ok: false, error: '无头安卓模拟器未运行' });
+        return;
+      }
+      const result = await syncCatNodePanCookies(adbBin, serial);
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    // 透明流式转发 Android 模拟器内爬虫的 /proxy* 流媒体代理请求（支持 Range 与大文件流式传输）
     if (pathname.startsWith('/proxy')) {
       lastUsedAt = Date.now();
-      const target = `http://127.0.0.1:${LOCAL_FORWARD_PORT}${req.url}`;
-      const upstream = await fetch(target, {
-        method: req.method,
-        signal: AbortSignal.timeout(30_000),
-      });
-      const headers = {};
-      upstream.headers.forEach((v, k) => {
-        if (k.toLowerCase() !== 'transfer-encoding') headers[k] = v;
-      });
-      res.writeHead(upstream.status, headers);
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      res.end(buf);
+      streamProxyToLocalPort(LOCAL_FORWARD_PORT, `${urlObj.pathname}${urlObj.search}`, req, res);
+      return;
+    }
+
+    // 透明流式转发模拟器内其它本地端口（如 GoProxy 6677 / AiWex 动态端口）
+    const emuMatch = pathname.match(/^\/emu-proxy\/(\d+)(\/.*)?$/);
+    if (emuMatch) {
+      lastUsedAt = Date.now();
+      const emuPort = Number.parseInt(emuMatch[1], 10);
+      const localPort = await ensureEmuPortForward(emuPort);
+      const subPath = `${emuMatch[2] || '/'}${urlObj.search || ''}`;
+      streamProxyToLocalPort(localPort, subPath, req, res);
       return;
     }
 

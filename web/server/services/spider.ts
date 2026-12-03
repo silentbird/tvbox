@@ -11,6 +11,7 @@ import type {
   VodPlayItem,
   VodPlaySource,
 } from '../types.js';
+import { baiduPanService, parseBaiduSharePayload } from './baiduPan.js';
 import { catNodeRuntime } from './catnode.js';
 import { cmsXmlCategory, cmsXmlDetail, cmsXmlHome, cmsXmlSearch } from './cmsXml.js';
 import { configService, isSiteExecutable } from './config.js';
@@ -254,9 +255,22 @@ class SpiderService {
   ): PlayerContent {
     const mapUrl = replaceHost ?? ((u: string) => u);
     let header: Record<string, string> | undefined;
+    let rawHeaderObj: Record<string, unknown> | null = null;
     if (data.header && typeof data.header === 'object' && !Array.isArray(data.header)) {
+      rawHeaderObj = data.header as Record<string, unknown>;
+    } else if (typeof data.header === 'string' && data.header.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(data.header) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          rawHeaderObj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // ignore invalid json header string
+      }
+    }
+    if (rawHeaderObj) {
       header = {};
-      for (const [k, v] of Object.entries(data.header as Record<string, unknown>)) {
+      for (const [k, v] of Object.entries(rawHeaderObj)) {
         header[k] = String(v);
       }
     }
@@ -297,6 +311,10 @@ class SpiderService {
       danmaku = m?.[1] ? decodeURIComponent(m[1]) : undefined;
     }
 
+    const rawMessage = [data.errMsg, data.msg, data.message]
+      .find(v => typeof v === 'string' && v.trim().length > 0);
+    const message = typeof rawMessage === 'string' ? rawMessage.trim() : undefined;
+
     return {
       url: mappedUrl,
       header,
@@ -304,6 +322,7 @@ class SpiderService {
       flag,
       danmaku,
       format: typeof data.format === 'string' ? data.format : undefined,
+      message,
       subs,
     };
   }
@@ -616,6 +635,13 @@ class SpiderService {
       });
   }
 
+  getJarSearchableSites(): SiteBean[] {
+    const disabled = new Set(store.getSitePrefs().disabledKeys);
+    return configService
+      .getSites()
+      .filter(s => !disabled.has(s.key) && s.searchable === 1 && s.runtime === 'android-jar');
+  }
+
   async aggregateSearch(keyword: string, limitPerSite = 12): Promise<Array<{ siteKey: string; siteName: string; items: MovieItem[]; error?: string }>> {
     const searchable = this.getSearchableSites();
 
@@ -698,11 +724,49 @@ class SpiderService {
     }
 
     if (site.runtime === 'android-jar') {
+      // 饭太硬等加密 JAR 爬虫的百度网盘（嘟嘟）线路在无头模拟器内无法弹扫码窗口，
+      // 识别到百度分享 JSON 载荷时直接复用 CatNode 配置中心的百度 Cookie 转存并取高速直链
+      const baiduPayload = parseBaiduSharePayload(id, flag);
+      if (baiduPayload) {
+        if (!baiduPanService.hasCookie()) {
+          return {
+            url: '',
+            parse: 0,
+            flag,
+            message: '百度网盘未配置，请先在网盘配置中心扫码登录百度网盘',
+            subs: [],
+          };
+        }
+        try {
+          return await baiduPanService.resolveShareToPlay(baiduPayload, flag);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[spider] 百度网盘直连解析失败 (${site.name}/${flag}): ${msg}`);
+          if (/授权已失效|未配置|分享链接已失效|容量不足/.test(msg)) {
+            return {
+              url: '',
+              parse: 0,
+              flag,
+              message: msg,
+              subs: [],
+            };
+          }
+          // 其他未知异常再回退到 JAR 桥接尝试
+        }
+      }
+
       const { data, bridgeUrl, proxyPort } = await jarBridgeService.callSpider(site, 'play', { flag, id });
       const localOrigin = `http://127.0.0.1:${proxyPort}`;
       const localhostOrigin = `http://localhost:${proxyPort}`;
       return this.normalizePlayResult(data, flag, u =>
-        u.replaceAll(localOrigin, bridgeUrl).replaceAll(localhostOrigin, bridgeUrl),
+        u
+          .replaceAll(localOrigin, bridgeUrl)
+          .replaceAll(localhostOrigin, bridgeUrl)
+          .replace(/^http:\/\/(?:127\.0\.0\.1|localhost):(\d+)(\/.*)?$/i, (_m, p: string, rest?: string) =>
+            Number(p) === proxyPort
+              ? `${bridgeUrl}${rest ?? ''}`
+              : `${bridgeUrl}/emu-proxy/${p}${rest ?? '/'}`,
+          ),
       );
     }
 

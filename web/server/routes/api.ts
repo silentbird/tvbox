@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { aiMatcherService } from '../services/aiMatcher.js';
 import {
@@ -27,6 +28,7 @@ import { proxyService, SsrfBlockedError } from '../services/proxy.js';
 import { ratingsService } from '../services/ratings.js';
 import { sourceStore, type SourceStoreEntry } from '../services/sourceStore.js';
 import { spiderService } from '../services/spider.js';
+import { tmdbScanJobService, type ScanJobMode } from '../services/tmdbScanJob.js';
 import { store } from '../services/store.js';
 import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
 import { registerLiveRoutes } from './liveApi.js';
@@ -42,6 +44,132 @@ import type {
   WatchStatus,
   WatchStatusSettings,
 } from '../types.js';
+
+const __apiFilename = fileURLToPath(import.meta.url);
+const __apiDirname = path.dirname(__apiFilename);
+
+function isPublicDirectUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '::1' ||
+      host === 'host.docker.internal' ||
+      host.endsWith('.local') ||
+      host.endsWith('.localhost') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** 零依赖生成标准 PKZIP（STORE 模式），用于动态打包下载浏览器直连扩展 */
+function buildStoredZip(files: Array<{ name: string; data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const nameBuf = Buffer.from(file.name, 'utf8');
+    const data = file.data;
+    const sum = crc32(data);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(sum, 14);
+    localHeader.writeUInt32LE(data.length, 18);
+    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, data);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(sum, 16);
+    centralHeader.writeUInt32LE(data.length, 20);
+    centralHeader.writeUInt32LE(data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + data.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+function resolveExtensionSourceDir(): string | null {
+  const candidates = [
+    path.resolve(__apiDirname, '../../dist/direct-play-extension'),
+    path.resolve(__apiDirname, '../../public/direct-play-extension'),
+    path.resolve(process.cwd(), 'dist/direct-play-extension'),
+    path.resolve(process.cwd(), 'public/direct-play-extension'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'manifest.json'))) {
+      return dir;
+    }
+  }
+  return null;
+}
 
 function getLanAddresses(port: number): string[] {
   const interfaces = os.networkInterfaces();
@@ -70,7 +198,7 @@ const BENIGN_BROWSER_HEADERS = new Set([
 ]);
 
 const SPECIAL_UA_PATTERN =
-  /quark|ucbrowser|netdisk|baidu|aliyundrive|alipan|115|pikpak|tvbox|okhttp|dalvik|exoplayer|vlc|potplayer|lavf|ffmpeg|curl|wget|python|node|dart|flutter/i;
+  /quark|ucbrowser|netdisk|baidu|aliyundrive|alipan|115|pikpak|tvbox|okhttp|dalvik|exoplayer|androidxmedia3|media3|vlc|potplayer|lavf|ffmpeg|curl|wget|python|node|dart|flutter/i;
 
 /** 判断是否包含浏览器无法自带/跨域伪造的必需请求头（Cookie / Referer / 特殊客户端 UA 等） */
 function requiresProxyHeaders(headers?: Record<string, string>): boolean {
@@ -339,6 +467,8 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   app.post('/api/jar-bridge/stop', async () => jarBridgeService.stop());
 
+  app.post('/api/jar-bridge/sync-pan-cookies', async () => jarBridgeService.syncPanCookies());
+
   app.post('/api/config/site', async req => {
     const body = (req.body ?? {}) as { siteKey?: string | null };
     return configService.setCurrentSiteKey(body.siteKey ?? null);
@@ -496,13 +626,16 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   // SSE 流式并发搜索全部站点，每完成一个站点立刻推送结果（供 TMDB 搜索页和详情页找源实时展示进度）
   app.get('/api/spider/search/stream', async (req, reply) => {
-    const query = req.query as { keyword?: string };
+    const query = req.query as { keyword?: string; onlyJar?: string };
     const keyword = (query.keyword || '').trim();
+    const onlyJar = query.onlyJar === '1' || query.onlyJar === 'true';
     if (!keyword) {
       reply.code(400).send({ error: '请输入搜索关键词' });
       return;
     }
-    store.addSearchHistory(keyword);
+    if (!onlyJar) {
+      store.addSearchHistory(keyword);
+    }
 
     reply.hijack();
     const raw = reply.raw;
@@ -523,7 +656,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       raw.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
-    const sites = spiderService.getSearchableSites();
+    const sites = onlyJar ? spiderService.getJarSearchableSites() : spiderService.getSearchableSites();
     const total = sites.length;
     sendEvent({ type: 'start', total });
 
@@ -535,7 +668,8 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
     let finished = 0;
     let cursor = 0;
-    const concurrency = Math.min(8, total);
+    const concurrency = Math.min(onlyJar ? 4 : 8, total);
+    const timeoutMs = onlyJar ? 20_000 : 10_000;
 
     const worker = async () => {
       while (!closed) {
@@ -547,7 +681,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         try {
           items = await Promise.race([
             spiderService.search(site.key, keyword, true, 1),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000)),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs)),
           ]);
         } catch (err) {
           error = err instanceof Error ? err.message : String(err);
@@ -629,7 +763,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     try {
       const content = await spiderService.play(body.siteKey, body.flag ?? '', body.id);
       if (!content.url) {
-        reply.code(404).send({ error: '该剧集未能解析出有效播放地址' });
+        reply.code(404).send({ error: content.message || '该剧集未能解析出有效播放地址' });
         return;
       }
 
@@ -679,10 +813,16 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         body.probe ? transcodeService.probe(session) : Promise.resolve(null),
       ]);
 
+      const rawHeaders =
+        isPublicDirectUrl(finalUrl) && finalHeaders && Object.keys(finalHeaders).length > 0
+          ? finalHeaders
+          : undefined;
+
       return {
         sessionId: session.id,
         proxyUrl: `/api/proxy/stream/${session.id}`,
         rawUrl: finalUrl,
+        rawHeaders,
         hasCustomHeaders: requiresProxyHeaders(finalHeaders),
         streamType,
         parse: content.parse,
@@ -1246,13 +1386,153 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       type?: TMDBMediaType;
       id?: number;
       entry?: SourceStoreEntry;
+      mergeSeasons?: boolean;
     };
     if ((body.type !== 'movie' && body.type !== 'tv') || !Number.isFinite(body.id) || !body.entry) {
       reply.code(400).send({ error: '参数无效' });
       return;
     }
-    const saved = sourceStore.save(body.type, body.id!, body.entry);
+    const saved = body.mergeSeasons
+      ? sourceStore.mergeSave(body.type, body.id!, body.entry)
+      : sourceStore.save(body.type, body.id!, body.entry);
     return { entry: saved };
+  });
+
+  app.patch('/api/tmdb/sources/cache/selection', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      type?: TMDBMediaType;
+      id?: number;
+      seasonKey?: string;
+      selection?: { sourceId: string; flagIdx: number };
+    };
+    if (
+      (body.type !== 'movie' && body.type !== 'tv') ||
+      !Number.isFinite(body.id) ||
+      !body.seasonKey ||
+      !body.selection?.sourceId
+    ) {
+      reply.code(400).send({ error: '参数无效' });
+      return;
+    }
+    const saved = sourceStore.updateSelection(body.type, body.id!, body.seasonKey, body.selection);
+    return { ok: Boolean(saved) };
+  });
+
+  // TMDB 详情页后台片源检索任务（服务端托管：返回、刷新、关页都不会中断，重新进入自动接管进度）
+  app.get('/api/tmdb/scan/active', async () => {
+    return { jobs: tmdbScanJobService.getActiveJobs() };
+  });
+
+  app.get('/api/tmdb/scan/status', async (req, reply) => {
+    const query = req.query as { type?: string; id?: string };
+    const mediaType: TMDBMediaType | null =
+      query.type === 'movie' || query.type === 'tv' ? query.type : null;
+    const id = Number.parseInt(query.id || '', 10);
+    if (!mediaType || !Number.isFinite(id)) {
+      reply.code(400).send({ error: '缺少有效的 type 或 id' });
+      return;
+    }
+    return { job: tmdbScanJobService.getJobSummary(`${mediaType}_${id}`) };
+  });
+
+  app.post('/api/tmdb/scan/start', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      type?: TMDBMediaType;
+      id?: number;
+      season?: number;
+      title?: string;
+      keyword?: string;
+      mode?: ScanJobMode;
+      force?: boolean;
+    };
+    const keyword = (body.keyword || '').trim();
+    if (
+      (body.type !== 'movie' && body.type !== 'tv') ||
+      !Number.isFinite(body.id) ||
+      !keyword
+    ) {
+      reply.code(400).send({ error: '缺少有效的检索参数' });
+      return;
+    }
+    const mode: ScanJobMode = body.mode === 'jar' ? 'jar' : 'full';
+    const job = tmdbScanJobService.startJob({
+      mediaType: body.type,
+      tmdbId: body.id!,
+      season: Math.max(1, Number(body.season || 1) || 1),
+      title: (body.title || keyword).trim(),
+      keyword,
+      mode,
+      force: Boolean(body.force),
+    });
+    return { job };
+  });
+
+  app.post('/api/tmdb/scan/cancel', async (req, reply) => {
+    const body = (req.body ?? {}) as { workKey?: string; type?: TMDBMediaType; id?: number };
+    const workKey =
+      body.workKey ||
+      ((body.type === 'movie' || body.type === 'tv') && Number.isFinite(body.id)
+        ? `${body.type}_${body.id}`
+        : '');
+    if (!workKey) {
+      reply.code(400).send({ error: '缺少 workKey' });
+      return;
+    }
+    return { ok: tmdbScanJobService.cancelJob(workKey) };
+  });
+
+  app.get('/api/tmdb/scan/stream', async (req, reply) => {
+    const query = req.query as { workKey?: string; type?: string; id?: string };
+    const workKey =
+      (query.workKey || '').trim() ||
+      ((query.type === 'movie' || query.type === 'tv') && Number.isFinite(Number(query.id))
+        ? `${query.type}_${Number(query.id)}`
+        : '');
+    if (!workKey) {
+      reply.code(400).send({ error: '缺少 workKey' });
+      return;
+    }
+
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    let closed = false;
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (closed || raw.writableEnded) return;
+      raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const unsub = tmdbScanJobService.subscribe(workKey, evt => {
+      sendEvent(evt as unknown as Record<string, unknown>);
+      if (
+        evt.type === 'done' ||
+        evt.type === 'error' ||
+        evt.type === 'cancelled' ||
+        (evt.type === 'snapshot' &&
+          evt.job.state !== 'starting' &&
+          evt.job.state !== 'searching')
+      ) {
+        if (!raw.writableEnded) raw.end();
+      }
+    });
+
+    if (!unsub) {
+      sendEvent({ type: 'none', workKey });
+      if (!raw.writableEnded) raw.end();
+      return;
+    }
+
+    // 客户端断开仅取消订阅，绝不中止服务端后台任务
+    req.raw.on('close', () => {
+      closed = true;
+      unsub();
+    });
   });
 
   // TMDB 热门发现榜单（趋势 / 热门电影 / 热门剧集 / 高分电影 / 高分剧集）
@@ -1803,6 +2083,30 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       metadata,
     });
     return { matches };
+  });
+
+  // 打包下载浏览器直连扩展（Chrome / Edge MV3，自动注入网盘播放请求头实现 0 服务器流量）
+  app.get('/api/extension/direct-play.zip', async (_req, reply) => {
+    const extDir = resolveExtensionSourceDir();
+    if (!extDir) {
+      reply.code(404).send({ error: '未找到直连扩展文件目录' });
+      return;
+    }
+    const entries = fs
+      .readdirSync(extDir, { withFileTypes: true })
+      .filter(ent => ent.isFile() && !ent.name.startsWith('.'))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const files = entries.map(ent => ({
+      name: `cinebox-direct-play-extension/${ent.name}`,
+      data: fs.readFileSync(path.join(extDir, ent.name)),
+    }));
+    const zipBuf = buildStoredZip(files);
+    reply
+      .code(200)
+      .header('Content-Type', 'application/zip')
+      .header('Content-Disposition', 'attachment; filename="cinebox-direct-play-extension.zip"')
+      .header('Cache-Control', 'no-cache')
+      .send(zipBuf);
   });
 
   await registerLiveRoutes(app);

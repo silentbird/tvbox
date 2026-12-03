@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+} from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -10,15 +18,18 @@ import {
   Play,
   RefreshCw,
   Search,
+  Smartphone,
   User,
   X,
 } from 'lucide-react';
-import { api, subscribeSiteSearch, tmdbImageUrl } from '../lib/api';
+import { api, tmdbImageUrl } from '../lib/api';
 import { formatDuration } from '../lib/player';
+import { getTmdbWorkKey, tmdbScanManager } from '../lib/tmdbScanManager';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { buildWatchStatusIndex, lookupWatchFavorite } from '../lib/watchStatus';
 import {
   checkEpisodeMismatch,
+  groupEpisodesByTmdb,
   matchEpisodeRef,
   matchSource,
   shouldNumberByOrder,
@@ -35,17 +46,19 @@ import {
 } from '../lib/sourceRanking';
 import { EpisodeShelf, TMDBPlaceholderShelf } from '../components/EpisodeShelf';
 import { MultiRatingBar } from '../components/MultiRatingBar';
+import { TvScheduleStatusPill, TvScheduleStrip } from '../components/TvScheduleBanner';
 import { WatchStatusControl } from '../components/WatchStatusControl';
+import { computeTvSeasonSchedule } from '../lib/tvSchedule';
 import type {
   MovieItem,
-  SourceStoreEntry,
-  StoredResolvedSource,
-  StoredSourceHit,
   TMDBMediaType,
   TMDBSearchItem,
   VodInfo,
   WatchStatus,
 } from '../lib/types';
+
+const EMPTY_CANDIDATES: MovieItem[] = [];
+const EMPTY_PROGRESS = { finished: 0, total: 0 };
 
 interface RouterState {
   searchItem?: TMDBSearchItem;
@@ -93,26 +106,6 @@ function formatRelativeTime(ts: number | null): string {
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
   return `${Math.floor(diffSec / 86400)} 天前`;
-}
-
-function hitToMovie(h: StoredSourceHit): MovieItem {
-  return {
-    vod_id: h.vodId,
-    vod_name: h.vodName,
-    vod_year: h.vodYear,
-    sourceKey: h.siteKey,
-    sourceName: h.siteName,
-  };
-}
-
-function movieToHit(m: MovieItem): StoredSourceHit {
-  return {
-    siteKey: m.sourceKey || '',
-    siteName: m.sourceName,
-    vodId: m.vod_id,
-    vodName: m.vod_name,
-    vodYear: m.vod_year,
-  };
 }
 
 export function TMDBDetailPage() {
@@ -183,36 +176,32 @@ export function TMDBDetailPage() {
   const meta = tmdbRes?.metadata ?? null;
   useDocumentTitle(meta?.title || state.searchItem?.title || undefined);
 
-  // 服务端持久化缓存（对应 iOS SourceStore）
-  const savedEntryRef = useRef<SourceStoreEntry | null>(null);
-  const [cacheHydrated, setCacheHydrated] = useState(false);
-  const [lastSearchDate, setLastSearchDate] = useState<number | null>(null);
-  const [cachedSiteCount, setCachedSiteCount] = useState<number>(0);
-
-  // 全季候选池 & 检索状态
-  const [allCandidates, setAllCandidates] = useState<MovieItem[]>(() => state.candidates ?? []);
-  const [hasSearchedSites, setHasSearchedSites] = useState<boolean>(false);
-  const [searchingSites, setSearchingSites] = useState(false);
-  const [searchProgress, setSearchProgress] = useState({ finished: 0, total: 0 });
-  const [customSearchQuery, setCustomSearchQuery] = useState<string | null>(null);
-  const [searchEpoch, setSearchEpoch] = useState(0);
-
-  // 已拉回详情的片源池（按 `${siteKey}|${vodId}` 缓存）
-  const detailCacheRef = useRef<Map<string, { siteKey: string; siteName: string; info: VodInfo }>>(
-    new Map(),
+  // 绑定全局后台检索会话（返回或切页后检索、拉详情、写缓存均在后台继续，重进秒接管进度）
+  const workKey = Number.isFinite(tmdbId) ? getTmdbWorkKey(mediaType, tmdbId) : '';
+  const scanSnap = useSyncExternalStore(
+    useCallback(
+      cb => (workKey ? tmdbScanManager.subscribeWork(workKey, cb) : () => {}),
+      [workKey],
+    ),
+    useCallback(
+      () => (workKey ? tmdbScanManager.getSnapshot(workKey) : null),
+      [workKey],
+    ),
   );
-  const requestedSetRef = useRef<Set<string>>(new Set());
-  const mountedRef = useRef(true);
-  const batchSessionRef = useRef(0);
-  const [detailCacheVersion, setDetailCacheVersion] = useState(0);
-  const [loadingDetailBatches, setLoadingDetailBatches] = useState(0);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const cacheHydrated = scanSnap?.cacheHydrated ?? false;
+  const lastSearchDate = scanSnap?.lastSearchDate ?? null;
+  const cachedSiteCount = scanSnap?.siteCount ?? 0;
+  const allCandidates = scanSnap?.candidates ?? EMPTY_CANDIDATES;
+  const hasSearchedSites = scanSnap?.hasSearchedSites ?? false;
+  const searchingSites = scanSnap?.searchingSites ?? false;
+  const searchProgress = scanSnap?.searchProgress ?? EMPTY_PROGRESS;
+  const customSearchQuery = scanSnap?.customKeyword ?? null;
+  const detailCacheVersion = scanSnap?.detailCacheVersion ?? 0;
+  const loadingDetails = (scanSnap?.loadingDetailBatches ?? 0) > 0;
+  const jarSupplementPhase = scanSnap?.jarPhase ?? 'idle';
+  const jarSupplementProgress = scanSnap?.jarProgress ?? EMPTY_PROGRESS;
+  const jarSupplementMsg = scanSnap?.jarMsg ?? null;
 
   // 选中的片源与线路（selectedFlagIdx 为 null 时自动取排序最佳线路）
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
@@ -230,109 +219,33 @@ export function TMDBDetailPage() {
   const [aiMatches, setAiMatches] = useState<Record<string, string>>({});
   const [isAiMatching, setIsAiMatching] = useState(false);
 
-  // 第一步：进入作品时先从服务端读取持久化片源缓存（刷新页面秒开，不重搜 90+ 站点！）
+  // Android JAR 站点状态查询
+  const { data: jarBridgeStatus } = useQuery({
+    queryKey: ['jar-bridge', 'status'],
+    queryFn: () => api.getJarBridgeStatus(),
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const preferKey = state.preferSource
+    ? `${state.preferSource.siteKey}|${state.preferSource.info.vod_id}`
+    : preferSiteParam && preferVodParam
+      ? `${preferSiteParam}|${preferVodParam}`
+      : null;
+
+  // 第一步：进入作品时若后台已有进行中/已缓存会话则无损接管，否则从服务端读取持久化缓存
   useEffect(() => {
     if (!Number.isFinite(tmdbId)) return;
-    let cancelled = false;
-
-    setCacheHydrated(false);
-    savedEntryRef.current = null;
-    detailCacheRef.current.clear();
-    requestedSetRef.current.clear();
-    batchSessionRef.current += 1;
-    setLoadingDetailBatches(0);
-
-    const injectPreferSource = (baseList: MovieItem[]): MovieItem[] => {
-      if (!state.preferSource) return baseList;
-      const ps = state.preferSource;
-      const psKey = `${ps.siteKey}|${ps.info.vod_id}`;
-      detailCacheRef.current.set(psKey, {
-        siteKey: ps.siteKey,
-        siteName: ps.siteName,
-        info: ps.info,
-      });
-      requestedSetRef.current.add(psKey);
-      if (baseList.some(m => `${m.sourceKey}|${m.vod_id}` === psKey)) {
-        return baseList;
-      }
-      return [
-        {
-          vod_id: ps.info.vod_id,
-          vod_name: ps.info.vod_name,
-          vod_pic: ps.info.vod_pic,
-          vod_remarks: ps.info.vod_remarks,
-          vod_year: ps.info.vod_year,
-          sourceKey: ps.siteKey,
-          sourceName: ps.siteName,
-        },
-        ...baseList,
-      ];
-    };
-
-    void api
-      .getSourceCache(mediaType, tmdbId)
-      .then(({ entry }) => {
-        if (cancelled) return;
-        savedEntryRef.current = entry;
-
-        if (entry) {
-          // 恢复全季 hits 和已缓存各季的详情
-          for (const seasonList of Object.values(entry.seasons ?? {})) {
-            for (const src of seasonList) {
-              const key = `${src.siteKey}|${src.vodInfo.vod_id}`;
-              detailCacheRef.current.set(key, {
-                siteKey: src.siteKey,
-                siteName: src.siteName,
-                info: src.vodInfo,
-              });
-              requestedSetRef.current.add(key);
-            }
-          }
-
-          // 合并路由带来的新候选与缓存 hits
-          const mergedHits = [...entry.hits.map(hitToMovie)];
-          const seen = new Set(mergedHits.map(m => `${m.sourceKey}|${m.vod_id}`));
-          for (const c of state.candidates ?? []) {
-            const k = `${c.sourceKey}|${c.vod_id}`;
-            if (!seen.has(k)) {
-              seen.add(k);
-              mergedHits.push(c);
-            }
-          }
-
-          setAllCandidates(injectPreferSource(mergedHits));
-          setLastSearchDate(entry.date);
-          setCachedSiteCount(entry.siteCount);
-          if (entry.customKeyword) {
-            setCustomSearchQuery(entry.customKeyword);
-          }
-          setHasSearchedSites(true);
-          setDetailCacheVersion(v => v + 1);
-        } else if (state.searchedAllSites && (state.candidates?.length ?? 0) > 0) {
-          // 搜索页已经扫完所有站点并把候选带过来了
-          setAllCandidates(injectPreferSource(state.candidates ?? []));
-          setLastSearchDate(Date.now());
-          setHasSearchedSites(true);
-          setDetailCacheVersion(v => v + 1);
-        } else {
-          setAllCandidates(injectPreferSource(state.candidates ?? []));
-          setHasSearchedSites(false);
-          if (state.preferSource) {
-            setDetailCacheVersion(v => v + 1);
-          }
-        }
-        setCacheHydrated(true);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setAllCandidates(injectPreferSource(state.candidates ?? []));
-        setHasSearchedSites(Boolean(state.searchedAllSites && (state.candidates?.length ?? 0) > 0));
-        setCacheHydrated(true);
-      });
-
-    return () => {
-      cancelled = true;
-    };
+    tmdbScanManager.ensureHydrated({
+      mediaType,
+      tmdbId,
+      season,
+      title: state.searchItem?.title,
+      routeCandidates: state.candidates,
+      searchedAllSites: state.searchedAllSites,
+      preferSource: state.preferSource,
+      preferKey,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mediaType, tmdbId]);
 
@@ -348,7 +261,9 @@ export function TMDBDetailPage() {
       setSelectedFlagIdx(null);
       return;
     }
-    const savedSel = savedEntryRef.current?.selectedBySeason?.[seasonKey];
+    const savedSel = workKey
+      ? tmdbScanManager.getSavedEntry(workKey)?.selectedBySeason?.[seasonKey]
+      : undefined;
     if (savedSel) {
       setSelectedSourceId(savedSel.sourceId);
       setSelectedFlagIdx(savedSel.flagIdx);
@@ -362,7 +277,7 @@ export function TMDBDetailPage() {
       setSelectedSourceId(null);
       setSelectedFlagIdx(null);
     }
-  }, [seasonKey, cacheHydrated, preferSiteParam, preferVodParam, state.preferSource, tmdbHistory, mediaType, season]);
+  }, [workKey, seasonKey, cacheHydrated, preferSiteParam, preferVodParam, state.preferSource, tmdbHistory, mediaType, season]);
 
   const matchTarget = useMemo<SourceMatchTarget | null>(() => {
     if (!meta) return null;
@@ -381,78 +296,54 @@ export function TMDBDetailPage() {
 
   const activeKeyword = customSearchQuery ?? meta?.title ?? state.searchItem?.title ?? '';
 
-  // 第二步：只有在服务端无缓存（或用户主动点“重新检索”/“换个片名”）时才流式扫全部站点
+  // 同步当前季、TMDB 元数据与匹配目标到后台管理器（切季会自动补拉该季详情并缓存，且不中断正在进行的检索）
   useEffect(() => {
-    if (!cacheHydrated || !activeKeyword || !matchTarget || hasSearchedSites) return;
-    let cancelled = false;
+    if (!Number.isFinite(tmdbId) || !cacheHydrated) return;
+    tmdbScanManager.syncContext({
+      mediaType,
+      tmdbId,
+      season,
+      title: meta?.title || state.searchItem?.title || '',
+      keyword: activeKeyword,
+      matchTarget,
+      meta,
+      preferKey,
+    });
+  }, [mediaType, tmdbId, cacheHydrated, season, meta, state.searchItem?.title, activeKeyword, matchTarget, preferKey]);
 
-    setSearchingSites(true);
-    setSearchProgress({ finished: 0, total: 0 });
-    const anySeasonTarget: SourceMatchTarget = { ...matchTarget, season: null };
-
-    const unsubscribe = subscribeSiteSearch(
-      activeKeyword,
-      evt => {
-        if (cancelled) return;
-        if (evt.type === 'start') {
-          setSearchProgress({ finished: 0, total: evt.total });
-          setCachedSiteCount(evt.total);
-        } else if (evt.type === 'site') {
-          setSearchProgress({ finished: evt.finished, total: evt.total });
-          setCachedSiteCount(evt.total);
-          if (evt.items.length > 0) {
-            const hits = evt.items.filter(
-              item => matchSource(item.vod_name, item.vod_year, anySeasonTarget) !== null,
-            );
-            if (hits.length > 0) {
-              setAllCandidates(prev => {
-                const seen = new Set(prev.map(p => `${p.sourceKey}|${p.vod_id}`));
-                const merged = [...prev];
-                for (const h of hits) {
-                  const key = `${h.sourceKey}|${h.vod_id}`;
-                  if (!seen.has(key)) {
-                    seen.add(key);
-                    merged.push(h);
-                  }
-                }
-                return merged;
-              });
-            }
-          }
-        } else if (evt.type === 'done') {
-          setSearchProgress({ finished: evt.finished, total: evt.total });
-          setCachedSiteCount(evt.total);
-          setLastSearchDate(Date.now());
-          setSearchingSites(false);
-          setHasSearchedSites(true);
-        }
-      },
-      () => {
-        if (!cancelled) {
-          setLastSearchDate(Date.now());
-          setSearchingSites(false);
-          setHasSearchedSites(true);
-        }
-      },
-    );
-
-    return () => {
-      cancelled = true;
-      unsubscribe();
-      setSearchingSites(false);
-    };
-  }, [cacheHydrated, activeKeyword, matchTarget, hasSearchedSites, searchEpoch]);
+  // 第二步：只有在服务端无缓存且后台未在检索时才自动发起全站流式检索（组件卸载不会取消）
+  useEffect(() => {
+    if (!cacheHydrated || !activeKeyword || !matchTarget || hasSearchedSites || searchingSites) return;
+    tmdbScanManager.startFullScan({
+      mediaType,
+      tmdbId,
+      season,
+      title: meta?.title || state.searchItem?.title || activeKeyword,
+      keyword: activeKeyword,
+      customKeyword: customSearchQuery,
+      matchTarget,
+      meta,
+      reset: false,
+    });
+  }, [
+    cacheHydrated,
+    activeKeyword,
+    matchTarget,
+    hasSearchedSites,
+    searchingSites,
+    mediaType,
+    tmdbId,
+    season,
+    meta,
+    state.searchItem?.title,
+    customSearchQuery,
+  ]);
 
   // 过滤匹配当前季的候选站点（精准匹配排最前）
   const seasonCandidates = useMemo(() => {
     if (!matchTarget) return [] as Array<{ movie: MovieItem; match: SourceMatchResult }>;
     const list: Array<{ movie: MovieItem; match: SourceMatchResult }> = [];
     const seen = new Set<string>();
-    const preferKey = state.preferSource
-      ? `${state.preferSource.siteKey}|${state.preferSource.info.vod_id}`
-      : preferSiteParam && preferVodParam
-        ? `${preferSiteParam}|${preferVodParam}`
-        : null;
     for (const movie of allCandidates) {
       if (!movie.sourceKey) continue;
       const key = `${movie.sourceKey}|${movie.vod_id}`;
@@ -468,86 +359,20 @@ export function TMDBDetailPage() {
     return list.sort(
       (a, b) => (a.match.confidence === 'sure' ? -1 : 1) - (b.match.confidence === 'sure' ? -1 : 1),
     );
-  }, [allCandidates, matchTarget]);
-
-  // 分批并发拉取尚未缓存详情的候选片源（如果该季已在 SourceStore 里恢复则 0 请求！）
-  useEffect(() => {
-    if (!cacheHydrated) return;
-
-    const surePending = seasonCandidates.filter(
-      ({ movie, match }) =>
-        match.confidence === 'sure' &&
-        !detailCacheRef.current.has(`${movie.sourceKey}|${movie.vod_id}`) &&
-        !requestedSetRef.current.has(`${movie.sourceKey}|${movie.vod_id}`),
-    );
-    const possiblePending = seasonCandidates
-      .filter(
-        ({ movie, match }) =>
-          match.confidence === 'possible' &&
-          !detailCacheRef.current.has(`${movie.sourceKey}|${movie.vod_id}`) &&
-          !requestedSetRef.current.has(`${movie.sourceKey}|${movie.vod_id}`),
-      )
-      .slice(0, 12);
-
-    const queue = [...surePending, ...possiblePending];
-    if (queue.length === 0) return;
-
-    const sessionId = batchSessionRef.current;
-    const batches: Array<typeof queue> = [];
-    for (let i = 0; i < queue.length; i += 10) {
-      batches.push(queue.slice(i, i + 10));
-    }
-
-    for (const item of queue) {
-      requestedSetRef.current.add(`${item.movie.sourceKey}|${item.movie.vod_id}`);
-    }
-
-    const isStale = () => !mountedRef.current || batchSessionRef.current !== sessionId;
-
-    const runBatches = async () => {
-      setLoadingDetailBatches(c => c + 1);
-      try {
-        for (const batch of batches) {
-          if (isStale()) return;
-          try {
-            const res = await api.batchSpiderDetails(
-              batch.map(({ movie }) => ({ siteKey: movie.sourceKey!, vodId: movie.vod_id })),
-            );
-            if (isStale()) return;
-            for (const r of res.results) {
-              detailCacheRef.current.set(`${r.siteKey}|${r.vodId}`, {
-                siteKey: r.siteKey,
-                siteName: r.siteName,
-                info: r.info,
-              });
-            }
-            setDetailCacheVersion(v => v + 1);
-          } catch {
-            // 忽略单批异常
-          }
-        }
-      } finally {
-        if (!isStale()) {
-          setLoadingDetailBatches(c => Math.max(0, c - 1));
-        }
-      }
-    };
-
-    void runBatches();
-  }, [cacheHydrated, seasonCandidates]);
-
-  const loadingDetails = loadingDetailBatches > 0;
+  }, [allCandidates, matchTarget, preferKey]);
 
   const rankContext = useMemo(() => buildRankContext(mediaType, meta), [mediaType, meta]);
 
   // 当前季全部可用片源（含集数复查、非影视降权、以及集数完整度/网盘/清晰度综合排序）
   const resolvedSources = useMemo<ResolvedVodSource[]>(() => {
     void detailCacheVersion;
-    if (!matchTarget) return [];
+    if (!matchTarget || !workKey) return [];
+    const detailCache = tmdbScanManager.getDetailCache(workKey);
+    if (!detailCache) return [];
     const list: ResolvedVodSource[] = [];
     for (const { movie, match } of seasonCandidates) {
       const id = `${movie.sourceKey}|${movie.vod_id}`;
-      const cached = detailCacheRef.current.get(id);
+      const cached = detailCache.get(id);
       if (!cached || cached.info.sources.length === 0) continue;
 
       const rank = evaluateSourceRank(
@@ -590,7 +415,7 @@ export function TMDBDetailPage() {
         sourceSortMode,
       ),
     );
-  }, [seasonCandidates, matchTarget, detailCacheVersion, rankContext, sourceSortMode]);
+  }, [seasonCandidates, matchTarget, workKey, detailCacheVersion, rankContext, sourceSortMode]);
 
   const sureSources = useMemo(
     () => resolvedSources.filter(s => s.match.confidence === 'sure'),
@@ -602,76 +427,6 @@ export function TMDBDetailPage() {
   );
 
   const isFindingSources = !cacheHydrated || searchingSites || loadingDetails;
-
-  // 持久化当前检索结果到服务端 SourceStore（搜索与拉详情均完成后写盘）
-  const persistCache = useCallback(
-    (overrideSelection?: { sourceId: string; flagIdx: number }) => {
-      if (!meta || !Number.isFinite(tmdbId)) return;
-      const existing = savedEntryRef.current;
-      const storedSources: StoredResolvedSource[] = resolvedSources.map(s => ({
-        id: s.id,
-        siteKey: s.siteKey,
-        siteName: s.siteName,
-        vodInfo: s.vodInfo,
-        confidence: s.match.confidence,
-        reason: s.match.reason,
-      }));
-      const selectedBySeason = { ...(existing?.selectedBySeason ?? {}) };
-      if (overrideSelection) {
-        selectedBySeason[seasonKey] = overrideSelection;
-      }
-
-      const nextEntry: SourceStoreEntry = {
-        keyword: activeKeyword || meta.title,
-        customKeyword: customSearchQuery,
-        date: lastSearchDate || Date.now(),
-        siteCount: cachedSiteCount || existing?.siteCount || 0,
-        hits: allCandidates.filter(m => m.sourceKey).map(movieToHit),
-        seasons: {
-          ...(existing?.seasons ?? {}),
-          [seasonKey]: storedSources,
-        },
-        selectedBySeason,
-      };
-      savedEntryRef.current = nextEntry;
-      void api.saveSourceCache(mediaType, tmdbId, nextEntry).catch(() => {
-        // ignore save error
-      });
-    },
-    [
-      meta,
-      tmdbId,
-      resolvedSources,
-      seasonKey,
-      activeKeyword,
-      customSearchQuery,
-      lastSearchDate,
-      cachedSiteCount,
-      allCandidates,
-      mediaType,
-    ],
-  );
-
-  const lastSavedSignatureRef = useRef<string>('');
-  useEffect(() => {
-    if (!cacheHydrated || !hasSearchedSites || searchingSites || loadingDetails || !meta) return;
-    const sig = `${mediaType}_${tmdbId}_${seasonKey}_${allCandidates.length}_${resolvedSources.map(s => s.id).join(',')}`;
-    if (lastSavedSignatureRef.current === sig) return;
-    lastSavedSignatureRef.current = sig;
-    persistCache();
-  }, [
-    cacheHydrated,
-    hasSearchedSites,
-    searchingSites,
-    loadingDetails,
-    meta,
-    mediaType,
-    tmdbId,
-    seasonKey,
-    allCandidates.length,
-    resolvedSources,
-    persistCache,
-  ]);
 
   // 自动选用最佳片源（跳过非影视站点，优先取排序最佳线路）
   const activeVodSource = useMemo(() => {
@@ -702,26 +457,34 @@ export function TMDBDetailPage() {
     setSelectedSourceId(sourceId);
     setSelectedFlagIdx(flagIdx);
     setShowSourcePicker(false);
-    persistCache({ sourceId, flagIdx });
+    if (workKey) {
+      tmdbScanManager.persistSelection(workKey, seasonKey, { sourceId, flagIdx });
+    }
   };
 
   // 手动触发「重新检索」：清空旧缓存并重新扫全部站点
   const triggerFullRescan = (newCustomKeyword?: string) => {
-    if (newCustomKeyword !== undefined) {
-      setCustomSearchQuery(newCustomKeyword);
-    }
-    savedEntryRef.current = null;
-    detailCacheRef.current.clear();
-    requestedSetRef.current.clear();
-    batchSessionRef.current += 1;
-    setLoadingDetailBatches(0);
-    lastSavedSignatureRef.current = '';
-    setAllCandidates([]);
+    if (!matchTarget) return;
+    const nextCustom = newCustomKeyword !== undefined ? newCustomKeyword : customSearchQuery;
+    const nextKeyword = (nextCustom ?? meta?.title ?? state.searchItem?.title ?? '').trim();
+    if (!nextKeyword) return;
+
+    const nextTitles = [meta?.title, meta?.originalTitle, nextCustom].filter((x): x is string =>
+      Boolean(x && x.trim()),
+    );
     setSelectedSourceId(null);
     setSelectedFlagIdx(null);
-    setDetailCacheVersion(v => v + 1);
-    setHasSearchedSites(false);
-    setSearchEpoch(e => e + 1);
+    tmdbScanManager.startFullScan({
+      mediaType,
+      tmdbId,
+      season,
+      title: meta?.title || state.searchItem?.title || nextKeyword,
+      keyword: nextKeyword,
+      customKeyword: nextCustom,
+      matchTarget: { ...matchTarget, titles: nextTitles.length > 0 ? nextTitles : matchTarget.titles },
+      meta,
+      reset: true,
+    });
   };
 
   // 加载手动分集覆盖 & 按需触发 AI 匹配
@@ -730,10 +493,15 @@ export function TMDBDetailPage() {
       ? `${activeVodSource.siteKey}|${activeVodSource.vodInfo.vod_name}|${meta.tmdbID}|S${season}`
       : '';
 
+  const completedAiSigRef = useRef<string>('');
+  const pendingAiPayloadRef = useRef<{ names: string[]; title: string } | null>(null);
+
   useEffect(() => {
+    completedAiSigRef.current = '';
     if (!episodeGroupKey) {
       setEpisodeOverrides({});
       setAiMatches({});
+      setIsAiMatching(false);
       return;
     }
     let cancelled = false;
@@ -751,50 +519,122 @@ export function TMDBDetailPage() {
     };
   }, [episodeGroupKey]);
 
-  useEffect(() => {
-    if (!meta || meta.mediaType !== 'tv' || !activeFlag || !episodeGroupKey) return;
+  // 自动选源尚未稳定时（未手动锁定片源且全站检索/首批详情仍在进行）先不触发 AI 匹配，避免给临时排第一的站点浪费 Token
+  const isAutoSourceUnstable =
+    !selectedSourceId && !preferSiteParam && (searchingSites || loadingDetails);
+
+  const pendingAiMatch = useMemo(() => {
+    if (!meta || meta.mediaType !== 'tv' || !activeFlag || !episodeGroupKey) return null;
     const names = activeFlag.episodes.map(e => e.name);
-    if (names.length <= 1) return;
+    if (names.length <= 1) return null;
     const byOrder = shouldNumberByOrder(names);
     const pending = names.filter(
       (name, idx) =>
         episodeOverrides[name] === undefined && matchEpisodeRef(name, idx, byOrder, meta) === null,
     );
-    if (pending.length === 0) return;
+    if (pending.length === 0) return null;
+    return {
+      sig: `${episodeGroupKey}||${activeFlag.flag}||${pending.join('\u0001')}`,
+      names: pending,
+      title: activeVodSource?.vodInfo.vod_name || meta.title,
+    };
+  }, [meta, activeFlag, episodeGroupKey, episodeOverrides, activeVodSource?.vodInfo.vod_name]);
+
+  const pendingAiSig = pendingAiMatch?.sig ?? '';
+  pendingAiPayloadRef.current = pendingAiMatch
+    ? { names: pendingAiMatch.names, title: pendingAiMatch.title }
+    : null;
+
+  useEffect(() => {
+    if (!pendingAiSig || isAutoSourceUnstable || !meta || meta.mediaType !== 'tv' || !episodeGroupKey) {
+      setIsAiMatching(false);
+      return;
+    }
+    // 同一站点/线路/待匹配集名已经请求过，后台补搜刷新其他站点时不再重发，彻底避免闪烁和重复扣费
+    if (completedAiSigRef.current === pendingAiSig) {
+      setIsAiMatching(false);
+      return;
+    }
+
+    const payload = pendingAiPayloadRef.current;
+    if (!payload || payload.names.length === 0) {
+      setIsAiMatching(false);
+      return;
+    }
 
     let cancelled = false;
-    setIsAiMatching(true);
-    void api
-      .matchEpisodesWithAi({
-        groupKey: episodeGroupKey,
-        title: activeVodSource?.vodInfo.vod_name || meta.title,
-        names: pending,
-        tmdbType: meta.mediaType,
-        tmdbID: meta.tmdbID,
-        season,
-      })
-      .then(res => {
-        if (!cancelled && Object.keys(res.matches).length > 0) {
-          setAiMatches(prev => ({ ...prev, ...res.matches }));
-        }
-      })
-      .catch(() => {
-        // ignore
-      })
-      .finally(() => {
-        if (!cancelled) setIsAiMatching(false);
-      });
+    let spinnerTimer: ReturnType<typeof setTimeout> | null = null;
+    const debounceTimer = setTimeout(() => {
+      if (cancelled) return;
+      // 命中服务端磁盘缓存通常 <50ms 返回，延迟 180ms 再显示加载提示，避免一闪而过
+      spinnerTimer = setTimeout(() => {
+        if (!cancelled) setIsAiMatching(true);
+      }, 180);
+
+      void api
+        .matchEpisodesWithAi({
+          groupKey: episodeGroupKey,
+          title: payload.title,
+          names: payload.names,
+          tmdbType: meta.mediaType,
+          tmdbID: meta.tmdbID,
+          season,
+        })
+        .then(res => {
+          if (cancelled) return;
+          completedAiSigRef.current = pendingAiSig;
+          const incoming = res.matches ?? {};
+          const keys = Object.keys(incoming);
+          if (keys.length > 0) {
+            setAiMatches(prev => {
+              let changed = false;
+              for (const k of keys) {
+                if (prev[k] !== incoming[k]) {
+                  changed = true;
+                  break;
+                }
+              }
+              return changed ? { ...prev, ...incoming } : prev;
+            });
+          }
+        })
+        .catch(() => {
+          // ignore
+        })
+        .finally(() => {
+          if (spinnerTimer) clearTimeout(spinnerTimer);
+          if (!cancelled) setIsAiMatching(false);
+        });
+    }, 350);
 
     return () => {
       cancelled = true;
+      clearTimeout(debounceTimer);
+      if (spinnerTimer) clearTimeout(spinnerTimer);
+      setIsAiMatching(false);
     };
-  }, [meta, activeFlag, episodeGroupKey, episodeOverrides, activeVodSource, season]);
+  }, [pendingAiSig, isAutoSourceUnstable, episodeGroupKey, meta?.mediaType, meta?.tmdbID, season]);
 
   const handleSetEpisodeOverride = async (episodeName: string, ref: string | null) => {
     if (!episodeGroupKey) return;
     const res = await api.setEpisodeOverride(episodeGroupKey, episodeName, ref);
     setEpisodeOverrides(res.overrides);
   };
+
+  const activeTmdbGrouping = useMemo(
+    () =>
+      activeFlag
+        ? groupEpisodesByTmdb(activeFlag.episodes, meta, episodeOverrides, aiMatches)
+        : null,
+    [activeFlag, meta, episodeOverrides, aiMatches],
+  );
+
+  const tvSchedule = useMemo(() => computeTvSeasonSchedule(meta), [meta]);
+  const todayEpisodePlayable = useMemo(() => {
+    const ref = tvSchedule?.nextEpisode?.isToday ? tvSchedule.nextEpisode.refInCurrentSeason : null;
+    if (!ref || !activeTmdbGrouping?.isTmdbCanonical) return false;
+    return Boolean(activeTmdbGrouping.byRef.get(ref)?.primary);
+  }, [tvSchedule, activeTmdbGrouping]);
 
   // 跨站点统一匹配片单与观看历史（按 TMDB ID -> siteKey+vodId -> 归一化片名）
   const currentFavorite = useMemo(
@@ -892,6 +732,23 @@ export function TMDBDetailPage() {
     if (!trimmed) return;
     setShowKeywordModal(false);
     triggerFullRescan(trimmed);
+  };
+
+  const handleJarSupplementSearch = async () => {
+    if (jarSupplementPhase !== 'idle' || !activeKeyword || !matchTarget) return;
+    await tmdbScanManager.startJarSupplement({
+      mediaType,
+      tmdbId,
+      season,
+      title: meta?.title || state.searchItem?.title || activeKeyword,
+      keyword: activeKeyword,
+      customKeyword: customSearchQuery,
+      matchTarget,
+      meta,
+      onBridgeStatus: status => {
+        queryClient.setQueryData(['jar-bridge', 'status'], status);
+      },
+    });
   };
 
   const openPlay = (eIdx: number) => {
@@ -1027,6 +884,7 @@ export function TMDBDetailPage() {
                     {meta.runtime} 分钟
                   </span>
                 )}
+                {tvSchedule && <TvScheduleStatusPill schedule={tvSchedule} compact />}
               </div>
 
               <h1 className="mt-2 text-xl font-semibold leading-snug tracking-tight text-white">
@@ -1064,6 +922,7 @@ export function TMDBDetailPage() {
                       {meta.runtime} 分钟
                     </span>
                   )}
+                  {tvSchedule && <TvScheduleStatusPill schedule={tvSchedule} />}
                   {activeVodSource && (
                     <button
                       type="button"
@@ -1147,11 +1006,27 @@ export function TMDBDetailPage() {
                           />
                         )}
                         {s.name || `第 ${s.number} 季`}
-                        {s.episodeCount ? ` (${s.episodeCount})` : ''}
+                        {active && tvSchedule?.seasonCountText
+                          ? ` (${tvSchedule.seasonCountText})`
+                          : s.episodeCount
+                            ? ` (${s.episodeCount})`
+                            : ''}
                       </button>
                     );
                   })}
                 </div>
+              )}
+
+              {/* 剧集更新进度与下次更新时间提示条 */}
+              {tvSchedule && (
+                <TvScheduleStrip
+                  schedule={tvSchedule}
+                  seasonCount={meta.seasons.length}
+                  playableRegularCount={
+                    activeTmdbGrouping?.isTmdbCanonical ? activeTmdbGrouping.regularCount : undefined
+                  }
+                  todayEpisodePlayable={todayEpisodePlayable}
+                />
               )}
             </div>
 
@@ -1167,7 +1042,10 @@ export function TMDBDetailPage() {
                             Math.max(0, activeHistory.episodeIndex),
                             Math.max(0, activeFlag.episodes.length - 1),
                           )
-                        : 0,
+                        : activeTmdbGrouping?.isTmdbCanonical &&
+                            activeTmdbGrouping.playableItems[0]?.primary
+                          ? activeTmdbGrouping.playableItems[0].primary.idx
+                          : 0,
                     )
                   }
                   className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] sm:h-10 sm:w-auto sm:px-6"
@@ -1175,7 +1053,13 @@ export function TMDBDetailPage() {
                   <Play className="h-4 w-4 shrink-0 fill-current" />
                   <span className="truncate">
                     {activeHistory
-                      ? `继续播放 · ${activeHistory.episodeName || `第 ${activeHistory.episodeIndex + 1} 集`}${
+                      ? `继续播放 · ${
+                          (activeHistoryMatchesCurrentSource
+                            ? activeTmdbGrouping?.byEpisodeIndex.get(activeHistory.episodeIndex)?.title
+                            : null) ||
+                          activeHistory.episodeName ||
+                          `第 ${activeHistory.episodeIndex + 1} 集`
+                        }${
                           activeHistory.duration > 0 &&
                           activeHistory.progress >= activeHistory.duration * 0.95
                             ? ' (已看完)'
@@ -1259,13 +1143,17 @@ export function TMDBDetailPage() {
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-2 text-xs text-zinc-400 sm:justify-end">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400 sm:justify-end">
               {isFindingSources ? (
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
-                  {searchingSites
-                    ? `检索站点 ${searchProgress.finished}/${searchProgress.total || '…'}`
-                    : '加载线路中…'}
+                  {jarSupplementPhase === 'starting'
+                    ? '唤醒模拟器…'
+                    : jarSupplementPhase === 'searching'
+                      ? `JAR 补搜 ${jarSupplementProgress.finished}/${jarSupplementProgress.total || '…'}`
+                      : searchingSites
+                        ? `检索站点 ${searchProgress.finished}/${searchProgress.total || '…'}`
+                        : '加载线路中…'}
                 </span>
               ) : (
                 <>
@@ -1277,6 +1165,30 @@ export function TMDBDetailPage() {
                       .filter(Boolean)
                       .join(' · ')}
                   </span>
+                  {jarBridgeStatus?.enabled && (
+                    <button
+                      type="button"
+                      disabled={jarSupplementPhase !== 'idle'}
+                      onClick={() => void handleJarSupplementSearch()}
+                      title={
+                        jarBridgeStatus.state === 'running'
+                          ? '仅补搜 Android JAR 站点并合并写入本地缓存'
+                          : '按需唤醒无头模拟器，补搜 Android JAR 站点并合并写入本地缓存'
+                      }
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-400/25 bg-amber-400/10 px-2.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20 disabled:cursor-wait disabled:opacity-65 tabular-nums"
+                    >
+                      {jarSupplementPhase !== 'idle' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                      ) : (
+                        <Smartphone className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
+                      )}
+                      {jarSupplementPhase === 'starting'
+                        ? '唤醒模拟器…'
+                        : jarSupplementPhase === 'searching'
+                          ? `JAR 补搜 ${jarSupplementProgress.finished}/${jarSupplementProgress.total || '…'}`
+                          : 'JAR 补搜'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => triggerFullRescan()}
@@ -1290,6 +1202,26 @@ export function TMDBDetailPage() {
               )}
             </div>
           </div>
+
+          {jarSupplementMsg && (
+            <div
+              className={`mb-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                jarSupplementMsg.type === 'ok'
+                  ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-200'
+                  : 'border-rose-400/30 bg-rose-500/10 text-rose-200'
+              }`}
+            >
+              <span>{jarSupplementMsg.text}</span>
+              <button
+                type="button"
+                onClick={() => workKey && tmdbScanManager.clearJarMsg(workKey)}
+                className="rounded p-0.5 text-current/70 hover:text-current"
+                aria-label="关闭提示"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {!activeVodSource ? (
             <div>
@@ -1326,6 +1258,7 @@ export function TMDBDetailPage() {
                 episodes={meta.episodes}
                 imageBase={meta.imageBase}
                 posterUrl={posterUrl}
+                schedule={tvSchedule}
               />
             </div>
           ) : activeFlag && activeFlag.episodes.length > 0 ? (
@@ -1333,6 +1266,7 @@ export function TMDBDetailPage() {
               episodes={activeFlag.episodes}
               metadata={meta}
               posterUrl={posterUrl}
+              schedule={tvSchedule}
               activeIndex={
                 activeHistoryMatchesCurrentSource && activeHistory
                   ? activeHistory.episodeIndex

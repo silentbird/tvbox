@@ -103,6 +103,62 @@ class SourceStoreService {
     return entry;
   }
 
+  /** 合并单季/增量缓存，避免每次保存都全量上传所有季并防止覆盖其他季数据 */
+  mergeSave(type: TMDBMediaType, id: number, patch: SourceStoreEntry): SourceStoreEntry {
+    const cacheKey = this.key(type, id);
+    let existing = this.memoryCache.get(cacheKey) ?? null;
+    if (!existing) {
+      const file = this.filePath(cacheKey);
+      if (fs.existsSync(file)) {
+        try {
+          existing = JSON.parse(fs.readFileSync(file, 'utf8')) as SourceStoreEntry;
+        } catch {
+          existing = null;
+        }
+      }
+    }
+    const merged: SourceStoreEntry = {
+      ...patch,
+      seasons: {
+        ...(existing?.seasons ?? {}),
+        ...(patch.seasons ?? {}),
+      },
+      selectedBySeason: {
+        ...(existing?.selectedBySeason ?? {}),
+        ...(patch.selectedBySeason ?? {}),
+      },
+    };
+    return this.save(type, id, merged);
+  }
+
+  /** 仅更新当前季的用户所选站点与线路，免去全量序列化传输 */
+  updateSelection(
+    type: TMDBMediaType,
+    id: number,
+    seasonKey: string,
+    selection: { sourceId: string; flagIdx: number },
+  ): SourceStoreEntry | null {
+    const cacheKey = this.key(type, id);
+    let existing = this.memoryCache.get(cacheKey) ?? null;
+    if (!existing) {
+      const file = this.filePath(cacheKey);
+      if (!fs.existsSync(file)) return null;
+      try {
+        existing = JSON.parse(fs.readFileSync(file, 'utf8')) as SourceStoreEntry;
+      } catch {
+        return null;
+      }
+    }
+    const next: SourceStoreEntry = {
+      ...existing,
+      selectedBySeason: {
+        ...(existing.selectedBySeason ?? {}),
+        [seasonKey]: selection,
+      },
+    };
+    return this.save(type, id, next);
+  }
+
   clearAll(): void {
     this.memoryCache.clear();
     try {

@@ -1,0 +1,142 @@
+import { useEffect, useState } from 'react';
+import { CheckCircle2, Copy, Download, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
+import {
+  DIRECT_PLAY_EXT_DOWNLOAD_URL,
+  useDirectPlayExtension,
+} from '../lib/directPlayExtension';
+
+export function DirectPlayExtensionSection() {
+  const { installed, version, recheck } = useDirectPlayExtension();
+  const [checking, setChecking] = useState(false);
+  const [copiedAddr, setCopiedAddr] = useState(false);
+
+  useEffect(() => {
+    if (window.location.hash === '#direct-play-extension') {
+      const el = document.getElementById('direct-play-extension');
+      if (el) {
+        setTimeout(() => el.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+      }
+    }
+  }, []);
+
+  const handleRecheck = async () => {
+    setChecking(true);
+    try {
+      await recheck();
+    } finally {
+      setTimeout(() => setChecking(false), 250);
+    }
+  };
+
+  const handleCopyExtUrl = async () => {
+    try {
+      await navigator.clipboard.writeText('chrome://extensions/');
+      setCopiedAddr(true);
+      setTimeout(() => setCopiedAddr(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <section
+      id="direct-play-extension"
+      className="scroll-mt-20 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <Zap className="h-4 w-4 text-emerald-400" strokeWidth={2} />
+            <h2 className="text-base font-semibold text-white">浏览器直连加速扩展（0 服务器流量）</h2>
+            {installed ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 tabular-nums">
+                <CheckCircle2 className="h-3 w-3" />
+                已安装 v{version || '1.0.0'}
+              </span>
+            ) : (
+              <span className="inline-flex items-center rounded-full border border-white/12 bg-white/[0.05] px-2.5 py-0.5 text-[11px] font-medium text-zinc-400">
+                当前浏览器未安装
+              </span>
+            )}
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+            安装后，播放百度网盘（嘟嘟）、夸克、UC、115、天翼、123 等公网网盘直链时，扩展会自动为当前播放标签页注入必需的
+            <code className="mx-1 rounded bg-white/8 px-1 py-0.5 text-zinc-200">User-Agent / Cookie / Referer</code>
+            ，浏览器直接从网盘 CDN 拉流播放 4K 原画，不再消耗家宽上行、Cloudflare Tunnel 或 VPS 带宽。
+          </p>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleRecheck()}
+            disabled={checking}
+            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} />
+            重新检测
+          </button>
+
+          <a
+            href={DIRECT_PLAY_EXT_DOWNLOAD_URL}
+            download="cinebox-direct-play-extension.zip"
+            className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
+          >
+            <Download className="h-3.5 w-3.5" strokeWidth={2} />
+            下载直连扩展 (.zip)
+          </a>
+        </div>
+      </div>
+
+      <div className="mt-4 grid gap-3 md:grid-cols-2">
+        <div className="rounded-xl border border-white/6 bg-black/25 p-3.5 text-xs text-zinc-300">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-white">安装步骤（Chrome / Edge，约 15 秒）</span>
+            <button
+              type="button"
+              onClick={() => void handleCopyExtUrl()}
+              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-white/10"
+              title="复制 chrome://extensions/"
+            >
+              <Copy className="h-3 w-3" />
+              {copiedAddr ? '已复制扩展页地址' : '复制扩展页地址'}
+            </button>
+          </div>
+          <ol className="mt-2.5 list-decimal space-y-1.5 pl-4 text-zinc-400">
+            <li>点击右上角「下载直连扩展 (.zip)」并解压到一个固定文件夹。</li>
+            <li>
+              在地址栏打开 <code className="text-zinc-200">chrome://extensions/</code>（Edge 打开{' '}
+              <code className="text-zinc-200">edge://extensions/</code>），打开右上角
+              <strong className="text-zinc-200">「开发者模式」</strong>。
+            </li>
+            <li>
+              点击<strong className="text-zinc-200">「加载已解压的扩展程序」</strong>
+              ，选中解压出来的文件夹（或直接把文件夹拖入扩展页）。
+            </li>
+            <li>回到本页刷新，上方变为「已安装」后，播放页即自动启用绿色「插件直连」。</li>
+          </ol>
+        </div>
+
+        <div className="rounded-xl border border-white/6 bg-black/25 p-3.5 text-xs text-zinc-300">
+          <div className="flex items-center gap-1.5 font-medium text-white">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+            安全与兼容说明
+          </div>
+          <ul className="mt-2.5 space-y-1.5 text-zinc-400">
+            <li>
+              • 规则通过 MV3 <code className="text-zinc-200">updateSessionRules</code> 仅绑定到
+              <strong className="text-zinc-200">当前播放标签页</strong>，关闭页面自动清除，不影响平时逛网盘网页。
+            </li>
+            <li>
+              • 手机浏览器或未安装扩展的电脑会自动走原来的<strong className="text-zinc-200">服务端代理</strong>
+              ，两边互不干扰；若直连遇跨域或防盗链也会自动无缝回退代理。
+            </li>
+            <li>
+              • Android 模拟器内本地转发流（如 <code className="text-zinc-200">夸父原1</code> 走模拟器 GoProxy）仍由服务端代理，公网直链（如百度 <code className="text-zinc-200">嘟嘟原3/4</code> 与 CatNode 夸克/UC）可直接 0 流量直连。
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  );
+}

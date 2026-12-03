@@ -1,4 +1,4 @@
-import type { TMDBEpisode, TMDBMediaType, VodMetadata } from './types';
+import type { TMDBEpisode, TMDBMediaType, VodMetadata, VodPlayItem } from './types';
 
 const CN_DIGITS: Record<string, number> = {
   一: 1,
@@ -187,6 +187,10 @@ export function varietyKey(name: string): { airDate: string | null; title: strin
     airDate = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}`;
     title = title.replace(dateMatch[0], ' ').replace(/^[\s._-]+|[\s._-]+$/g, '').replace(/\s+/g, ' ').trim();
   }
+  title = title
+    .replace(/(?:^|\s)(?:正片|完整版|未删减版?|高清版?|超清版?|蓝光版?|标清版?)(?=\s|$)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   const isPart = /([上中下])(\s|$)|加更|彩蛋|先导|花絮|纯享|特辑|特别篇|超前|未播|衍生|陪看|抢先|vlog/i.test(title);
   return { airDate, title, isPart };
 }
@@ -217,12 +221,20 @@ function normalizeVariety(text: string): string {
     .replace(/[^\p{L}\p{N}]/gu, '');
 }
 
-export function matchEpisodeRef(
+export interface EpisodeRuleMatch {
+  ref: EpisodeRefString;
+  /** 3 = 明确集号 / 日期+具体关键词；2 = 单字方位词或仅日期兜底 */
+  confidence: number;
+  /** 同置信度下的区分度（关键词越长越靠前） */
+  specificity: number;
+}
+
+export function matchEpisodeRefDetailed(
   episodeName: string,
   index: number,
   numberByOrder: boolean,
   metadata: VodMetadata | null,
-): EpisodeRefString | null {
+): EpisodeRuleMatch | null {
   if (!metadata) return null;
   const parsedNumber = extractEpisodeNumber(episodeName);
   const variety = varietyKey(episodeName);
@@ -240,29 +252,51 @@ export function matchEpisodeRef(
         const epKey = normalizeVariety(ep.name ?? '');
         return epKey.length > 0 && (epKey.includes(key) || (key.includes(epKey) && /\d/.test(epKey)));
       });
-      if (hit) return hit.ref;
+      if (hit) {
+        const isSpecific = key.length >= 2 || /\d/.test(key);
+        return {
+          ref: hit.ref,
+          confidence: isSpecific ? 3 : 2,
+          specificity: key.length + (variety.airDate ? 10 : 0),
+        };
+      }
     }
 
     if (variety.airDate && candidates.length > 0) {
       // 当天只播了一集直接命中
-      if (candidates.length === 1) return candidates[0].ref;
+      if (candidates.length === 1) {
+        return { ref: candidates[0].ref, confidence: 2, specificity: 3 };
+      }
       // 如果文件带「加更/纯享/花絮/先导/彩蛋」等词，优先找当天对应的特别篇；否则如果当天只有 1 条正片，直接命正片
       const regular = candidates.filter(c => !c.isSpecial);
       const special = candidates.filter(c => c.isSpecial);
       if (!variety.isPart && regular.length === 1) {
-        return regular[0].ref;
+        return { ref: regular[0].ref, confidence: 2, specificity: 2 };
       }
       if (variety.isPart && special.length === 1) {
-        return special[0].ref;
+        return { ref: special[0].ref, confidence: 2, specificity: 1 };
       }
     }
   }
 
   const num = (variety.isPart ? null : parsedNumber) ?? (numberByOrder ? index + 1 : null);
   if (num !== null && metadata.episodes.some(ep => ep.number === num)) {
-    return `E${num}`;
+    return {
+      ref: `E${num}`,
+      confidence: parsedNumber !== null ? 3 : 2,
+      specificity: parsedNumber !== null ? 10 : 1,
+    };
   }
   return null;
+}
+
+export function matchEpisodeRef(
+  episodeName: string,
+  index: number,
+  numberByOrder: boolean,
+  metadata: VodMetadata | null,
+): EpisodeRefString | null {
+  return matchEpisodeRefDetailed(episodeName, index, numberByOrder, metadata)?.ref ?? null;
 }
 
 export function shouldNumberByOrder(episodeNames: string[]): boolean {
@@ -298,4 +332,205 @@ export function formatEpisodeCardTitle(
     }
   }
   return cleanedName;
+}
+
+/** 仅基于 TMDB 分集元数据格式化标题（不依赖原站集名，无源占位卡片也能一致展示） */
+export function formatTmdbEpisodeTitle(
+  tmdbEp: TMDBEpisode,
+  isSpecial: boolean,
+): string {
+  const raw = (tmdbEp.name ?? '').replace(/^第\s*\d+\s*季\s*/, '').trim();
+  if (isSpecial) {
+    return raw || `特别篇 ${tmdbEp.number}`;
+  }
+  if (!raw) {
+    return `第 ${tmdbEp.number} 集`;
+  }
+  // 综艺/自带「第X期/集/话」或「E01」前缀的标题直接展示
+  if (/^(?:第\s*\d+\s*[期集话話]|E\d{1,3}\b)/i.test(raw)) {
+    return raw;
+  }
+  return `E${String(tmdbEp.number).padStart(2, '0')} · ${raw}`;
+}
+
+export interface CanonicalEpisodeCandidate {
+  ep: VodPlayItem;
+  idx: number;
+  isManual: boolean;
+  /** 4=手动覆盖, 3=精确规则, 2=弱规则, 1=AI */
+  confidence: number;
+  specificity: number;
+}
+
+export interface CanonicalTmdbEpisode {
+  ref: EpisodeRefString;
+  tmdbEp: TMDBEpisode;
+  isSpecial: boolean;
+  sortBucket: 0 | 1;
+  sortOrder: number;
+  title: string;
+  /** 匹配到该 TMDB 分集的所有源站候选（按置信度降序，candidates[0] 为默认主源） */
+  candidates: CanonicalEpisodeCandidate[];
+  /** 当前线路的默认可播源；为 null 表示当前线路暂无该集资源，不可播放 */
+  primary: CanonicalEpisodeCandidate | null;
+}
+
+export interface TmdbEpisodeGrouping {
+  /** 是否启用「TMDB 为主、原站填充」模式（TV 且 TMDB 有分集数据时始终启用） */
+  isTmdbCanonical: boolean;
+  /** 完整的 TMDB 规范分集列表（全部正片 + 当季特别篇，严格按 TMDB 集序，无源项 primary=null） */
+  items: CanonicalTmdbEpisode[];
+  /** 当前线路实际可播放的 TMDB 分集子集（按 TMDB 集序） */
+  playableItems: CanonicalTmdbEpisode[];
+  regularCount: number;
+  totalRegularCount: number;
+  specialCount: number;
+  totalSpecialCount: number;
+  /** 原站分集索引 -> 所属 TMDB 分集 */
+  byEpisodeIndex: Map<number, CanonicalTmdbEpisode>;
+  /** 规范化 ref (如 "E3" / "S0E1") -> 所属 TMDB 分集 */
+  byRef: Map<string, CanonicalTmdbEpisode>;
+}
+
+/**
+ * 以 TMDB 分集为主轴，将原站线路的条目按匹配到的 TMDB ref 聚合填充：
+ * - 完整保留 TMDB 正片与当季特别篇骨架（1 集 = 1 张卡片）；
+ * - 有原站匹配的条目按置信度排序填入 `candidates`，`primary` 为默认播放源；
+ * - 同一个 TMDB 分集的多条原站匹配项全部留在 `candidates`，供播放页在该集的线路切换中切换；
+ * - 当前线路无匹配资源的 TMDB 分集保留在列表中且 `primary = null`（展示为暂无资源、不可播放）；
+ * - 原站未匹配到任何 TMDB 分集的杂项条目不进入规范分集列表。
+ */
+export function groupEpisodesByTmdb(
+  episodes: VodPlayItem[],
+  metadata: VodMetadata | null,
+  episodeOverrides: Record<string, string> = {},
+  aiMatches: Record<string, string> = {},
+): TmdbEpisodeGrouping {
+  const empty: TmdbEpisodeGrouping = {
+    isTmdbCanonical: false,
+    items: [],
+    playableItems: [],
+    regularCount: 0,
+    totalRegularCount: 0,
+    specialCount: 0,
+    totalSpecialCount: 0,
+    byEpisodeIndex: new Map(),
+    byRef: new Map(),
+  };
+  if (
+    !metadata ||
+    metadata.mediaType !== 'tv' ||
+    (metadata.episodes.length === 0 && metadata.specials.length === 0)
+  ) {
+    return empty;
+  }
+
+  const byOrder = shouldNumberByOrder(episodes.map(e => e.name));
+  const candidatesByRef = new Map<string, CanonicalEpisodeCandidate[]>();
+
+  episodes.forEach((ep, idx) => {
+    const manualRef = episodeOverrides[ep.name];
+    let rawRef: EpisodeRefString | null = null;
+    let confidence = 0;
+    let specificity = 0;
+    let isManual = false;
+
+    if (manualRef !== undefined) {
+      rawRef = manualRef;
+      confidence = 4;
+      specificity = 100;
+      isManual = true;
+    } else {
+      const ruleHit = matchEpisodeRefDetailed(ep.name, idx, byOrder, metadata);
+      if (ruleHit) {
+        rawRef = ruleHit.ref;
+        confidence = ruleHit.confidence;
+        specificity = ruleHit.specificity;
+      } else {
+        const aiRef = aiMatches[ep.name] ?? null;
+        if (aiRef) {
+          rawRef = aiRef;
+          confidence = 1;
+          specificity = 0;
+        }
+      }
+    }
+
+    if (!rawRef) return;
+    const normalizedRef = rawRef.toUpperCase();
+    const tmdbEp = resolveEpisodeByRef(metadata, normalizedRef);
+    if (!tmdbEp) return;
+
+    const candidate: CanonicalEpisodeCandidate = {
+      ep,
+      idx,
+      isManual,
+      confidence,
+      specificity,
+    };
+
+    const list = candidatesByRef.get(normalizedRef);
+    if (list) {
+      list.push(candidate);
+    } else {
+      candidatesByRef.set(normalizedRef, [candidate]);
+    }
+  });
+
+  const items: CanonicalTmdbEpisode[] = [];
+  const playableItems: CanonicalTmdbEpisode[] = [];
+  const byEpisodeIndex = new Map<number, CanonicalTmdbEpisode>();
+  const byRef = new Map<string, CanonicalTmdbEpisode>();
+  let regularCount = 0;
+  let specialCount = 0;
+
+  const pushCanonical = (tmdbEp: TMDBEpisode, isSpecial: boolean) => {
+    const ref = isSpecial ? `S0E${tmdbEp.number}` : `E${tmdbEp.number}`;
+    if (byRef.has(ref)) return;
+    const candidates = [...(candidatesByRef.get(ref) ?? [])].sort((a, b) => {
+      if (a.confidence !== b.confidence) return b.confidence - a.confidence;
+      if (a.specificity !== b.specificity) return b.specificity - a.specificity;
+      return a.idx - b.idx;
+    });
+    const primary = candidates[0] ?? null;
+    const canonical: CanonicalTmdbEpisode = {
+      ref,
+      tmdbEp,
+      isSpecial,
+      sortBucket: isSpecial ? 1 : 0,
+      sortOrder: tmdbEp.number,
+      title: formatTmdbEpisodeTitle(tmdbEp, isSpecial),
+      candidates,
+      primary,
+    };
+    items.push(canonical);
+    byRef.set(ref, canonical);
+    if (primary) {
+      playableItems.push(canonical);
+      if (isSpecial) specialCount += 1;
+      else regularCount += 1;
+      for (const cand of candidates) {
+        byEpisodeIndex.set(cand.idx, canonical);
+      }
+    }
+  };
+
+  for (const ep of [...metadata.episodes].sort((a, b) => a.number - b.number)) {
+    pushCanonical(ep, false);
+  }
+  for (const ep of [...metadata.specials].sort((a, b) => a.number - b.number)) {
+    pushCanonical(ep, true);
+  }
+
+  return {
+    isTmdbCanonical: true,
+    items,
+    playableItems,
+    regularCount,
+    totalRegularCount: metadata.episodes.length,
+    specialCount,
+    totalSpecialCount: metadata.specials.length,
+    byEpisodeIndex,
+    byRef,
+  };
 }

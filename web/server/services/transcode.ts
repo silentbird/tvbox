@@ -38,15 +38,40 @@ interface TranscodeJob {
 
 const TEMP_ROOT = path.join(os.tmpdir(), 'tvbox-web-hls');
 const JOB_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+const LOCAL_SERVER_PORT = Number(process.env.PORT || 7979);
 
-function formatFfmpegHeaders(headers: Record<string, string>): string {
+function resolveFfmpegInput(session: PlaySession): { url: string; headers: Record<string, string> } {
+  // 仅当兜底使用百度 P2SP locatedownload 链接（UA 含 P2SP）时经本机代理补全有界 Range；
+  // 百度 DLNA 直链原生支持开放式 Range，直接用 -user_agent 拉流即可
+  const ua = Object.entries(session.headers).find(([k]) => k.toLowerCase() === 'user-agent')?.[1] ?? '';
+  if (/^https?:\/\/[^/]*baidupcs\.com\//i.test(session.url) && /P2SP/i.test(ua)) {
+    return {
+      url: `http://127.0.0.1:${LOCAL_SERVER_PORT}/api/proxy/stream/${session.id}`,
+      headers: {},
+    };
+  }
+  return { url: session.url, headers: session.headers };
+}
+
+function appendFfmpegHeaderArgs(args: string[], headers: Record<string, string>): void {
   const lines: string[] = [];
+  let userAgent: string | undefined;
   for (const [k, v] of Object.entries(headers)) {
     const lower = k.toLowerCase();
     if (lower === 'host' || lower === 'connection' || lower === 'content-length') continue;
-    lines.push(`${k}: ${v.replace(/\r?\n/g, '')}`);
+    const cleanVal = v.replace(/\r?\n/g, '');
+    if (lower === 'user-agent') {
+      userAgent = cleanVal;
+      continue;
+    }
+    lines.push(`${k}: ${cleanVal}`);
   }
-  return lines.length > 0 ? `${lines.join('\r\n')}\r\n` : '';
+  if (userAgent) {
+    args.push('-user_agent', userAgent);
+  }
+  if (lines.length > 0) {
+    args.push('-headers', `${lines.join('\r\n')}\r\n`);
+  }
 }
 
 class TranscodeService {
@@ -88,11 +113,9 @@ class TranscodeService {
     }
 
     const args = ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams'];
-    const hdr = formatFfmpegHeaders(session.headers);
-    if (hdr) {
-      args.push('-headers', hdr);
-    }
-    args.push('-rw_timeout', '15000000', session.url);
+    const input = resolveFfmpegInput(session);
+    appendFfmpegHeaderArgs(args, input.headers);
+    args.push('-rw_timeout', '15000000', input.url);
 
     try {
       const { stdout } = await execFileAsync('ffprobe', args, { timeout: 18_000, maxBuffer: 4 * 1024 * 1024 });
@@ -205,15 +228,13 @@ class TranscodeService {
     const segmentPattern = path.join(dir, 'seg_%05d.ts');
 
     const args: string[] = ['-hide_banner', '-loglevel', 'warning'];
-    const hdr = formatFfmpegHeaders(session.headers);
-    if (hdr) {
-      args.push('-headers', hdr);
-    }
+    const input = resolveFfmpegInput(session);
+    appendFfmpegHeaderArgs(args, input.headers);
     args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
     if (options.startTime && options.startTime > 1) {
       args.push('-ss', String(Math.floor(options.startTime)));
     }
-    args.push('-i', session.url);
+    args.push('-i', input.url);
 
     // 选轨
     args.push('-map', '0:v:0');

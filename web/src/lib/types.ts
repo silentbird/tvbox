@@ -183,6 +183,7 @@ export interface PlayResolveResponse {
   sessionId: string;
   proxyUrl: string;
   rawUrl: string;
+  rawHeaders?: Record<string, string>;
   hasCustomHeaders?: boolean;
   streamType?: 'auto' | 'hls' | 'flv' | 'dash';
   parse: number;
@@ -295,6 +296,17 @@ export interface TMDBEpisode {
   airDate?: string;
 }
 
+export interface TMDBEpisodeBrief {
+  seasonNumber: number;
+  episodeNumber: number;
+  name?: string;
+  overview?: string;
+  airDate?: string;
+  stillPath?: string;
+  runtime?: number;
+  episodeType?: string;
+}
+
 export interface TMDBPerson {
   name: string;
   character?: string;
@@ -321,6 +333,13 @@ export interface VodMetadata {
   releaseDate?: string;
   runtime?: number;
   episodeCount?: number;
+  status?: string;
+  inProduction?: boolean;
+  numberOfSeasons?: number;
+  numberOfEpisodes?: number;
+  lastEpisodeToAir?: TMDBEpisodeBrief;
+  nextEpisodeToAir?: TMDBEpisodeBrief;
+  networks?: string[];
   episodes: TMDBEpisode[];
   specials: TMDBEpisode[];
   cast: TMDBPerson[];

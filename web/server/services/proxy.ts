@@ -5,6 +5,7 @@ import { Readable } from 'node:stream';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { SubtitleInfo } from '../types.js';
 import { catNodeRuntime } from './catnode.js';
+import { jarBridgeService } from './jarBridge.js';
 
 export type StreamKindHint = 'auto' | 'hls' | 'flv' | 'dash';
 
@@ -23,6 +24,34 @@ const DEFAULT_UA =
 const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 小时
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
 const MAX_REDIRECTS = 5;
+
+/**
+ * 百度 P2SP CDN (baidupcs.com) 拒绝无 Range 或开放式 Range (bytes=0-)，
+ * 必须携带明确结束字节 (bytes=start-(size-1)) 才返回 206。
+ */
+function rewriteBoundedRangeForUrl(targetUrl: string, range?: string): string | undefined {
+  if (!/^https?:\/\/[^/]*baidupcs\.com\//i.test(targetUrl)) return range;
+  let totalSize = 0;
+  try {
+    const sizeStr = new URL(targetUrl).searchParams.get('size');
+    totalSize = sizeStr ? Number.parseInt(sizeStr, 10) : 0;
+  } catch {
+    totalSize = 0;
+  }
+  if (!Number.isFinite(totalSize) || totalSize <= 0) return range;
+
+  if (!range) {
+    return `bytes=0-${totalSize - 1}`;
+  }
+  const openMatch = range.trim().match(/^bytes=(\d+)-$/i);
+  if (openMatch) {
+    const start = Number.parseInt(openMatch[1], 10);
+    if (Number.isFinite(start) && start >= 0 && start < totalSize) {
+      return `bytes=${start}-${totalSize - 1}`;
+    }
+  }
+  return range;
+}
 
 function isPrivateIPv4(ip: string): boolean {
   const parts = ip.split('.').map(Number);
@@ -70,10 +99,22 @@ function isBlockedIp(rawIp: string): boolean {
 }
 
 function isAllowedCatNodeLocalUrl(parsed: URL): boolean {
-  const port = catNodeRuntime.port;
-  if (!port || parsed.protocol !== 'http:') return false;
-  const host = parsed.hostname.toLowerCase();
-  return (host === '127.0.0.1' || host === 'localhost') && Number(parsed.port) === port;
+  if (parsed.protocol === 'http:') {
+    const port = catNodeRuntime.port;
+    const host = parsed.hostname.toLowerCase();
+    if (port && (host === '127.0.0.1' || host === 'localhost') && Number(parsed.port) === port) {
+      return true;
+    }
+  }
+  const bridgeOrigin = jarBridgeService.getTrustedBridgeOrigin();
+  if (
+    bridgeOrigin &&
+    parsed.origin === bridgeOrigin &&
+    (parsed.pathname.startsWith('/proxy') || parsed.pathname.startsWith('/emu-proxy/'))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export class SsrfBlockedError extends Error {
@@ -391,7 +432,8 @@ class ProxyService {
       return;
     }
 
-    const range = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const rawRange = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const range = rewriteBoundedRangeForUrl(targetUrl, rawRange);
     const headers = this.buildUpstreamHeaders(session.headers, range);
 
     let upstream: Response;
@@ -438,7 +480,8 @@ class ProxyService {
       return;
     }
 
-    reply.code(upstream.status);
+    const syntheticFullRange = !rawRange && Boolean(range) && upstream.status === 206;
+    reply.code(syntheticFullRange ? 200 : upstream.status);
     const passthroughHeaders = [
       'content-type',
       'content-length',
@@ -448,6 +491,7 @@ class ProxyService {
       'last-modified',
     ];
     for (const h of passthroughHeaders) {
+      if (syntheticFullRange && h === 'content-range') continue;
       const val = upstream.headers.get(h);
       if (val) reply.header(h, val);
     }

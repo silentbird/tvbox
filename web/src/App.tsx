@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { api } from './lib/api';
 import { AuthGate } from './components/AuthGate';
+import { BackgroundScanDock } from './components/BackgroundScanDock';
 import { MobileBottomNav, Navbar } from './components/Navbar';
 import { HomePage } from './pages/HomePage';
 
@@ -74,6 +75,7 @@ function AppShell() {
           </Routes>
         </Suspense>
       </main>
+      <BackgroundScanDock />
       {!isPlayRoute && <MobileBottomNav />}
     </div>
   );

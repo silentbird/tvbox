@@ -224,12 +224,17 @@ public class RemoteServer extends NanoHTTPD {
                     if (session.getHeaders().containsKey("content-type")) {
                         String hd = session.getHeaders().get("content-type");
                         if (hd != null) {
-                            // cuke: 修正中文乱码问题
-                            if (hd.toLowerCase().contains("multipart/form-data") && !hd.toLowerCase().contains("charset=")) {
-                                Matcher matcher = getPattern("[ |\t]*(boundary[ |\t]*=[ |\t]*['|\"]?[^\"^'^;^,]*['|\"]?)", Pattern.CASE_INSENSITIVE).matcher(hd);
-                                String boundary = matcher.find() ? matcher.group(1) : null;
-                                if (boundary != null) {
-                                    session.getHeaders().put("content-type", "multipart/form-data; charset=utf-8; " + boundary);
+                            // cuke: 修正中文乱码问题（NanoHTTPD 默认无 charset 时按 US-ASCII 解码）
+                            String lowerHd = hd.toLowerCase();
+                            if (!lowerHd.contains("charset=")) {
+                                if (lowerHd.contains("multipart/form-data")) {
+                                    Matcher matcher = getPattern("[ |\t]*(boundary[ |\t]*=[ |\t]*['|\"]?[^\"^'^;^,]*['|\"]?)", Pattern.CASE_INSENSITIVE).matcher(hd);
+                                    String boundary = matcher.find() ? matcher.group(1) : null;
+                                    if (boundary != null) {
+                                        session.getHeaders().put("content-type", "multipart/form-data; charset=utf-8; " + boundary);
+                                    }
+                                } else if (lowerHd.contains("application/json")) {
+                                    session.getHeaders().put("content-type", hd + "; charset=utf-8");
                                 }
                             }
                         }

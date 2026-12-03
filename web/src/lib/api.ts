@@ -38,13 +38,21 @@ import type {
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const body =
+    init?.body !== undefined
+      ? init.body
+      : method === 'POST' || method === 'PUT' || method === 'PATCH'
+        ? '{}'
+        : undefined;
   const res = await fetch(url, {
+    ...init,
     credentials: 'include',
+    body,
     headers: {
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...init?.headers,
     },
-    ...init,
   });
 
   if (!res.ok) {
@@ -155,6 +163,10 @@ export const api = {
     }),
   stopJarBridge: () =>
     request<JarBridgeStatus>('/api/jar-bridge/stop', {
+      method: 'POST',
+    }),
+  syncJarBridgePanCookies: () =>
+    request<{ synced: boolean; providers: string[] }>('/api/jar-bridge/sync-pan-cookies', {
       method: 'POST',
     }),
   setCurrentSite: (siteKey: string | null) =>
@@ -571,10 +583,49 @@ export const api = {
     request<{ entry: SourceStoreEntry | null }>(
       `/api/tmdb/sources/cache?type=${encodeURIComponent(type)}&id=${id}`,
     ),
-  saveSourceCache: (type: TMDBMediaType, id: number, entry: SourceStoreEntry) =>
+  saveSourceCache: (
+    type: TMDBMediaType,
+    id: number,
+    entry: SourceStoreEntry,
+    mergeSeasons = false,
+  ) =>
     request<{ entry: SourceStoreEntry }>('/api/tmdb/sources/cache', {
       method: 'POST',
-      body: JSON.stringify({ type, id, entry }),
+      body: JSON.stringify({ type, id, entry, mergeSeasons }),
+    }),
+  saveSourceSelection: (
+    type: TMDBMediaType,
+    id: number,
+    seasonKey: string,
+    selection: { sourceId: string; flagIdx: number },
+  ) =>
+    request<{ ok: boolean }>('/api/tmdb/sources/cache/selection', {
+      method: 'PATCH',
+      body: JSON.stringify({ type, id, seasonKey, selection }),
+    }),
+  getActiveTmdbScans: () =>
+    request<{ jobs: TmdbScanJobSummary[] }>('/api/tmdb/scan/active'),
+  getTmdbScanStatus: (type: TMDBMediaType, id: number) =>
+    request<{ job: TmdbScanJobSummary | null }>(
+      `/api/tmdb/scan/status?type=${encodeURIComponent(type)}&id=${encodeURIComponent(String(id))}`,
+    ),
+  startTmdbScan: (params: {
+    type: TMDBMediaType;
+    id: number;
+    season: number;
+    title: string;
+    keyword: string;
+    mode: 'full' | 'jar';
+    force?: boolean;
+  }) =>
+    request<{ job: TmdbScanJobSummary }>('/api/tmdb/scan/start', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  cancelTmdbScan: (workKey: string) =>
+    request<{ ok: boolean }>('/api/tmdb/scan/cancel', {
+      method: 'POST',
+      body: JSON.stringify({ workKey }),
     }),
 };
 
@@ -595,8 +646,11 @@ export function subscribeSiteSearch(
   keyword: string,
   onEvent: (event: SiteSearchStreamEvent) => void,
   onError?: () => void,
+  options?: { onlyJar?: boolean },
 ): () => void {
-  const es = new EventSource(`/api/spider/search/stream?keyword=${encodeURIComponent(keyword)}`, {
+  const params = new URLSearchParams({ keyword });
+  if (options?.onlyJar) params.set('onlyJar', '1');
+  const es = new EventSource(`/api/spider/search/stream?${params.toString()}`, {
     withCredentials: true,
   });
   es.onmessage = evt => {
@@ -604,6 +658,76 @@ export function subscribeSiteSearch(
       const data = JSON.parse(evt.data) as SiteSearchStreamEvent;
       onEvent(data);
       if (data.type === 'done') {
+        es.close();
+      }
+    } catch {
+      // ignore parse errors
+    }
+  };
+  es.onerror = () => {
+    es.close();
+    onError?.();
+  };
+  return () => {
+    es.close();
+  };
+}
+
+export interface TmdbScanJobSummary {
+  workKey: string;
+  mediaType: TMDBMediaType;
+  tmdbId: number;
+  season: number;
+  title: string;
+  keyword: string;
+  mode: 'full' | 'jar';
+  state: 'starting' | 'searching' | 'done' | 'error' | 'cancelled';
+  finished: number;
+  total: number;
+  startedAt: number;
+  finishedAt: number | null;
+  error?: string;
+  itemCount: number;
+}
+
+export type TmdbScanJobStreamEvent =
+  | { type: 'none'; workKey: string }
+  | { type: 'snapshot'; job: TmdbScanJobSummary; items: MovieItem[] }
+  | { type: 'state'; job: TmdbScanJobSummary }
+  | {
+      type: 'site';
+      job: TmdbScanJobSummary;
+      siteKey: string;
+      siteName: string;
+      items: MovieItem[];
+      error?: string;
+    }
+  | { type: 'done'; job: TmdbScanJobSummary }
+  | { type: 'error'; job: TmdbScanJobSummary; error: string }
+  | { type: 'cancelled'; job: TmdbScanJobSummary };
+
+export function subscribeTmdbScanJob(
+  workKey: string,
+  onEvent: (event: TmdbScanJobStreamEvent) => void,
+  onError?: () => void,
+): () => void {
+  const params = new URLSearchParams({ workKey });
+  const es = new EventSource(`/api/tmdb/scan/stream?${params.toString()}`, {
+    withCredentials: true,
+  });
+  es.onmessage = evt => {
+    try {
+      const data = JSON.parse(evt.data) as TmdbScanJobStreamEvent;
+      onEvent(data);
+      if (
+        data.type === 'none' ||
+        data.type === 'done' ||
+        data.type === 'error' ||
+        data.type === 'cancelled' ||
+        (data.type === 'snapshot' &&
+          data.job.state !== 'starting' &&
+          data.job.state !== 'searching')
+      ) {
         es.close();
       }
     } catch {

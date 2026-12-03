@@ -201,7 +201,7 @@ class JarBridgeService {
   ): Promise<T> {
     const res = await fetch(`${HOST_DAEMON_URL}${reqPath}`, {
       method: options.method ?? 'GET',
-      headers: options.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      headers: options.body !== undefined ? { 'Content-Type': 'application/json; charset=utf-8' } : undefined,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: AbortSignal.timeout(options.timeoutMs ?? 5_000),
     });
@@ -258,6 +258,21 @@ class JarBridgeService {
       return HOST_DAEMON_URL;
     }
     return `http://127.0.0.1:${LOCAL_FORWARD_PORT}`;
+  }
+
+  /**
+   * 供 proxyService 放行可信的 Android JAR Bridge 本地/宿主机流媒体转发地址
+   */
+  getTrustedBridgeOrigin(): string | null {
+    const cfg = store.getJarBridgeSettings();
+    if (!cfg.enabled) return null;
+    const raw = this.getEffectiveBridgeUrl(cfg);
+    if (!raw) return null;
+    try {
+      return new URL(raw).origin;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -867,6 +882,18 @@ class JarBridgeService {
     return bridgeUrl;
   }
 
+  private normalizeJarExt(rawExt?: string): string {
+    const ext = rawExt ?? '';
+    if (!ext || !ext.includes('Cloud-drive')) return ext;
+    // 将相对路径（如 {"Cloud-drive":"tvfan/Cloud-drive.txt"}）补全为模拟器内置文件服务 URL，
+    // 以便冷启动时直接读取自动同步进去的 /sdcard/tvfan/Cloud-drive.txt
+    return ext.replace(
+      /"Cloud-drive"\s*:\s*"(?!https?:\/\/|file:\/\/)([^"]+)"/g,
+      (_m, relPath: string) =>
+        `"Cloud-drive":"http://127.0.0.1:${DEVICE_SERVER_PORT}/file/${relPath.replace(/^\/+/, '')}"`,
+    );
+  }
+
   async callSpider(
     site: SiteBean,
     method: 'home' | 'category' | 'detail' | 'search' | 'play',
@@ -877,13 +904,13 @@ class JarBridgeService {
 
     const res = await fetch(`${bridgeUrl}/bridge/spider`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify({
         method,
         site: {
           key: site.key,
           api: site.api,
-          ext: site.ext ?? '',
+          ext: this.normalizeJarExt(site.ext),
           jar: site.jar ?? '',
         },
         args,
@@ -919,6 +946,173 @@ class JarBridgeService {
       bridgeUrl,
       proxyPort: payload.proxyPort || DEVICE_SERVER_PORT,
     };
+  }
+
+  /**
+   * 将 CatNode 配置中心保存的网盘 Cookie（夸克 / 百度 / UC 等）同步到正在运行的 Android JAR 桥接环境
+   */
+  async syncPanCookies(): Promise<{ synced: boolean; providers: string[] }> {
+    const cfg = store.getJarBridgeSettings();
+    if (!cfg.enabled) {
+      return { synced: false, providers: [] };
+    }
+
+    if (this.shouldDelegateToHostDaemon(cfg)) {
+      try {
+        const res = await this.fetchHostDaemon<{ synced?: boolean; providers?: string[] }>(
+          '/sync-pan-cookies',
+          { method: 'POST', timeoutMs: 15_000 },
+        );
+        return {
+          synced: Boolean(res.synced),
+          providers: Array.isArray(res.providers) ? res.providers : [],
+        };
+      } catch {
+        return { synced: false, providers: [] };
+      }
+    }
+
+    const adbBin = resolveAdbBin();
+    if (!adbBin) return { synced: false, providers: [] };
+    const serial =
+      cfg.mode === 'external'
+        ? REMOTE_ADB_TARGET || null
+        : this.activeSerial || (await this.findBootedEmulatorSerial(adbBin));
+    if (!serial) return { synced: false, providers: [] };
+
+    const cfgPath = path.join(store.dataDir, 'catnode', 'wexfnwconfig.json');
+    if (!fs.existsSync(cfgPath)) return { synced: false, providers: [] };
+
+    let quark = '';
+    let baidu = '';
+    let ucCookie = '';
+    let ucToken = '';
+    try {
+      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        pan?: {
+          quark?: { cookie?: string };
+          baidu?: { cookie?: string };
+          uc?: { cookie?: string; token?: string };
+        };
+      };
+      quark = typeof raw.pan?.quark?.cookie === 'string' ? raw.pan.quark.cookie.trim() : '';
+      baidu = typeof raw.pan?.baidu?.cookie === 'string' ? raw.pan.baidu.cookie.trim() : '';
+      ucCookie = typeof raw.pan?.uc?.cookie === 'string' ? raw.pan.uc.cookie.trim() : '';
+      ucToken = typeof raw.pan?.uc?.token === 'string' ? raw.pan.uc.token.trim() : '';
+    } catch {
+      return { synced: false, providers: [] };
+    }
+    if (!quark && !baidu && !ucCookie && !ucToken) {
+      return { synced: false, providers: [] };
+    }
+
+    const providers: string[] = [];
+    if (quark) providers.push('quark');
+    if (baidu) providers.push('baidu');
+    if (ucCookie || ucToken) providers.push('uc');
+
+    const xmlEscape = (text: string) =>
+      text
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tvbox-pan-sync-'));
+    try {
+      const pushText = async (remotePath: string, content: string) => {
+        if (!content) return;
+        const localFile = path.join(tmpDir, `${crypto.randomBytes(4).toString('hex')}.txt`);
+        fs.writeFileSync(localFile, content, 'utf8');
+        const remoteDir = path.posix.dirname(remotePath);
+        await this.runAdb(adbBin, ['-s', serial, 'shell', `mkdir -p "${remoteDir}"`], 5_000).catch(
+          () => {},
+        );
+        await this.runAdb(adbBin, ['-s', serial, 'push', localFile, remotePath], 10_000).catch(
+          () => {},
+        );
+      };
+
+      const kvLines: string[] = [];
+      if (quark) kvLines.push(`quark=${quark}`);
+      if (ucCookie) kvLines.push(`uc=${ucCookie}`);
+      if (baidu) kvLines.push(`baidu=${baidu}`);
+      if (kvLines.length > 0) {
+        const cloudDriveText = `${kvLines.join('\n')}\n`;
+        await pushText('/sdcard/tvfan/Cloud-drive.txt', cloudDriveText);
+        await pushText('/sdcard/TV/tvfan/Cloud-drive.txt', cloudDriveText);
+        await pushText('/sdcard/TVBox/tvfan/Cloud-drive.txt', cloudDriveText);
+      }
+
+      await pushText('/sdcard/TVBox/quark_cookie.txt', quark);
+      await pushText('/sdcard/TV/quark_cookie.txt', quark);
+      await pushText('/sdcard/TVBox/baidu.txt', baidu);
+      await pushText('/sdcard/TV/baidu_cookie.txt', baidu);
+      await pushText('/sdcard/TVBox/uc_cookie.txt', ucCookie);
+      await pushText('/sdcard/TV/uc_cookie.txt', ucCookie);
+      await pushText('/sdcard/TVBox/uc_token.txt', ucToken);
+      await pushText('/sdcard/TV/uc_token.txt', ucToken);
+
+      try {
+        let xml = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n</map>\n";
+        try {
+          const existing = await this.runAdb(
+            adbBin,
+            ['-s', serial, 'shell', `run-as ${ANDROID_PACKAGE} cat shared_prefs/spUtils.xml`],
+            5_000,
+          );
+          if (existing.includes('<map')) xml = existing;
+        } catch {
+          await this.runAdb(
+            adbBin,
+            ['-s', serial, 'shell', `run-as ${ANDROID_PACKAGE} mkdir -p shared_prefs`],
+            5_000,
+          ).catch(() => {});
+        }
+        const updates: Record<string, string> = {
+          quark_ck: quark,
+          quark_cookie: quark,
+          uc_ck: ucCookie,
+          uc_cookie: ucCookie,
+          baidu_ck: baidu,
+          baidu_cookie: baidu,
+          bd_ck: baidu,
+          bd_cookie: baidu,
+          dudu_ck: baidu,
+        };
+        for (const [k, v] of Object.entries(updates)) {
+          if (!v) continue;
+          const escaped = xmlEscape(v);
+          const re = new RegExp(`<string name="${k}">[\\s\\S]*?</string>`);
+          if (re.test(xml)) {
+            xml = xml.replace(re, `<string name="${k}">${escaped}</string>`);
+          } else {
+            xml = xml.replace('</map>', `    <string name="${k}">${escaped}</string>\n</map>`);
+          }
+        }
+        const b64 = Buffer.from(xml, 'utf8').toString('base64');
+        await this.runAdb(
+          adbBin,
+          [
+            '-s',
+            serial,
+            'shell',
+            `run-as ${ANDROID_PACKAGE} sh -c "echo ${b64} | base64 -d > shared_prefs/spUtils.xml"`,
+          ],
+          8_000,
+        );
+      } catch {
+        // ignore if app data dir not yet created
+      }
+
+      return { synced: true, providers };
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 

@@ -1,0 +1,553 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { PlayerContent } from '../types.js';
+import { store } from './store.js';
+
+export interface BaiduSharePayload {
+  shareId: string;
+  uk: string;
+  surl?: string;
+  fsId: string;
+  seKey?: string;
+  pwd?: string;
+  path?: string;
+  serverFilename?: string;
+  size?: number;
+  flag?: string;
+}
+
+const TEMP_DIR = '/TVBox_Temp';
+const MAX_TEMP_FILES = 15;
+const KEEP_TEMP_FILES = 10;
+const NETDISK_UA =
+  'netdisk;13.35.7;24031PN0DC;android-android;12;JSbridge4.4.0;jointBridge;1.1.0;';
+const PLAYER_UA =
+  'com.android.chrome/131.0.6778.200 (Linux;Android 10) AndroidXMedia3/1.5.1';
+const DOWNLOAD_UA = 'netdisk;P2SP;3.0.10.22';
+const WEB_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+interface BaiduListItem {
+  fs_id?: number;
+  path?: string;
+  server_filename?: string;
+  size?: number;
+  isdir?: number;
+  server_mtime?: number;
+}
+
+function safeDecode(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+function normalizeCompareName(name: string): string {
+  return name.toLowerCase().replace(/[\s._-]+/g, '');
+}
+
+function guessVideoFormat(filename?: string): string | undefined {
+  if (!filename) return undefined;
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.mkv')) return 'video/x-matroska';
+  if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.ts')) return 'video/mp2t';
+  if (lower.endsWith('.flv')) return 'video/x-flv';
+  return undefined;
+}
+
+/**
+ * 识别饭太硬等 Android JAR 爬虫返回的百度网盘（嘟嘟盘）分享 JSON 载荷，例如：
+ * {"share_id":"...","uk":"...","surl":"...","fs_id":"...","seKey":"...","flag":"嘟嘟盘",...}
+ */
+export function parseBaiduSharePayload(rawId: string, flag?: string): BaiduSharePayload | null {
+  const trimmed = rawId.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const shareId = String(obj.share_id ?? obj.shareid ?? '').trim();
+  const uk = String(obj.uk ?? '').trim();
+  const fsId = String(obj.fs_id ?? obj.fsid ?? '').trim();
+  if (!shareId || !uk || !fsId) return null;
+
+  const surl = typeof obj.surl === 'string' ? obj.surl.trim() : undefined;
+  const payloadFlag = typeof obj.flag === 'string' ? obj.flag.trim() : '';
+  const combinedFlag = `${flag ?? ''} ${payloadFlag}`;
+  const isBaiduFlag = /嘟嘟|百度|度盘|baidu/i.test(combinedFlag);
+  if (!isBaiduFlag && !surl) return null;
+
+  const seKey = typeof obj.seKey === 'string' && obj.seKey.trim()
+    ? obj.seKey.trim()
+    : typeof obj.randsk === 'string' && obj.randsk.trim()
+      ? obj.randsk.trim()
+      : undefined;
+  const pwd = typeof obj.pwd === 'string' && obj.pwd.trim() ? obj.pwd.trim() : undefined;
+  const filePath = typeof obj.path === 'string' && obj.path.trim() ? obj.path.trim() : undefined;
+  const serverFilename =
+    typeof obj.server_filename === 'string' && obj.server_filename.trim()
+      ? obj.server_filename.trim()
+      : undefined;
+  const size = typeof obj.size === 'number' && Number.isFinite(obj.size) ? obj.size : undefined;
+
+  return {
+    shareId,
+    uk,
+    surl,
+    fsId,
+    seKey,
+    pwd,
+    path: filePath,
+    serverFilename,
+    size,
+    flag: payloadFlag || flag,
+  };
+}
+
+class BaiduPanService {
+  private bdstokenCache: { cookieHash: string; token: string; expiresAt: number } | null = null;
+  private transferredCache = new Map<string, { remotePath: string; fsId?: number; cachedAt: number }>();
+
+  readCookie(): string {
+    const cfgPath = path.join(store.dataDir, 'catnode', 'wexfnwconfig.json');
+    if (!fs.existsSync(cfgPath)) return '';
+    try {
+      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        pan?: { baidu?: { cookie?: string } };
+      };
+      return typeof raw.pan?.baidu?.cookie === 'string' ? raw.pan.baidu.cookie.trim() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  hasCookie(): boolean {
+    const ck = this.readCookie();
+    return Boolean(ck && /BDUSS=/i.test(ck));
+  }
+
+  private cookieHash(cookie: string): string {
+    return crypto.createHash('sha256').update(cookie).digest('hex').slice(0, 16);
+  }
+
+  private async getBdsToken(cookie: string, forceRefresh = false): Promise<string> {
+    const hash = this.cookieHash(cookie);
+    if (
+      !forceRefresh &&
+      this.bdstokenCache &&
+      this.bdstokenCache.cookieHash === hash &&
+      this.bdstokenCache.expiresAt > Date.now()
+    ) {
+      return this.bdstokenCache.token;
+    }
+
+    const res = await fetch(
+      'https://pan.baidu.com/api/gettemplatevariable?fields=[%22bdstoken%22]',
+      {
+        headers: { Cookie: cookie, 'User-Agent': NETDISK_UA },
+        signal: AbortSignal.timeout(12_000),
+      },
+    );
+    const data = (await res.json()) as { errno?: number; result?: { bdstoken?: string } };
+    if (data.errno === -6) {
+      throw new Error('百度网盘授权已失效，请重新扫码登录百度网盘');
+    }
+    const token = data.result?.bdstoken?.trim() || '';
+    if (!token) {
+      throw new Error(`获取百度网盘 bdstoken 失败 (errno=${data.errno ?? 'unknown'})`);
+    }
+    this.bdstokenCache = { cookieHash: hash, token, expiresAt: Date.now() + 10 * 60 * 1000 };
+    return token;
+  }
+
+  private async listTempDir(cookie: string): Promise<{ exists: boolean; items: BaiduListItem[] }> {
+    const url = `https://pan.baidu.com/api/list?dir=${encodeURIComponent(TEMP_DIR)}&num=100&order=time&desc=1`;
+    const res = await fetch(url, {
+      headers: { Cookie: cookie, 'User-Agent': NETDISK_UA },
+      signal: AbortSignal.timeout(12_000),
+    });
+    const data = (await res.json()) as { errno?: number; list?: BaiduListItem[] };
+    if (data.errno === -6) {
+      throw new Error('百度网盘授权已失效，请重新扫码登录百度网盘');
+    }
+    if (data.errno === -9) {
+      return { exists: false, items: [] };
+    }
+    return { exists: true, items: Array.isArray(data.list) ? data.list : [] };
+  }
+
+  private async ensureTempDir(cookie: string, bdstoken: string): Promise<BaiduListItem[]> {
+    const { exists, items } = await this.listTempDir(cookie);
+    if (exists) return items;
+
+    await fetch(
+      `https://pan.baidu.com/api/create?a=commit&bdstoken=${encodeURIComponent(bdstoken)}`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          'User-Agent': NETDISK_UA,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ path: TEMP_DIR, isdir: '1', block_list: '[]' }),
+        signal: AbortSignal.timeout(12_000),
+      },
+    );
+    return [];
+  }
+
+  private async verifySharePwd(
+    cookie: string,
+    surl: string,
+    pwd: string,
+  ): Promise<string | undefined> {
+    const shortSurl = surl.startsWith('1') ? surl.slice(1) : surl;
+    const res = await fetch(
+      `https://pan.baidu.com/share/verify?surl=${encodeURIComponent(shortSurl)}&t=${Date.now()}&channel=chunlei&web=1&app_id=250528&clienttype=0`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          'User-Agent': WEB_UA,
+          Referer: `https://pan.baidu.com/share/init?surl=${encodeURIComponent(shortSurl)}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ pwd, vcode: '', vcode_str: '' }),
+        signal: AbortSignal.timeout(12_000),
+      },
+    );
+    const data = (await res.json()) as { errno?: number; randsk?: string };
+    return data.errno === 0 && data.randsk ? data.randsk : undefined;
+  }
+
+  private async transferFile(
+    cookie: string,
+    bdstoken: string,
+    payload: BaiduSharePayload,
+  ): Promise<{ savedPath?: string; savedFsId?: number; errno: number; raw?: unknown }> {
+    let randsk = payload.seKey ? safeDecode(payload.seKey) : '';
+    if (!randsk && payload.surl && payload.pwd) {
+      randsk = (await this.verifySharePwd(cookie, payload.surl, payload.pwd)) ?? '';
+    }
+
+    const transferUrl =
+      `https://pan.baidu.com/share/transfer?shareid=${encodeURIComponent(payload.shareId)}` +
+      `&from=${encodeURIComponent(payload.uk)}` +
+      `&ondup=newcopy&async=1&channel=chunlei&web=1&app_id=250528&clienttype=0` +
+      `&bdstoken=${encodeURIComponent(bdstoken)}`;
+
+    const transferCookie = randsk
+      ? `${cookie}; BDCLND=${encodeURIComponent(randsk)}`
+      : cookie;
+
+    const res = await fetch(transferUrl, {
+      method: 'POST',
+      headers: {
+        Cookie: transferCookie,
+        'User-Agent': WEB_UA,
+        Referer: payload.surl
+          ? `https://pan.baidu.com/s/${payload.surl}`
+          : 'https://pan.baidu.com/',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        fsidlist: `[${payload.fsId}]`,
+        path: TEMP_DIR,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    const data = (await res.json()) as {
+      errno?: number;
+      extra?: { list?: Array<{ to?: string; to_fs_id?: number }> };
+    };
+    const first = data.extra?.list?.[0];
+    return {
+      savedPath: first?.to,
+      savedFsId: first?.to_fs_id,
+      errno: typeof data.errno === 'number' ? data.errno : -1,
+      raw: data,
+    };
+  }
+
+  private async resolveDlnaDlink(
+    cookie: string,
+    remotePath: string,
+  ): Promise<{ url: string; headers: Record<string, string> } | null> {
+    const devuid = `${crypto.randomBytes(16).toString('hex')}|${crypto.randomBytes(5).toString('hex').slice(0, 9)}`;
+    const apiUrl =
+      `https://pan.baidu.com/api/mediainfo?type=M3U8_FLV_264_480` +
+      `&path=${encodeURIComponent(remotePath)}` +
+      `&origin=dlna&check_blue=1&app_id=250528` +
+      `&devuid=${encodeURIComponent(devuid)}` +
+      `&clienttype=80&channel=android_12_V2238A_bd-netdisk_1024266g&network_type=wifi&version=12.11.9`;
+
+    const res = await fetch(apiUrl, {
+      headers: {
+        'User-Agent': NETDISK_UA,
+        Origin: 'https://pan.baidu.com',
+        Referer: 'https://pan.baidu.com/',
+        Cookie: cookie,
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = (await res.json()) as {
+      errno?: number;
+      info?: { dlink?: string };
+    };
+    if (data.errno === -6) {
+      throw new Error('百度网盘授权已失效，请重新扫码登录百度网盘');
+    }
+    const rawDlink = data.info?.dlink?.trim();
+    if (!rawDlink) return null;
+
+    // 预解析 302 拿到最终 CDN 地址（与 CatNode 百度播流一致，支持开放式 Range 与 FFmpeg 直连）
+    let finalUrl = rawDlink;
+    try {
+      const probeRes = await fetch(rawDlink, {
+        method: 'GET',
+        headers: {
+          'User-Agent': PLAYER_UA,
+          Range: 'bytes=0-1',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (probeRes.ok && probeRes.url) {
+        finalUrl = probeRes.url;
+      }
+      await probeRes.body?.cancel().catch(() => {});
+    } catch {
+      // 预跟随失败时仍返回 rawDlink，交由代理层处理重定向
+    }
+
+    return {
+      url: finalUrl,
+      headers: {
+        'User-Agent': PLAYER_UA,
+      },
+    };
+  }
+
+  private async locateDownloadUrl(
+    cookie: string,
+    remotePath: string,
+    fsId?: number,
+  ): Promise<{ url: string; headers: Record<string, string> }> {
+    // 1. 首选百度 DLNA 播流直链（支持浏览器原生 <video>、开放式 Range: bytes=0- 及 FFmpeg 直接拉流）
+    try {
+      const dlna = await this.resolveDlnaDlink(cookie, remotePath);
+      if (dlna) return dlna;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('授权已失效')) {
+        throw err;
+      }
+    }
+
+    // 2. 兜底：locatedownload（P2SP 节点）
+    const locUrl =
+      `https://d.pcs.baidu.com/rest/2.0/pcs/file?method=locatedownload` +
+      `&app_id=250528&ver=4.0&dtype=1&esl=1&ehps=0&path=${encodeURIComponent(remotePath)}`;
+    try {
+      const res = await fetch(locUrl, {
+        headers: { Cookie: cookie, 'User-Agent': DOWNLOAD_UA },
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = (await res.json()) as {
+        error_code?: number;
+        errno?: number;
+        urls?: Array<{ url?: string }>;
+      };
+      if (Array.isArray(data.urls) && data.urls.length > 0) {
+        const candidates = data.urls
+          .map(u => u.url?.trim())
+          .filter((u): u is string => Boolean(u));
+        const httpsUrl = candidates.find(u => u.startsWith('https://')) ?? candidates[0];
+        if (httpsUrl) {
+          return {
+            url: httpsUrl,
+            headers: {
+              'User-Agent': DOWNLOAD_UA,
+              Cookie: cookie,
+            },
+          };
+        }
+      }
+      if (data.error_code === 31045 || data.errno === -6) {
+        throw new Error('百度网盘授权已失效，请重新扫码登录百度网盘');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('授权已失效')) {
+        throw err;
+      }
+    }
+
+    // 3. 兜底：通过 xpan filemetas 获取 dlink
+    if (fsId) {
+      const metaRes = await fetch(
+        `https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&fsids=[${fsId}]&dlink=1`,
+        {
+          headers: { Cookie: cookie, 'User-Agent': NETDISK_UA },
+          signal: AbortSignal.timeout(12_000),
+        },
+      );
+      const metaData = (await metaRes.json()) as {
+        errno?: number;
+        list?: Array<{ dlink?: string }>;
+      };
+      const dlink = metaData.list?.[0]?.dlink?.trim();
+      if (dlink) {
+        return {
+          url: dlink,
+          headers: {
+            'User-Agent': 'pan.baidu.com',
+            Cookie: cookie,
+          },
+        };
+      }
+    }
+
+    throw new Error('获取百度网盘直链失败，请稍后重试或切换线路');
+  }
+
+  private scheduleTempCleanup(cookie: string, bdstoken: string, items: BaiduListItem[]): void {
+    const files = items.filter(it => it.isdir !== 1 && it.path);
+    if (files.length <= MAX_TEMP_FILES) return;
+
+    const sorted = [...files].sort((a, b) => (b.server_mtime ?? 0) - (a.server_mtime ?? 0));
+    const toDelete = sorted
+      .slice(KEEP_TEMP_FILES)
+      .map(it => it.path!)
+      .filter(Boolean);
+    if (toDelete.length === 0) return;
+
+    void fetch(
+      `https://pan.baidu.com/api/filemanager?opera=delete&async=2&onnest=fail&channel=chunlei&web=1&app_id=250528&clienttype=0&bdstoken=${encodeURIComponent(bdstoken)}`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          'User-Agent': NETDISK_UA,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ filelist: JSON.stringify(toDelete) }),
+        signal: AbortSignal.timeout(12_000),
+      },
+    ).catch(() => {
+      // 清理失败不影响正常播放
+    });
+  }
+
+  async resolveShareToPlay(payload: BaiduSharePayload, flag: string): Promise<PlayerContent> {
+    const cookie = this.readCookie();
+    if (!cookie || !/BDUSS=/i.test(cookie)) {
+      return {
+        url: '',
+        parse: 0,
+        flag,
+        message: '百度网盘未配置，请先在网盘配置中心扫码登录百度网盘',
+        subs: [],
+      };
+    }
+
+    const bdstoken = await this.getBdsToken(cookie);
+    const cacheKey = `${this.cookieHash(cookie)}|${payload.shareId}|${payload.fsId}`;
+
+    // 1. 检查本地缓存 + 远端 /TVBox_Temp 是否已转存过同文件，避免重复转存
+    const tempItems = await this.ensureTempDir(cookie, bdstoken);
+    let remotePath: string | undefined;
+    let savedFsId: number | undefined;
+
+    const cached = this.transferredCache.get(cacheKey);
+    if (cached) {
+      const hit = tempItems.find(it => it.path === cached.remotePath);
+      if (hit?.path) {
+        remotePath = hit.path;
+        savedFsId = hit.fs_id ?? cached.fsId;
+      }
+    }
+
+    if (!remotePath && payload.size && payload.size > 0) {
+      const wantNorm = payload.serverFilename ? normalizeCompareName(payload.serverFilename) : '';
+      const matched = tempItems.find(it => {
+        if (it.isdir === 1 || !it.path || it.size !== payload.size) return false;
+        if (!wantNorm) return true;
+        return normalizeCompareName(it.server_filename ?? '') === wantNorm;
+      });
+      if (matched?.path) {
+        remotePath = matched.path;
+        savedFsId = matched.fs_id;
+      }
+    }
+
+    // 2. 未命中则从分享转存到 /TVBox_Temp
+    if (!remotePath) {
+      let tr = await this.transferFile(cookie, bdstoken, payload);
+      if (tr.errno === 111 || tr.errno === -32) {
+        const freshToken = await this.getBdsToken(cookie, true);
+        tr = await this.transferFile(cookie, freshToken, payload);
+      }
+      if (tr.errno === -6) {
+        throw new Error('百度网盘授权已失效，请重新扫码登录百度网盘');
+      }
+      if (tr.errno === 2 || tr.errno === -9 || tr.errno === 105) {
+        throw new Error('该百度网盘分享链接已失效或被取消');
+      }
+      if (tr.errno === 120) {
+        throw new Error('百度网盘容量不足，请清理网盘空间后重试');
+      }
+      if (tr.savedPath) {
+        remotePath = tr.savedPath;
+        savedFsId = tr.savedFsId;
+      } else if (tr.errno === 0 || tr.errno === 12) {
+        const afterList = await this.listTempDir(cookie);
+        const matched = afterList.items.find(
+          it => it.isdir !== 1 && it.path && (!payload.size || it.size === payload.size),
+        );
+        remotePath = matched?.path;
+        savedFsId = matched?.fs_id;
+      } else {
+        throw new Error(`百度网盘转存失败 (errno=${tr.errno})`);
+      }
+    }
+
+    if (!remotePath) {
+      throw new Error('百度网盘转存后未找到目标文件');
+    }
+
+    this.transferredCache.set(cacheKey, {
+      remotePath,
+      fsId: savedFsId,
+      cachedAt: Date.now(),
+    });
+
+    // 3. 异步清理 /TVBox_Temp 旧缓存文件，防止占满网盘空间
+    this.scheduleTempCleanup(cookie, bdstoken, tempItems);
+
+    // 4. 获取高速直链
+    const { url, headers } = await this.locateDownloadUrl(cookie, remotePath, savedFsId);
+    console.log(`[baidu-pan] 直连解析成功 (${flag}): ${path.posix.basename(remotePath)}`);
+
+    return {
+      url,
+      parse: 0,
+      flag,
+      format: guessVideoFormat(payload.serverFilename || remotePath),
+      header: headers,
+      subs: [],
+    };
+  }
+}
+
+export const baiduPanService = new BaiduPanService();

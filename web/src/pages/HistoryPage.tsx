@@ -1,4 +1,4 @@
-import { useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, Loader2, Play, Trash2 } from 'lucide-react';
 import { api, proxyImageUrl } from '../lib/api';
@@ -7,7 +7,6 @@ import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export function HistoryPage() {
   useDocumentTitle('观看历史');
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const { data, isLoading } = useQuery({
@@ -71,59 +70,64 @@ export function HistoryPage() {
                 ? Math.min(100, Math.round((item.progress / item.duration) * 100))
                 : 0;
             const img = proxyImageUrl(item.vodPic);
+            const detailUrl =
+              item.tmdbType && item.tmdbId
+                ? `/tmdb/${item.tmdbType}/${item.tmdbId}${
+                    item.tmdbType === 'tv' && item.tmdbSeason
+                      ? `?season=${item.tmdbSeason}`
+                      : ''
+                  }`
+                : `/detail/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}`;
+            const playParams = new URLSearchParams({
+              source: String(item.sourceIndex),
+              ep: String(item.episodeIndex),
+            });
+            if (item.tmdbType && item.tmdbId) {
+              playParams.set('tmdbType', item.tmdbType);
+              playParams.set('tmdbId', String(item.tmdbId));
+              if (item.tmdbSeason) playParams.set('season', String(item.tmdbSeason));
+            }
+            const playUrl = `/play/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}?${playParams.toString()}`;
+
             return (
               <div
                 key={item.id}
-                className="group flex gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-3 transition-colors hover:border-amber-400/35"
+                className="group/card relative flex gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-3 transition-colors duration-200 hover:border-white/20 hover:bg-[#171a22] has-[.play-poster:hover]:border-amber-400/50 has-[.play-poster:hover]:bg-[#14161e] has-[.play-poster:focus-visible]:border-amber-400/50"
               >
-                <button
-                  type="button"
-                  onClick={() => {
-                    const q = new URLSearchParams({
-                      source: String(item.sourceIndex),
-                      ep: String(item.episodeIndex),
-                    });
-                    if (item.tmdbType && item.tmdbId) {
-                      q.set('tmdbType', item.tmdbType);
-                      q.set('tmdbId', String(item.tmdbId));
-                      if (item.tmdbSeason) q.set('season', String(item.tmdbSeason));
-                    }
-                    navigate(
-                      `/play/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}?${q.toString()}`,
-                    );
-                  }}
-                  className="relative h-24 w-16 shrink-0 overflow-hidden rounded-xl bg-[#16181f] sm:h-28 sm:w-20"
+                <Link
+                  to={playUrl}
+                  title="直接续播"
+                  aria-label={`直接播放 ${item.vodName}`}
+                  className="play-poster group/play relative z-10 h-24 w-16 shrink-0 overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 transition-all duration-200 hover:ring-2 hover:ring-amber-400/90 hover:shadow-[0_0_18px_-4px_rgba(251,191,36,0.55)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 active:scale-95 sm:h-28 sm:w-20"
                 >
-                  {img && <img src={img} alt={item.vodName} className="h-full w-full object-cover" />}
-                  <div className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition-opacity group-hover:opacity-100">
-                    <Play className="h-5 w-5 fill-white text-white" />
+                  {img && (
+                    <img
+                      src={img}
+                      alt={item.vodName}
+                      className="h-full w-full object-cover transition-transform duration-300 group-hover/play:scale-105"
+                    />
+                  )}
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-80 transition-all duration-200 sm:opacity-0 sm:group-hover/card:opacity-100 group-hover/play:opacity-100 group-hover/play:bg-gradient-to-t group-hover/play:from-amber-500/35 group-hover/play:via-black/35 group-hover/play:to-black/15 group-focus-visible/play:opacity-100">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-full border border-white/25 bg-black/55 text-white backdrop-blur-[2px] transition-all duration-200 group-hover/play:scale-110 group-hover/play:border-amber-300 group-hover/play:bg-amber-400 group-hover/play:text-zinc-950 group-hover/play:shadow-md group-hover/play:shadow-amber-500/40 group-active/play:bg-amber-300">
+                      <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
+                    </span>
                   </div>
-                </button>
+                </Link>
 
                 <div className="flex min-w-0 flex-1 flex-col justify-between py-0.5">
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          navigate(
-                            item.tmdbType && item.tmdbId
-                              ? `/tmdb/${item.tmdbType}/${item.tmdbId}${
-                                  item.tmdbType === 'tv' && item.tmdbSeason
-                                    ? `?season=${item.tmdbSeason}`
-                                    : ''
-                                }`
-                              : `/detail/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}`,
-                          )
-                        }
-                        className="truncate text-left text-sm font-medium text-white hover:text-amber-300"
+                      <Link
+                        to={detailUrl}
+                        title="查看详情"
+                        className="min-w-0 flex-1 text-left text-sm font-medium text-white transition-colors after:absolute after:inset-0 after:z-0 after:rounded-2xl group-hover/card:text-amber-300 group-has-[.play-poster:hover]/card:text-white group-has-[.delete-btn:hover]/card:text-white focus-visible:outline-none focus-visible:text-amber-300 focus-visible:after:ring-2 focus-visible:after:ring-amber-400/70"
                       >
-                        {item.vodName}
-                      </button>
+                        <span className="block truncate">{item.vodName}</span>
+                      </Link>
                       <button
                         type="button"
                         onClick={() => void handleDelete(item.id)}
-                        className="inline-flex h-8 w-8 shrink-0 -mr-1 -mt-1 items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-white/10 hover:text-rose-300"
+                        className="delete-btn relative z-10 inline-flex h-8 w-8 shrink-0 -mr-1 -mt-1 items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-rose-500/15 hover:text-rose-300"
                         title="删除记录"
                         aria-label="删除记录"
                       >

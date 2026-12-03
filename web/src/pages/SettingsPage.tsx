@@ -22,6 +22,7 @@ import {
 import { api } from '../lib/api';
 import { useDocumentTitle, useSiteName } from '../lib/useDocumentTitle';
 import { BrandLogo } from '../components/BrandLogo';
+import { DirectPlayExtensionSection } from '../components/DirectPlayExtensionSection';
 import { JarBridgeSection } from '../components/JarBridgeSection';
 import { LiveSettingsSection } from '../components/live/LiveSettingsSection';
 import { SiteManagerSection } from '../components/SiteManagerSection';
@@ -931,6 +932,9 @@ export function SettingsPage() {
           </div>
         )}
       </section>
+
+      {/* 浏览器直连加速扩展（Chrome / Edge MV3，0 服务器流量） */}
+      <DirectPlayExtensionSection />
 
       {/* Android JAR 桥接（无头模拟器状态监控与启停） */}
       <JarBridgeSection />

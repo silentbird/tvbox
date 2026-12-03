@@ -94,6 +94,23 @@ async function proxyToCatNode(
     });
     const buf = Buffer.from(await upstream.arrayBuffer());
     reply.send(buf);
+
+    // 在 /website 配置中心保存网盘 Cookie 或完成扫码登录后，后台自动同步给运行中的 Android JAR 桥接
+    if (
+      upstream.ok &&
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      /^\/website\/api\/(?:credential\/|pan115\/|pan189\/|pan123\/|new139\/|thunder|uc\b|login\/poll)/.test(
+        targetPath,
+      )
+    ) {
+      const shouldSync =
+        !targetPath.startsWith('/website/api/login/poll') ||
+        buf.toString('utf8').includes('"status":"success"');
+      if (shouldSync) {
+        void jarBridgeService.syncPanCookies().catch(() => {});
+      }
+    }
   } catch (err) {
     reply.code(502).send({ error: err instanceof Error ? err.message : '转发 CatNode 失败' });
   }
@@ -102,12 +119,30 @@ async function proxyToCatNode(
 async function main(): Promise<void> {
   const app = Fastify({
     logger: { level: process.env.LOG_LEVEL || 'warn' },
-    bodyLimit: 10 * 1024 * 1024,
+    bodyLimit: 64 * 1024 * 1024,
     trustProxy: true,
   });
 
   await app.register(cookie);
   await app.register(cors, { origin: true, credentials: true });
+
+  // 兼容经由 Cloudflare Tunnel / HTTP2 反代转发的无 body POST（可能携带 Transfer-Encoding: chunked 且无 Content-Type，或空 JSON body）
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+    const text = typeof body === 'string' ? body.trim() : '';
+    if (!text) {
+      done(null, {});
+      return;
+    }
+    try {
+      done(null, JSON.parse(text));
+    } catch (err) {
+      done(err as Error, undefined);
+    }
+  });
+  app.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => {
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(body ?? '');
+    done(null, buf.length > 0 ? buf : undefined);
+  });
 
   await registerApiRoutes(app, PORT);
 
@@ -126,6 +161,14 @@ async function main(): Promise<void> {
       root: distDir,
       prefix: '/',
       wildcard: false,
+      cacheControl: false,
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
     });
 
     app.setNotFoundHandler((req, reply) => {
@@ -133,6 +176,7 @@ async function main(): Promise<void> {
         reply.code(404).send({ error: 'Not Found' });
         return;
       }
+      reply.header('Cache-Control', 'no-store, no-cache, must-revalidate');
       return reply.sendFile('index.html');
     });
   }

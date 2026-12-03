@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "CineBox 网盘直连助手",
+  "version": "1.0.1",
+  "description": "为 CineBox / TVBox Web 自动注入网盘播放请求头（UA / Cookie / Referer），实现 4K 网盘直连播放、0 服务器流量。",
+  "permissions": ["declarativeNetRequest", "tabs"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "icons": {
+    "128": "icon128.png"
+  }
+}
