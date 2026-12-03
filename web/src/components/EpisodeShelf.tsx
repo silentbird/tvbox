@@ -19,10 +19,7 @@ import {
 } from '../lib/tmdbMatcher';
 import {
   computeTvSeasonSchedule,
-  diffCalendarDays,
-  formatCountdown,
-  formatShortAirDate,
-  getWeekdayName,
+  getEpisodeUpcomingMeta,
   type TvSeasonSchedule,
 } from '../lib/tvSchedule';
 import type { TMDBEpisode, VodMetadata, VodPlayItem } from '../lib/types';
@@ -53,31 +50,6 @@ interface TrailingUpcomingCardData {
   isTbd: boolean;
   stillPath?: string;
   overview?: string;
-}
-
-function getItemUpcomingMeta(
-  airDate: string | undefined,
-  ref: string | null,
-  schedule: TvSeasonSchedule | null,
-) {
-  if (!schedule || !airDate || airDate < schedule.todayStr) return null;
-  const daysUntil = diffCalendarDays(airDate, schedule.todayStr);
-  if (daysUntil === null || daysUntil < 0) return null;
-  const countdown = formatCountdown(daysUntil);
-  const shortDate = formatShortAirDate(airDate, schedule.todayStr);
-  const weekday = getWeekdayName(airDate);
-  const isToday = daysUntil === 0;
-  const isNext =
-    isToday || (Boolean(ref) && schedule.nextEpisode?.refInCurrentSeason === ref);
-  return {
-    daysUntil,
-    isToday,
-    isNext,
-    countdownShort: countdown.short,
-    badgeLabel: isToday ? '今日更新' : isNext ? '即将播出' : '待播',
-    dateDesc: [shortDate, weekday ? `(${weekday})` : null].filter(Boolean).join(' ') + ' 播出',
-    shortDate,
-  };
 }
 
 function buildTrailingUpcomingCard(
@@ -263,7 +235,7 @@ export function EpisodeShelf({
     const alreadyHasAnyUnairedCard = resolvedList.some(
       item =>
         item.idx === null &&
-        Boolean(item.tmdbEp?.airDate && item.tmdbEp.airDate >= effectiveSchedule.todayStr),
+        getEpisodeUpcomingMeta(item.tmdbEp, item.ref, effectiveSchedule, item.isSpecial) !== null,
     );
     return buildTrailingUpcomingCard(
       effectiveSchedule,
@@ -463,7 +435,7 @@ export function EpisodeShelf({
               const playable = item.idx !== null;
               const upcoming = playable
                 ? null
-                : getItemUpcomingMeta(item.tmdbEp?.airDate, item.ref, effectiveSchedule);
+                : getEpisodeUpcomingMeta(item.tmdbEp, item.ref, effectiveSchedule, item.isSpecial);
               const isCurrent =
                 playable && activeIndex !== undefined && item.candidateIndices.includes(activeIndex);
               const stillUrl = tmdbImageUrl(
@@ -818,7 +790,7 @@ export function EpisodeShelf({
             const playable = item.idx !== null;
             const upcoming = playable
               ? null
-              : getItemUpcomingMeta(item.tmdbEp?.airDate, item.ref, effectiveSchedule);
+              : getEpisodeUpcomingMeta(item.tmdbEp, item.ref, effectiveSchedule, item.isSpecial);
             const isCurrent =
               playable && activeIndex !== undefined && item.candidateIndices.includes(activeIndex);
             const stillUrl = tmdbImageUrl(
@@ -1157,7 +1129,7 @@ export function EpisodeShelf({
                 const playable = item.idx !== null;
                 const upcoming = playable
                   ? null
-                  : getItemUpcomingMeta(item.tmdbEp?.airDate, item.ref, effectiveSchedule);
+                  : getEpisodeUpcomingMeta(item.tmdbEp, item.ref, effectiveSchedule, item.isSpecial);
                 return (
                   <button
                     key={item.key}
@@ -1179,7 +1151,9 @@ export function EpisodeShelf({
                       upcoming
                         ? upcoming.isToday
                           ? 'cursor-not-allowed border-dashed border-amber-400/45 bg-amber-400/[0.08] text-amber-200'
-                          : 'cursor-not-allowed border-dashed border-sky-400/35 bg-sky-400/[0.06] text-sky-200'
+                          : upcoming.isTbd
+                            ? 'cursor-not-allowed border-dashed border-white/15 bg-white/[0.025] text-zinc-400'
+                            : 'cursor-not-allowed border-dashed border-sky-400/35 bg-sky-400/[0.06] text-sky-200'
                         : !playable
                           ? 'cursor-not-allowed border-white/5 bg-white/[0.02] text-zinc-500 opacity-55'
                           : activeIndex !== undefined && item.candidateIndices.includes(activeIndex)
@@ -1271,7 +1245,7 @@ export function TMDBPlaceholderShelf({
       {episodes.map(ep => {
         const still = tmdbImageUrl(imageBase, ep.stillPath, 'w300');
         const label = [`E${String(ep.number).padStart(2, '0')}`, ep.name].filter(Boolean).join(' · ');
-        const upcoming = getItemUpcomingMeta(ep.airDate, `E${ep.number}`, schedule);
+        const upcoming = getEpisodeUpcomingMeta(ep, `E${ep.number}`, schedule);
         return (
           <div
             key={ep.number}

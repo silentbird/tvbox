@@ -286,22 +286,15 @@ export async function resolveLiveRoom(
     throw new Error('IPTV 频道源接入将在下一阶段开放');
   }
 
-  // 为每条可用流创建长连接直播代理会话（自动注入平台 Referer/Origin，避免 CORS/防盗链与 25s 超时断流）
-  const proxiedSources = resolved.sources.map(src => {
-    const session = proxyService.createSession({
-      url: src.url,
-      headers: src.headers ?? {},
-      format: src.type,
-    });
-    return {
-      ...src,
-      proxyUrl: `/api/proxy/live/${session.id}`,
-    };
-  });
+  // 纯前端直连模式：不再创建服务端直播反代会话，直接返回源 CDN 地址与必需请求头（0 VPS 流量）
+  const directSources = resolved.sources.map(src => ({
+    ...src,
+    proxyUrl: undefined,
+  }));
 
   return {
     ...resolved,
-    sources: proxiedSources,
+    sources: directSources,
   };
 }
 

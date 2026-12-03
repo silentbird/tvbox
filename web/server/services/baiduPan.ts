@@ -60,22 +60,130 @@ function guessVideoFormat(filename?: string): string | undefined {
   return undefined;
 }
 
-/**
- * 识别饭太硬等 Android JAR 爬虫返回的百度网盘（嘟嘟盘）分享 JSON 载荷，例如：
- * {"share_id":"...","uk":"...","surl":"...","fs_id":"...","seKey":"...","flag":"嘟嘟盘",...}
- */
-export function parseBaiduSharePayload(rawId: string, flag?: string): BaiduSharePayload | null {
-  const trimmed = rawId.trim();
-  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+function extractSeKey(raw?: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const m = trimmed.match(/(?:^|;\s*)BDCLND=([^;]+)/i);
+  return (m ? m[1] : trimmed).trim() || undefined;
+}
 
-  let obj: Record<string, unknown>;
+function tryDecodeBase64Json(raw: string): Record<string, unknown> | null {
+  if (!/^[A-Za-z0-9+/=_-]{20,}$/.test(raw)) return null;
   try {
-    const parsed = JSON.parse(trimmed);
+    const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+    const decoded = Buffer.from(normalized + pad, 'base64').toString('utf8').trim();
+    if (!decoded.startsWith('{') || !decoded.endsWith('}')) return null;
+    const parsed = JSON.parse(decoded);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    obj = parsed as Record<string, unknown>;
+    return parsed as Record<string, unknown>;
   } catch {
     return null;
   }
+}
+
+function tryParseJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 识别 Android JAR 爬虫返回的百度网盘分享载荷，支持：
+ * 1. 饭太硬等直接 JSON：{"share_id":"...","uk":"...","surl":"...","fs_id":"...","seKey":"..."}
+ * 2. 王二小新版 JAR Base64 紧凑 JSON：{"a":"baidu","b":"{\"a\":fsId,\"b\":name,\"c\":uk,\"d\":shareId,\"e\":surl,\"f\":pwd,\"g\":\"BDCLND=...\"}","c":"original"|"unlimited"}
+ * 3. 标准 providerId Base64 JSON：{"providerId":"baidu","playToken":"{\"fsId\":...,\"uk\":...,\"shareId\":...,\"surl\":...,\"pwd\":...,\"tempCookie\":\"BDCLND=...\"}"}
+ */
+export function parseBaiduSharePayload(rawId: string, flag?: string): BaiduSharePayload | null {
+  const trimmed = rawId.trim();
+  if (!trimmed) return null;
+
+  // 格式 2 & 3：Base64 编码 JSON（如王二小新 JAR 的 💓花卷┃4K💓 等）
+  const b64Obj = tryDecodeBase64Json(trimmed);
+  if (b64Obj) {
+    // 2) 王二小紧凑格式 {"a":"baidu","b":"{...}","c":"unlimited","d":"..."}
+    if (String(b64Obj.a ?? '').toLowerCase() === 'baidu') {
+      const inner = tryParseJsonObject(b64Obj.b);
+      if (inner) {
+        const fsId = String(inner.a ?? inner.fsId ?? inner.fs_id ?? '').trim();
+        const serverFilename =
+          typeof inner.b === 'string' && inner.b.trim()
+            ? inner.b.trim()
+            : typeof inner.name === 'string' && inner.name.trim()
+              ? inner.name.trim()
+              : undefined;
+        const uk = String(inner.c ?? inner.uk ?? '').trim();
+        const shareId = String(inner.d ?? inner.shareId ?? inner.share_id ?? '').trim();
+        const surl = typeof inner.e === 'string' && inner.e.trim() ? inner.e.trim() : undefined;
+        const pwd = typeof inner.f === 'string' && inner.f.trim() ? inner.f.trim() : undefined;
+        const seKey = extractSeKey(inner.g ?? inner.tempCookie ?? inner.seKey);
+        if (shareId && uk && fsId) {
+          return {
+            shareId,
+            uk,
+            surl,
+            fsId,
+            seKey,
+            pwd,
+            serverFilename,
+            flag: flag || '百度原画',
+          };
+        }
+      }
+    }
+
+    // 3) 标准 providerId + playToken 格式
+    if (String(b64Obj.providerId ?? '').toLowerCase() === 'baidu') {
+      const token = tryParseJsonObject(b64Obj.playToken);
+      if (token) {
+        const fsId = String(token.fsId ?? token.fs_id ?? b64Obj.fileId ?? '').trim();
+        const uk = String(token.uk ?? '').trim();
+        const shareId = String(token.shareId ?? token.share_id ?? '').trim();
+        const surl =
+          typeof token.surl === 'string' && token.surl.trim()
+            ? token.surl.trim()
+            : typeof b64Obj.shareId === 'string' && b64Obj.shareId.trim()
+              ? b64Obj.shareId.trim()
+              : undefined;
+        const pwd = typeof token.pwd === 'string' && token.pwd.trim() ? token.pwd.trim() : undefined;
+        const seKey = extractSeKey(token.tempCookie ?? token.seKey ?? token.randsk);
+        const serverFilename =
+          typeof token.name === 'string' && token.name.trim()
+            ? token.name.trim()
+            : typeof b64Obj.name === 'string' && b64Obj.name.trim()
+              ? b64Obj.name.trim()
+              : undefined;
+        if (shareId && uk && fsId) {
+          return {
+            shareId,
+            uk,
+            surl,
+            fsId,
+            seKey,
+            pwd,
+            serverFilename,
+            flag: flag || '百度原画',
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  // 格式 1：明文 JSON（饭太硬等）
+  const obj = tryParseJsonObject(trimmed);
+  if (!obj) return null;
 
   const shareId = String(obj.share_id ?? obj.shareid ?? '').trim();
   const uk = String(obj.uk ?? '').trim();
@@ -88,11 +196,7 @@ export function parseBaiduSharePayload(rawId: string, flag?: string): BaiduShare
   const isBaiduFlag = /嘟嘟|百度|度盘|baidu/i.test(combinedFlag);
   if (!isBaiduFlag && !surl) return null;
 
-  const seKey = typeof obj.seKey === 'string' && obj.seKey.trim()
-    ? obj.seKey.trim()
-    : typeof obj.randsk === 'string' && obj.randsk.trim()
-      ? obj.randsk.trim()
-      : undefined;
+  const seKey = extractSeKey(obj.seKey ?? obj.randsk ?? obj.tempCookie);
   const pwd = typeof obj.pwd === 'string' && obj.pwd.trim() ? obj.pwd.trim() : undefined;
   const filePath = typeof obj.path === 'string' && obj.path.trim() ? obj.path.trim() : undefined;
   const serverFilename =
@@ -257,7 +361,7 @@ class BaiduPanService {
         Cookie: transferCookie,
         'User-Agent': WEB_UA,
         Referer: payload.surl
-          ? `https://pan.baidu.com/s/${payload.surl}`
+          ? `https://pan.baidu.com/s/${payload.surl.startsWith('1') ? payload.surl : `1${payload.surl}`}`
           : 'https://pan.baidu.com/',
         'Content-Type': 'application/x-www-form-urlencoded',
       },
@@ -478,12 +582,15 @@ class BaiduPanService {
       }
     }
 
-    if (!remotePath && payload.size && payload.size > 0) {
+    if (!remotePath && ((payload.size && payload.size > 0) || payload.serverFilename)) {
       const wantNorm = payload.serverFilename ? normalizeCompareName(payload.serverFilename) : '';
       const matched = tempItems.find(it => {
-        if (it.isdir === 1 || !it.path || it.size !== payload.size) return false;
-        if (!wantNorm) return true;
-        return normalizeCompareName(it.server_filename ?? '') === wantNorm;
+        if (it.isdir === 1 || !it.path) return false;
+        if (payload.size && payload.size > 0) {
+          if (it.size !== payload.size) return false;
+          return !wantNorm || normalizeCompareName(it.server_filename ?? '') === wantNorm;
+        }
+        return Boolean(wantNorm) && normalizeCompareName(it.server_filename ?? '') === wantNorm;
       });
       if (matched?.path) {
         remotePath = matched.path;
@@ -512,9 +619,13 @@ class BaiduPanService {
         savedFsId = tr.savedFsId;
       } else if (tr.errno === 0 || tr.errno === 12) {
         const afterList = await this.listTempDir(cookie);
-        const matched = afterList.items.find(
-          it => it.isdir !== 1 && it.path && (!payload.size || it.size === payload.size),
-        );
+        const wantNorm = payload.serverFilename ? normalizeCompareName(payload.serverFilename) : '';
+        const matched = afterList.items.find(it => {
+          if (it.isdir === 1 || !it.path) return false;
+          if (payload.size && it.size === payload.size) return true;
+          if (wantNorm && normalizeCompareName(it.server_filename ?? '') === wantNorm) return true;
+          return !payload.size && !wantNorm;
+        });
         remotePath = matched?.path;
         savedFsId = matched?.fs_id;
       } else {

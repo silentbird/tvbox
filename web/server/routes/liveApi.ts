@@ -28,11 +28,15 @@ function isLivePlatform(v: string): v is LivePlatform {
 }
 
 export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
-  // 直播长流反代（支持 FLV 持续长流与 HLS M3U8 重写）
+  // 已禁止服务端直播流代理以节省 VPS 流量，改为前端直连播放
   app.route<{ Params: { sessionId: string }; Querystring: { u?: string } }>({
     method: ['GET', 'HEAD'],
     url: '/api/proxy/live/:sessionId',
-    handler: (req, reply) => proxyService.proxyLiveStream(req, reply),
+    handler: async (_req, reply) => {
+      reply.code(403).send({
+        error: '已禁止服务端直播流代理以节省 VPS 流量，请使用浏览器直连或直连扩展播放',
+      });
+    },
   });
 
   // 分类元数据

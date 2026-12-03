@@ -5,6 +5,7 @@ const REQ_CHANNEL = 'cinebox-direct-ext-req';
 const RES_CHANNEL = 'cinebox-direct-ext-res';
 
 export const DIRECT_PLAY_EXT_DOWNLOAD_URL = '/api/extension/direct-play.zip';
+export const LATEST_DIRECT_PLAY_EXT_VERSION = '1.0.2';
 
 interface ExtMessageResponse {
   ok: boolean;
@@ -12,6 +13,66 @@ interface ExtMessageResponse {
   ruleId?: number;
   domains?: string[];
   error?: string;
+}
+
+export interface BrowserExtensionTarget {
+  browserName: 'Edge' | 'Chrome';
+  extensionsUrl: string;
+}
+
+export function detectBrowserExtensionTarget(): BrowserExtensionTarget {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  if (/\bEdg\//i.test(ua)) {
+    return { browserName: 'Edge', extensionsUrl: 'edge://extensions/' };
+  }
+  return { browserName: 'Chrome', extensionsUrl: 'chrome://extensions/' };
+}
+
+export function compareSemver(a: string | null | undefined, b: string): number {
+  const pa = String(a || '0.0.0')
+    .replace(/^v/i, '')
+    .split('.')
+    .map(n => Number.parseInt(n, 10) || 0);
+  const pb = b
+    .replace(/^v/i, '')
+    .split('.')
+    .map(n => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function isExtensionOutdated(version: string | null | undefined): boolean {
+  if (!version) return false;
+  return compareSemver(version, LATEST_DIRECT_PLAY_EXT_VERSION) < 0;
+}
+
+/** 触发下载扩展 ZIP 并自动复制对应浏览器（Edge / Chrome）的扩展管理页地址 */
+export async function triggerExtensionDownloadAndCopy(): Promise<{
+  target: BrowserExtensionTarget;
+  copied: boolean;
+}> {
+  const target = detectBrowserExtensionTarget();
+  if (typeof document !== 'undefined') {
+    const a = document.createElement('a');
+    a.href = DIRECT_PLAY_EXT_DOWNLOAD_URL;
+    a.download = `cinebox-direct-play-extension-v${LATEST_DIRECT_PLAY_EXT_VERSION}.zip`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(target.extensionsUrl);
+    copied = true;
+  } catch {
+    copied = false;
+  }
+  return { target, copied };
 }
 
 let reqSeq = 0;
@@ -57,32 +118,42 @@ export function getInstalledExtensionVersionSync(): string | null {
 export async function pingDirectPlayExtension(): Promise<{
   installed: boolean;
   version: string | null;
+  needsUpdate: boolean;
 }> {
   const res = await sendToExtension({ action: 'PING' }, 350);
   if (res?.ok) {
-    return { installed: true, version: res.version || getInstalledExtensionVersionSync() || '1.0.0' };
+    const version = res.version || getInstalledExtensionVersionSync() || '1.0.0';
+    return { installed: true, version, needsUpdate: isExtensionOutdated(version) };
   }
   const syncVer = getInstalledExtensionVersionSync();
-  return { installed: Boolean(syncVer), version: syncVer };
+  return {
+    installed: Boolean(syncVer),
+    version: syncVer,
+    needsUpdate: isExtensionOutdated(syncVer),
+  };
 }
 
 export async function applyDirectPlayRule(
   url: string,
   headers: Record<string, string>,
+  slot = 0,
 ): Promise<{ ok: boolean; error?: string }> {
-  const res = await sendToExtension({ action: 'APPLY_RULE', url, headers }, 1200);
+  const res = await sendToExtension({ action: 'APPLY_RULE', url, headers, slot }, 1200);
   if (!res) {
     return { ok: false, error: '未检测到直连扩展响应' };
   }
   return { ok: Boolean(res.ok), error: res.error };
 }
 
-export async function clearDirectPlayRule(): Promise<void> {
+export async function clearDirectPlayRule(slot?: number): Promise<void> {
   if (!getInstalledExtensionVersionSync()) return;
-  await sendToExtension({ action: 'CLEAR_RULE' }, 400);
+  await sendToExtension(
+    slot === undefined ? { action: 'CLEAR_RULE' } : { action: 'CLEAR_RULE', slot },
+    400,
+  );
 }
 
-function isPublicHttpUrlForBrowser(rawUrl: string): boolean {
+export function isPublicHttpUrlForBrowser(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
@@ -145,9 +216,14 @@ export function useDirectPlayExtension() {
     };
   }, [recheck]);
 
+  const installed = Boolean(version);
+  const needsUpdate = installed && isExtensionOutdated(version);
+
   return {
-    installed: Boolean(version),
+    installed,
     version,
+    needsUpdate,
+    latestVersion: LATEST_DIRECT_PLAY_EXT_VERSION,
     recheck,
   };
 }

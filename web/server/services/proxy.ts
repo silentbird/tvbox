@@ -314,6 +314,22 @@ class ProxyService {
     return out;
   }
 
+  /** 纯字符串推断流媒体类型（不发起任何上游网络请求，零服务器流量） */
+  detectStreamTypeByUrl(url: string, format?: string): StreamKindHint {
+    const fmt = (format || '').toLowerCase();
+    if (fmt.includes('dash') || fmt.includes('mpd')) return 'dash';
+    if (fmt.includes('hls') || fmt.includes('m3u8') || fmt.includes('mpegurl')) return 'hls';
+    if (fmt.includes('flv')) return 'flv';
+
+    const cleanPath = url.split('?')[0].toLowerCase();
+    if (cleanPath.endsWith('.mpd') || cleanPath.includes('/proxy/mpd/') || cleanPath.includes('/mpd/')) {
+      return 'dash';
+    }
+    if (cleanPath.endsWith('.m3u8')) return 'hls';
+    if (cleanPath.endsWith('.flv')) return 'flv';
+    return 'auto';
+  }
+
   /** 对没有明显扩展名的播放地址做轻量嗅探，识别无 .m3u8 后缀的 HLS / FLV / DASH 流 */
   async detectStreamType(session: PlaySession): Promise<StreamKindHint> {
     const fmt = (session.format || '').toLowerCase();

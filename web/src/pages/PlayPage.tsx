@@ -4,58 +4,69 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowLeft,
+  Calendar,
   Check,
   ChevronDown,
   Copy,
-  Cpu,
+  Download,
   ExternalLink,
   FastForward,
-  Globe,
+  Flame,
   HardDrive,
   Layers,
   Loader2,
   MessageSquareText,
-  Play,
   QrCode,
   RefreshCw,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
-  Wrench,
   X,
-  Zap,
 } from 'lucide-react';
 import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
 import {
   applyDirectPlayRule,
   canUseExtensionDirect,
   clearDirectPlayRule,
+  isPublicHttpUrlForBrowser,
+  pingDirectPlayExtension,
   useDirectPlayExtension,
 } from '../lib/directPlayExtension';
-import { buildAbsoluteUrl, formatDuration, getExternalPlayerLinks } from '../lib/player';
+import { formatDuration, getExternalPlayerLinks } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
   groupEpisodesByTmdb,
   matchEpisodeRef,
   shouldNumberByOrder,
 } from '../lib/tmdbMatcher';
+import { computeTvSeasonSchedule, getEpisodeUpcomingMeta } from '../lib/tvSchedule';
 import {
   buildRankContext,
   compareRankedSources,
   evaluateSourceRank,
   type SourceRankMeta,
 } from '../lib/sourceRanking';
-import { ArtPlayerView } from '../components/ArtPlayerView';
 import { DanmakuModal } from '../components/DanmakuModal';
+import { ExtensionGuideModal } from '../components/ExtensionGuideModal';
 import { PanConfigModal } from '../components/PanConfigModal';
 import { SkipConfigModal } from '../components/SkipConfigModal';
+import {
+  UnifiedPlayerView,
+  type PlayerEngineKind,
+  type PlayerMediaInfo,
+} from '../components/UnifiedPlayerView';
+import {
+  formatBytesShort,
+  parseFormatFromFileName,
+  probeMediaHeaderInBrowser,
+  type ClientMediaFormatInfo,
+} from '../lib/clientMediaProbe';
 import { diagnosePlayPanError } from '../lib/panConfig';
 import type {
   DanmakuCandidate,
   DanmakuItem,
   DanmakuSearchAnime,
   DanmakuSettings,
-  MediaProbeInfo,
   PlayResolveResponse,
   SkipConfig,
   StoredResolvedSource,
@@ -63,19 +74,20 @@ import type {
   TMDBMediaType,
 } from '../lib/types';
 
-type PlaybackMode = 'direct' | 'browser' | 'remux' | 'videotoolbox';
-
 const EMPTY_SUBS: SubtitleTrack[] = [];
 
-let cachedHevcSupport: boolean | null = null;
-function browserSupportsHevc(): boolean {
-  if (cachedHevcSupport !== null) return cachedHevcSupport;
-  if (typeof document === 'undefined') return true;
-  const video = document.createElement('video');
-  cachedHevcSupport =
-    Boolean(video.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')) ||
-    Boolean(video.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"'));
-  return cachedHevcSupport;
+function inferFileExtHint(episodeName?: string, format?: string): string | undefined {
+  const nameMatch = episodeName?.toLowerCase().match(/\.(mkv|mp4|m4v|webm|mov|ts|flv|avi|m3u8|mpd)\b/);
+  if (nameMatch?.[1]) return nameMatch[1];
+  const fmt = (format || '').toLowerCase();
+  if (fmt.includes('matroska') || fmt.includes('mkv')) return 'mkv';
+  if (fmt.includes('mp4')) return 'mp4';
+  if (fmt.includes('webm')) return 'webm';
+  if (fmt.includes('flv')) return 'flv';
+  if (fmt.includes('mp2t')) return 'ts';
+  if (fmt.includes('dash') || fmt.includes('mpd')) return 'mpd';
+  if (fmt.includes('hls') || fmt.includes('m3u8')) return 'm3u8';
+  return undefined;
 }
 
 interface ParsedEpisodeFileMeta {
@@ -163,14 +175,24 @@ export function PlayPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const fromDetail = Boolean((location.state as { fromDetail?: boolean } | null)?.fromDetail);
-  const { installed: extInstalled, version: extVersion } = useDirectPlayExtension();
+  const {
+    installed: extInstalled,
+    version: extVersion,
+    needsUpdate: extNeedsUpdate,
+    latestVersion: extLatestVersion,
+    recheck: recheckExtension,
+  } = useDirectPlayExtension();
   const extInstalledRef = useRef(extInstalled);
   extInstalledRef.current = extInstalled;
   const [usedExtDirect, setUsedExtDirect] = useState(false);
+  const [needsExtension, setNeedsExtension] = useState(false);
+  const [extGuideOpen, setExtGuideOpen] = useState(false);
+  const [activeEngine, setActiveEngine] = useState<PlayerEngineKind>('native');
+  const [playerReloadKey, setPlayerReloadKey] = useState(0);
 
   useEffect(() => {
     return () => {
-      void clearDirectPlayRule();
+      void clearDirectPlayRule(0);
     };
   }, []);
 
@@ -382,7 +404,8 @@ export function PlayPage() {
 
   const [resolved, setResolved] = useState<PlayResolveResponse | null>(null);
   const [resolvedEpKey, setResolvedEpKey] = useState<string>('');
-  const [probeInfo, setProbeInfo] = useState<MediaProbeInfo | null>(null);
+  const [mediaInfo, setMediaInfo] = useState<PlayerMediaInfo | null>(null);
+  const [headerFormat, setHeaderFormat] = useState<ClientMediaFormatInfo | null>(null);
   const [resolving, setResolving] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [resolveRetryKey, setResolveRetryKey] = useState(0);
@@ -401,25 +424,14 @@ export function PlayPage() {
     [currentSourceFlag, currentEpisodeUrl, info?.vod_id, decodedSiteKey, siteName, resolveError],
   );
 
-  const [mode, setMode] = useState<PlaybackMode>('browser');
   const [activeUrl, setActiveUrl] = useState<string>('');
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [transcodeOffset, setTranscodeOffset] = useState<number>(0);
-  const [switchingMode, setSwitchingMode] = useState(false);
   const [playerNotice, setPlayerNotice] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
-  const [triedAutoFallback, setTriedAutoFallback] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const currentProgressRef = useRef<number>(0);
   const knownDurationRef = useRef<number>(0);
-  const transcodeOffsetRef = useRef<number>(0);
-  transcodeOffsetRef.current = transcodeOffset;
-  const modeRef = useRef<PlaybackMode>('browser');
-  modeRef.current = mode;
-  const activeJobIdRef = useRef<string | null>(null);
-  activeJobIdRef.current = activeJobId;
-  const triedAutoTranscodeRef = useRef(false);
+  const triedExtCorsRef = useRef(false);
   const routeDropdownRef = useRef<HTMLDivElement | null>(null);
   const activeEpisodeBtnRef = useRef<HTMLElement | null>(null);
   const [routeDropdownOpen, setRouteDropdownOpen] = useState(false);
@@ -478,26 +490,8 @@ export function PlayPage() {
     }
   }, [detailData?.history, sourceIdx, epIdx]);
 
-  const stopCurrentTranscode = useCallback(async () => {
-    const jobId = activeJobIdRef.current;
-    if (jobId) {
-      activeJobIdRef.current = null;
-      setActiveJobId(null);
-      try {
-        await api.stopTranscode(jobId);
-      } catch {
-        // ignore
-      }
-    }
-  }, []);
-
   useEffect(() => {
     const flushOnLeave = () => {
-      const jobId = activeJobIdRef.current;
-      if (jobId) {
-        activeJobIdRef.current = null;
-        navigator.sendBeacon?.(`/api/transcode/${encodeURIComponent(jobId)}/stop`);
-      }
       if (info && currentSourceFlag && currentEpisodeName && currentProgressRef.current > 3) {
         const payload = {
           siteKey: decodedSiteKey,
@@ -524,10 +518,8 @@ export function PlayPage() {
     window.addEventListener('pagehide', flushOnLeave);
     return () => {
       window.removeEventListener('pagehide', flushOnLeave);
-      void stopCurrentTranscode();
     };
   }, [
-    stopCurrentTranscode,
     info,
     tmdbMeta,
     tmdbType,
@@ -541,22 +533,21 @@ export function PlayPage() {
     currentEpisodeName,
   ]);
 
-  // 解析当前剧集的播放地址（仅依赖稳定的 flag 与 url，避免 detail 刷新导致播放器中断重载）
+  // 解析当前剧集的直链地址（纯前端直连播放，严禁服务端拉流代理、转码与探测）
   useEffect(() => {
     if (!currentSourceFlag || !currentEpisodeUrl) return;
     let cancelled = false;
 
     const run = async () => {
-      await stopCurrentTranscode();
       setResolving(true);
       setResolveError(null);
       setPlayerNotice(null);
       setFatalError(null);
-      setTriedAutoFallback(false);
-      triedAutoTranscodeRef.current = false;
-      setProbeInfo(null);
-      setTranscodeOffset(0);
-      transcodeOffsetRef.current = 0;
+      setNeedsExtension(false);
+      setMediaInfo(null);
+      setHeaderFormat(null);
+      setActiveEngine('native');
+      triedExtCorsRef.current = false;
       currentProgressRef.current = 0;
       knownDurationRef.current = 0;
       setDanmakuItems([]);
@@ -568,7 +559,6 @@ export function PlayPage() {
       setResolvedEpKey('');
       setNextCountdown(null);
       outroTriggeredRef.current = false;
-      setMode('browser');
       setActiveUrl('');
 
       const epKey = `${currentSourceFlag}|${currentEpisodeUrl}`;
@@ -585,104 +575,57 @@ export function PlayPage() {
         setResolved(res);
         setResolvedEpKey(epKey);
 
-        const startAutoTranscode = async (
-          targetMode: 'remux' | 'videotoolbox',
-          noticeText: string,
-        ) => {
-          triedAutoTranscodeRef.current = true;
-          setSwitchingMode(true);
-          setFatalError(null);
-          setPlayerNotice(noticeText);
-          try {
-            await stopCurrentTranscode();
-            const startAt = Math.floor(currentProgressRef.current || 0);
-            const job = await api.startTranscode(res.sessionId, targetMode, startAt);
-            if (cancelled) {
-              void api.stopTranscode(job.jobId).catch(() => {});
-              return;
-            }
-            setActiveJobId(job.jobId);
-            setTranscodeOffset(startAt);
-            transcodeOffsetRef.current = startAt;
-            setMode(targetMode);
-            setActiveUrl(job.playlistUrl);
-          } catch (err) {
-            if (!cancelled) {
-              setFatalError(err instanceof Error ? err.message : '自动转封装/转码失败');
-            }
-          } finally {
-            if (!cancelled) setSwitchingMode(false);
-          }
-        };
-
-        // DASH 音视频分离流（如 B 站 MPD）浏览器原生无法直接播放，自动启用无损转封装
-        if (res.streamType === 'dash') {
-          setUsedExtDirect(false);
-          void clearDirectPlayRule();
-          await startAutoTranscode(
-            'remux',
-            '检测到 DASH 音视频分离流，已自动启用无损转封装为 HLS 播放',
-          );
-        } else if (canUseBrowserDirect(res)) {
-          // 默认优先浏览器直连（省服务器带宽且避开服务端风控）
-          setUsedExtDirect(false);
-          void clearDirectPlayRule();
-          setMode('browser');
-          setActiveUrl(res.rawUrl);
-        } else if (extInstalledRef.current && canUseExtensionDirect(res)) {
-          // 检测到 CineBox 直连扩展：自动注入网盘 UA/Cookie/Referer 后由浏览器直连 CDN（0 服务器流量）
-          const applied = await applyDirectPlayRule(res.rawUrl, res.rawHeaders!);
-          if (cancelled) return;
-          if (applied.ok) {
-            setUsedExtDirect(true);
-            setMode('browser');
-            setActiveUrl(res.rawUrl);
+        if (canUseBrowserDirect(res)) {
+          // 如果已装扩展，顺手为公开直链补 CORS 响应头，以便必要时前端 WASM 引擎也能无缝 Range 拉流
+          if (extInstalledRef.current && isPublicHttpUrlForBrowser(res.rawUrl)) {
+            const applied = await applyDirectPlayRule(res.rawUrl, {}, 0);
+            if (cancelled) return;
+            setUsedExtDirect(applied.ok);
           } else {
             setUsedExtDirect(false);
-            setMode('direct');
-            setActiveUrl(res.proxyUrl);
+            void clearDirectPlayRule(0);
           }
-        } else {
-          setUsedExtDirect(false);
-          void clearDirectPlayRule();
-          setMode('direct');
-          setActiveUrl(res.proxyUrl);
+          setActiveUrl(res.rawUrl);
+          return;
         }
 
-        // 后台异步探测格式：识别 DASH / HEVC 不兼容时自动切换，发现 MKV / AC3 / DTS 提示用户一键转封装
-        void api
-          .probePlay(res.sessionId)
-          .then(probe => {
+        if (canUseExtensionDirect(res)) {
+          let hasExt = extInstalledRef.current;
+          if (!hasExt) {
+            const ping = await pingDirectPlayExtension();
             if (cancelled) return;
-            setProbeInfo(probe);
-            if (probe.duration && probe.duration > 0) {
-              knownDurationRef.current = Math.max(knownDurationRef.current, probe.duration);
+            hasExt = ping.installed;
+          }
+          if (hasExt) {
+            const applied = await applyDirectPlayRule(res.rawUrl, res.rawHeaders!, 0);
+            if (cancelled) return;
+            if (applied.ok) {
+              setUsedExtDirect(true);
+              setActiveUrl(res.rawUrl);
+              return;
             }
-            const isDirectLike = modeRef.current === 'direct' || modeRef.current === 'browser';
-            const isDashContainer = Boolean(probe.container?.toLowerCase().includes('dash'));
-            const isHevc = probe.videoCodec === 'hevc' || probe.videoCodec === 'h265';
+            setUsedExtDirect(false);
+            setFatalError(
+              applied.error || '直连扩展注入请求头失败，请更新或刷新扩展后重试',
+            );
+            return;
+          }
+          setUsedExtDirect(false);
+          setNeedsExtension(true);
+          return;
+        }
 
-            if (isDirectLike && !triedAutoTranscodeRef.current && isDashContainer) {
-              void startAutoTranscode(
-                'remux',
-                '检测到 DASH 音视频分离流，已自动启用无损转封装为 HLS 播放',
-              );
-              return;
-            }
-            if (isDirectLike && !triedAutoTranscodeRef.current && isHevc && !browserSupportsHevc()) {
-              void startAutoTranscode(
-                'videotoolbox',
-                '当前浏览器不支持 HEVC (H.265) 原生解码，已自动转码为 H.264 播放',
-              );
-              return;
-            }
-            if (probe.recommendedMode !== 'direct' && probe.reason && isDirectLike) {
-              setPlayerNotice(probe.reason);
-            }
-          })
-          .catch(() => {
-            // ignore
-          });
+        setUsedExtDirect(false);
+        void clearDirectPlayRule(0);
+        const isMixedHttp =
+          typeof window !== 'undefined' &&
+          window.location.protocol === 'https:' &&
+          /^http:\/\//i.test(res.rawUrl);
+        setFatalError(
+          isMixedHttp
+            ? '该线路为 HTTP 直链，HTTPS 页面下浏览器拦截混合内容（已禁止服务器代理），请切换 HTTPS 线路或换站'
+            : '该线路返回的是本地/非公网中转地址，不支持纯前端直连（已禁止服务器代理），请切换其他线路或换站',
+        );
       } catch (err) {
         if (!cancelled) {
           setResolveError(err instanceof Error ? err.message : '解析播放地址失败');
@@ -702,107 +645,37 @@ export function PlayPage() {
     currentEpisodeUrl,
     selectedParseName,
     resolveRetryKey,
-    stopCurrentTranscode,
   ]);
-
-  const switchMode = useCallback(
-    async (targetMode: PlaybackMode) => {
-      if (!resolved) return;
-      setSwitchingMode(true);
-      setPlayerNotice(null);
-      setFatalError(null);
-      try {
-        await stopCurrentTranscode();
-        if (targetMode === 'direct') {
-          setUsedExtDirect(false);
-          void clearDirectPlayRule();
-          setTranscodeOffset(0);
-          transcodeOffsetRef.current = 0;
-          setMode('direct');
-          setActiveUrl(resolved.proxyUrl);
-        } else if (targetMode === 'browser') {
-          setTranscodeOffset(0);
-          transcodeOffsetRef.current = 0;
-          if (!canUseBrowserDirect(resolved) && canUseExtensionDirect(resolved)) {
-            const applied = await applyDirectPlayRule(resolved.rawUrl, resolved.rawHeaders!);
-            if (!applied.ok) {
-              throw new Error(applied.error || '直连扩展注入请求头失败，请刷新页面或改用代理模式');
-            }
-            setUsedExtDirect(true);
-          } else {
-            setUsedExtDirect(false);
-          }
-          setMode('browser');
-          setActiveUrl(resolved.rawUrl);
-        } else {
-          setUsedExtDirect(false);
-          void clearDirectPlayRule();
-          const startAt = Math.floor(currentProgressRef.current || initialTime || 0);
-          const job = await api.startTranscode(resolved.sessionId, targetMode, startAt);
-          setActiveJobId(job.jobId);
-          setTranscodeOffset(startAt);
-          transcodeOffsetRef.current = startAt;
-          setMode(targetMode);
-          setActiveUrl(job.playlistUrl);
-        }
-      } catch (err) {
-        setFatalError(err instanceof Error ? err.message : '切换播放模式失败');
-      } finally {
-        setSwitchingMode(false);
-      }
-    },
-    [resolved, stopCurrentTranscode, initialTime],
-  );
 
   const handleFatalError = useCallback(
     (msg: string) => {
-      // 默认浏览器直连（含插件直连）若遇到跨域 CORS 或防盗链失败，自动回退一次服务端代理直连
-      if (mode === 'browser' && !triedAutoFallback && resolved) {
-        setTriedAutoFallback(true);
-        setUsedExtDirect(false);
-        void clearDirectPlayRule();
-        setPlayerNotice('浏览器直连失败（可能存在跨域 CORS 或防盗链），已自动切换为服务端代理播放...');
-        setMode('direct');
-        setActiveUrl(resolved.proxyUrl);
-        return;
-      }
-      // 代理/直连均无法原生解码时：针对 DASH 或当前浏览器不支持的 HEVC 自动兜底一次转封装/转码
-      if ((mode === 'direct' || mode === 'browser') && !triedAutoTranscodeRef.current && resolved) {
-        const isDash =
-          resolved.streamType === 'dash' ||
-          Boolean(probeInfo?.container?.toLowerCase().includes('dash'));
-        const isHevc = probeInfo?.videoCodec === 'hevc' || probeInfo?.videoCodec === 'h265';
-        if (isDash) {
-          triedAutoTranscodeRef.current = true;
-          void switchMode('remux');
-          return;
-        }
-        if (isHevc && !browserSupportsHevc()) {
-          triedAutoTranscodeRef.current = true;
-          void switchMode('videotoolbox');
-          return;
-        }
-      }
-      // 反向兜底：手动切代理失败时如支持浏览器直连也自动试一次
-      if (mode === 'direct' && !triedAutoFallback && canUseBrowserDirect(resolved)) {
-        setTriedAutoFallback(true);
-        setPlayerNotice('服务端代理被视频源拒绝，已自动切换为浏览器直连尝试播放...');
-        setMode('browser');
-        setActiveUrl(resolved!.rawUrl);
+      if (
+        !triedExtCorsRef.current &&
+        extInstalledRef.current &&
+        resolved &&
+        !usedExtDirect &&
+        isPublicHttpUrlForBrowser(resolved.rawUrl)
+      ) {
+        triedExtCorsRef.current = true;
+        void applyDirectPlayRule(resolved.rawUrl, resolved.rawHeaders ?? {}, 0).then(applied => {
+          if (applied.ok) {
+            setUsedExtDirect(true);
+            setPlayerReloadKey(k => k + 1);
+          } else {
+            setFatalError(msg);
+          }
+        });
         return;
       }
       setFatalError(msg);
     },
-    [mode, triedAutoFallback, resolved, probeInfo, switchMode],
+    [resolved, usedExtDirect],
   );
 
   const handleProgress = useCallback(
     (time: number, duration: number) => {
-      const isTranscode = modeRef.current === 'remux' || modeRef.current === 'videotoolbox';
-      const offset = isTranscode ? transcodeOffsetRef.current : 0;
-      const effectiveTime = offset + time;
-      const candidateDuration = duration > 0 ? offset + duration : 0;
-      const effectiveDuration = Math.max(candidateDuration, knownDurationRef.current);
+      const effectiveTime = time;
+      const effectiveDuration = Math.max(duration > 0 ? duration : 0, knownDurationRef.current);
 
       currentProgressRef.current = effectiveTime;
       if (effectiveDuration > 0) {
@@ -1092,6 +965,24 @@ export function PlayPage() {
     [routeItems],
   );
 
+  const tvSchedule = useMemo(() => computeTvSeasonSchedule(tmdbMeta), [tmdbMeta]);
+
+  const { upcomingByRef, unairedCount } = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof getEpisodeUpcomingMeta>>();
+    let count = 0;
+    if (tmdbGrouping.isTmdbCanonical && tvSchedule) {
+      for (const item of tmdbGrouping.items) {
+        if (item.primary !== null) continue;
+        const meta = getEpisodeUpcomingMeta(item.tmdbEp, item.ref, tvSchedule, item.isSpecial);
+        if (meta) {
+          map.set(item.ref, meta);
+          count += 1;
+        }
+      }
+    }
+    return { upcomingByRef: map, unairedCount: count };
+  }, [tmdbGrouping, tvSchedule]);
+
   const visibleTmdbItems = useMemo(() => {
     if (!tmdbGrouping.isTmdbCanonical) return [];
     return onlyPlayableEps ? tmdbGrouping.playableItems : tmdbGrouping.items;
@@ -1272,10 +1163,8 @@ export function PlayPage() {
   // 1 秒心跳：检测进入片尾区间时启动 5 秒自动连播倒计时
   const handleTimeTick = useCallback(
     (time: number, duration: number) => {
-      const isTranscode = modeRef.current === 'remux' || modeRef.current === 'videotoolbox';
-      const offset = isTranscode ? transcodeOffsetRef.current : 0;
-      const effectiveTime = offset + time;
-      const effectiveDuration = Math.max(duration > 0 ? offset + duration : 0, knownDurationRef.current);
+      const effectiveTime = time;
+      const effectiveDuration = Math.max(duration > 0 ? duration : 0, knownDurationRef.current);
       currentProgressRef.current = effectiveTime;
       if (effectiveDuration > 0) {
         knownDurationRef.current = effectiveDuration;
@@ -1483,20 +1372,73 @@ export function PlayPage() {
   }, [skipKey, queryClient, runAutoDanmaku]);
 
   const externalLinks = useMemo(
-    () => (resolved ? getExternalPlayerLinks(resolved.proxyUrl) : []),
-    [resolved],
+    () => (resolved?.rawUrl ? getExternalPlayerLinks(resolved.rawUrl) : []),
+    [resolved?.rawUrl],
   );
 
-  const streamKind = useMemo<'auto' | 'hls' | 'flv' | 'native'>(() => {
-    if (mode === 'remux' || mode === 'videotoolbox') return 'hls';
-    if (resolved?.streamType === 'hls' || resolved?.streamType === 'flv') {
+  const streamKind = useMemo<'auto' | 'hls' | 'flv' | 'dash' | 'native'>(() => {
+    if (
+      resolved?.streamType === 'hls' ||
+      resolved?.streamType === 'flv' ||
+      resolved?.streamType === 'dash'
+    ) {
       return resolved.streamType;
     }
     const raw = (resolved?.rawUrl || '').toLowerCase();
+    if (raw.includes('.mpd')) return 'dash';
     if (raw.includes('.m3u8') || resolved?.format?.toLowerCase().includes('hls')) return 'hls';
     if (raw.includes('.flv')) return 'flv';
     return 'auto';
-  }, [mode, resolved]);
+  }, [resolved]);
+
+  const fileExtHint = useMemo(
+    () => inferFileExtHint(currentEpisodeName, resolved?.format),
+    [currentEpisodeName, resolved?.format],
+  );
+
+  // 纯前端直连 CDN 拉取前 64KB 文件头解析真实容器/编码/帧率/体积（0 VPS 流量）
+  useEffect(() => {
+    if (!activeUrl) {
+      setHeaderFormat(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    void probeMediaHeaderInBrowser(activeUrl, ctrl.signal).then(res => {
+      if (!ctrl.signal.aborted && res) {
+        setHeaderFormat(res);
+      }
+    });
+    return () => ctrl.abort();
+  }, [activeUrl]);
+
+  const detailedFormatText = useMemo(() => {
+    const fromName = parseFormatFromFileName(currentEpisodeName, resolved?.format);
+    const container =
+      headerFormat?.container ||
+      mediaInfo?.container ||
+      fromName.container ||
+      (streamKind === 'hls' ? 'HLS' : streamKind === 'flv' ? 'FLV' : streamKind === 'dash' ? 'DASH' : undefined);
+    const vCodec = mediaInfo?.videoCodec || headerFormat?.videoCodec || fromName.videoCodec;
+    const bitDepth = headerFormat?.bitDepth || fromName.bitDepth;
+    const aCodec = mediaInfo?.audioCodec || headerFormat?.audioCodec || fromName.audioCodec;
+    const aCh = mediaInfo?.audioChannels || headerFormat?.audioChannels || fromName.audioChannels;
+    const fps = mediaInfo?.fps || headerFormat?.fps || fromName.fps;
+    const sizeText = formatBytesShort(headerFormat?.fileSizeBytes || fromName.fileSizeBytes);
+
+    const parts: string[] = [];
+    if (mediaInfo && mediaInfo.width > 0 && mediaInfo.height > 0) {
+      parts.push(`${mediaInfo.width}×${mediaInfo.height}`);
+    }
+    if (container) parts.push(container);
+    const videoPart = vCodec ? (bitDepth ? `${vCodec} ${bitDepth}bit` : vCodec) : '';
+    const audioPart = aCodec ? (aCh ? `${aCodec} ${aCh}` : aCodec) : '';
+    if (videoPart && audioPart) parts.push(`${videoPart} / ${audioPart}`);
+    else if (videoPart) parts.push(videoPart);
+    else if (audioPart) parts.push(audioPart);
+    if (fps) parts.push(`${fps}fps`);
+    if (sizeText) parts.push(sizeText);
+    return parts.join(' · ');
+  }, [mediaInfo, headerFormat, currentEpisodeName, resolved?.format, streamKind]);
 
   if (detailLoading || !info) {
     return (
@@ -1507,9 +1449,7 @@ export function PlayPage() {
     );
   }
 
-  const allowExtensionDirect = extInstalled && canUseExtensionDirect(resolved);
-  const canSuggestExtension = !extInstalled && canUseExtensionDirect(resolved);
-  const allowBrowserDirect = canUseBrowserDirect(resolved) || allowExtensionDirect;
+  const showExtensionAction = !extInstalled || extNeedsUpdate;
 
   const handleBack = () => {
     const historyIdx =
@@ -1546,19 +1486,33 @@ export function PlayPage() {
                 </span>
               )}
             </h1>
-            <p className="truncate text-xs text-zinc-400">
-              {siteName} · {activeRouteItem?.flag || currentSource?.flag}
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400 tabular-nums">
+              <span className="truncate">
+                {siteName} · {activeRouteItem?.flag || currentSource?.flag}
+              </span>
               {currentCanonical && currentCanonical.candidates.length > 1 && currentEpisode?.name && (
-                <span className="ml-1.5 text-zinc-500">
+                <span className="truncate text-zinc-500">
                   · {parseEpisodeFileMeta(currentEpisode.name).displayName}
                 </span>
               )}
-              {probeInfo?.videoCodec && (
-                <span className="ml-2 text-zinc-500 tabular-nums">
-                  {probeInfo.width && probeInfo.height ? `${probeInfo.width}×${probeInfo.height} · ` : ''}
-                  {probeInfo.videoCodec.toUpperCase()}
-                  {probeInfo.audioCodec ? ` / ${probeInfo.audioCodec.toUpperCase()}` : ''}
+              {activeUrl && !fatalError && (
+                <span className="inline-flex items-center gap-1.5 text-zinc-400">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      activeEngine === 'wasm' ? 'bg-amber-400' : 'bg-emerald-400'
+                    }`}
+                  />
+                  <span>
+                    {activeEngine === 'wasm'
+                      ? '前端兼容解码 · 0 流量'
+                      : usedExtDirect
+                        ? '扩展直连 · 0 流量'
+                        : '前端直连 · 0 流量'}
+                  </span>
                 </span>
+              )}
+              {detailedFormatText && (
+                <span className="text-zinc-500">· {detailedFormatText}</span>
               )}
             </p>
           </div>
@@ -1615,14 +1569,43 @@ export function PlayPage() {
         <div className="space-y-3 sm:space-y-4">
           {/* 手机端满宽贴边播放器，最大化观影画面 */}
           <div className="relative -mx-4 sm:mx-0">
-            {resolving || switchingMode ? (
-              <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-black sm:rounded-2xl sm:ring-1 sm:ring-white/10">
+            {resolving ? (
+              <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-[#07080a] sm:rounded-xl sm:border sm:border-white/8">
                 <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
-                <p className="px-4 text-center text-xs text-zinc-300 sm:text-sm">
-                  {switchingMode
-                    ? '正在启动 FFmpeg 实时转封装流…'
-                    : '正在解析视频直链…'}
+                <p className="px-4 text-center text-xs text-zinc-400 sm:text-sm">
+                  正在解析视频直链…
                 </p>
+              </div>
+            ) : needsExtension ? (
+              <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-[#0d0e11] p-6 text-center sm:rounded-xl sm:border sm:border-white/8">
+                <Download className="h-7 w-7 text-zinc-300" strokeWidth={1.5} />
+                <div className="max-w-md space-y-1.5">
+                  <p className="text-sm font-medium text-white">
+                    需要安装直连插件才能 0 流量直连播放
+                  </p>
+                  <p className="text-xs leading-relaxed text-zinc-400">
+                    该网盘直链需要浏览器注入请求头，已禁止服务器中转以节省 VPS 流量。点击下方按钮自动下载扩展包并复制浏览器扩展页地址。
+                  </p>
+                </div>
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setExtGuideOpen(true)}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-100 px-4 text-xs font-medium text-zinc-950 transition-colors hover:bg-white"
+                  >
+                    <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    前往安装插件
+                  </button>
+                  {routeItems.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={switchToNextSource}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#14161b] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
+                    >
+                      切换下一条线路
+                    </button>
+                  )}
+                </div>
               </div>
             ) : resolveError ? (
               <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-zinc-950 p-5 text-center sm:rounded-2xl sm:p-6 sm:ring-1 sm:ring-rose-500/30">
@@ -1700,22 +1683,34 @@ export function PlayPage() {
                 </div>
               </div>
             ) : activeUrl ? (
-              <ArtPlayerView
-                key={`${activeUrl}_${mode}`}
+              <UnifiedPlayerView
+                key={`${activeUrl}_${playerReloadKey}`}
                 url={activeUrl}
                 streamKind={streamKind}
+                fileExtHint={fileExtHint}
                 title={`${tmdbMeta?.title || info.vod_name} - ${currentEpisodeDisplay}`}
                 poster={proxyImageUrl(info.vod_pic)}
-                initialTime={
-                  mode === 'direct' || mode === 'browser'
-                    ? Math.floor(currentProgressRef.current || initialTime)
-                    : 0
-                }
+                initialTime={Math.floor(currentProgressRef.current || initialTime)}
                 introSkipSec={skipConfig.introSec}
-                timeOffset={mode === 'remux' || mode === 'videotoolbox' ? transcodeOffset : 0}
                 subs={resolved?.subs ?? EMPTY_SUBS}
                 danmaku={danmakuItems}
                 danmakuSettings={danmakuSettings}
+                onEngineChange={eng => setActiveEngine(eng)}
+                onMediaInfo={m => {
+                  setMediaInfo(prev => ({
+                    width: m.width || prev?.width || 0,
+                    height: m.height || prev?.height || 0,
+                    duration: m.duration || prev?.duration || 0,
+                    container: m.container ?? prev?.container,
+                    videoCodec: m.videoCodec ?? prev?.videoCodec,
+                    audioCodec: m.audioCodec ?? prev?.audioCodec,
+                    audioChannels: m.audioChannels ?? prev?.audioChannels,
+                    fps: m.fps ?? prev?.fps,
+                  }));
+                  if (m.duration > 0) {
+                    knownDurationRef.current = Math.max(knownDurationRef.current, m.duration);
+                  }
+                }}
                 onReady={() => setFatalError(null)}
                 onTimeTick={handleTimeTick}
                 onProgress={handleProgress}
@@ -1756,161 +1751,99 @@ export function PlayPage() {
               </div>
             )}
 
-            {/* 播放失败可视化浮层 */}
-            {fatalError && !resolving && !switchingMode && (
-              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 bg-black/88 p-4 text-center backdrop-blur-xs sm:gap-3 sm:rounded-2xl sm:p-6">
-                <AlertTriangle className="h-8 w-8 text-amber-400" />
-                <p className="max-w-md text-xs font-medium text-white sm:text-sm">{fatalError}</p>
+            {/* 播放失败可视化浮层（仅原生与前端 WASM 均失败时提示） */}
+            {fatalError && !resolving && (
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#0b0c0f]/92 p-5 text-center backdrop-blur-xs sm:rounded-xl sm:p-6">
+                <AlertTriangle className="h-6 w-6 text-[#e5a93c]" strokeWidth={1.5} />
+                <p className="max-w-md text-xs font-medium text-zinc-100 sm:text-sm">{fatalError}</p>
                 <p className="hidden max-w-md text-xs text-zinc-400 sm:block">
-                  部分采集线路可能已失效或拒绝非原生客户端连接，建议切换其他线路，或尝试无损转封装。
+                  已禁止服务器中转与转码以节省 VPS 流量。可切换其他线路、换站，或使用外置播放器打开。
                 </p>
                 <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
                   {routeItems.length > 1 && (
                     <button
                       type="button"
                       onClick={switchToNextSource}
-                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-medium text-zinc-950 hover:bg-amber-300"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-100 px-3.5 text-xs font-medium text-zinc-950 transition-colors hover:bg-white"
                     >
-                      <RefreshCw className="h-3.5 w-3.5" />
+                      <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
                       切换下一条线路
                     </button>
                   )}
-                  {mode !== 'remux' && (
+                  {crossSiteSources.length > 1 && (
                     <button
                       type="button"
-                      onClick={() => void switchMode('remux')}
-                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3.5 text-xs font-medium text-white hover:bg-white/15"
+                      onClick={() => setShowSiteSwitcher(true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-[#14161b] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
                     >
-                      <Wrench className="h-3.5 w-3.5" />
-                      无损转封装
+                      <Layers className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      换站 ({crossSiteSources.length})
                     </button>
                   )}
-                  {mode !== 'videotoolbox' && (
+                  {showExtensionAction && (
                     <button
                       type="button"
-                      onClick={() => void switchMode('videotoolbox')}
-                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3.5 text-xs font-medium text-white hover:bg-white/15"
+                      onClick={() => setExtGuideOpen(true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20"
                     >
-                      <Cpu className="h-3.5 w-3.5" />
-                      转码 H.264
+                      <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {extNeedsUpdate ? `更新插件 v${extLatestVersion}` : '前往安装插件'}
                     </button>
                   )}
-                  {mode === 'browser' && (
-                    <button
-                      type="button"
-                      onClick={() => void switchMode('direct')}
-                      className="h-9 rounded-lg border border-white/15 bg-white/10 px-3.5 text-xs text-zinc-200 hover:bg-white/15"
-                    >
-                      代理直连
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setResolveRetryKey(k => k + 1)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-transparent px-3 text-xs text-zinc-300 transition-colors hover:bg-white/8 hover:text-white"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    重试
+                  </button>
                 </div>
               </div>
             )}
           </div>
 
-          {/* 播放兼容提示 */}
+          {/* 轻量观影状态提示（可关闭，绝不出现服务端转封装提示） */}
           {playerNotice && !fatalError && (
-            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-400/25 bg-amber-400/[0.08] px-3.5 py-2.5 text-xs text-amber-200 sm:px-4 sm:py-3">
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#14161b] px-3.5 py-2 text-xs text-zinc-300">
               <span>{playerNotice}</span>
-              {(mode === 'direct' || mode === 'browser') && resolved && (
-                <button
-                  type="button"
-                  onClick={() => void switchMode('remux')}
-                  className="h-8 shrink-0 rounded-lg bg-amber-400 px-3 font-medium text-zinc-950 hover:bg-amber-300"
-                >
-                  无损转封装修复
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setPlayerNotice(null)}
+                aria-label="关闭提示"
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/8 hover:text-zinc-200"
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+              </button>
             </div>
           )}
 
-          {/* 播放引擎模式 + 外置播放器工具栏（手机端单行横滑，避免多行堆砌） */}
+          {/* 精简单行控制条（Unslop：移除所有服务端代理/转码/引擎切换按钮，仅在未安装或需更新时展示插件按钮） */}
           {resolved && (
-            <div className="flex flex-col gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-3.5 sm:p-4 lg:flex-row lg:items-center lg:justify-between">
-              <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto sm:flex-wrap sm:gap-2">
-                <span className="mr-1 shrink-0 text-xs text-zinc-500">播放</span>
-                {allowBrowserDirect && (
+            <div className="flex flex-col gap-3 rounded-xl border border-white/8 bg-[#14161b] px-3 py-2.5 lg:flex-row lg:items-center lg:justify-between">
+              <div className="no-scrollbar flex flex-nowrap items-center gap-2 overflow-x-auto sm:flex-wrap">
+                {showExtensionAction && (
                   <button
                     type="button"
-                    onClick={() => void switchMode('browser')}
-                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
-                      mode === 'browser'
-                        ? usedExtDirect || allowExtensionDirect
-                          ? 'bg-emerald-400 text-zinc-950'
-                          : 'bg-amber-400 text-zinc-950'
-                        : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
-                    }`}
+                    onClick={() => setExtGuideOpen(true)}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition-colors hover:bg-white"
                     title={
-                      allowExtensionDirect
-                        ? `已安装直连扩展 v${extVersion || '1.0.0'}，由浏览器直接连接网盘 CDN，0 服务器流量`
-                        : '由浏览器直接拉取公开视频流，不消耗服务器带宽'
+                      extNeedsUpdate
+                        ? `当前直连插件 v${extVersion}，点击下载并更新至 v${extLatestVersion}`
+                        : '点击下载直连扩展并复制浏览器扩展管理页地址'
                     }
                   >
-                    {allowExtensionDirect ? (
-                      <Zap className="h-3.5 w-3.5" strokeWidth={2} />
-                    ) : (
-                      <Globe className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    )}
-                    {allowExtensionDirect ? '插件直连' : '直连'}
+                    <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    {extNeedsUpdate ? `更新插件 v${extLatestVersion}` : '前往安装插件'}
                   </button>
                 )}
-                {canSuggestExtension && (
-                  <button
-                    type="button"
-                    onClick={() => navigate('/settings#direct-play-extension')}
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 sm:px-3"
-                    title="安装 CineBox 直连扩展后，本网盘流可绕过服务器 0 流量直连播放"
-                  >
-                    <Zap className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    装插件 0 流量
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void switchMode('direct')}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
-                    mode === 'direct'
-                      ? 'bg-amber-400 text-zinc-950'
-                      : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
-                  }`}
-                >
-                  <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  代理
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void switchMode('remux')}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
-                    mode === 'remux'
-                      ? 'bg-amber-400 text-zinc-950'
-                      : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
-                  }`}
-                  title="视频无损直通，仅将 AC3/DTS 音频转为 AAC 并转封装 HLS"
-                >
-                  <Wrench className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  转封装
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void switchMode('videotoolbox')}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
-                    mode === 'videotoolbox'
-                      ? 'bg-amber-400 text-zinc-950'
-                      : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
-                  }`}
-                  title="调用硬件编码器实时转 H.264"
-                >
-                  <Cpu className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  硬解转码
-                </button>
                 <button
                   type="button"
                   onClick={() => setShowDanmakuModal(true)}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                     danmakuItems.length > 0 && danmakuSettings.enabled
-                      ? 'border border-amber-400/40 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
-                      : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
+                      ? 'border-amber-400/30 bg-amber-400/8 text-amber-200 hover:bg-amber-400/15'
+                      : 'border-white/8 bg-[#1b1e25] text-zinc-300 hover:bg-white/10 hover:text-white'
                   }`}
                   title={
                     danmakuSourceLabel
@@ -1919,45 +1852,37 @@ export function PlayPage() {
                   }
                 >
                   {danmakuLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" strokeWidth={1.5} />
                   ) : (
-                    <MessageSquareText className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <MessageSquareText className="h-3.5 w-3.5" strokeWidth={1.5} />
                   )}
-                  弹幕
-                  {danmakuLoading ? (
-                    <span className="text-[11px] opacity-80">…</span>
-                  ) : danmakuItems.length > 0 ? (
-                    <span className="tabular-nums text-[11px] opacity-85">
-                      ({danmakuItems.length})
-                    </span>
-                  ) : (
-                    <span className="text-[11px] text-zinc-500">(0)</span>
-                  )}
+                  <span>弹幕</span>
+                  <span className="tabular-nums text-[11px] opacity-80">
+                    {danmakuLoading ? '…' : danmakuItems.length}
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowSkipModal(true)}
-                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors sm:px-3 ${
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                     skipConfig.introSec > 0 || skipConfig.outroSec > 0
-                      ? 'border border-amber-400/40 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
-                      : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12'
+                      ? 'border-amber-400/30 bg-amber-400/8 text-amber-200 hover:bg-amber-400/15'
+                      : 'border-white/8 bg-[#1b1e25] text-zinc-300 hover:bg-white/10 hover:text-white'
                   }`}
                   title="设置本剧自动跳过片头/片尾与自动连播"
                 >
-                  <FastForward className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  片头尾
+                  <FastForward className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>片头尾</span>
                   {(skipConfig.introSec > 0 || skipConfig.outroSec > 0) && (
-                    <span className="tabular-nums text-[11px] opacity-85">
-                      {skipConfig.introSec > 0 ? formatDuration(skipConfig.introSec) : '0'}
-                      /
+                    <span className="tabular-nums text-[11px] opacity-80">
+                      {skipConfig.introSec > 0 ? formatDuration(skipConfig.introSec) : '0'}/
                       {skipConfig.outroSec > 0 ? formatDuration(skipConfig.outroSec) : '0'}
                     </span>
                   )}
                 </button>
                 {(resolved.availableParses?.length ?? 0) > 0 && (
-                  <label className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-black/30 px-2.5 text-xs text-zinc-300">
-                    <SlidersHorizontal className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
-                    <span className="text-zinc-500">解析</span>
+                  <label className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/8 bg-[#1b1e25] px-2.5 text-xs text-zinc-300">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" strokeWidth={1.5} />
                     <select
                       value={selectedParseName}
                       onChange={e => setSelectedParseName(e.target.value)}
@@ -1984,38 +1909,95 @@ export function PlayPage() {
                     key={link.name}
                     href={link.href}
                     title={link.hint}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-white"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/8 bg-[#1b1e25] px-2.5 text-xs text-zinc-300 transition-colors hover:border-white/15 hover:text-white"
                   >
                     {link.name.split(' ')[0]}
-                    <ExternalLink className="h-3 w-3 text-zinc-500" />
+                    <ExternalLink className="h-3 w-3 text-zinc-500" strokeWidth={1.5} />
                   </a>
                 ))}
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard.writeText(buildAbsoluteUrl(resolved.proxyUrl));
+                    void navigator.clipboard.writeText(resolved.rawUrl);
                     setCopied(true);
                     setTimeout(() => setCopied(false), 2000);
                   }}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/8 bg-[#1b1e25] px-2.5 text-xs text-zinc-300 transition-colors hover:border-white/15 hover:text-white"
                 >
-                  {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copied ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" strokeWidth={1.5} />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  )}
                   {copied ? '已复制' : '复制直链'}
                 </button>
               </div>
             </div>
           )}
 
-          {/* 桌面快捷键提示 */}
-          <p className="hidden text-xs text-zinc-500 sm:block">
-            快捷键：<span className="text-zinc-400">空格</span> 播放/暂停 ·{' '}
-            <span className="text-zinc-400">← / →</span> 快退/快进 ·{' '}
-            <span className="text-zinc-400">长按 →</span> 2x 倍速 ·{' '}
-            <span className="text-zinc-400">[ / ]</span> 调倍速 ·{' '}
-            <span className="text-zinc-400">F</span> 全屏 ·{' '}
-            <span className="text-zinc-400">M</span> 静音 ·{' '}
-            <span className="text-zinc-400">P / N</span> 上下集
-          </p>
+          {/* 桌面快捷键键帽提示 */}
+          <div className="hidden flex-wrap items-center gap-x-3 gap-y-1.5 px-0.5 text-[11.5px] text-zinc-500 sm:flex">
+            <span className="inline-flex items-center gap-1">
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                Space
+              </kbd>
+              <span>播放/暂停</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                ←
+              </kbd>
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                →
+              </kbd>
+              <span>步进 / 长按 2x</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                ↑
+              </kbd>
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                ↓
+              </kbd>
+              <span>音量</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                [
+              </kbd>
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                ]
+              </kbd>
+              <span>倍速</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                W
+              </kbd>
+              <span>网页全屏</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                F
+              </kbd>
+              <span>全屏</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                M
+              </kbd>
+              <span>静音</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                P
+              </kbd>
+              <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
+                N
+              </kbd>
+              <span>上下集</span>
+            </span>
+          </div>
         </div>
 
         {/* 右侧 / 下方选集 & 线路面板 */}
@@ -2025,7 +2007,9 @@ export function PlayPage() {
             <div className="flex items-center gap-2">
               <span className="text-xs text-zinc-500 tabular-nums">
                 {tmdbGrouping.isTmdbCanonical
-                  ? `可播 ${tmdbGrouping.playableItems.length}/${tmdbGrouping.items.length} 集`
+                  ? unairedCount > 0
+                    ? `可播 ${tmdbGrouping.playableItems.length}/${Math.max(tmdbGrouping.playableItems.length, tmdbGrouping.items.length - unairedCount)} 集 · ${unairedCount}集待播`
+                    : `可播 ${tmdbGrouping.playableItems.length}/${tmdbGrouping.items.length} 集`
                   : `共 ${currentSource?.episodes.length ?? 0} 集`}
               </span>
               {tmdbGrouping.isTmdbCanonical &&
@@ -2177,6 +2161,48 @@ export function PlayPage() {
             </div>
           )}
 
+          {tmdbGrouping.isTmdbCanonical && tvSchedule?.nextEpisode && (
+            <div
+              className={`mb-2.5 flex shrink-0 items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                tvSchedule.nextEpisode.isToday && !tvSchedule.nextEpisode.isNextSeasonPremiere
+                  ? 'border-amber-400/35 bg-gradient-to-r from-amber-400/[0.13] to-white/[0.02] text-amber-100'
+                  : 'border-sky-400/25 bg-gradient-to-r from-sky-400/[0.10] to-white/[0.02] text-zinc-200'
+              }`}
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                {tvSchedule.nextEpisode.isToday && !tvSchedule.nextEpisode.isNextSeasonPremiere ? (
+                  <Flame className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                ) : (
+                  <Calendar className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                )}
+                <span className="truncate tabular-nums">
+                  {tvSchedule.nextEpisode.isToday && !tvSchedule.nextEpisode.isNextSeasonPremiere
+                    ? `今日更新：${tvSchedule.nextEpisode.code}`
+                    : tvSchedule.nextEpisode.isNextSeasonPremiere
+                      ? `第 ${tvSchedule.nextEpisode.seasonNumber} 季首播：${tvSchedule.nextEpisode.code}`
+                      : `下集预告：${tvSchedule.nextEpisode.code}`}
+                  {tvSchedule.nextEpisode.shortDate
+                    ? ` · ${tvSchedule.nextEpisode.shortDate}${
+                        tvSchedule.nextEpisode.weekday ? ` (${tvSchedule.nextEpisode.weekday})` : ''
+                      }`
+                    : ''}
+                  {tvSchedule.cadenceText && !tvSchedule.nextEpisode.isNextSeasonPremiere
+                    ? ` · ${tvSchedule.cadenceText}`
+                    : ''}
+                </span>
+              </div>
+              <span
+                className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
+                  tvSchedule.nextEpisode.isToday && !tvSchedule.nextEpisode.isNextSeasonPremiere
+                    ? 'border-amber-400/40 bg-amber-400/20 text-amber-200'
+                    : 'border-sky-400/35 bg-sky-400/18 text-sky-200'
+                }`}
+              >
+                {tvSchedule.nextEpisode.countdownLong}
+              </span>
+            </div>
+          )}
+
           {tmdbGrouping.isTmdbCanonical ? (
             <div className="flex-1 space-y-2 overflow-y-auto pr-1">
               {visibleTmdbItems.map(item => {
@@ -2187,6 +2213,10 @@ export function PlayPage() {
                 const still = tmdbImageUrl(tmdbMeta?.imageBase, item.tmdbEp.stillPath, 'w300');
                 const posterFallback = tmdbImageUrl(tmdbMeta?.imageBase, tmdbMeta?.posterPath, 'w185');
                 const otherRoutes = !playable ? (otherRoutesByEpisodeRef.get(item.ref) ?? []) : [];
+                const upcoming =
+                  !playable && otherRoutes.length === 0
+                    ? (upcomingByRef.get(item.ref) ?? null)
+                    : null;
                 const activeFileMeta =
                   active && currentEpisode?.name ? parseEpisodeFileMeta(currentEpisode.name) : null;
 
@@ -2201,11 +2231,19 @@ export function PlayPage() {
                         : undefined
                     }
                     className={`overflow-hidden rounded-xl border transition-colors ${
-                      !playable
-                        ? 'border-white/5 bg-white/[0.015] text-zinc-500 opacity-65'
-                        : active
-                          ? 'border-amber-400/65 bg-amber-400/10 text-amber-100'
-                          : 'border-white/8 bg-white/[0.03] text-zinc-200 hover:border-white/20 hover:bg-white/[0.06] hover:text-white'
+                      upcoming
+                        ? upcoming.isToday
+                          ? 'border-dashed border-amber-400/50 bg-gradient-to-r from-amber-400/[0.10] to-white/[0.015] text-amber-100'
+                          : upcoming.isNext
+                            ? 'border-dashed border-sky-400/45 bg-gradient-to-r from-sky-400/[0.08] to-white/[0.015] text-sky-100'
+                            : upcoming.isTbd
+                              ? 'border-dashed border-white/12 bg-white/[0.015] text-zinc-400 opacity-80'
+                              : 'border-dashed border-white/18 bg-white/[0.02] text-zinc-300'
+                        : !playable
+                          ? 'border-white/5 bg-white/[0.015] text-zinc-500 opacity-65'
+                          : active
+                            ? 'border-amber-400/65 bg-amber-400/10 text-amber-100'
+                            : 'border-white/8 bg-white/[0.03] text-zinc-200 hover:border-white/20 hover:bg-white/[0.06] hover:text-white'
                     }`}
                   >
                     <button
@@ -2222,7 +2260,13 @@ export function PlayPage() {
                         }
                         goToEpisode(sourceIdx, item.primary.idx);
                       }}
-                      title={playable ? item.title : `${item.title}（当前线路暂无资源）`}
+                      title={
+                        playable
+                          ? item.title
+                          : upcoming
+                            ? `${item.title}（${upcoming.dateDesc}）`
+                            : `${item.title}（当前线路暂无资源）`
+                      }
                       className={`flex w-full items-center gap-2.5 p-1.5 text-left ${
                         !playable ? 'cursor-not-allowed' : ''
                       }`}
@@ -2233,7 +2277,9 @@ export function PlayPage() {
                             src={still}
                             alt=""
                             loading="lazy"
-                            className={`h-full w-full object-cover ${playable ? '' : 'grayscale-[55%]'}`}
+                            className={`h-full w-full object-cover ${
+                              playable ? '' : upcoming ? 'opacity-70 grayscale-[20%]' : 'grayscale-[55%]'
+                            }`}
                           />
                         ) : (
                           <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-[#16181f]">
@@ -2242,10 +2288,35 @@ export function PlayPage() {
                                 src={posterFallback}
                                 alt=""
                                 loading="lazy"
-                                className="absolute inset-0 h-full w-full scale-110 object-cover opacity-40 blur-sm"
+                                className={`absolute inset-0 h-full w-full scale-110 object-cover blur-sm ${
+                                  upcoming ? 'opacity-25' : 'opacity-40'
+                                }`}
                               />
                             )}
-                            <span className="relative z-10 text-xs font-semibold text-white/85 tabular-nums">
+                            {upcoming && (
+                              <div
+                                className={`absolute inset-0 ${
+                                  upcoming.isToday
+                                    ? 'bg-gradient-to-br from-amber-500/20 via-black/40 to-black/60'
+                                    : upcoming.isNext
+                                      ? 'bg-gradient-to-br from-sky-500/18 via-black/40 to-black/60'
+                                      : 'bg-black/45'
+                                }`}
+                              />
+                            )}
+                            <span
+                              className={`relative z-10 text-xs font-semibold tabular-nums ${
+                                upcoming ? 'mt-2.5' : ''
+                              } ${
+                                upcoming?.isToday
+                                  ? 'text-amber-200'
+                                  : upcoming?.isNext
+                                    ? 'text-sky-200'
+                                    : upcoming
+                                      ? 'text-zinc-300'
+                                      : 'text-white/85'
+                              }`}
+                            >
                               {item.isSpecial ? 'SP' : String(item.tmdbEp.number).padStart(2, '0')}
                             </span>
                           </div>
@@ -2260,23 +2331,50 @@ export function PlayPage() {
                             {item.tmdbEp.runtime}m
                           </span>
                         )}
-                        {!playable && (
+                        {upcoming ? (
+                          <span
+                            className={`absolute left-1 top-1 rounded px-1 py-0.5 text-[9px] font-semibold leading-none backdrop-blur-sm ${
+                              upcoming.isToday
+                                ? 'bg-amber-400 text-zinc-950'
+                                : upcoming.isNext
+                                  ? 'border border-sky-400/40 bg-sky-500/25 text-sky-200'
+                                  : 'bg-white/12 text-zinc-300'
+                            }`}
+                          >
+                            {upcoming.badgeLabel}
+                          </span>
+                        ) : !playable ? (
                           <span className="absolute inset-0 flex items-center justify-center bg-black/45 text-[10px] font-medium text-zinc-200">
                             无资源
                           </span>
-                        )}
+                        ) : null}
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <p className="truncate text-xs font-medium">{item.title}</p>
-                          {hasMultiVideos && (
-                            <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-400/25 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-300 tabular-nums">
-                              {item.candidates.length}个视频
-                              <ChevronDown
-                                className={`h-2.5 w-2.5 transition-transform ${
-                                  isExpanded ? 'rotate-180' : ''
-                                }`}
-                              />
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <p className="truncate text-xs font-medium">{item.title}</p>
+                            {hasMultiVideos && (
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-400/25 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-300 tabular-nums">
+                                {item.candidates.length}个视频
+                                <ChevronDown
+                                  className={`h-2.5 w-2.5 transition-transform ${
+                                    isExpanded ? 'rotate-180' : ''
+                                  }`}
+                                />
+                              </span>
+                            )}
+                          </div>
+                          {upcoming && (
+                            <span
+                              className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[9.5px] font-semibold leading-none tabular-nums ${
+                                upcoming.isToday
+                                  ? 'border-amber-400/40 bg-amber-400/20 text-amber-200'
+                                  : upcoming.isNext
+                                    ? 'border-sky-400/35 bg-sky-400/16 text-sky-200'
+                                    : 'border-white/12 bg-white/[0.06] text-zinc-400'
+                              }`}
+                            >
+                              {upcoming.countdownShort}
                             </span>
                           )}
                         </div>
@@ -2309,7 +2407,19 @@ export function PlayPage() {
                         ) : item.isSpecial ? (
                           <p className="mt-0.5 text-[11px] text-zinc-500">特别篇</p>
                         ) : null}
-                        {!playable ? (
+                        {upcoming ? (
+                          <p
+                            className={`mt-0.5 truncate text-[10.5px] tabular-nums ${
+                              upcoming.isToday
+                                ? 'text-amber-300'
+                                : upcoming.isNext
+                                  ? 'text-sky-300'
+                                  : 'text-zinc-400'
+                            }`}
+                          >
+                            {upcoming.isToday ? `${upcoming.dateDesc} · 等待片源同步` : upcoming.dateDesc}
+                          </p>
+                        ) : !playable ? (
                           <p className="mt-0.5 truncate text-[10.5px] text-zinc-400">
                             {otherRoutes.length > 1
                               ? `当前线路暂无 · ${otherRoutes[0].flag} 等 ${otherRoutes.length} 线可播`
@@ -2587,6 +2697,17 @@ export function PlayPage() {
           setDanmakuItems([]);
           setDanmakuSourceLabel(null);
           setActiveDanmakuCandidateId(null);
+        }}
+      />
+      <ExtensionGuideModal
+        open={extGuideOpen}
+        mode={extNeedsUpdate ? 'update' : 'install'}
+        currentVersion={extVersion}
+        onClose={() => setExtGuideOpen(false)}
+        onRecheck={recheckExtension}
+        onVerified={() => {
+          setNeedsExtension(false);
+          setResolveRetryKey(k => k + 1);
         }}
       />
     </div>

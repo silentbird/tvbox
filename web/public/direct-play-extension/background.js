@@ -9,11 +9,14 @@ const ALLOWED_REQUEST_HEADERS = new Set([
   'accept',
 ]);
 
-function ruleIdForTab(tabId) {
-  return (Math.abs(Number(tabId) || 1) % 200000) + 1000;
+const SLOTS_PER_TAB = 16;
+
+function ruleIdForTab(tabId, slot = 0) {
+  const safeSlot = Math.abs(Number(slot) || 0) % SLOTS_PER_TAB;
+  return (Math.abs(Number(tabId) || 1) % 20000) * SLOTS_PER_TAB + 1000 + safeSlot;
 }
 
-/** 根据目标视频域名补齐网盘常见的 302 跳转同系域名 */
+/** 根据目标视频域名补齐网盘与直播平台常见的 302 跳转同系域名 */
 function expandRequestDomains(hostname) {
   const host = String(hostname || '').toLowerCase();
   const domains = new Set([host]);
@@ -47,12 +50,36 @@ function expandRequestDomains(hostname) {
     domains.add('123952.com');
   } else if (host.endsWith('139.com')) {
     domains.add('139.com');
+  } else if (
+    host.endsWith('bilivideo.com') ||
+    host.endsWith('bilivideo.cn') ||
+    host.endsWith('hdslb.com')
+  ) {
+    domains.add('bilivideo.com');
+    domains.add('bilivideo.cn');
+    domains.add('hdslb.com');
+  } else if (
+    host.endsWith('huya.com') ||
+    host.endsWith('msstatic.com') ||
+    host.endsWith('hycdn.cn')
+  ) {
+    domains.add('huya.com');
+    domains.add('msstatic.com');
+    domains.add('hycdn.cn');
+  } else if (
+    host.endsWith('douyucdn.cn') ||
+    host.endsWith('douyucdn2.cn') ||
+    host.endsWith('douyu.com')
+  ) {
+    domains.add('douyucdn.cn');
+    domains.add('douyucdn2.cn');
+    domains.add('douyu.com');
   }
 
   return Array.from(domains);
 }
 
-async function applyTabRule(tabId, rawUrl, headers, pageOrigin) {
+async function applyTabRule(tabId, rawUrl, headers, pageOrigin, slot = 0) {
   let parsed;
   try {
     parsed = new URL(rawUrl);
@@ -63,7 +90,7 @@ async function applyTabRule(tabId, rawUrl, headers, pageOrigin) {
     throw new Error('仅支持 http/https 视频地址');
   }
 
-  const ruleId = ruleIdForTab(tabId);
+  const ruleId = ruleIdForTab(tabId, slot);
   const requestHeaders = [];
   const providedHeaders = new Set();
   if (headers && typeof headers === 'object') {
@@ -141,10 +168,13 @@ async function applyTabRule(tabId, rawUrl, headers, pageOrigin) {
   return { ruleId, domains: requestDomains };
 }
 
-async function clearTabRule(tabId) {
-  const ruleId = ruleIdForTab(tabId);
+async function clearTabRule(tabId, slot) {
+  const removeRuleIds =
+    typeof slot === 'number' && Number.isFinite(slot)
+      ? [ruleIdForTab(tabId, slot)]
+      : Array.from({ length: SLOTS_PER_TAB }, (_, i) => ruleIdForTab(tabId, i));
   await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [ruleId],
+    removeRuleIds,
     addRules: [],
   });
 }
@@ -157,14 +187,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.action === 'APPLY_RULE') {
-    applyTabRule(tabId, message.url, message.headers, message.pageOrigin)
+    applyTabRule(tabId, message.url, message.headers, message.pageOrigin, message.slot)
       .then(res => sendResponse({ ok: true, ...res }))
       .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     return true;
   }
 
   if (message?.action === 'CLEAR_RULE') {
-    clearTabRule(tabId)
+    clearTabRule(tabId, message.slot)
       .then(() => sendResponse({ ok: true }))
       .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     return true;

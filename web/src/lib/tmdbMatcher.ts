@@ -484,11 +484,27 @@ export function groupEpisodesByTmdb(
   let regularCount = 0;
   let specialCount = 0;
 
+  /** 同置信度下优先选择浏览器原生兼容性更好的视频文件（MP4/AAC > MKV > ISO/DTS/杜比） */
+  const scoreBrowserCompat = (name: string): number => {
+    const lower = name.toLowerCase();
+    let score = 0;
+    if (/\.(mp4|m4v|webm|m3u8)\b/.test(lower)) score += 20;
+    else if (/\.mkv\b/.test(lower)) score += 5;
+    else if (/\.(iso|rmvb|avi|wmv|vob|mpg|mpeg)\b/.test(lower)) score -= 30;
+
+    if (/\baac\b/i.test(name)) score += 4;
+    if (/\b(dts|truehd|ac3|ac-3|eac3|e-ac-3|ddp|atmos)\b|杜比全景声/i.test(name)) score -= 8;
+    if (/\bdv\b|dolby\s*vision|杜比视界/i.test(name)) score -= 6;
+    return score;
+  };
+
   const pushCanonical = (tmdbEp: TMDBEpisode, isSpecial: boolean) => {
     const ref = isSpecial ? `S0E${tmdbEp.number}` : `E${tmdbEp.number}`;
     if (byRef.has(ref)) return;
     const candidates = [...(candidatesByRef.get(ref) ?? [])].sort((a, b) => {
       if (a.confidence !== b.confidence) return b.confidence - a.confidence;
+      const compatDiff = scoreBrowserCompat(b.ep.name) - scoreBrowserCompat(a.ep.name);
+      if (compatDiff !== 0) return compatDiff;
       if (a.specificity !== b.specificity) return b.specificity - a.specificity;
       return a.idx - b.idx;
     });

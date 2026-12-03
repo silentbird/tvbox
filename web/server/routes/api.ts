@@ -291,15 +291,15 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     }
   });
 
-  // 系统信息
+  // 系统信息（已禁止服务端 FFmpeg 转码/代理，不再启动 ffmpeg 探测）
   app.get('/api/system/info', async () => {
-    const caps = await transcodeService.checkCapabilities();
     return {
       nodeVersion: process.version,
       platform: process.platform,
       arch: process.arch,
-      ffmpeg: caps.ffmpeg,
-      videoToolbox: caps.videoToolbox,
+      ffmpeg: false,
+      videoToolbox: false,
+      serverMediaDisabled: true,
       passwordEnabled: isPasswordEnabled(),
       catNodeRunning: catNodeRuntime.isRunning,
       catNodePort: catNodeRuntime.port,
@@ -807,20 +807,15 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         proxyUrl: `/api/proxy/subtitle/${session.id}/${idx}`,
       }));
 
-      // 默认给直连代理 URL，同时轻量识别无 .m3u8 后缀的 HLS/FLV 流，并按需做快速 ffprobe 检测
-      const [streamType, probe] = await Promise.all([
-        proxyService.detectStreamType(session),
-        body.probe ? transcodeService.probe(session) : Promise.resolve(null),
-      ]);
+      // 纯字符串判断流类型，严禁服务端拉流嗅探或 ffprobe 探测（0 VPS 媒体流量）
+      const streamType = proxyService.detectStreamTypeByUrl(finalUrl, content.format);
 
       const rawHeaders =
-        isPublicDirectUrl(finalUrl) && finalHeaders && Object.keys(finalHeaders).length > 0
-          ? finalHeaders
-          : undefined;
+        finalHeaders && Object.keys(finalHeaders).length > 0 ? finalHeaders : undefined;
 
       return {
         sessionId: session.id,
-        proxyUrl: `/api/proxy/stream/${session.id}`,
+        proxyUrl: '',
         rawUrl: finalUrl,
         rawHeaders,
         hasCustomHeaders: requiresProxyHeaders(finalHeaders),
@@ -831,42 +826,25 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         format: content.format,
         danmaku: content.danmaku,
         subs,
-        probe,
+        probe: null,
       };
     } catch (err) {
       reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
-  // 对已有播放会话按需做 ffprobe 探测
-  app.get('/api/play/:sessionId/probe', async (req, reply) => {
-    const { sessionId } = req.params as { sessionId: string };
-    const session = proxyService.getSession(sessionId);
-    if (!session) {
-      reply.code(404).send({ error: '播放会话已过期' });
-      return;
-    }
-    return transcodeService.probe(session);
+  // 已禁止服务端 ffprobe 探测以节省 VPS 流量
+  app.get('/api/play/:sessionId/probe', async (_req, reply) => {
+    reply.code(403).send({
+      error: '已禁止服务端媒体探测以节省 VPS 流量，媒体信息由前端播放器直接读取',
+    });
   });
 
-  // 启动 FFmpeg Remux / VideoToolbox HLS
-  app.post('/api/play/:sessionId/transcode', async (req, reply) => {
-    const { sessionId } = req.params as { sessionId: string };
-    const body = (req.body ?? {}) as { mode?: TranscodeMode; startTime?: number; audioTrack?: number };
-    const session = proxyService.getSession(sessionId);
-    if (!session) {
-      reply.code(404).send({ error: '播放会话已过期' });
-      return;
-    }
-    try {
-      return await transcodeService.startJob(session, {
-        mode: body.mode || 'remux',
-        startTime: body.startTime,
-        audioTrack: body.audioTrack,
-      });
-    } catch (err) {
-      reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
-    }
+  // 已禁止服务端 FFmpeg 转封装 / 转码以节省 VPS 流量
+  app.post('/api/play/:sessionId/transcode', async (_req, reply) => {
+    reply.code(403).send({
+      error: '已禁止服务端转封装/转码以节省 VPS 流量，请使用前端直连播放',
+    });
   });
 
   app.delete('/api/transcode/:jobId', async req => {
@@ -921,32 +899,20 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     },
   });
 
-  app.get('/api/transcode/:jobId/:filename', async (req, reply) => {
-    const { jobId, filename } = req.params as { jobId: string; filename: string };
-    const filePath = transcodeService.getJobFile(jobId, filename);
-    if (!filePath) {
-      reply.code(404).send({ error: '切片尚未就绪或任务已结束' });
-      return;
-    }
-    if (filename.endsWith('.m3u8')) {
-      reply.header('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-      reply.header('Cache-Control', 'no-cache');
-    } else if (filename.endsWith('.ts')) {
-      reply.header('Content-Type', 'video/mp2t');
-      reply.header('Cache-Control', 'private, max-age=3600');
-    }
-    return reply.send(fs.createReadStream(filePath));
+  // 已禁止服务端转码切片分发以节省 VPS 流量
+  app.get('/api/transcode/:jobId/:filename', async (_req, reply) => {
+    reply.code(403).send({ error: '已禁止服务端转码切片以节省 VPS 流量' });
   });
 
-  // 代理路由：流媒体、字幕、图片
+  // 已禁止服务端视频流代理以节省 VPS 流量（仅保留字幕文本与封面图代理）
   app.route({
     method: ['GET', 'HEAD'],
     url: '/api/proxy/stream/:sessionId',
-    handler: (req, reply) =>
-      proxyService.proxyStream(
-        req as FastifyRequest<{ Params: { sessionId: string }; Querystring: { u?: string } }>,
-        reply as FastifyReply,
-      ),
+    handler: async (_req, reply) => {
+      reply.code(403).send({
+        error: '已禁止服务端视频流代理以节省 VPS 流量，请使用浏览器直连或直连扩展播放',
+      });
+    },
   });
 
   app.get('/api/proxy/subtitle/:sessionId/:index', (req, reply) =>

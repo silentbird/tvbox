@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Copy, Download, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
 import {
+  detectBrowserExtensionTarget,
   DIRECT_PLAY_EXT_DOWNLOAD_URL,
   useDirectPlayExtension,
 } from '../lib/directPlayExtension';
 
 export function DirectPlayExtensionSection() {
-  const { installed, version, recheck } = useDirectPlayExtension();
+  const { installed, version, needsUpdate, latestVersion, recheck } = useDirectPlayExtension();
+  const browserTarget = detectBrowserExtensionTarget();
   const [checking, setChecking] = useState(false);
   const [copiedAddr, setCopiedAddr] = useState(false);
 
@@ -30,7 +32,7 @@ export function DirectPlayExtensionSection() {
 
   const handleCopyExtUrl = async () => {
     try {
-      await navigator.clipboard.writeText('chrome://extensions/');
+      await navigator.clipboard.writeText(browserTarget.extensionsUrl);
       setCopiedAddr(true);
       setTimeout(() => setCopiedAddr(false), 1800);
     } catch {
@@ -48,10 +50,14 @@ export function DirectPlayExtensionSection() {
           <div className="flex flex-wrap items-center gap-2">
             <Zap className="h-4 w-4 text-emerald-400" strokeWidth={2} />
             <h2 className="text-base font-semibold text-white">浏览器直连加速扩展（0 服务器流量）</h2>
-            {installed ? (
+            {installed && !needsUpdate ? (
               <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 tabular-nums">
                 <CheckCircle2 className="h-3 w-3" />
-                已安装 v{version || '1.0.0'}
+                已安装最新 v{version}
+              </span>
+            ) : needsUpdate ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 tabular-nums">
+                可更新 v{version} → v{latestVersion}
               </span>
             ) : (
               <span className="inline-flex items-center rounded-full border border-white/12 bg-white/[0.05] px-2.5 py-0.5 text-[11px] font-medium text-zinc-400">
@@ -79,11 +85,11 @@ export function DirectPlayExtensionSection() {
 
           <a
             href={DIRECT_PLAY_EXT_DOWNLOAD_URL}
-            download="cinebox-direct-play-extension.zip"
+            download={`cinebox-direct-play-extension-v${latestVersion}.zip`}
             className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
           >
             <Download className="h-3.5 w-3.5" strokeWidth={2} />
-            下载直连扩展 (.zip)
+            {needsUpdate ? `更新扩展 v${latestVersion}` : `下载扩展 v${latestVersion} (.zip)`}
           </a>
         </div>
       </div>

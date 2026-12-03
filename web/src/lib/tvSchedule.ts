@@ -217,6 +217,71 @@ function buildNextInfo(
   };
 }
 
+export interface EpisodeUpcomingMeta {
+  daysUntil: number | null;
+  isToday: boolean;
+  isNext: boolean;
+  isTbd: boolean;
+  countdownShort: string;
+  badgeLabel: string;
+  dateDesc: string;
+  shortDate: string;
+  weekday?: string;
+}
+
+export function getEpisodeUpcomingMeta(
+  ep: { number: number; airDate?: string } | null | undefined,
+  ref: string | null,
+  schedule: TvSeasonSchedule | null | undefined,
+  isSpecial = false,
+): EpisodeUpcomingMeta | null {
+  if (!schedule || !ep) return null;
+
+  if (ep.airDate && ep.airDate >= schedule.todayStr) {
+    const daysUntil = diffCalendarDays(ep.airDate, schedule.todayStr);
+    if (daysUntil === null || daysUntil < 0) return null;
+    const countdown = formatCountdown(daysUntil);
+    const shortDate = formatShortAirDate(ep.airDate, schedule.todayStr);
+    const weekday = getWeekdayName(ep.airDate);
+    const isToday = daysUntil === 0;
+    const isNext =
+      isToday || (Boolean(ref) && schedule.nextEpisode?.refInCurrentSeason === ref);
+    return {
+      daysUntil,
+      isToday,
+      isNext,
+      isTbd: false,
+      countdownShort: countdown.short,
+      badgeLabel: isToday ? '今日更新' : isNext ? '即将播出' : '待播',
+      dateDesc: [shortDate, weekday ? `(${weekday})` : null].filter(Boolean).join(' ') + ' 更新',
+      shortDate,
+      weekday,
+    };
+  }
+
+  // 连载中/即将开播的剧集，对尚未填入具体播出日期的后续正片集数标注「排期待定」
+  if (
+    !isSpecial &&
+    !ep.airDate &&
+    (schedule.state === 'airing' || schedule.state === 'today' || schedule.state === 'upcoming') &&
+    (schedule.state === 'upcoming' || (schedule.airedCount > 0 && ep.number > schedule.airedCount))
+  ) {
+    return {
+      daysUntil: null,
+      isToday: false,
+      isNext: false,
+      isTbd: true,
+      countdownShort: '待定',
+      badgeLabel: '待播',
+      dateDesc: schedule.cadenceText ? `排期待定 · 预计${schedule.cadenceText}` : '排期待定',
+      shortDate: '待定',
+      weekday: undefined,
+    };
+  }
+
+  return null;
+}
+
 /** 计算当前剧集详情页（当前所选季）的连载状态、集数进度与下次更新时间 */
 export function computeTvSeasonSchedule(
   meta: VodMetadata | null | undefined,

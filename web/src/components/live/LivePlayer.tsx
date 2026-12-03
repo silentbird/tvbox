@@ -8,9 +8,18 @@ import {
 } from 'react';
 import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
-import { AlertCircle, Loader2, RefreshCw } from 'lucide-react';
+import { AlertCircle, Download, Loader2, RefreshCw } from 'lucide-react';
+import {
+  applyDirectPlayRule,
+  clearDirectPlayRule,
+  getInstalledExtensionVersionSync,
+  useDirectPlayExtension,
+} from '../../lib/directPlayExtension';
 import type { BufferedRange } from '../../lib/liveSync';
 import type { LiveStreamSource } from '../../lib/liveTypes';
+import { ExtensionGuideModal } from '../ExtensionGuideModal';
+
+let nextLiveRuleSlot = 1;
 
 export interface LivePlayerHandle {
   getVideo: () => HTMLVideoElement | null;
@@ -57,6 +66,10 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
   const latestEdgeRef = useRef<{ end: number; at: number } | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const retryAttemptRef = useRef(0);
+  const extSlotRef = useRef<number>(1 + ((nextLiveRuleSlot++ - 1) % 15));
+  const { installed: extInstalled, version: extVersion, needsUpdate: extNeedsUpdate, recheck: recheckExt } =
+    useDirectPlayExtension();
+  const [extGuideOpen, setExtGuideOpen] = useState(false);
   const onStateChangeRef = useRef(onStateChange);
   const onRefreshRef = useRef(onRequestRefreshSources);
   onStateChangeRef.current = onStateChange;
@@ -175,7 +188,9 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
       return cleanupEngine;
     }
 
-    const playUrl = src.proxyUrl || src.url;
+    // 纯前端直连直播 CDN（已禁止服务端直播流代理以节省 VPS 流量）
+    const playUrl = src.url;
+    const needsCustomHeaders = Boolean(src.headers && Object.keys(src.headers).length > 0);
     let disposed = false;
 
     setStatus('loading');
@@ -205,9 +220,14 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
         }, waitMs);
         return;
       }
+      const extHint =
+        needsCustomHeaders && !getInstalledExtensionVersionSync()
+          ? '（需要安装直连扩展注入平台请求头，已禁止服务器代理）'
+          : '';
+      const finalErr = `${reason || '直播流中断'}${extHint}`;
       setStatus('error');
-      setErrorText(reason || '直播流中断');
-      onStateChangeRef.current?.('error', reason || '直播流中断');
+      setErrorText(finalErr);
+      onStateChangeRef.current?.('error', finalErr);
     };
 
     const onPlaying = () => {
@@ -228,76 +248,86 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     video.addEventListener('playing', onPlaying);
     video.addEventListener('waiting', onWaiting);
 
-    try {
-      if (src.type === 'flv' && mpegts.isSupported()) {
-        const player = mpegts.createPlayer(
-          {
-            type: 'flv',
-            isLive: true,
-            url: playUrl,
-            cors: true,
-          },
-          {
-            enableWorker: false,
-            lazyLoad: false,
-            liveBufferLatencyChasing: !syncManaged,
-            liveBufferLatencyMaxLatency: syncManaged ? 120 : 4.5,
-            liveBufferLatencyMinRemain: syncManaged ? 2 : 0.8,
-            autoCleanupSourceBuffer: true,
-            autoCleanupMaxBackwardDuration: syncManaged ? 150 : 30,
-            autoCleanupMinBackwardDuration: syncManaged ? 120 : 15,
-            stashInitialSize: 128,
-            fixAudioTimestampGap: true,
-          },
-        );
-        flvRef.current = player;
-        player.on(mpegts.Events.ERROR, (_type, detail) => {
-          if (!disposed) {
-            scheduleFallback(String(detail || _type || 'FLV 直播流中断'));
+    const startEngine = async () => {
+      if (getInstalledExtensionVersionSync()) {
+        await applyDirectPlayRule(playUrl, src.headers ?? {}, extSlotRef.current).catch(() => {});
+        if (disposed) return;
+      }
+
+      try {
+        if (src.type === 'flv' && mpegts.isSupported()) {
+          const player = mpegts.createPlayer(
+            {
+              type: 'flv',
+              isLive: true,
+              url: playUrl,
+              cors: true,
+            },
+            {
+              enableWorker: false,
+              lazyLoad: false,
+              liveBufferLatencyChasing: !syncManaged,
+              liveBufferLatencyMaxLatency: syncManaged ? 120 : 4.5,
+              liveBufferLatencyMinRemain: syncManaged ? 2 : 0.8,
+              autoCleanupSourceBuffer: true,
+              autoCleanupMaxBackwardDuration: syncManaged ? 150 : 30,
+              autoCleanupMinBackwardDuration: syncManaged ? 120 : 15,
+              stashInitialSize: 128,
+              fixAudioTimestampGap: true,
+            },
+          );
+          flvRef.current = player;
+          player.on(mpegts.Events.ERROR, (_type, detail) => {
+            if (!disposed) {
+              scheduleFallback(String(detail || _type || 'FLV 直播流中断'));
+            }
+          });
+          player.attachMediaElement(video);
+          player.load();
+          if (!paused && !syncManaged) {
+            void Promise.resolve(player.play()).catch(() => {});
           }
-        });
-        player.attachMediaElement(video);
-        player.load();
-        if (!paused && !syncManaged) {
-          void Promise.resolve(player.play()).catch(() => {});
-        }
-      } else if (src.type === 'hls' && Hls.isSupported()) {
-        const hls = new Hls({
-          enableWorker: true,
-          lowLatencyMode: !syncManaged,
-          backBufferLength: syncManaged ? 150 : 30,
-          maxBufferLength: syncManaged ? 120 : 30,
-          maxMaxBufferLength: syncManaged ? 150 : 60,
-          liveSyncDuration: syncManaged ? 3 : 2,
-          liveMaxLatencyDuration: syncManaged ? Infinity : 12,
-        });
-        hlsRef.current = hls;
-        hls.on(Hls.Events.ERROR, (_ev, data) => {
-          if (!disposed && data.fatal) {
-            scheduleFallback(String(data.details || 'HLS 直播流中断'));
-          }
-        });
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (!disposed && !paused && !syncManaged) {
+        } else if (src.type === 'hls' && Hls.isSupported()) {
+          const hls = new Hls({
+            enableWorker: true,
+            lowLatencyMode: !syncManaged,
+            backBufferLength: syncManaged ? 150 : 30,
+            maxBufferLength: syncManaged ? 120 : 30,
+            maxMaxBufferLength: syncManaged ? 150 : 60,
+            liveSyncDuration: syncManaged ? 3 : 2,
+            liveMaxLatencyDuration: syncManaged ? Infinity : 12,
+          });
+          hlsRef.current = hls;
+          hls.on(Hls.Events.ERROR, (_ev, data) => {
+            if (!disposed && data.fatal) {
+              scheduleFallback(String(data.details || 'HLS 直播流中断'));
+            }
+          });
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (!disposed && !paused && !syncManaged) {
+              void video.play().catch(() => {});
+            }
+          });
+          hls.loadSource(playUrl);
+          hls.attachMedia(video);
+        } else {
+          video.src = playUrl;
+          if (!paused && !syncManaged) {
             void video.play().catch(() => {});
           }
-        });
-        hls.loadSource(playUrl);
-        hls.attachMedia(video);
-      } else {
-        video.src = playUrl;
-        if (!paused && !syncManaged) {
-          void video.play().catch(() => {});
         }
+      } catch (err) {
+        scheduleFallback(err instanceof Error ? err.message : '播放器初始化失败');
       }
-    } catch (err) {
-      scheduleFallback(err instanceof Error ? err.message : '播放器初始化失败');
-    }
+    };
+
+    void startEngine();
 
     return () => {
       disposed = true;
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('waiting', onWaiting);
+      void clearDirectPlayRule(extSlotRef.current);
       cleanupEngine();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -325,21 +355,45 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#06070a]/85 p-4 text-center">
           <AlertCircle className="h-5 w-5 text-red-400" strokeWidth={1.5} />
           <div className="max-w-xs text-xs text-zinc-300">{errorText || '直播流连接中断'}</div>
-          <button
-            type="button"
-            onClick={() => {
-              retryAttemptRef.current = 0;
-              setSourceIdx(0);
-              onRefreshRef.current?.();
-              setReloadNonce(n => n + 1);
-            }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/12 bg-[#191c24] px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#212530]"
-          >
-            <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
-            <span>重新连接</span>
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {(!extInstalled || extNeedsUpdate) && (
+              <button
+                type="button"
+                onClick={() => setExtGuideOpen(true)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition-colors hover:bg-white"
+              >
+                <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>{extNeedsUpdate ? '更新插件' : '前往安装插件'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                retryAttemptRef.current = 0;
+                setSourceIdx(0);
+                onRefreshRef.current?.();
+                setReloadNonce(n => n + 1);
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/12 bg-[#191c24] px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#212530]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>重新连接</span>
+            </button>
+          </div>
         </div>
       )}
+
+      <ExtensionGuideModal
+        open={extGuideOpen}
+        mode={extNeedsUpdate ? 'update' : 'install'}
+        currentVersion={extVersion}
+        onClose={() => setExtGuideOpen(false)}
+        onRecheck={recheckExt}
+        onVerified={() => {
+          retryAttemptRef.current = 0;
+          setReloadNonce(n => n + 1);
+        }}
+      />
     </div>
   );
 });

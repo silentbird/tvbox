@@ -1590,10 +1590,8 @@ export function SettingsPage() {
               Node {sysInfo?.nodeVersion || '-'} ({sysInfo?.platform}/{sysInfo?.arch})
             </p>
             <p className="mt-1 text-xs text-zinc-400">
-              FFmpeg：{sysInfo?.ffmpeg ? '已就绪' : '未安装'} · VideoToolbox 硬转：
-              <span className={sysInfo?.videoToolbox ? 'text-emerald-300' : 'text-zinc-500'}>
-                {sysInfo?.videoToolbox ? '可用' : '不可用'}
-              </span>
+              服务端媒体代理 / 转码：
+              <span className="text-emerald-300">已禁用（纯前端 0 VPS 媒体流量）</span>
             </p>
           </div>
 

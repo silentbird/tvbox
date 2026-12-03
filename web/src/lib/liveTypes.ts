@@ -31,6 +31,7 @@ export interface LiveLineOption {
 export interface LiveStreamSource {
   url: string;
   proxyUrl?: string;
+  headers?: Record<string, string>;
   type: 'flv' | 'hls';
   quality: number;
   line?: string;
