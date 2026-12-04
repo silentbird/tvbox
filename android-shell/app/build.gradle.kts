@@ -79,6 +79,10 @@ android {
     }
 }
 
+base {
+    archivesName.set("CineBox-Android-v${android.defaultConfig.versionName}")
+}
+
 dependencies {
     val media3Version = "1.5.1"
 

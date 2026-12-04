@@ -2,6 +2,8 @@ name: Build Android Shell APK
 
 on:
   push:
+    branches:
+      - main
     paths:
       - "android-shell/**"
       - ".github/workflows/build-android-shell.yml"
@@ -10,6 +12,14 @@ on:
       - "android-shell/**"
       - ".github/workflows/build-android-shell.yml"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to publish APKs to (default: latest)"
+        required: false
+        default: "latest"
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -71,3 +81,47 @@ jobs:
           name: cinebox-android-shell-release-apk
           path: android-shell/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      - name: Publish APKs to GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'latest' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(
+            android-shell/app/build/outputs/apk/release/*.apk
+            android-shell/app/build/outputs/apk/debug/*.apk
+          )
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "No APK files found to publish."
+            exit 1
+          fi
+          echo "Publishing APKs to release '$RELEASE_TAG': ${apks[*]}"
+
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [ "$RELEASE_TAG" = "latest" ]; then
+              gh release create "$RELEASE_TAG" \
+                --target "$GITHUB_SHA" \
+                --prerelease \
+                --title "CineBox Latest Builds" \
+                --notes "自动构建的最新客户端安装包（可直接下载 .apk / .exe，无需解压）。" || true
+            else
+              gh release create "$RELEASE_TAG" \
+                --target "$GITHUB_SHA" \
+                --title "CineBox $RELEASE_TAG" \
+                --generate-notes || true
+            fi
+          fi
+
+          # Clean up older Android APK assets on the rolling latest release
+          if [ "$RELEASE_TAG" = "latest" ]; then
+            existing=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -E '^CineBox-Android-.*\.apk$' || true)
+            for name in $existing; do
+              gh release delete-asset "$RELEASE_TAG" "$name" --yes || true
+            done
+            gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" || true
+          fi
+
+          gh release upload "$RELEASE_TAG" "${apks[@]}" --clobber
