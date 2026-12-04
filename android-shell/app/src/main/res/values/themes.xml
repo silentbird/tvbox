@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.CineBox" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/cinebox_accent</item>
+        <item name="colorPrimaryVariant">#B20710</item>
+        <item name="colorOnPrimary">@color/cinebox_text_primary</item>
+        <item name="colorSecondary">@color/cinebox_focus_ring</item>
+        <item name="android:colorBackground">@color/cinebox_bg</item>
+        <item name="android:windowBackground">@color/cinebox_bg</item>
+        <item name="android:statusBarColor">@color/cinebox_bg</item>
+        <item name="android:navigationBarColor">@color/cinebox_bg</item>
+        <item name="android:textColorPrimary">@color/cinebox_text_primary</item>
+        <item name="android:textColorSecondary">@color/cinebox_text_secondary</item>
+    </style>
+
+    <style name="Theme.CineBox.Fullscreen" parent="Theme.CineBox">
+        <item name="android:windowFullscreen">false</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+
+    <style name="Theme.CineBox.Player" parent="Theme.CineBox">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+    </style>
+</resources>

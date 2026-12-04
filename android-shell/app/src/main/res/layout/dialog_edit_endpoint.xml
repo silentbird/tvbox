@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@color/cinebox_surface"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="线路名称"
+        android:textColor="@color/cinebox_text_secondary"
+        android:textSize="13sp" />
+
+    <EditText
+        android:id="@+id/inputEndpointName"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_button_secondary"
+        android:hint="例如：Cloudflare 主线 / 家庭局域网 / Tailscale"
+        android:inputType="text"
+        android:padding="12dp"
+        android:singleLine="true"
+        android:textColor="@color/cinebox_text_primary"
+        android:textColorHint="@color/cinebox_text_secondary"
+        android:textSize="14sp" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:text="服务器 URL"
+        android:textColor="@color/cinebox_text_secondary"
+        android:textSize="13sp" />
+
+    <EditText
+        android:id="@+id/inputEndpointUrl"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_button_secondary"
+        android:hint="例如：https://tv.example.com 或 http://192.168.1.10:3000"
+        android:inputType="textUri"
+        android:padding="12dp"
+        android:singleLine="true"
+        android:textColor="@color/cinebox_text_primary"
+        android:textColorHint="@color/cinebox_text_secondary"
+        android:textSize="14sp" />
+</LinearLayout>

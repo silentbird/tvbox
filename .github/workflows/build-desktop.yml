@@ -1,0 +1,110 @@
+name: Build CineBox Windows Desktop
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/build-desktop.yml'
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/build-desktop.yml'
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (NSIS + Portable)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install Tauri CLI v2
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+
+      - name: Download official x64 libmpv-2.dll
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ 'User-Agent' = 'cinebox-desktop-ci' }
+          if ($env:GITHUB_TOKEN) {
+            $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
+          }
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d+.*\.7z$' } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-v3-.*\.7z$' } | Select-Object -First 1
+          }
+          if (-not $asset) {
+            throw 'Could not locate mpv-dev-x86_64*.7z asset in shinchiro/mpv-winbuild-cmake latest release'
+          }
+          Write-Host "Downloading $($asset.name) from $($asset.browser_download_url)"
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'libmpv-dl'
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $archivePath = Join-Path $tmpDir $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archivePath -Headers $headers
+
+          $extractDir = Join-Path $tmpDir 'extracted'
+          & 7z x $archivePath "-o$extractDir" -y | Out-Null
+
+          $dll = Get-ChildItem -Path $extractDir -Recurse -Filter 'libmpv-2.dll' | Select-Object -First 1
+          if (-not $dll) {
+            throw 'libmpv-2.dll not found inside downloaded archive'
+          }
+          $destDir = 'desktop/src-tauri/resources'
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          Copy-Item -Path $dll.FullName -Destination (Join-Path $destDir 'libmpv-2.dll') -Force
+          Get-Item (Join-Path $destDir 'libmpv-2.dll') | Format-List FullName, Length
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test
+
+      - name: Build Tauri NSIS installer
+        working-directory: desktop/src-tauri
+        run: cargo tauri build --bundles nsis
+
+      - name: Package Portable Windows x64 ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'CineBox-Desktop-Portable'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item 'desktop/src-tauri/target/release/cinebox-desktop.exe' -Destination $stage -Force
+          Copy-Item 'desktop/src-tauri/resources/libmpv-2.dll' -Destination $stage -Force
+          Copy-Item 'desktop/README.md' -Destination $stage -Force
+
+          $zipOut = Join-Path $env:RUNNER_TEMP 'CineBox-Desktop-Windows-x64-Portable.zip'
+          if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipOut -CompressionLevel Optimal
+          Get-Item $zipOut | Format-List FullName, Length
+
+      - name: Upload NSIS Installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineBox-Desktop-Windows-x64-NSIS
+          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+      - name: Upload Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineBox-Desktop-Windows-x64-Portable
+          path: ${{ runner.temp }}/CineBox-Desktop-Windows-x64-Portable.zip
+          if-no-files-found: error

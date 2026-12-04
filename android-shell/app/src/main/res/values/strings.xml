@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CineBox</string>
+    <string name="settings_title">服务器与网络设置</string>
+    <string name="settings_subtitle">支持多线路自动择优、DoH 防劫持、IPv4 优先与 Cloudflare 优选 IP</string>
+    <string name="btn_add_endpoint">添加线路</string>
+    <string name="btn_run_diagnostic">一键网络诊断</string>
+    <string name="btn_save_connect">保存并连接</string>
+    <string name="btn_retry">重新连接</string>
+    <string name="btn_open_settings">服务器设置</string>
+    <string name="btn_switch_fastest">自动择优切换</string>
+    <string name="loading_connecting">正在连接最快可用线路…</string>
+    <string name="error_no_endpoint">尚未配置 CineBox 服务器地址</string>
+    <string name="error_no_endpoint_desc">请先添加一个服务器地址（如 Cloudflare 域名、IPv6 DDNS 或 Tailscale / 局域网地址）。</string>
+    <string name="error_load_failed">无法连接到服务器</string>
+    <string name="press_back_again">再按一次返回键退出 CineBox</string>
+</resources>

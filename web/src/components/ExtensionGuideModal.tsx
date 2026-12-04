@@ -5,6 +5,7 @@ import {
   LATEST_DIRECT_PLAY_EXT_VERSION,
   triggerExtensionDownloadAndCopy,
 } from '../lib/directPlayExtension';
+import { isNativeShell } from '../lib/nativeShellBridge';
 
 interface ExtensionGuideModalProps {
   open: boolean;
@@ -30,7 +31,7 @@ export function ExtensionGuideModal({
   const [checkHint, setCheckHint] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || isNativeShell()) return;
     setCheckHint(null);
     let cancelled = false;
     void triggerExtensionDownloadAndCopy().then(res => {
@@ -41,7 +42,7 @@ export function ExtensionGuideModal({
     };
   }, [open, mode]);
 
-  if (!open) return null;
+  if (!open || isNativeShell()) return null;
 
   const handleCopyUrl = async () => {
     try {

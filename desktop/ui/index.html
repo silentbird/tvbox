@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CineBox Desktop — 桌面启动与解码设置</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="connecting-banner" class="banner hidden">
+      <div class="spinner"></div>
+      <div>
+        <div id="connecting-title" class="banner-title">正在并发测速并连接最快 CineBox 服务器…</div>
+        <div id="connecting-sub" class="banner-sub">支持主域名 + 备用 IPv6 / Tailscale 线路自动切换</div>
+      </div>
+      <button id="btn-cancel-auto" class="btn btn-ghost">留在设置页</button>
+    </div>
+
+    <div class="container">
+      <header class="header">
+        <div class="brand">
+          <div class="logo">▶</div>
+          <div>
+            <h1>CineBox Desktop</h1>
+            <p class="subtitle">免浏览器插件 · 0 VPS 媒体流量 · 原生 libmpv 4K / HDR / 杜比视界解码</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="btn-probe-all" class="btn btn-secondary">并发测速</button>
+          <button id="btn-connect-best" class="btn btn-primary">连接最快线路</button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden"></div>
+
+      <main class="grid">
+        <!-- Multi-endpoint server management -->
+        <section class="card card-wide">
+          <div class="card-header">
+            <div>
+              <h2>服务器线路（多入口自动容灾）</h2>
+              <p class="hint">可同时配置主域名（如 Cloudflare）、备用 IPv6 DDNS、Tailscale 或局域网地址，启动时并发测速并自动选择最快可用线路。</p>
+            </div>
+          </div>
+
+          <div id="endpoint-list" class="endpoint-list"></div>
+
+          <form id="add-endpoint-form" class="add-form">
+            <input id="ep-name" type="text" placeholder="线路名称（如 主线 Cloudflare / 备用 Tailscale）" required />
+            <input id="ep-url" type="text" placeholder="服务器地址（如 https://cinebox.example.com 或 http://100.64.0.2:3000）" required />
+            <input id="ep-ip" type="text" placeholder="可选：Cloudflare 优选 IP（如 104.16.132.229）" />
+            <button type="submit" class="btn btn-secondary">添加线路</button>
+          </form>
+        </section>
+
+        <!-- libmpv decoder & video quality presets -->
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2>libmpv 极致解码与画质预设</h2>
+              <p class="hint">基于 vo=gpu-next + libplacebo 零拷贝渲染，修改后立即生效。</p>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <label class="field">
+              <span>硬件解码模式 (hwdec)</span>
+              <select id="mpv-hwdec">
+                <option value="d3d11va">d3d11va（推荐 · 零拷贝硬解）</option>
+                <option value="auto-safe">auto-safe（自动兼容回退）</option>
+                <option value="no">no（纯 CPU 软解）</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>图形渲染 API (gpu-api)</span>
+              <select id="mpv-gpu-api">
+                <option value="d3d11">D3D11（Windows 最稳）</option>
+                <option value="vulkan">Vulkan（实验性高阶）</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>画质超分预设</span>
+              <select id="mpv-shader">
+                <option value="none">标准高画质（ewa_lanczossharp）</option>
+                <option value="anime4k-fast">动漫清晰度增强（轻量）</option>
+                <option value="anime4k-hq">动漫极致锐化 + 去色带（高质量）</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>大内存环形预读缓存</span>
+              <select id="mpv-cache">
+                <option value="128">128 MiB</option>
+                <option value="256">256 MiB（推荐 · 4K 原盘）</option>
+                <option value="512">512 MiB（大内存高码率）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="toggles">
+            <label class="toggle">
+              <input id="mpv-hdr" type="checkbox" />
+              <div>
+                <div class="toggle-title">Windows HDR 真直通 (target-colorspace-hint)</div>
+                <div class="toggle-desc">开启系统 HDR 显示器时启用；关闭则自动使用 bt.2446a 动态色调映射至 SDR</div>
+              </div>
+            </label>
+
+            <label class="toggle">
+              <input id="mpv-audio-spdif" type="checkbox" />
+              <div>
+                <div class="toggle-title">音频源码直通 (WASAPI / HDMI SPDIF)</div>
+                <div class="toggle-desc">直通 AC-3 / E-AC-3 / DTS-HD / TrueHD 给外接功放或回音壁</div>
+              </div>
+            </label>
+
+            <label class="toggle">
+              <input id="mpv-deband" type="checkbox" />
+              <div>
+                <div class="toggle-title">去色带滤镜 (Deband)</div>
+                <div class="toggle-desc">改善低码率或 8bit 动漫暗部色块（4K 高码率源建议关闭）</div>
+              </div>
+            </label>
+          </div>
+        </section>
+
+        <!-- Network resilience & diagnostics -->
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2>网络解析 (DoH) 与运行诊断</h2>
+              <p class="hint">降低运营商 DNS 污染或跨境波动对服务器探测的影响。</p>
+            </div>
+          </div>
+
+          <div class="toggles">
+            <label class="toggle">
+              <input id="net-doh" type="checkbox" />
+              <div>
+                <div class="toggle-title">启用 DoH (DNS-over-HTTPS) 探测</div>
+                <div class="toggle-desc">服务器连通性检测时优先通过加密 DNS 解析真实 IP</div>
+              </div>
+            </label>
+
+            <label class="toggle">
+              <input id="net-ipv4" type="checkbox" />
+              <div>
+                <div class="toggle-title">IPv4 优先</div>
+                <div class="toggle-desc">部分双栈网络下避免 IPv6 绕路导致的连接超时</div>
+              </div>
+            </label>
+          </div>
+
+          <label class="field" style="margin-top: 12px;">
+            <span>DoH 解析服务商</span>
+            <select id="net-doh-provider">
+              <option value="alidns">阿里 DNS (223.5.5.5)</option>
+              <option value="dnspod">腾讯 DNSPod (1.12.12.12)</option>
+              <option value="cloudflare">Cloudflare (1.1.1.1)</option>
+            </select>
+          </label>
+
+          <div class="diag-box">
+            <div class="diag-row">
+              <span class="diag-key">libmpv 引擎</span>
+              <span id="diag-mpv" class="diag-val">检测中…</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">本机直连桥</span>
+              <span id="diag-bridge" class="diag-val">检测中…</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">配置文件</span>
+              <span id="diag-cfg" class="diag-val mono">—</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">随时返回设置</span>
+              <span class="diag-val"><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>,</kbd> 或 <kbd>F9</kbd></span>
+            </div>
+          </div>
+
+          <div class="card-footer">
+            <button id="btn-save" class="btn btn-primary">保存全部设置</button>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>

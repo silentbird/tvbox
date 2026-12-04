@@ -1,0 +1,371 @@
+pub mod local_bridge;
+pub mod mpv_engine;
+pub mod server_config;
+pub mod window_overlay;
+
+use crate::local_bridge::{LocalBridge, RegisterRuleRequest, RegisterRuleResponse};
+use crate::mpv_engine::{MpvEngine, MpvEngineStatus, MpvLoadOpts};
+use crate::server_config::{
+    default_config_path, load_config, normalize_endpoint_url, probe_all_endpoints, probe_endpoint,
+    save_config, select_best_endpoint, AppConfig, EndpointHealth, ServerEndpoint,
+};
+use crate::window_overlay::{OverlayRect, WindowOverlay};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use url::Url;
+
+const BRIDGE_INIT_SCRIPT_TEMPLATE: &str = include_str!("bridge_init.js");
+
+pub struct AppState {
+    pub config_path: PathBuf,
+    pub config: Mutex<AppConfig>,
+    pub bridge: LocalBridge,
+    pub mpv: Arc<MpvEngine>,
+    pub overlay: Arc<WindowOverlay>,
+    pub launcher_url: Url,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopDiagnostics {
+    pub local_proxy_base_url: String,
+    pub mpv: MpvEngineStatus,
+    pub config_path: String,
+}
+
+// =========================================================================
+// Shared JS Bridge Commands (called by window.__CINEBOX_DESKTOP__)
+// =========================================================================
+
+#[tauri::command]
+fn bridge_register_rule(
+    state: State<'_, AppState>,
+    rule: RegisterRuleRequest,
+) -> RegisterRuleResponse {
+    state.bridge.register_rule(rule)
+}
+
+#[tauri::command]
+fn mpv_load(state: State<'_, AppState>, opts: MpvLoadOpts) -> Result<(), String> {
+    state.mpv.load(opts)
+}
+
+#[tauri::command]
+fn mpv_stop(state: State<'_, AppState>) -> Result<(), String> {
+    state.overlay.hide();
+    state.mpv.stop()
+}
+
+#[tauri::command]
+fn mpv_play(state: State<'_, AppState>) -> Result<(), String> {
+    state.mpv.play()
+}
+
+#[tauri::command]
+fn mpv_pause(state: State<'_, AppState>) -> Result<(), String> {
+    state.mpv.pause()
+}
+
+#[tauri::command]
+fn mpv_seek(state: State<'_, AppState>, sec: f64) -> Result<(), String> {
+    state.mpv.seek(sec)
+}
+
+#[tauri::command]
+fn mpv_set_volume(state: State<'_, AppState>, vol01: f64) -> Result<(), String> {
+    state.mpv.set_volume(vol01)
+}
+
+#[tauri::command]
+fn mpv_set_muted(state: State<'_, AppState>, muted: bool) -> Result<(), String> {
+    state.mpv.set_muted(muted)
+}
+
+#[tauri::command]
+fn mpv_set_rate(state: State<'_, AppState>, rate: f64) -> Result<(), String> {
+    state.mpv.set_rate(rate)
+}
+
+#[tauri::command]
+fn mpv_set_fit_mode(state: State<'_, AppState>, mode: String) -> Result<(), String> {
+    state.mpv.set_fit_mode(&mode)
+}
+
+#[tauri::command]
+fn mpv_select_audio(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    state.mpv.select_audio(id)
+}
+
+#[tauri::command]
+fn mpv_select_sub(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    state.mpv.select_sub(id)
+}
+
+#[tauri::command]
+fn mpv_set_bounds(state: State<'_, AppState>, rect: OverlayRect) -> Result<(), String> {
+    state.overlay.set_bounds(&rect);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_server_settings(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.overlay.hide();
+    let _ = state.mpv.stop();
+    let Some(win) = app.get_webview_window("main") else {
+        return Err("主窗口不存在".to_string());
+    };
+    let mut target = state.launcher_url.clone();
+    target.set_fragment(Some("settings"));
+    win.navigate(target).map_err(|e| e.to_string())
+}
+
+// =========================================================================
+// Launcher & Server Settings UI Commands (called by desktop/ui/app.js)
+// =========================================================================
+
+#[tauri::command]
+fn get_app_config(state: State<'_, AppState>) -> AppConfig {
+    state
+        .config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_app_config(state: State<'_, AppState>, mut config: AppConfig) -> Result<AppConfig, String> {
+    for ep in &mut config.endpoints {
+        ep.url = normalize_endpoint_url(&ep.url)?;
+        if let Some(ref ip) = ep.preferred_ip {
+            let trimmed = ip.trim();
+            if trimmed.is_empty() {
+                ep.preferred_ip = None;
+            } else {
+                ep.preferred_ip = Some(trimmed.to_string());
+            }
+        }
+    }
+    save_config(&state.config_path, &config)?;
+    state.mpv.update_settings(config.mpv.clone());
+    if let Ok(mut guard) = state.config.lock() {
+        *guard = config.clone();
+    }
+    Ok(config)
+}
+
+#[tauri::command]
+async fn probe_servers(state: State<'_, AppState>) -> Result<Vec<EndpointHealth>, String> {
+    let cfg = state
+        .config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    Ok(probe_all_endpoints(&cfg).await)
+}
+
+#[tauri::command]
+async fn probe_single_server(
+    state: State<'_, AppState>,
+    endpoint: ServerEndpoint,
+) -> Result<EndpointHealth, String> {
+    let net = state
+        .config
+        .lock()
+        .map(|g| g.network.clone())
+        .unwrap_or_default();
+    Ok(probe_endpoint(&endpoint, &net).await)
+}
+
+#[tauri::command]
+async fn connect_best_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EndpointHealth, String> {
+    let cfg = state
+        .config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let results = probe_all_endpoints(&cfg).await;
+    let best = select_best_endpoint(&results)
+        .cloned()
+        .ok_or_else(|| "所有已启用的服务器均无法连接，请检查网络或切换备用线路".to_string())?;
+    navigate_to_server_url(&app, &state, &best.url, Some(best.endpoint_id.clone()))?;
+    Ok(best)
+}
+
+#[tauri::command]
+fn navigate_to_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    endpoint_id: Option<String>,
+) -> Result<(), String> {
+    let normalized = normalize_endpoint_url(&url)?;
+    navigate_to_server_url(&app, &state, &normalized, endpoint_id)
+}
+
+fn navigate_to_server_url(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    normalized_url: &str,
+    endpoint_id: Option<String>,
+) -> Result<(), String> {
+    let parsed = Url::parse(normalized_url).map_err(|e| format!("无效的 URL: {}", e))?;
+    if let Ok(mut cfg) = state.config.lock() {
+        if endpoint_id.is_some() {
+            cfg.active_endpoint_id = endpoint_id;
+            let _ = save_config(&state.config_path, &cfg);
+        }
+    }
+    let Some(win) = app.get_webview_window("main") else {
+        return Err("主窗口不存在".to_string());
+    };
+    state.overlay.hide();
+    win.navigate(parsed).map_err(|e| format!("页面跳转失败: {}", e))
+}
+
+#[tauri::command]
+fn get_diagnostics(state: State<'_, AppState>) -> DesktopDiagnostics {
+    DesktopDiagnostics {
+        local_proxy_base_url: state.bridge.base_url().to_string(),
+        mpv: state.mpv.status(),
+        config_path: state.config_path.display().to_string(),
+    }
+}
+
+fn collect_libmpv_search_dirs(app: &AppHandle) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Ok(res_dir) = app.path().resource_dir() {
+        dirs.push(res_dir);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    dirs
+}
+
+fn attach_overlay_handle(win: &tauri::WebviewWindow, overlay: &WindowOverlay) -> Option<i64> {
+    let Ok(handle) = win.window_handle() else {
+        return None;
+    };
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => {
+            let parent_hwnd = h.hwnd.get();
+            match overlay.attach_to_parent(parent_hwnd) {
+                Ok(child_hwnd) => Some(child_hwnd as i64),
+                Err(e) => {
+                    tracing::warn!("Failed to attach Win32 libmpv overlay: {}", e);
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "cinebox_desktop=info".into()),
+        )
+        .try_init();
+
+    tauri::Builder::default()
+        .setup(|app| {
+            let app_config_dir = app.path().app_config_dir().ok();
+            let config_path = default_config_path(app_config_dir);
+            let config = load_config(&config_path);
+
+            let bridge = tauri::async_runtime::block_on(LocalBridge::start())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+            let search_dirs = collect_libmpv_search_dirs(app.handle());
+            let mpv = Arc::new(MpvEngine::new(search_dirs, config.mpv.clone()));
+            let overlay = Arc::new(WindowOverlay::new());
+
+            let init_script = BRIDGE_INIT_SCRIPT_TEMPLATE
+                .replace("__LOCAL_PROXY_BASE_URL__", bridge.base_url());
+
+            let builder = WebviewWindowBuilder::new(
+                app,
+                "main",
+                WebviewUrl::App("index.html".into()),
+            )
+            .title("CineBox Desktop")
+            .inner_size(1280.0, 800.0)
+            .min_inner_size(960.0, 600.0)
+            .center()
+            .initialization_script(&init_script);
+
+            #[cfg(target_os = "windows")]
+            let builder = builder.transparent(true);
+
+            let win = builder.build()?;
+            let launcher_url = win
+                .url()
+                .unwrap_or_else(|_| Url::parse("tauri://localhost/index.html").unwrap());
+
+            let wid = attach_overlay_handle(&win, &overlay);
+            mpv.set_wid(wid);
+
+            let app_handle = app.handle().clone();
+            mpv.set_event_sink(Arc::new(move |ev| {
+                if let Some(w) = app_handle.get_webview_window("main") {
+                    if let Ok(json) = serde_json::to_string(&ev) {
+                        let js = format!(
+                            "window.__CINEBOX_DESKTOP_DISPATCH__&&window.__CINEBOX_DESKTOP_DISPATCH__({});",
+                            json
+                        );
+                        let _ = w.eval(&js);
+                    }
+                }
+            }));
+
+            app.manage(AppState {
+                config_path,
+                config: Mutex::new(config),
+                bridge,
+                mpv,
+                overlay,
+                launcher_url,
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            bridge_register_rule,
+            mpv_load,
+            mpv_stop,
+            mpv_play,
+            mpv_pause,
+            mpv_seek,
+            mpv_set_volume,
+            mpv_set_muted,
+            mpv_set_rate,
+            mpv_set_fit_mode,
+            mpv_select_audio,
+            mpv_select_sub,
+            mpv_set_bounds,
+            open_server_settings,
+            get_app_config,
+            save_app_config,
+            probe_servers,
+            probe_single_server,
+            connect_best_server,
+            navigate_to_server,
+            get_diagnostics,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running CineBox Desktop");
+}

@@ -21,6 +21,7 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Tv,
   X,
 } from 'lucide-react';
 import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
@@ -32,6 +33,15 @@ import {
   pingDirectPlayExtension,
   useDirectPlayExtension,
 } from '../lib/directPlayExtension';
+import {
+  getAndroidAutoNativePlayer,
+  getAndroidShell,
+  getDesktopShell,
+  launchAndroidNativePlayer,
+  rewriteUrlForNativeShell,
+  setAndroidAutoNativePlayer,
+  subscribeAndroidPlayerEvents,
+} from '../lib/nativeShellBridge';
 import { formatDuration, getExternalPlayerLinks } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
@@ -168,6 +178,27 @@ function canUseBrowserDirect(res: PlayResolveResponse | null): boolean {
   }
 }
 
+function isDirectPlayableInNativeShell(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === 'host.docker.internal'
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function PlayPage() {
   const { siteKey = '', vodId = '' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -184,11 +215,21 @@ export function PlayPage() {
   } = useDirectPlayExtension();
   const extInstalledRef = useRef(extInstalled);
   extInstalledRef.current = extInstalled;
+  const desktopShell = getDesktopShell();
+  const androidShell = getAndroidShell();
+  const inNativeShell = Boolean(desktopShell || androidShell);
   const [usedExtDirect, setUsedExtDirect] = useState(false);
   const [needsExtension, setNeedsExtension] = useState(false);
   const [extGuideOpen, setExtGuideOpen] = useState(false);
-  const [activeEngine, setActiveEngine] = useState<PlayerEngineKind>('native');
+  const [activeEngine, setActiveEngine] = useState<PlayerEngineKind>(() =>
+    getDesktopShell()?.mpv ? 'mpv' : 'native',
+  );
   const [playerReloadKey, setPlayerReloadKey] = useState(0);
+  const [androidAutoNative, setAndroidAutoNative] = useState<boolean>(() =>
+    getAndroidAutoNativePlayer(),
+  );
+  const autoLaunchedAndroidEpRef = useRef<string>('');
+  const pendingAndroidNativeSwitchRef = useRef<boolean>(false);
 
   useEffect(() => {
     return () => {
@@ -546,7 +587,7 @@ export function PlayPage() {
       setNeedsExtension(false);
       setMediaInfo(null);
       setHeaderFormat(null);
-      setActiveEngine('native');
+      setActiveEngine(getDesktopShell()?.mpv ? 'mpv' : 'native');
       triedExtCorsRef.current = false;
       currentProgressRef.current = 0;
       knownDurationRef.current = 0;
@@ -574,6 +615,55 @@ export function PlayPage() {
         if (cancelled) return;
         setResolved(res);
         setResolvedEpKey(epKey);
+
+        // Windows 桌面端（Tauri + libmpv）：直连所有非本机流，由 libmpv 原生注入请求头（0 插件 / 0 VPS 流量）
+        if (desktopShell) {
+          if (isDirectPlayableInNativeShell(res.rawUrl)) {
+            setUsedExtDirect(true);
+            setActiveUrl(res.rawUrl);
+            return;
+          }
+          setUsedExtDirect(false);
+          setFatalError(
+            '该线路返回的是服务端本机中转地址，不支持客户端直连（已禁止服务器代理），请切换其他线路或换站',
+          );
+          return;
+        }
+
+        // Android APK 壳：通过本机 127.0.0.1 直连桥接改写 WebView 播放地址，同时支持一键/自动唤起 Media3 原生播放器
+        if (androidShell) {
+          if (isDirectPlayableInNativeShell(res.rawUrl)) {
+            const isHlsStream =
+              res.streamType === 'hls' ||
+              res.rawUrl.toLowerCase().includes('.m3u8') ||
+              Boolean(res.format?.toLowerCase().includes('hls'));
+            const needsShellProxy =
+              Boolean(res.hasCustomHeaders) ||
+              !isHlsStream ||
+              (typeof window !== 'undefined' &&
+                window.location.protocol === 'https:' &&
+                /^http:\/\//i.test(res.rawUrl));
+            if (needsShellProxy) {
+              const proxiedUrl = await rewriteUrlForNativeShell(
+                res.rawUrl,
+                res.rawHeaders ?? {},
+                0,
+              );
+              if (cancelled) return;
+              setUsedExtDirect(true);
+              setActiveUrl(proxiedUrl);
+              return;
+            }
+            setUsedExtDirect(false);
+            setActiveUrl(res.rawUrl);
+            return;
+          }
+          setUsedExtDirect(false);
+          setFatalError(
+            '该线路返回的是服务端本机中转地址，不支持客户端直连（已禁止服务器代理），请切换其他线路或换站',
+          );
+          return;
+        }
 
         if (canUseBrowserDirect(res)) {
           // 如果已装扩展，顺手为公开直链补 CORS 响应头，以便必要时前端 WASM 引擎也能无缝 Range 拉流
@@ -650,6 +740,28 @@ export function PlayPage() {
   const handleFatalError = useCallback(
     (msg: string) => {
       if (
+        androidShell &&
+        !triedExtCorsRef.current &&
+        resolved?.rawUrl &&
+        activeUrl === resolved.rawUrl &&
+        isDirectPlayableInNativeShell(resolved.rawUrl)
+      ) {
+        triedExtCorsRef.current = true;
+        void rewriteUrlForNativeShell(resolved.rawUrl, resolved.rawHeaders ?? {}, 0).then(
+          proxiedUrl => {
+            if (proxiedUrl && proxiedUrl !== activeUrl) {
+              setUsedExtDirect(true);
+              setActiveUrl(proxiedUrl);
+              setPlayerReloadKey(k => k + 1);
+            } else {
+              setFatalError(msg);
+            }
+          },
+        );
+        return;
+      }
+      if (
+        !inNativeShell &&
         !triedExtCorsRef.current &&
         extInstalledRef.current &&
         resolved &&
@@ -669,7 +781,7 @@ export function PlayPage() {
       }
       setFatalError(msg);
     },
-    [resolved, usedExtDirect],
+    [androidShell, inNativeShell, resolved, activeUrl, usedExtDirect],
   );
 
   const handleProgress = useCallback(
@@ -1396,6 +1508,153 @@ export function PlayPage() {
     [currentEpisodeName, resolved?.format],
   );
 
+  const launchAndroidNative = useCallback(() => {
+    if (!androidShell || !resolved?.rawUrl) return;
+    const titleText = [tmdbMeta?.title || info?.vod_name, currentEpisodeDisplay]
+      .filter(Boolean)
+      .join(' - ');
+    const pos = Math.floor(currentProgressRef.current || initialTime || 0);
+    const dur = Math.floor(knownDurationRef.current || 0);
+    const subsPayload = (resolved.subs ?? [])
+      .map(s => ({
+        name: s.name || '字幕',
+        url: s.url || s.proxyUrl,
+      }))
+      .filter(s => Boolean(s.url));
+    const ok = launchAndroidNativePlayer({
+      url: resolved.rawUrl,
+      headers: resolved.rawHeaders ?? {},
+      title: titleText,
+      positionSec: pos,
+      durationSec: dur,
+      subs: subsPayload,
+      hasNext: nextTargetIdx !== null,
+      hasPrev: prevTargetIdx !== null,
+    });
+    if (!ok) {
+      setPlayerNotice('唤起安卓原生播放器失败，可继续使用网页内播放');
+    }
+  }, [
+    androidShell,
+    resolved?.rawUrl,
+    resolved?.rawHeaders,
+    resolved?.subs,
+    tmdbMeta?.title,
+    info?.vod_name,
+    currentEpisodeDisplay,
+    initialTime,
+    nextTargetIdx,
+    prevTargetIdx,
+  ]);
+
+  const toggleAndroidAutoNative = useCallback(() => {
+    setAndroidAutoNative(prev => {
+      const next = !prev;
+      setAndroidAutoNativePlayer(next);
+      return next;
+    });
+  }, []);
+
+  // Android 壳：开启自动原生播放或在原生播放器内切换上下集时自动唤起 NativePlayerActivity
+  useEffect(() => {
+    if (!androidShell || !resolved?.rawUrl || !currentEpKey || resolvedEpKey !== currentEpKey) {
+      return;
+    }
+    const shouldLaunch = androidAutoNative || pendingAndroidNativeSwitchRef.current;
+    if (!shouldLaunch) return;
+    if (
+      autoLaunchedAndroidEpRef.current === currentEpKey &&
+      !pendingAndroidNativeSwitchRef.current
+    ) {
+      return;
+    }
+    autoLaunchedAndroidEpRef.current = currentEpKey;
+    pendingAndroidNativeSwitchRef.current = false;
+    launchAndroidNative();
+  }, [
+    androidShell,
+    androidAutoNative,
+    resolved?.rawUrl,
+    currentEpKey,
+    resolvedEpKey,
+    launchAndroidNative,
+  ]);
+
+  // Android 壳：订阅原生 Media3 播放器回传的进度、播完、上下集、退出与错误事件
+  useEffect(() => {
+    if (!androidShell) return;
+    return subscribeAndroidPlayerEvents(detail => {
+      if (detail.type === 'progress') {
+        const cur = typeof detail.currentTime === 'number' ? detail.currentTime : 0;
+        const dur =
+          typeof detail.duration === 'number' && detail.duration > 0
+            ? detail.duration
+            : knownDurationRef.current;
+        if (cur > 0) {
+          handleTimeTick(cur, dur);
+          handleProgress(cur, dur);
+        }
+      } else if (detail.type === 'ended') {
+        const dur =
+          typeof detail.duration === 'number' && detail.duration > 0
+            ? detail.duration
+            : knownDurationRef.current;
+        const cur =
+          typeof detail.currentTime === 'number' && detail.currentTime > 0
+            ? detail.currentTime
+            : dur;
+        if (cur > 0) {
+          handleProgress(cur, dur);
+        }
+        if (hasNext && skipConfig.autoNext && nextTargetIdx !== null) {
+          pendingAndroidNativeSwitchRef.current = true;
+          tryAutoMarkWatched();
+          goToEpisode(sourceIdx, nextTargetIdx);
+        } else {
+          handleEnded();
+        }
+      } else if (detail.type === 'next') {
+        if (nextTargetIdx !== null) {
+          pendingAndroidNativeSwitchRef.current = true;
+          goToEpisode(sourceIdx, nextTargetIdx);
+        }
+      } else if (detail.type === 'prev') {
+        if (prevTargetIdx !== null) {
+          pendingAndroidNativeSwitchRef.current = true;
+          goToEpisode(sourceIdx, prevTargetIdx);
+        }
+      } else if (detail.type === 'closed') {
+        const cur = typeof detail.currentTime === 'number' ? detail.currentTime : 0;
+        const dur =
+          typeof detail.duration === 'number' && detail.duration > 0
+            ? detail.duration
+            : knownDurationRef.current;
+        if (cur > 0) {
+          currentProgressRef.current = cur;
+          handleProgress(cur, dur);
+        }
+      } else if (detail.type === 'error') {
+        setPlayerNotice(
+          detail.message
+            ? `安卓原生播放器提示：${detail.message}`
+            : '安卓原生播放器播放失败，可继续使用网页内播放或切换线路',
+        );
+      }
+    });
+  }, [
+    androidShell,
+    handleTimeTick,
+    handleProgress,
+    handleEnded,
+    hasNext,
+    skipConfig.autoNext,
+    nextTargetIdx,
+    prevTargetIdx,
+    sourceIdx,
+    goToEpisode,
+    tryAutoMarkWatched,
+  ]);
+
   // 纯前端直连 CDN 拉取前 64KB 文件头解析真实容器/编码/帧率/体积（0 VPS 流量）
   useEffect(() => {
     if (!activeUrl) {
@@ -1403,13 +1662,13 @@ export function PlayPage() {
       return;
     }
     const ctrl = new AbortController();
-    void probeMediaHeaderInBrowser(activeUrl, ctrl.signal).then(res => {
+    void probeMediaHeaderInBrowser(activeUrl, ctrl.signal, resolved?.rawHeaders).then(res => {
       if (!ctrl.signal.aborted && res) {
         setHeaderFormat(res);
       }
     });
     return () => ctrl.abort();
-  }, [activeUrl]);
+  }, [activeUrl, resolved?.rawHeaders]);
 
   const detailedFormatText = useMemo(() => {
     const fromName = parseFormatFromFileName(currentEpisodeName, resolved?.format);
@@ -1449,7 +1708,7 @@ export function PlayPage() {
     );
   }
 
-  const showExtensionAction = !extInstalled || extNeedsUpdate;
+  const showExtensionAction = !inNativeShell && (!extInstalled || extNeedsUpdate);
 
   const handleBack = () => {
     const historyIdx =
@@ -1503,11 +1762,17 @@ export function PlayPage() {
                     }`}
                   />
                   <span>
-                    {activeEngine === 'wasm'
-                      ? '前端兼容解码 · 0 流量'
-                      : usedExtDirect
-                        ? '扩展直连 · 0 流量'
-                        : '前端直连 · 0 流量'}
+                    {activeEngine === 'mpv'
+                      ? '桌面端 libmpv · 0 流量'
+                      : activeEngine === 'wasm'
+                        ? '前端兼容解码 · 0 流量'
+                        : androidShell
+                          ? '安卓端内置直连 · 0 流量'
+                          : desktopShell
+                            ? '桌面端内置直连 · 0 流量'
+                            : usedExtDirect
+                              ? '扩展直连 · 0 流量'
+                              : '前端直连 · 0 流量'}
                   </span>
                 </span>
               )}
@@ -1686,6 +1951,8 @@ export function PlayPage() {
               <UnifiedPlayerView
                 key={`${activeUrl}_${playerReloadKey}`}
                 url={activeUrl}
+                rawUrl={resolved?.rawUrl}
+                headers={resolved?.rawHeaders}
                 streamKind={streamKind}
                 fileExtHint={fileExtHint}
                 title={`${tmdbMeta?.title || info.vod_name} - ${currentEpisodeDisplay}`}
@@ -1695,6 +1962,7 @@ export function PlayPage() {
                 subs={resolved?.subs ?? EMPTY_SUBS}
                 danmaku={danmakuItems}
                 danmakuSettings={danmakuSettings}
+                onLaunchNativePlayer={androidShell ? launchAndroidNative : undefined}
                 onEngineChange={eng => setActiveEngine(eng)}
                 onMediaInfo={m => {
                   setMediaInfo(prev => ({
@@ -1780,6 +2048,16 @@ export function PlayPage() {
                       换站 ({crossSiteSources.length})
                     </button>
                   )}
+                  {androidShell && resolved?.rawUrl && (
+                    <button
+                      type="button"
+                      onClick={launchAndroidNative}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-medium text-zinc-950 transition-colors hover:bg-amber-300"
+                    >
+                      <Tv className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      使用原生播放器
+                    </button>
+                  )}
                   {showExtensionAction && (
                     <button
                       type="button"
@@ -1822,6 +2100,31 @@ export function PlayPage() {
           {resolved && (
             <div className="flex flex-col gap-3 rounded-xl border border-white/8 bg-[#14161b] px-3 py-2.5 lg:flex-row lg:items-center lg:justify-between">
               <div className="no-scrollbar flex flex-nowrap items-center gap-2 overflow-x-auto sm:flex-wrap">
+                {androidShell && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={launchAndroidNative}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
+                      title="调用安卓原生 Media3 (ExoPlayer) 全屏硬解播放 4K/HDR"
+                    >
+                      <Tv className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>原生播放器</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleAndroidAutoNative}
+                      className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                        androidAutoNative
+                          ? 'border-emerald-400/35 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                          : 'border-white/8 bg-[#1b1e25] text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
+                      }`}
+                      title="进入播放页后自动唤起安卓原生 Media3 播放器"
+                    >
+                      <span>{androidAutoNative ? '自动原生：开' : '自动原生：关'}</span>
+                    </button>
+                  </>
+                )}
                 {showExtensionAction && (
                   <button
                     type="button"

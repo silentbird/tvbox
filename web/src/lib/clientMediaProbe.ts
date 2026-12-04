@@ -1,3 +1,5 @@
+import { isNativeShell, rewriteUrlForNativeShell } from './nativeShellBridge';
+
 export interface ClientMediaFormatInfo {
   container?: string;
   videoCodec?: string;
@@ -335,6 +337,7 @@ export function formatBytesShort(bytes?: number): string | undefined {
 export async function probeMediaHeaderInBrowser(
   url: string,
   signal?: AbortSignal,
+  headers?: Record<string, string>,
 ): Promise<ClientMediaFormatInfo | null> {
   if (!url || /^blob:/i.test(url)) return null;
   const clean = url.split('?')[0].toLowerCase();
@@ -343,7 +346,12 @@ export async function probeMediaHeaderInBrowser(
   }
 
   try {
-    const res = await fetch(url, {
+    const fetchUrl = isNativeShell()
+      ? await rewriteUrlForNativeShell(url, headers)
+      : url;
+    if (signal?.aborted) return null;
+
+    const res = await fetch(fetchUrl, {
       method: 'GET',
       headers: { Range: 'bytes=0-65535' },
       mode: 'cors',
@@ -380,7 +388,7 @@ export async function probeMediaHeaderInBrowser(
       if (!mp4.videoCodec && totalSize && totalSize > 131072) {
         try {
           const tailStart = Math.max(0, totalSize - 131072);
-          const tailRes = await fetch(url, {
+          const tailRes = await fetch(fetchUrl, {
             method: 'GET',
             headers: { Range: `bytes=${tailStart}-${totalSize - 1}` },
             mode: 'cors',

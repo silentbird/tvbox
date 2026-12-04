@@ -1,0 +1,264 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/cinebox_bg"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <!-- Header -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnBack"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_button_secondary"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="8dp"
+                android:text="返回"
+                android:textColor="@color/cinebox_text_primary"
+                android:textSize="14sp" />
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="14dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/settings_title"
+                    android:textColor="@color/cinebox_text_primary"
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="@string/settings_subtitle"
+                    android:textColor="@color/cinebox_text_secondary"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/btnSaveConnect"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_button_primary"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingHorizontal="18dp"
+                android:paddingVertical="10dp"
+                android:text="@string/btn_save_connect"
+                android:textColor="@color/cinebox_text_primary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Proxy & Runtime Info Bar -->
+        <TextView
+            android:id="@+id/proxyStatusText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/bg_card_dark"
+            android:padding="12dp"
+            android:textColor="@color/cinebox_text_secondary"
+            android:textSize="12sp" />
+
+        <!-- Endpoints Section -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="CineBox 服务器线路（按优先级排序）"
+                android:textColor="@color/cinebox_text_primary"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnRunDiagnostic"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_button_secondary"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="8dp"
+                android:text="@string/btn_run_diagnostic"
+                android:textColor="@color/cinebox_text_primary"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/btnAddEndpoint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:background="@drawable/bg_button_primary"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="8dp"
+                android:text="@string/btn_add_endpoint"
+                android:textColor="@color/cinebox_text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/emptyEndpointsText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_card_dark"
+            android:gravity="center"
+            android:padding="20dp"
+            android:text="暂无服务器线路，请点击右上角「添加线路」输入您的 CineBox 地址（例如 https://tv.example.com 或 http://192.168.1.10:3000）"
+            android:textColor="@color/cinebox_text_secondary"
+            android:textSize="13sp"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:id="@+id/endpointsContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="vertical" />
+
+        <!-- Diagnostic summary output -->
+        <TextView
+            android:id="@+id/diagnosticSummaryText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_card_dark"
+            android:fontFamily="monospace"
+            android:padding="14dp"
+            android:textColor="@color/cinebox_text_primary"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <!-- Network Resilience Section -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:text="移动网络优化（DoH / IPv4 优先 / Cloudflare 优选 IP）"
+            android:textColor="@color/cinebox_text_primary"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_card_dark"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="DNS over HTTPS (DoH) 解析器"
+                android:textColor="@color/cinebox_text_primary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/dohRadioGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical">
+
+                <RadioButton
+                    android:id="@+id/radioDohSystem"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/cinebox_accent"
+                    android:focusable="true"
+                    android:paddingVertical="6dp"
+                    android:text="系统默认 DNS"
+                    android:textColor="@color/cinebox_text_primary" />
+
+                <RadioButton
+                    android:id="@+id/radioDohAliDns"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/cinebox_accent"
+                    android:focusable="true"
+                    android:paddingVertical="6dp"
+                    android:text="阿里公共 DoH (223.5.5.5) — 推荐用于中国移动/防污染"
+                    android:textColor="@color/cinebox_text_primary" />
+
+                <RadioButton
+                    android:id="@+id/radioDohDnsPod"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/cinebox_accent"
+                    android:focusable="true"
+                    android:paddingVertical="6dp"
+                    android:text="腾讯 DNSPod DoH (119.29.29.29)"
+                    android:textColor="@color/cinebox_text_primary" />
+            </RadioGroup>
+
+            <CheckBox
+                android:id="@+id/checkboxPreferIpv4"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:buttonTint="@color/cinebox_accent"
+                android:focusable="true"
+                android:paddingVertical="6dp"
+                android:text="IPv4 优先（避免移动网络 IPv6 到 Cloudflare 绕路丢包）"
+                android:textColor="@color/cinebox_text_primary" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Cloudflare 优选 IP 映射（可选，每行一条：域名=IP）"
+                android:textColor="@color/cinebox_text_primary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <EditText
+                android:id="@+id/editPreferredIps"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_button_secondary"
+                android:gravity="top|start"
+                android:hint="例如：\ncinebox.example.com=104.16.132.229"
+                android:inputType="textMultiLine|textNoSuggestions"
+                android:minLines="3"
+                android:padding="12dp"
+                android:textColor="@color/cinebox_text_primary"
+                android:textColorHint="@color/cinebox_text_secondary"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+    </LinearLayout>
+</ScrollView>

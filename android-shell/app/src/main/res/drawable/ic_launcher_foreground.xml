@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Cinema frame -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M28,32 C28,28.7 30.7,26 34,26 L74,26 C77.3,26 80,28.7 80,32 L80,76 C80,79.3 77.3,82 74,82 L34,82 C30.7,82 28,79.3 28,76 Z" />
+    <!-- Inner dark screen -->
+    <path
+        android:fillColor="#111520"
+        android:pathData="M34,34 L74,34 L74,74 L34,74 Z" />
+    <!-- Play triangle -->
+    <path
+        android:fillColor="#F9FAFB"
+        android:pathData="M47,43 L66,54 L47,65 Z" />
+</vector>

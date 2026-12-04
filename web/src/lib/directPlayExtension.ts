@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
+import {
+  getNativeShellInfo,
+  isNativeShell,
+  registerNativeStreamRule,
+} from './nativeShellBridge';
 import type { PlayResolveResponse } from './types';
 
 const REQ_CHANNEL = 'cinebox-direct-ext-req';
@@ -46,6 +51,7 @@ export function compareSemver(a: string | null | undefined, b: string): number {
 }
 
 export function isExtensionOutdated(version: string | null | undefined): boolean {
+  if (isNativeShell()) return false;
   if (!version) return false;
   return compareSemver(version, LATEST_DIRECT_PLAY_EXT_VERSION) < 0;
 }
@@ -110,6 +116,8 @@ function sendToExtension(
 }
 
 export function getInstalledExtensionVersionSync(): string | null {
+  const shell = getNativeShellInfo();
+  if (shell) return shell.version;
   if (typeof document === 'undefined') return null;
   const v = document.documentElement.dataset.cineboxDirectExt;
   return v && v.trim() ? v.trim() : null;
@@ -120,6 +128,10 @@ export async function pingDirectPlayExtension(): Promise<{
   version: string | null;
   needsUpdate: boolean;
 }> {
+  const shell = getNativeShellInfo();
+  if (shell) {
+    return { installed: true, version: shell.version, needsUpdate: false };
+  }
   const res = await sendToExtension({ action: 'PING' }, 350);
   if (res?.ok) {
     const version = res.version || getInstalledExtensionVersionSync() || '1.0.0';
@@ -137,7 +149,10 @@ export async function applyDirectPlayRule(
   url: string,
   headers: Record<string, string>,
   slot = 0,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; proxyUrl?: string; error?: string }> {
+  if (isNativeShell()) {
+    return registerNativeStreamRule(url, headers, slot);
+  }
   const res = await sendToExtension({ action: 'APPLY_RULE', url, headers, slot }, 1200);
   if (!res) {
     return { ok: false, error: '未检测到直连扩展响应' };
@@ -146,6 +161,7 @@ export async function applyDirectPlayRule(
 }
 
 export async function clearDirectPlayRule(slot?: number): Promise<void> {
+  if (isNativeShell()) return;
   if (!getInstalledExtensionVersionSync()) return;
   await sendToExtension(
     slot === undefined ? { action: 'CLEAR_RULE' } : { action: 'CLEAR_RULE', slot },
@@ -157,8 +173,13 @@ export function isPublicHttpUrlForBrowser(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
-    // HTTPS 页面下浏览器会拦截 HTTP 视频流（Mixed Content）
-    if (typeof window !== 'undefined' && window.location.protocol === 'https:' && u.protocol === 'http:') {
+    // HTTPS 页面下普通浏览器会拦截 HTTP 视频流（Mixed Content），原生客户端壳不受此限制
+    if (
+      !isNativeShell() &&
+      typeof window !== 'undefined' &&
+      window.location.protocol === 'https:' &&
+      u.protocol === 'http:'
+    ) {
       return false;
     }
     const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -196,6 +217,7 @@ export function canUseExtensionDirect(res: PlayResolveResponse | null): boolean 
 }
 
 export function useDirectPlayExtension() {
+  const nativeShell = getNativeShellInfo();
   const [version, setVersion] = useState<string | null>(() => getInstalledExtensionVersionSync());
 
   const recheck = useCallback(async () => {
@@ -205,6 +227,7 @@ export function useDirectPlayExtension() {
   }, []);
 
   useEffect(() => {
+    if (isNativeShell()) return;
     void recheck();
     const onReady = (ev: Event) => {
       const detail = (ev as CustomEvent<{ version?: string }>).detail;
@@ -216,14 +239,15 @@ export function useDirectPlayExtension() {
     };
   }, [recheck]);
 
-  const installed = Boolean(version);
-  const needsUpdate = installed && isExtensionOutdated(version);
+  const installed = Boolean(nativeShell) || Boolean(version);
+  const needsUpdate = !nativeShell && installed && isExtensionOutdated(version);
 
   return {
     installed,
-    version,
+    version: nativeShell?.version ?? version,
     needsUpdate,
     latestVersion: LATEST_DIRECT_PLAY_EXT_VERSION,
+    nativeShell,
     recheck,
   };
 }

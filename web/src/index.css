@@ -15,6 +15,13 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  /* Windows 桌面端 libmpv 底层渲染激活时，允许透明 WebView2 透出底层视频舞台 */
+  html[data-cinebox-mpv-active="true"],
+  html[data-cinebox-mpv-active="true"] body,
+  html[data-cinebox-mpv-active="true"] .cinebox-app-shell {
+    background-color: transparent !important;
+  }
+
   button,
   a,
   [role="button"] {

@@ -15,6 +15,7 @@ import {
   getInstalledExtensionVersionSync,
   useDirectPlayExtension,
 } from '../../lib/directPlayExtension';
+import { isNativeShell, rewriteUrlForNativeShell } from '../../lib/nativeShellBridge';
 import type { BufferedRange } from '../../lib/liveSync';
 import type { LiveStreamSource } from '../../lib/liveTypes';
 import { ExtensionGuideModal } from '../ExtensionGuideModal';
@@ -221,7 +222,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
         return;
       }
       const extHint =
-        needsCustomHeaders && !getInstalledExtensionVersionSync()
+        needsCustomHeaders && !isNativeShell() && !getInstalledExtensionVersionSync()
           ? '（需要安装直连扩展注入平台请求头，已禁止服务器代理）'
           : '';
       const finalErr = `${reason || '直播流中断'}${extHint}`;
@@ -249,7 +250,23 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     video.addEventListener('waiting', onWaiting);
 
     const startEngine = async () => {
-      if (getInstalledExtensionVersionSync()) {
+      let effectiveUrl = playUrl;
+      if (isNativeShell()) {
+        const shouldRewrite =
+          needsCustomHeaders ||
+          src.type !== 'hls' ||
+          (typeof window !== 'undefined' &&
+            window.location.protocol === 'https:' &&
+            /^http:\/\//i.test(playUrl));
+        if (shouldRewrite) {
+          effectiveUrl = await rewriteUrlForNativeShell(
+            playUrl,
+            src.headers ?? {},
+            extSlotRef.current,
+          );
+          if (disposed) return;
+        }
+      } else if (getInstalledExtensionVersionSync()) {
         await applyDirectPlayRule(playUrl, src.headers ?? {}, extSlotRef.current).catch(() => {});
         if (disposed) return;
       }
@@ -260,7 +277,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
             {
               type: 'flv',
               isLive: true,
-              url: playUrl,
+              url: effectiveUrl,
               cors: true,
             },
             {
@@ -308,10 +325,10 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
               void video.play().catch(() => {});
             }
           });
-          hls.loadSource(playUrl);
+          hls.loadSource(effectiveUrl);
           hls.attachMedia(video);
         } else {
-          video.src = playUrl;
+          video.src = effectiveUrl;
           if (!paused && !syncManaged) {
             void video.play().catch(() => {});
           }
@@ -356,7 +373,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
           <AlertCircle className="h-5 w-5 text-red-400" strokeWidth={1.5} />
           <div className="max-w-xs text-xs text-zinc-300">{errorText || '直播流连接中断'}</div>
           <div className="flex flex-wrap items-center justify-center gap-2">
-            {(!extInstalled || extNeedsUpdate) && (
+            {!isNativeShell() && (!extInstalled || extNeedsUpdate) && (
               <button
                 type="button"
                 onClick={() => setExtGuideOpen(true)}

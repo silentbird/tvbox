@@ -53,7 +53,7 @@ function AppShell() {
     pathname.startsWith('/live/studio');
 
   return (
-    <div className="min-h-[100dvh] bg-[#0b0c10] text-zinc-100">
+    <div className="cinebox-app-shell min-h-[100dvh] bg-[#0b0c10] text-zinc-100">
       <Navbar />
       <main className={isPlayRoute ? 'safe-bottom' : 'pb-mobile-nav'}>
         <Suspense fallback={<RouteFallback />}>

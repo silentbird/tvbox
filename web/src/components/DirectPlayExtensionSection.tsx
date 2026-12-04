@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Copy, Download, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
+import { CheckCircle2, Copy, Download, RefreshCw, Settings2, ShieldCheck, Zap } from 'lucide-react';
 import {
   detectBrowserExtensionTarget,
   DIRECT_PLAY_EXT_DOWNLOAD_URL,
   useDirectPlayExtension,
 } from '../lib/directPlayExtension';
+import { openNativeServerSettings } from '../lib/nativeShellBridge';
 
 export function DirectPlayExtensionSection() {
-  const { installed, version, needsUpdate, latestVersion, recheck } = useDirectPlayExtension();
+  const { installed, version, needsUpdate, latestVersion, nativeShell, recheck } =
+    useDirectPlayExtension();
   const browserTarget = detectBrowserExtensionTarget();
   const [checking, setChecking] = useState(false);
   const [copiedAddr, setCopiedAddr] = useState(false);
@@ -20,6 +22,48 @@ export function DirectPlayExtensionSection() {
       }
     }
   }, []);
+
+  if (nativeShell) {
+    const isDesktop = nativeShell.kind === 'windows';
+    return (
+      <section
+        id="direct-play-extension"
+        className="scroll-mt-20 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <Zap className="h-4 w-4 text-emerald-400" strokeWidth={2} />
+              <h2 className="text-base font-semibold text-white">{nativeShell.label}</h2>
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 tabular-nums">
+                <CheckCircle2 className="h-3 w-3" />
+                已启用 v{nativeShell.version} · 0 插件 · 0 VPS 流量
+              </span>
+              {nativeShell.isTv && (
+                <span className="inline-flex items-center rounded-full border border-white/12 bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium text-zinc-300">
+                  TV 模式
+                </span>
+              )}
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+              {isDesktop
+                ? '当前运行于 CineBox Windows 桌面客户端，网盘与直播流由内置 libmpv 及本机直连桥直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'
+                : '当前运行于 CineBox 安卓客户端，网盘与直播流由本机直连桥与原生 Media3 播放器直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void openNativeServerSettings()}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
+          >
+            <Settings2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+            客户端服务器设置
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   const handleRecheck = async () => {
     setChecking(true);

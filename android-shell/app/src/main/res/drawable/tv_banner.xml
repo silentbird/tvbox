@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Dark cinema background -->
+    <path
+        android:fillColor="#0B0D12"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle diagonal sheen -->
+    <path
+        android:fillColor="#141B2D"
+        android:pathData="M0,0L320,0L320,86L0,138Z" />
+    <!-- Accent crimson glow stripe -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M0,170h320v10h-320z" />
+    <!-- Play badge on left -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M44,54 C44,47.4 49.4,42 56,42 L116,42 C122.6,42 128,47.4 128,54 L128,114 C128,120.6 122.6,126 116,126 L56,126 C49.4,126 44,120.6 44,114 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M74,64 L106,84 L74,104 Z" />
+    <!-- Stylized geometric wordmark bars representing CINEBOX TV -->
+    <path
+        android:fillColor="#F3F4F6"
+        android:pathData="M150,64 h126 v14 h-126 z" />
+    <path
+        android:fillColor="#9CA3AF"
+        android:pathData="M150,90 h86 v10 h-86 z" />
+    <path
+        android:fillColor="#60A5FA"
+        android:pathData="M246,90 h30 v10 h-30 z" />
+</vector>

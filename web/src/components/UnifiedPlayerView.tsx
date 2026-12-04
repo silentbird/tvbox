@@ -10,14 +10,16 @@ import {
   Pause,
   Play,
   SkipForward,
+  Tv,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { loadAVPlayer } from '../lib/loadAvPlayer';
+import { getDesktopShell, type DesktopMpvBounds } from '../lib/nativeShellBridge';
 import { formatDuration } from '../lib/player';
 import type { DanmakuItem, DanmakuSettings, SubtitleTrack } from '../lib/types';
 
-export type PlayerEngineKind = 'native' | 'wasm';
+export type PlayerEngineKind = 'native' | 'wasm' | 'mpv';
 
 export interface PlayerMediaInfo {
   width: number;
@@ -32,6 +34,10 @@ export interface PlayerMediaInfo {
 
 export interface UnifiedPlayerViewProps {
   url: string;
+  /** 原始直链地址（供桌面端 libmpv 直连拉流，绕过本地代理转发） */
+  rawUrl?: string;
+  /** 播放流自定义请求头（供桌面端 libmpv 直接注入 User-Agent / Referer / Cookie） */
+  headers?: Record<string, string>;
   streamKind: 'auto' | 'hls' | 'flv' | 'dash' | 'native';
   /** 源文件名扩展名提示（如 mkv / mp4 / flv / ts），供前端 WASM 解封装器识别无后缀网盘直链 */
   fileExtHint?: string;
@@ -42,6 +48,8 @@ export interface UnifiedPlayerViewProps {
   subs?: SubtitleTrack[];
   danmaku?: DanmakuItem[];
   danmakuSettings?: DanmakuSettings;
+  /** 安卓壳环境下的一键唤起原生 Media3 播放器回调 */
+  onLaunchNativePlayer?: () => void;
   onEngineChange?: (engine: PlayerEngineKind, reason?: string) => void;
   onMediaInfo?: (info: PlayerMediaInfo) => void;
   onReady?: () => void;
@@ -207,14 +215,157 @@ async function mountJassub(video: HTMLVideoElement, subUrl: string): Promise<{ d
   });
 }
 
+function extractMpvNumber(payload: unknown, keys: string[]): number | null {
+  if (typeof payload === 'number' && Number.isFinite(payload)) return payload;
+  if (payload && typeof payload === 'object') {
+    const rec = payload as Record<string, unknown>;
+    for (const k of keys) {
+      const v = rec[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+  }
+  return null;
+}
+
+function extractMpvBoolean(payload: unknown, keys: string[]): boolean | null {
+  if (typeof payload === 'boolean') return payload;
+  if (payload && typeof payload === 'object') {
+    const rec = payload as Record<string, unknown>;
+    for (const k of keys) {
+      const v = rec[k];
+      if (typeof v === 'boolean') return v;
+    }
+  }
+  return null;
+}
+
+function extractMpvString(payload: unknown, keys: string[]): string | null {
+  if (typeof payload === 'string' && payload.trim()) return payload.trim();
+  if (payload && typeof payload === 'object') {
+    const rec = payload as Record<string, unknown>;
+    for (const k of keys) {
+      const v = rec[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+  }
+  return null;
+}
+
+interface RawMpvTrackItem {
+  id?: number;
+  type?: string;
+  label?: string;
+  title?: string;
+  lang?: string;
+  codec?: string;
+  selected?: boolean;
+}
+
+function formatMpvTrackLabel(item: RawMpvTrackItem, fallbackPrefix: string, index: number): string {
+  if (item.label && item.label.trim()) return item.label.trim();
+  const base =
+    [item.title, item.lang].filter((v): v is string => Boolean(v && v.trim())).join(' · ') ||
+    `${fallbackPrefix} ${index + 1}`;
+  return item.codec ? `${base} (${item.codec})` : base;
+}
+
+function parseMpvTracksPayload(payload: unknown): {
+  audio: InternalAudioTrack[];
+  sub: InternalSubTrack[];
+  selectedAudioId?: number;
+  selectedSubId?: number;
+} {
+  const audio: InternalAudioTrack[] = [];
+  const sub: InternalSubTrack[] = [];
+  let selectedAudioId: number | undefined;
+  let selectedSubId: number | undefined;
+
+  if (Array.isArray(payload)) {
+    for (const entry of payload as RawMpvTrackItem[]) {
+      if (!entry || typeof entry.id !== 'number') continue;
+      if (entry.type === 'audio') {
+        audio.push({ id: entry.id, label: formatMpvTrackLabel(entry, '音轨', audio.length) });
+        if (entry.selected) selectedAudioId = entry.id;
+      } else if (entry.type === 'sub' || entry.type === 'subtitle') {
+        sub.push({ id: entry.id, label: formatMpvTrackLabel(entry, '字幕', sub.length) });
+        if (entry.selected) selectedSubId = entry.id;
+      }
+    }
+    return { audio, sub, selectedAudioId, selectedSubId };
+  }
+
+  if (payload && typeof payload === 'object') {
+    const rec = payload as Record<string, unknown>;
+    if (Array.isArray(rec.tracks)) {
+      return parseMpvTracksPayload(rec.tracks);
+    }
+    const rawAudio = (rec.audio ?? rec.audioTracks) as RawMpvTrackItem[] | undefined;
+    const rawSub = (rec.sub ?? rec.subs ?? rec.subTracks ?? rec.subtitle) as
+      | RawMpvTrackItem[]
+      | undefined;
+
+    if (Array.isArray(rawAudio)) {
+      rawAudio.forEach((entry, idx) => {
+        if (!entry || typeof entry.id !== 'number') return;
+        audio.push({ id: entry.id, label: formatMpvTrackLabel(entry, '音轨', idx) });
+        if (entry.selected) selectedAudioId = entry.id;
+      });
+    }
+    if (Array.isArray(rawSub)) {
+      rawSub.forEach((entry, idx) => {
+        if (!entry || typeof entry.id !== 'number') return;
+        sub.push({ id: entry.id, label: formatMpvTrackLabel(entry, '字幕', idx) });
+        if (entry.selected) selectedSubId = entry.id;
+      });
+    }
+    if (typeof rec.selectedAudioId === 'number') selectedAudioId = rec.selectedAudioId;
+    if (typeof rec.selectedSubId === 'number') selectedSubId = rec.selectedSubId;
+  }
+
+  return { audio, sub, selectedAudioId, selectedSubId };
+}
+
+function parseMpvMediaInfoPayload(payload: unknown, fallbackDuration: number): PlayerMediaInfo | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const rec = payload as Record<string, unknown>;
+  const width = extractMpvNumber(rec, ['width', 'videoWidth']) ?? 0;
+  const height = extractMpvNumber(rec, ['height', 'videoHeight']) ?? 0;
+  const duration = extractMpvNumber(rec, ['duration']) ?? fallbackDuration;
+  const container = extractMpvString(rec, ['container', 'format']) ?? undefined;
+  const videoCodec = extractMpvString(rec, ['videoCodec', 'video_codec']) ?? undefined;
+  const audioCodec = extractMpvString(rec, ['audioCodec', 'audio_codec']) ?? undefined;
+  const audioChannels = extractMpvString(rec, ['audioChannels', 'audio_channels']) ?? undefined;
+  const rawFps = extractMpvNumber(rec, ['fps', 'containerFps']);
+  const fps =
+    rawFps !== null && rawFps >= 10 && rawFps <= 240
+      ? Math.abs(rawFps - Math.round(rawFps)) < 0.08
+        ? Math.round(rawFps)
+        : Math.round(rawFps * 100) / 100
+      : undefined;
+
+  return {
+    width,
+    height,
+    duration,
+    ...(container ? { container } : {}),
+    ...(videoCodec ? { videoCodec } : {}),
+    ...(audioCodec ? { audioCodec } : {}),
+    ...(audioChannels ? { audioChannels } : {}),
+    ...(fps ? { fps } : {}),
+  };
+}
+
 /**
- * 统一前端播放壳（Unslop 影院风格 + 双内核静默自动切换）：
- * - 默认优先原生 `<video>`（GPU 硬解、零额外开销）
+ * 统一前端播放壳（Unslop 影院风格 + 多内核静默自动切换）：
+ * - Windows 桌面端自动接入原生 `libmpv`（透明 WebView2 顶层叠加统一 OSD / 快捷键 / Canvas 弹幕）
+ * - 浏览器默认优先原生 `<video>`（GPU 硬解、零额外开销）
  * - 遇到 MKV 报错 / DASH 流 / 杜比 DTS 有画无声时，静默切至前端 `@libmedia/avplayer`（WebCodecs GPU 硬解 + WASM 拆封装与音频软解）
- * - 两种内核共享完全一致的控制栏、弹幕层、字幕、快捷键与进度记录，全程 0 VPS 媒体流量
+ * - 所有内核共享完全一致的控制栏、弹幕层、字幕、快捷键与进度记录，全程 0 VPS 媒体流量
  */
 export function UnifiedPlayerView({
   url,
+  rawUrl,
+  headers,
   streamKind,
   fileExtHint,
   title,
@@ -224,6 +375,7 @@ export function UnifiedPlayerView({
   subs = [],
   danmaku = [],
   danmakuSettings,
+  onLaunchNativePlayer,
   onEngineChange,
   onMediaInfo,
   onReady,
@@ -243,9 +395,10 @@ export function UnifiedPlayerView({
   const jassubRef = useRef<{ destroy?: () => void } | null>(null);
   const danmakuCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [engine, setEngine] = useState<PlayerEngineKind>(() =>
-    streamKind === 'dash' ? 'wasm' : 'native',
-  );
+  const [engine, setEngine] = useState<PlayerEngineKind>(() => {
+    if (getDesktopShell()?.mpv) return 'mpv';
+    return streamKind === 'dash' ? 'wasm' : 'native';
+  });
   const engineRef = useRef<PlayerEngineKind>(engine);
   engineRef.current = engine;
 
@@ -340,8 +493,12 @@ export function UnifiedPlayerView({
 
   // 重置新视频状态
   useEffect(() => {
-    const startEngine: PlayerEngineKind = streamKind === 'dash' ? 'wasm' : 'native';
-    triedWasmFallbackRef.current = startEngine === 'wasm';
+    const startEngine: PlayerEngineKind = getDesktopShell()?.mpv
+      ? 'mpv'
+      : streamKind === 'dash'
+        ? 'wasm'
+        : 'native';
+    triedWasmFallbackRef.current = startEngine !== 'native';
     soughtInitialRef.current = false;
     resumeTimeRef.current = initialTime;
     setEngine(startEngine);
@@ -355,7 +512,7 @@ export function UnifiedPlayerView({
     setParsedCues([]);
     setOpenMenu('none');
     callbacksRef.current.onEngineChange?.(startEngine);
-  }, [url, streamKind, initialTime]);
+  }, [url, rawUrl, streamKind, initialTime]);
 
   const switchToWasmEngine = useCallback(
     (reason: string) => {
@@ -887,6 +1044,223 @@ export function UnifiedPlayerView({
     };
   }, [engine, url, fileExtHint, subs, introSkipSec, reportTime]);
 
+  // Windows 桌面端 libmpv 激活时启用文档透明穿透（离开播放页或非 mpv 引擎时立即恢复）
+  useEffect(() => {
+    if (engine !== 'mpv' || typeof document === 'undefined') return;
+    document.documentElement.dataset.cineboxMpvActive = 'true';
+    return () => {
+      delete document.documentElement.dataset.cineboxMpvActive;
+    };
+  }, [engine]);
+
+  // 引擎 3：Windows 桌面端原生 libmpv（零拷贝 GPU 硬解 + 原生请求头直连 + 透明顶层 OSD/弹幕）
+  useEffect(() => {
+    const mpvTargetUrl = rawUrl || url;
+    if (engine !== 'mpv' || !mpvTargetUrl) return;
+    const desktop = getDesktopShell();
+    if (!desktop?.mpv) return;
+
+    let disposed = false;
+    setLoading(true);
+    setPaused(false);
+
+    const mpv = desktop.mpv;
+    const unsub = mpv.onEvent(ev => {
+      if (disposed || !ev) return;
+      switch (ev.type) {
+        case 'time': {
+          const sec = extractMpvNumber(ev.payload, ['currentTime', 'time', 'sec', 'value']);
+          const dur = extractMpvNumber(ev.payload, ['duration']) ?? durationRef.current;
+          if (sec !== null) {
+            reportTime(sec, dur);
+          }
+          break;
+        }
+        case 'duration': {
+          const dur = extractMpvNumber(ev.payload, ['duration', 'value']);
+          if (dur !== null && dur > 0) setDuration(dur);
+          break;
+        }
+        case 'buffered': {
+          const buf = extractMpvNumber(ev.payload, ['buffered', 'end', 'value']);
+          if (buf !== null && buf >= 0) setBufferedEnd(buf);
+          break;
+        }
+        case 'paused': {
+          const p = extractMpvBoolean(ev.payload, ['paused', 'value']);
+          if (p !== null) setPaused(p);
+          break;
+        }
+        case 'loading': {
+          const l = extractMpvBoolean(ev.payload, ['loading', 'buffering', 'value']);
+          if (l !== null) setLoading(l);
+          break;
+        }
+        case 'ready': {
+          setLoading(false);
+          callbacksRef.current.onReady?.();
+          break;
+        }
+        case 'ended': {
+          setPaused(true);
+          callbacksRef.current.onEnded?.();
+          break;
+        }
+        case 'error': {
+          setLoading(false);
+          const msg =
+            extractMpvString(ev.payload, ['message', 'error', 'reason']) ||
+            'libmpv 播放失败，请尝试切换线路';
+          callbacksRef.current.onFatalError?.(msg);
+          break;
+        }
+        case 'mediaInfo': {
+          const parsed = parseMpvMediaInfoPayload(ev.payload, durationRef.current);
+          if (parsed) {
+            if (parsed.duration > 0) setDuration(parsed.duration);
+            callbacksRef.current.onMediaInfo?.(parsed);
+          }
+          break;
+        }
+        case 'tracks': {
+          const parsed = parseMpvTracksPayload(ev.payload);
+          setAudioTracks(parsed.audio);
+          if (parsed.selectedAudioId !== undefined) {
+            setSelectedAudioId(parsed.selectedAudioId);
+          }
+          setSubTracks(parsed.sub);
+          if (parsed.selectedSubId !== undefined) {
+            setSelectedSubId(parsed.selectedSubId);
+          }
+          break;
+        }
+      }
+    });
+
+    const startMpv = async () => {
+      try {
+        const useIntroSkip = resumeTimeRef.current <= 3 && introSkipSec > 3;
+        const startSec =
+          resumeTimeRef.current > 3
+            ? resumeTimeRef.current
+            : useIntroSkip
+              ? introSkipSec
+              : undefined;
+        soughtInitialRef.current = true;
+
+        const subList = subs
+          .map(s => ({ name: s.name || '字幕', url: s.url || s.proxyUrl }))
+          .filter(s => Boolean(s.url));
+
+        await mpv.load({
+          url: mpvTargetUrl,
+          ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+          ...(startSec !== undefined ? { startSec } : {}),
+          ...(title ? { title } : {}),
+          ...(subList.length > 0 ? { subs: subList } : {}),
+        });
+        if (disposed) return;
+
+        if (useIntroSkip) {
+          showToast(`已自动跳过片头 (${formatDuration(introSkipSec)})`, 2600);
+        }
+
+        await Promise.allSettled([
+          mpv.setVolume(volumeRef.current),
+          mpv.setMuted(mutedRef.current),
+          mpv.setRate(playbackRateRef.current),
+          mpv.setFitMode(fitModeRef.current),
+        ]);
+      } catch (err) {
+        if (!disposed) {
+          setLoading(false);
+          callbacksRef.current.onFatalError?.(
+            `libmpv 启动失败：${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    };
+
+    void startMpv();
+
+    return () => {
+      disposed = true;
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+      void mpv.stop().catch(() => {});
+    };
+  }, [engine, url, rawUrl, headers, title, subs, introSkipSec, reportTime, showToast]);
+
+  // Windows 桌面端 libmpv 窗口几何位置与可见性同步（ResizeObserver + 滚动/窗口缩放）
+  useEffect(() => {
+    if (engine !== 'mpv') return;
+    const desktop = getDesktopShell();
+    const stage = stageRef.current;
+    if (!desktop?.mpv || !stage) return;
+
+    let rafId = 0;
+    let lastBounds: DesktopMpvBounds | null = null;
+
+    const pushBounds = (forceHide = false) => {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = stage.getBoundingClientRect();
+      const visible = !forceHide && !document.hidden && rect.width > 0 && rect.height > 0;
+      const next: DesktopMpvBounds = visible
+        ? {
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+            dpr,
+            visible: true,
+          }
+        : { x: 0, y: 0, width: 0, height: 0, dpr, visible: false };
+
+      if (
+        lastBounds &&
+        lastBounds.x === next.x &&
+        lastBounds.y === next.y &&
+        lastBounds.width === next.width &&
+        lastBounds.height === next.height &&
+        lastBounds.dpr === next.dpr &&
+        lastBounds.visible === next.visible
+      ) {
+        return;
+      }
+      lastBounds = next;
+      void desktop.mpv.setBounds(next).catch(() => {});
+    };
+
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        pushBounds(false);
+      });
+    };
+
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
+    ro?.observe(stage);
+    window.addEventListener('resize', scheduleSync, { passive: true });
+    window.addEventListener('scroll', scheduleSync, { passive: true, capture: true });
+    const onVisibility = () => pushBounds(document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    pushBounds(false);
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener('resize', scheduleSync);
+      window.removeEventListener('scroll', scheduleSync, true);
+      document.removeEventListener('visibilitychange', onVisibility);
+      pushBounds(true);
+    };
+  }, [engine, isWebFullscreen, isFullscreen]);
+
   // 统一弹幕 Canvas 渲染层（在 Native <video> 与 WASM <canvas> 上 100% 一致）
   const sortedDanmaku = useMemo(
     () => [...danmaku].sort((a, b) => a.time - b.time),
@@ -1016,9 +1390,21 @@ export function UnifiedPlayerView({
     return () => cancelAnimationFrame(rafId);
   }, [sortedDanmaku, danmakuEnabled, danmakuOpacity, danmakuFontSize, danmakuSpeed, danmakuArea]);
 
-  // 统一播放控制方法（透明代理给 Native 或 WASM 内核）
+  // 统一播放控制方法（透明代理给 Native、WASM 或桌面端 libmpv 内核）
   const togglePlay = useCallback(() => {
     bumpControls();
+    if (engineRef.current === 'mpv') {
+      const mpv = getDesktopShell()?.mpv;
+      if (!mpv) return;
+      if (pausedRef.current) {
+        void mpv.play().catch(() => {});
+        setPaused(false);
+      } else {
+        void mpv.pause().catch(() => {});
+        setPaused(true);
+      }
+      return;
+    }
     if (engineRef.current === 'wasm') {
       const p = avPlayerRef.current;
       if (!p) return;
@@ -1045,6 +1431,10 @@ export function UnifiedPlayerView({
     (targetSec: number) => {
       const clamped = Math.max(0, durationRef.current > 0 ? Math.min(durationRef.current, targetSec) : targetSec);
       setCurrentTime(clamped);
+      if (engineRef.current === 'mpv') {
+        void getDesktopShell()?.mpv.seek(clamped).catch(() => {});
+        return;
+      }
       if (engineRef.current === 'wasm') {
         const p = avPlayerRef.current;
         if (p) {
@@ -1064,7 +1454,11 @@ export function UnifiedPlayerView({
     mutedRef.current = v === 0;
     setVolume(v);
     setMuted(v === 0);
-    if (engineRef.current === 'wasm') {
+    if (engineRef.current === 'mpv') {
+      const mpv = getDesktopShell()?.mpv;
+      void mpv?.setVolume(v).catch(() => {});
+      void mpv?.setMuted(v === 0).catch(() => {});
+    } else if (engineRef.current === 'wasm') {
       avPlayerRef.current?.setVolume(v);
     } else if (videoRef.current) {
       videoRef.current.volume = v;
@@ -1076,7 +1470,9 @@ export function UnifiedPlayerView({
   const toggleMute = useCallback(() => {
     const nextMuted = !mutedRef.current;
     setMuted(nextMuted);
-    if (engineRef.current === 'wasm') {
+    if (engineRef.current === 'mpv') {
+      void getDesktopShell()?.mpv.setMuted(nextMuted).catch(() => {});
+    } else if (engineRef.current === 'wasm') {
       avPlayerRef.current?.setVolume(nextMuted ? 0 : volumeRef.current);
     } else if (videoRef.current) {
       videoRef.current.muted = nextMuted;
@@ -1086,7 +1482,9 @@ export function UnifiedPlayerView({
   const applyRate = useCallback((rate: number) => {
     const r = Math.max(0.5, Math.min(3, rate));
     setPlaybackRate(r);
-    if (engineRef.current === 'wasm') {
+    if (engineRef.current === 'mpv') {
+      void getDesktopShell()?.mpv.setRate(r).catch(() => {});
+    } else if (engineRef.current === 'wasm') {
       avPlayerRef.current?.setPlaybackRate(r);
     } else if (videoRef.current) {
       videoRef.current.playbackRate = r;
@@ -1096,7 +1494,9 @@ export function UnifiedPlayerView({
   const applyFitMode = useCallback(
     (mode: VideoFitMode) => {
       setFitMode(mode);
-      if (engineRef.current === 'wasm') {
+      if (engineRef.current === 'mpv') {
+        void getDesktopShell()?.mpv.setFitMode(mode).catch(() => {});
+      } else if (engineRef.current === 'wasm') {
         avPlayerRef.current?.setRenderMode(mode === 'contain' ? 0 : 1);
       }
       const label = FIT_OPTIONS.find(o => o.value === mode)?.label ?? mode;
@@ -1279,10 +1679,19 @@ export function UnifiedPlayerView({
       }}
       className={
         isWebFullscreen && !isFullscreen
-          ? 'fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-[#07080a] select-none'
-          : 'relative aspect-video w-full overflow-hidden bg-[#07080a] select-none sm:rounded-xl sm:border sm:border-white/8'
+          ? `fixed inset-0 z-50 h-screen w-screen overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none`
+          : `relative aspect-video w-full overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:rounded-xl sm:border sm:border-white/8`
       }
     >
+      {/* Windows 桌面端 libmpv 透明交互舞台（底层由 Win32 libmpv 窗口零拷贝渲染） */}
+      {engine === 'mpv' && (
+        <div
+          onClick={togglePlay}
+          onDoubleClick={toggleFullscreen}
+          className="absolute inset-0 cursor-pointer bg-transparent"
+        />
+      )}
+
       {/* 原生硬解视图 */}
       <video
         ref={videoRef}
@@ -1344,6 +1753,9 @@ export function UnifiedPlayerView({
           {engine === 'wasm' && (
             <span className="text-xs text-zinc-300">前端兼容解码加载中…</span>
           )}
+          {engine === 'mpv' && (
+            <span className="text-xs text-zinc-300">libmpv 硬件解码加载中…</span>
+          )}
         </div>
       )}
 
@@ -1384,7 +1796,11 @@ export function UnifiedPlayerView({
               onClick={() => {
                 setSelectedAudioId(track.id);
                 setOpenMenu('none');
-                void avPlayerRef.current?.selectAudio(track.id).catch(() => {});
+                if (engine === 'mpv') {
+                  void getDesktopShell()?.mpv.selectAudio(track.id).catch(() => {});
+                } else {
+                  void avPlayerRef.current?.selectAudio(track.id).catch(() => {});
+                }
               }}
               className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                 selectedAudioId === track.id
@@ -1410,7 +1826,11 @@ export function UnifiedPlayerView({
             onClick={() => {
               setSelectedSubId(-1);
               setOpenMenu('none');
-              if (engine === 'wasm') avPlayerRef.current?.setSubtitleEnable(false);
+              if (engine === 'mpv') {
+                void getDesktopShell()?.mpv.selectSub(-1).catch(() => {});
+              } else if (engine === 'wasm') {
+                avPlayerRef.current?.setSubtitleEnable(false);
+              }
             }}
             className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
               selectedSubId < 0
@@ -1428,7 +1848,9 @@ export function UnifiedPlayerView({
               onClick={() => {
                 setSelectedSubId(track.id);
                 setOpenMenu('none');
-                if (engine === 'wasm') {
+                if (engine === 'mpv') {
+                  void getDesktopShell()?.mpv.selectSub(track.id).catch(() => {});
+                } else if (engine === 'wasm') {
                   avPlayerRef.current?.setSubtitleEnable(true);
                   void avPlayerRef.current?.selectSubtitle(track.id).catch(() => {});
                 }
@@ -1610,6 +2032,18 @@ export function UnifiedPlayerView({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {onLaunchNativePlayer && (
+              <button
+                type="button"
+                onClick={onLaunchNativePlayer}
+                title="使用安卓原生 Media3 播放器全屏硬解播放"
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-amber-400/15 px-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/25"
+              >
+                <Tv className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>原生播放</span>
+              </button>
+            )}
+
             {audioTracks.length > 0 && (
               <button
                 type="button"

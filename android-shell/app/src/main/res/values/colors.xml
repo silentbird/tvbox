@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="cinebox_bg">#0B0D12</color>
+    <color name="cinebox_surface">#141824</color>
+    <color name="cinebox_surface_elevated">#1C2233</color>
+    <color name="cinebox_border">#2A3248</color>
+    <color name="cinebox_accent">#E50914</color>
+    <color name="cinebox_accent_soft">#33E50914</color>
+    <color name="cinebox_focus_ring">#60A5FA</color>
+    <color name="cinebox_text_primary">#F3F4F6</color>
+    <color name="cinebox_text_secondary">#9CA3AF</color>
+    <color name="cinebox_ok">#22C55E</color>
+    <color name="cinebox_warn">#F59E0B</color>
+    <color name="cinebox_error">#EF4444</color>
+    <color name="cinebox_osd_scrim">#B3000000</color>
+    <color name="cinebox_osd_pill">#CC111622</color>
+</resources>
