@@ -46,9 +46,9 @@
 
 ## 方式一：通过 GitHub Actions 直接下载 IPA（推荐）
 
-仓库已提供 [`.github/workflows/build-ios-shell.yml`](../.github/workflows/build-ios-shell.yml)：
+仓库已提供 [`.github/workflows/build-ios-shell.yml`](../../../.github/workflows/build-ios-shell.yml)：
 
-1. 在 GitHub 仓库打开 **Actions → Build iOS Shell IPA → Run workflow**（或向 `ios-shell/` 推送代码自动触发），可选择：
+1. 在 GitHub 仓库打开 **Actions → Build iOS Shell IPA → Run workflow**（或向 `web/shells/ios/` 推送代码自动触发），可选择：
    - **`ksplayer`（默认）**：内置 KSPlayer (FFmpeg) + AVPlayer 双内核，支持 4K MKV / HDR / 杜比全格式。
    - **`avplayer`**：零第三方依赖轻量版，体积更小，支持 MP4 / HLS / PiP / AirPlay。
 2. 构建完成后，在 **GitHub Releases (`latest`)** 或 Actions Artifacts 中下载 `CineBox-iOS-v1.0.0-unsigned.ipa`。
@@ -70,13 +70,13 @@
 
 ```bash
 # 1. 生成双内核工程（首次运行若无 ios/Vendor/KSPlayer 会自动下载）
-./ios-shell/scripts/generate-project.sh --ksplayer
+./web/shells/ios/scripts/generate-project.sh --ksplayer
 
 # 如需零依赖轻量 AVPlayer 版，可改用：
-# ./ios-shell/scripts/generate-project.sh --avplayer-only
+# ./web/shells/ios/scripts/generate-project.sh --avplayer-only
 
 # 2. 用 Xcode 打开工程
-open ios-shell/CineBoxShell.xcodeproj
+open web/shells/ios/CineBoxShell.xcodeproj
 ```
 
 在 Xcode 中选择 `CineBoxShell` target → **Signing & Capabilities** 选择你的 Apple ID / Team，连接 iPhone / iPad 后点击 **Run (⌘R)** 即可直接安装运行。
@@ -86,19 +86,19 @@ open ios-shell/CineBoxShell.xcodeproj
 ```bash
 # 真机架构无签名编译验证
 xcodebuild build \
-  -project ios-shell/CineBoxShell.xcodeproj \
+  -project web/shells/ios/CineBoxShell.xcodeproj \
   -scheme CineBoxShell \
   -configuration Debug \
   -destination 'generic/platform=iOS' \
-  -derivedDataPath ios-shell/DerivedData \
+  -derivedDataPath web/shells/ios/DerivedData \
   CODE_SIGNING_ALLOWED=NO
 
 # 运行单元测试（模拟器）
 xcodebuild test \
-  -project ios-shell/CineBoxShell.xcodeproj \
+  -project web/shells/ios/CineBoxShell.xcodeproj \
   -scheme CineBoxShell \
   -configuration Debug \
   -destination 'platform=iOS Simulator,name=iPhone 16' \
-  -derivedDataPath ios-shell/DerivedData \
+  -derivedDataPath web/shells/ios/DerivedData \
   CODE_SIGNING_ALLOWED=NO
 ```

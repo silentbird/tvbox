@@ -38,23 +38,23 @@
 ### 构建 Debug APK
 
 ```bash
-cd android-shell
+cd web/shells/android
 export ANDROID_HOME=/path/to/Android/sdk   # macOS 通常为 ~/Library/Android/sdk
 ./gradlew assembleDebug
 ```
 
 生成的 APK 位于：
-`android-shell/app/build/outputs/apk/debug/app-debug.apk`
+`web/shells/android/app/build/outputs/apk/debug/app-debug.apk`
 
 ### 构建 Release APK
 
 ```bash
-cd android-shell
+cd web/shells/android
 ./gradlew assembleRelease
 ```
 
 生成的 APK 位于：
-`android-shell/app/build/outputs/apk/release/app-release-unsigned.apk`（若未配置签名）
+`web/shells/android/app/build/outputs/apk/release/app-release-unsigned.apk`（若未配置签名）
 
 ### 使用 ADB 安装到手机 / 平板 / Android TV
 

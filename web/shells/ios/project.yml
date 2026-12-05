@@ -21,7 +21,7 @@ settings:
 
 packages:
   KSPlayer:
-    path: ../ios/Vendor/KSPlayer
+    path: ../../../ios/Vendor/KSPlayer
 
 targets:
   CineBoxShell:

@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_SHELL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-REPO_ROOT="$(cd "$IOS_SHELL_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$IOS_SHELL_DIR/../../.." && pwd)"
 
 MODE="ksplayer"
 for arg in "$@"; do

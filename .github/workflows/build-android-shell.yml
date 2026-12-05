@@ -5,11 +5,11 @@ on:
     branches:
       - main
     paths:
-      - "android-shell/**"
+      - "web/shells/android/**"
       - ".github/workflows/build-android-shell.yml"
   pull_request:
     paths:
-      - "android-shell/**"
+      - "web/shells/android/**"
       - ".github/workflows/build-android-shell.yml"
   workflow_dispatch:
     inputs:
@@ -39,10 +39,10 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Make gradlew executable
-        run: chmod +x android-shell/gradlew
+        run: chmod +x web/shells/android/gradlew
 
       - name: Run unit tests
-        working-directory: android-shell
+        working-directory: web/shells/android
         run: ./gradlew testDebugUnitTest
 
       - name: Decode Release Keystore
@@ -56,7 +56,7 @@ jobs:
           fi
 
       - name: Build Debug & Signed Release APKs
-        working-directory: android-shell
+        working-directory: web/shells/android
         env:
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/cinebox-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -72,14 +72,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cinebox-android-shell-debug-apk
-          path: android-shell/app/build/outputs/apk/debug/*.apk
+          path: web/shells/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
       - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: cinebox-android-shell-release-apk
-          path: android-shell/app/build/outputs/apk/release/*.apk
+          path: web/shells/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
       - name: Publish APKs to GitHub Release
@@ -91,8 +91,8 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           apks=(
-            android-shell/app/build/outputs/apk/release/*.apk
-            android-shell/app/build/outputs/apk/debug/*.apk
+            web/shells/android/app/build/outputs/apk/release/*.apk
+            web/shells/android/app/build/outputs/apk/debug/*.apk
           )
           if [ "${#apks[@]}" -eq 0 ]; then
             echo "No APK files found to publish."

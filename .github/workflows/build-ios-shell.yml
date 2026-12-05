@@ -5,11 +5,11 @@ on:
     branches:
       - main
     paths:
-      - "ios-shell/**"
+      - "web/shells/ios/**"
       - ".github/workflows/build-ios-shell.yml"
   pull_request:
     paths:
-      - "ios-shell/**"
+      - "web/shells/ios/**"
       - ".github/workflows/build-ios-shell.yml"
   workflow_dispatch:
     inputs:
@@ -65,11 +65,11 @@ jobs:
 
       - name: Generate CineBoxShell.xcodeproj
         run: |
-          chmod +x ios-shell/scripts/generate-project.sh
+          chmod +x web/shells/ios/scripts/generate-project.sh
           if [ "${{ inputs.engine_mode || 'ksplayer' }}" = "avplayer" ]; then
-            ./ios-shell/scripts/generate-project.sh --avplayer-only
+            ./web/shells/ios/scripts/generate-project.sh --avplayer-only
           else
-            ./ios-shell/scripts/generate-project.sh --ksplayer
+            ./web/shells/ios/scripts/generate-project.sh --ksplayer
           fi
 
       - name: Run unit tests on iOS Simulator
@@ -81,22 +81,22 @@ jobs:
           fi
           echo "Using simulator UDID: $SIM_UDID"
           xcodebuild test \
-            -project ios-shell/CineBoxShell.xcodeproj \
+            -project web/shells/ios/CineBoxShell.xcodeproj \
             -scheme CineBoxShell \
             -configuration Debug \
             -destination "platform=iOS Simulator,id=$SIM_UDID" \
-            -derivedDataPath ios-shell/DerivedData \
+            -derivedDataPath web/shells/ios/DerivedData \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Build Release iOS App (arm64, unsigned for sideloading)
         run: |
           set -euo pipefail
           xcodebuild build \
-            -project ios-shell/CineBoxShell.xcodeproj \
+            -project web/shells/ios/CineBoxShell.xcodeproj \
             -scheme CineBoxShell \
             -configuration Release \
             -destination "generic/platform=iOS" \
-            -derivedDataPath ios-shell/DerivedData \
+            -derivedDataPath web/shells/ios/DerivedData \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
@@ -104,7 +104,7 @@ jobs:
       - name: Package Unsigned IPA
         run: |
           set -euo pipefail
-          VERSION=$(grep -E 'MARKETING_VERSION:' ios-shell/project.yml | head -n 1 | awk '{print $2}' | tr -d '"')
+          VERSION=$(grep -E 'MARKETING_VERSION:' web/shells/ios/project.yml | head -n 1 | awk '{print $2}' | tr -d '"')
           VERSION="${VERSION:-1.0.0}"
           MODE="${{ inputs.engine_mode || 'ksplayer' }}"
           SUFFIX=""
@@ -112,7 +112,7 @@ jobs:
             SUFFIX="-AVPlayer"
           fi
 
-          APP_PATH="ios-shell/DerivedData/Build/Products/Release-iphoneos/CineBox.app"
+          APP_PATH="web/shells/ios/DerivedData/Build/Products/Release-iphoneos/CineBox.app"
           if [ ! -d "$APP_PATH" ]; then
             echo "Built CineBox.app not found at $APP_PATH"
             exit 1

@@ -1,6 +1,6 @@
 # CineBox Desktop (Windows x64)
 
-CineBox Windows 桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + 顶层透明 WebView2** 架构（详见 [docs/windows-desktop-plan.md](../docs/windows-desktop-plan.md)）。
+CineBox Windows 桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + 顶层透明 WebView2** 架构（详见 [docs/windows-desktop-plan.md](../../../docs/windows-desktop-plan.md)）。
 
 ## 核心特性
 
@@ -13,9 +13,9 @@ CineBox Windows 桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + 顶
 
 ## 方式一：通过 GitHub Actions 直接下载安装包（推荐）
 
-仓库已提供 [`.github/workflows/build-desktop.yml`](../.github/workflows/build-desktop.yml)：
+仓库已提供 [`.github/workflows/build-desktop.yml`](../../../.github/workflows/build-desktop.yml)：
 
-1. 在 GitHub 仓库打开 **Actions → Build CineBox Windows Desktop → Run workflow**（或向 `desktop/` 推送代码自动触发）。
+1. 在 GitHub 仓库打开 **Actions → Build CineBox Windows Desktop → Run workflow**（或向 `web/shells/desktop/` 推送代码自动触发）。
 2. 工作流会在 `windows-latest` 上自动：
    - 从 `shinchiro/mpv-winbuild-cmake` 下载官方 x64 `libmpv-2.dll`；
    - 运行 Rust 单元测试并编译 Tauri 2 Windows 安装包与便携版；
@@ -37,12 +37,12 @@ CineBox Windows 桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + 顶
    ```
 4. **官方 x64 `libmpv-2.dll`**：
    - 从 <https://github.com/shinchiro/mpv-winbuild-cmake/releases> 下载最新的 `mpv-dev-x86_64-*.7z`；
-   - 解压其中的 `libmpv-2.dll` 并放入 `desktop/src-tauri/resources/libmpv-2.dll`。
+   - 解压其中的 `libmpv-2.dll` 并放入 `web/shells/desktop/src-tauri/resources/libmpv-2.dll`。
 
 ### 编译命令
 
 ```powershell
-cd desktop/src-tauri
+cd web/shells/desktop/src-tauri
 
 # 开发调试运行
 cargo tauri dev
@@ -51,7 +51,7 @@ cargo tauri dev
 cargo tauri build --bundles nsis
 ```
 
-编译产物位于 `desktop/src-tauri/target/release/bundle/nsis/`；也可将 `desktop/src-tauri/target/release/cinebox-desktop.exe` 与 `libmpv-2.dll` 放在同一目录直接作为绿色版运行。
+编译产物位于 `web/shells/desktop/src-tauri/target/release/bundle/nsis/`；也可将 `web/shells/desktop/src-tauri/target/release/cinebox-desktop.exe` 与 `libmpv-2.dll` 放在同一目录直接作为绿色版运行。
 
 ---
 
@@ -60,7 +60,7 @@ cargo tauri build --bundles nsis
 Rust 工程通过 `libloading` 动态加载 `libmpv-2.dll`，且 Win32 叠层模块具备跨平台 stub，因此可在 macOS / Linux 上直接验证编译与单元测试：
 
 ```bash
-cd desktop/src-tauri
+cd web/shells/desktop/src-tauri
 cargo check
 cargo test
 ```

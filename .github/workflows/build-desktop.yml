@@ -11,11 +11,11 @@ on:
     branches:
       - main
     paths:
-      - 'desktop/**'
+      - 'web/shells/desktop/**'
       - '.github/workflows/build-desktop.yml'
   pull_request:
     paths:
-      - 'desktop/**'
+      - 'web/shells/desktop/**'
       - '.github/workflows/build-desktop.yml'
 
 permissions:
@@ -39,7 +39,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop/src-tauri -> target
+          workspaces: web/shells/desktop/src-tauri -> target
 
       - name: Install Tauri CLI v2
         uses: taiki-e/install-action@v2
@@ -74,7 +74,7 @@ jobs:
           if (-not $dll) {
             throw 'libmpv-2.dll not found inside downloaded archive'
           }
-          $destDir = 'desktop/src-tauri/resources'
+          $destDir = 'web/shells/desktop/src-tauri/resources'
           New-Item -ItemType Directory -Force -Path $destDir | Out-Null
           Copy-Item -Path $dll.FullName -Destination (Join-Path $destDir 'libmpv-2.dll') -Force
           Get-Item (Join-Path $destDir 'libmpv-2.dll') | Format-List FullName, Length
@@ -82,25 +82,25 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run Rust unit tests
-        working-directory: desktop/src-tauri
+        working-directory: web/shells/desktop/src-tauri
         run: cargo test
 
       - name: Build Tauri NSIS installer
-        working-directory: desktop/src-tauri
+        working-directory: web/shells/desktop/src-tauri
         run: cargo tauri build --bundles nsis
 
       - name: Stage Named Installers & Portable Package
         run: |
           $ErrorActionPreference = 'Stop'
-          $tauriConf = Get-Content 'desktop/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+          $tauriConf = Get-Content 'web/shells/desktop/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
           $version = $tauriConf.version
-          if (-not $version) { throw 'Could not read version from desktop/src-tauri/tauri.conf.json' }
+          if (-not $version) { throw 'Could not read version from web/shells/desktop/src-tauri/tauri.conf.json' }
 
           $distDir = Join-Path $env:RUNNER_TEMP 'cinebox-desktop-dist'
           if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
           New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
-          $nsisExe = Get-ChildItem -Path 'desktop/src-tauri/target/release/bundle/nsis' -Filter '*.exe' | Select-Object -First 1
+          $nsisExe = Get-ChildItem -Path 'web/shells/desktop/src-tauri/target/release/bundle/nsis' -Filter '*.exe' | Select-Object -First 1
           if (-not $nsisExe) { throw 'NSIS installer .exe not found' }
           $namedSetup = Join-Path $distDir "CineBox-Desktop-v$version-Windows-x64-Setup.exe"
           Copy-Item $nsisExe.FullName -Destination $namedSetup -Force
@@ -108,9 +108,9 @@ jobs:
           $portableDir = Join-Path $env:RUNNER_TEMP 'CineBox-Desktop-Portable'
           if (Test-Path $portableDir) { Remove-Item -Recurse -Force $portableDir }
           New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
-          Copy-Item 'desktop/src-tauri/target/release/cinebox-desktop.exe' -Destination (Join-Path $portableDir 'CineBox-Desktop.exe') -Force
-          Copy-Item 'desktop/src-tauri/resources/libmpv-2.dll' -Destination $portableDir -Force
-          Copy-Item 'desktop/README.md' -Destination $portableDir -Force
+          Copy-Item 'web/shells/desktop/src-tauri/target/release/cinebox-desktop.exe' -Destination (Join-Path $portableDir 'CineBox-Desktop.exe') -Force
+          Copy-Item 'web/shells/desktop/src-tauri/resources/libmpv-2.dll' -Destination $portableDir -Force
+          Copy-Item 'web/shells/desktop/README.md' -Destination $portableDir -Force
 
           $namedPortableZip = Join-Path $distDir "CineBox-Desktop-v$version-Windows-x64-Portable.zip"
           Compress-Archive -Path (Join-Path $portableDir '*') -DestinationPath $namedPortableZip -CompressionLevel Optimal
