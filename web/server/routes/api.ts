@@ -572,22 +572,72 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   app.get('/api/spider/detail', async (req, reply) => {
-    const query = req.query as { siteKey?: string; id?: string };
+    const query = req.query as {
+      siteKey?: string;
+      id?: string;
+      tmdbType?: string;
+      tmdbId?: string;
+      season?: string;
+    };
     if (!query.siteKey || !query.id) {
       reply.code(400).send({ error: '缺少 siteKey 或 id' });
       return;
     }
-    try {
-      const info = await spiderService.detail(query.siteKey, query.id);
-      const favorite = store.findFavorite(query.siteKey, query.id) ?? null;
+    const parsedTmdbId = query.tmdbId ? Number.parseInt(query.tmdbId, 10) : NaN;
+    const parsedSeason = query.season ? Number.parseInt(query.season, 10) : NaN;
+    const cacheHint =
+      (query.tmdbType === 'movie' || query.tmdbType === 'tv') && Number.isFinite(parsedTmdbId)
+        ? {
+            tmdbType: query.tmdbType as TMDBMediaType,
+            tmdbId: parsedTmdbId,
+            season: Number.isFinite(parsedSeason) ? parsedSeason : undefined,
+          }
+        : undefined;
+
+    const buildDetailPayload = (
+      info: Awaited<ReturnType<typeof spiderService.detail>>,
+      extra?: { fromCache?: boolean; cacheDate?: number; liveError?: string },
+    ) => {
+      const favorite = store.findFavorite(query.siteKey!, query.id!) ?? null;
       return {
         info,
         favorited: Boolean(favorite),
         favorite,
-        history: store.getWatchHistoryItem(query.siteKey, query.id) ?? null,
+        history: store.getWatchHistoryItem(query.siteKey!, query.id!) ?? null,
+        ...extra,
       };
+    };
+
+    try {
+      const info = await spiderService.detail(query.siteKey, query.id);
+      if (!info.sources || info.sources.length === 0) {
+        const cached = sourceStore.findCachedVod(query.siteKey, query.id, cacheHint);
+        if (cached) {
+          console.warn(
+            `[spider] 实时详情无可用线路 (${query.siteKey}/${query.id})，已回退使用缓存线路`,
+          );
+          return buildDetailPayload(cached.vodInfo, {
+            fromCache: true,
+            cacheDate: cached.cacheDate,
+            liveError: '当前站点实时详情未返回可播线路',
+          });
+        }
+      }
+      return buildDetailPayload(info);
     } catch (err) {
-      reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
+      const liveError = err instanceof Error ? err.message : String(err);
+      const cached = sourceStore.findCachedVod(query.siteKey, query.id, cacheHint);
+      if (cached) {
+        console.warn(
+          `[spider] 实时详情获取失败 (${query.siteKey}/${query.id}): ${liveError}，已回退使用缓存线路`,
+        );
+        return buildDetailPayload(cached.vodInfo, {
+          fromCache: true,
+          cacheDate: cached.cacheDate,
+          liveError,
+        });
+      }
+      reply.code(500).send({ error: liveError });
     }
   });
 

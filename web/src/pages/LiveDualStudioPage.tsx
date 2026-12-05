@@ -29,6 +29,12 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import {
+  LiveDanmakuOverlay,
+  LiveDanmakuSettingsPopover,
+  useLiveDanmakuSettings,
+  type LiveDanmakuOverlayHandle,
+} from '../components/live/LiveDanmakuOverlay';
 import { LiveFavoritesPanel } from '../components/live/LiveFavoritesPanel';
 import { LivePlayer, type LivePlayerHandle } from '../components/live/LivePlayer';
 import { LiveShell } from '../components/live/LiveShell';
@@ -67,14 +73,6 @@ interface MergedChatRow {
   price?: number;
   count: number;
   at: number;
-}
-
-interface StageBullet {
-  key: string;
-  source: 'a' | 'b';
-  text: string;
-  color: string;
-  lane: number;
 }
 
 function sourceToInput(ref: LiveSourceRef | null): string {
@@ -123,7 +121,11 @@ export function LiveDualStudioPage() {
 
   // Danmaku state
   const [chatRows, setChatRows] = useState<MergedChatRow[]>([]);
-  const [stageBullets, setStageBullets] = useState<StageBullet[]>([]);
+  const {
+    settings: danmakuSettings,
+    updateSettings: updateDanmakuSettings,
+    resetSettings: resetDanmakuSettings,
+  } = useLiveDanmakuSettings();
   const [chatStatusA, setChatStatusA] = useState('未连接');
   const [chatStatusB, setChatStatusB] = useState('未连接');
   const [blockWord, setBlockWord] = useState('');
@@ -140,6 +142,7 @@ export function LiveDualStudioPage() {
   const cropAreaRef = useRef<HTMLDivElement | null>(null);
   const playerARef = useRef<LivePlayerHandle | null>(null);
   const playerBRef = useRef<LivePlayerHandle | null>(null);
+  const danmakuOverlayRef = useRef<LiveDanmakuOverlayHandle | null>(null);
   const chatListRef = useRef<HTMLDivElement | null>(null);
 
   const playoutARef = useRef<PlayoutState>({});
@@ -148,7 +151,6 @@ export function LiveDualStudioPage() {
   const queueBRef = useRef(new ChatDelayQueue<LiveDanmakuEvent>());
   const pauseStartedRef = useRef(0);
   const pauseLagRef = useRef(0);
-  const bulletLaneRef = useRef(0);
 
   // Keep latest values in refs for 100ms sync tick
   const offsetRef = useRef(offset);
@@ -322,7 +324,7 @@ export function LiveDualStudioPage() {
         setResolvedA(resA);
         setResolvedB(resB);
         setChatRows([]);
-        setStageBullets([]);
+        danmakuOverlayRef.current?.clear();
         setPaused(false);
         setRunning(true);
         setFavPickerOpen(false);
@@ -349,7 +351,7 @@ export function LiveDualStudioPage() {
     queueBRef.current.clear();
     pauseLagRef.current = 0;
     setChatRows([]);
-    setStageBullets([]);
+    danmakuOverlayRef.current?.clear();
     setChatStatusA('未连接');
     setChatStatusB('未连接');
     setPlayStatus('已断开');
@@ -424,18 +426,14 @@ export function LiveDualStudioPage() {
       });
 
       if (mixRef.current.showStageDanmaku && !document.hidden) {
-        const bulletsToAdd: StageBullet[] = filtered.slice(-6).map(({ source, ev }) => ({
-          key: `${source}_${now}_${Math.random().toString(36).slice(2, 7)}`,
-          source,
-          text: ev.text,
-          color: source === 'a' ? mixRef.current.danmakuColorA : mixRef.current.danmakuColorB,
-          lane: bulletLaneRef.current++ % 6,
-        }));
-        setStageBullets(prev => [...prev.slice(-18), ...bulletsToAdd]);
-        window.setTimeout(() => {
-          const dropSet = new Set(bulletsToAdd.map(b => b.key));
-          setStageBullets(prev => prev.filter(b => !dropSet.has(b.key)));
-        }, 6500);
+        danmakuOverlayRef.current?.pushBatch(
+          filtered.slice(-8).map(({ source, ev }) => ({
+            text: ev.text,
+            color: source === 'a' ? mixRef.current.danmakuColorA : mixRef.current.danmakuColorB,
+            isSuperchat: ev.type === 'superchat',
+            price: ev.price,
+          })),
+        );
       }
     },
     [],
@@ -1025,24 +1023,13 @@ export function LiveDualStudioPage() {
                     )}
                   </button>
 
-                  {/* 画面滚动合并弹幕 */}
-                  {mix.showStageDanmaku && stageBullets.length > 0 && (
-                    <div className="pointer-events-none absolute inset-x-0 top-11 bottom-1/3 z-10 overflow-hidden sm:top-12">
-                      {stageBullets.map(b => (
-                        <div
-                          key={b.key}
-                          className="absolute left-full whitespace-nowrap text-xs font-medium drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] sm:text-sm"
-                          style={{
-                            top: `${(b.lane % 4) * 24}px`,
-                            color: b.color,
-                            animation: 'live-dm-slide 7.5s linear forwards',
-                          }}
-                        >
-                          {b.text}
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                  {/* Canvas 高清防重叠合并弹幕层 */}
+                  <LiveDanmakuOverlay
+                    ref={danmakuOverlayRef}
+                    enabled={mix.showStageDanmaku}
+                    settings={danmakuSettings}
+                    topPadding={44}
+                  />
 
                   {/* 可拖拽 + 可框选裁切 + 可调透明度的画中画小窗（手机端自动限宽防超出 16:9 舞台） */}
                   {miniKey && (
@@ -1518,20 +1505,29 @@ export function LiveDualStudioPage() {
               >
                 <span>B 弹幕</span>
               </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setMix(prev => ({ ...prev, showStageDanmaku: !prev.showStageDanmaku }))
-                }
-                className={`ml-auto inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs ${
-                  mix.showStageDanmaku
-                    ? 'border-white/15 bg-[#191c24] text-zinc-100'
-                    : 'border-white/[0.08] bg-[#12141a] text-zinc-500'
-                }`}
-              >
-                <MessageSquare className="h-3 w-3" strokeWidth={1.5} />
-                <span>画内</span>
-              </button>
+              <div className="ml-auto flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMix(prev => ({ ...prev, showStageDanmaku: !prev.showStageDanmaku }))
+                  }
+                  className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs ${
+                    mix.showStageDanmaku
+                      ? 'border-white/15 bg-[#191c24] text-zinc-100'
+                      : 'border-white/[0.08] bg-[#12141a] text-zinc-500'
+                  }`}
+                >
+                  <MessageSquare className="h-3 w-3" strokeWidth={1.5} />
+                  <span>画内</span>
+                </button>
+                <LiveDanmakuSettingsPopover
+                  settings={danmakuSettings}
+                  onChange={updateDanmakuSettings}
+                  onReset={resetDanmakuSettings}
+                  align="right"
+                  compact
+                />
+              </div>
             </div>
 
             {/* 弹幕流列表 */}

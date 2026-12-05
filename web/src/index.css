@@ -134,14 +134,3 @@
     padding-bottom: 0;
   }
 }
-
-@keyframes live-dm-slide {
-  0% {
-    transform: translate3d(0, 0, 0);
-    opacity: 0.96;
-  }
-  100% {
-    transform: translate3d(calc(-100% - var(--dm-travel, 100vw)), 0, 0);
-    opacity: 0.96;
-  }
-}

@@ -213,15 +213,29 @@ export const api = {
     }
     return request<CategoryContent>(`/api/spider/category?${params.toString()}`);
   },
-  spiderDetail: (siteKey: string, id: string) =>
-    request<{
+  spiderDetail: (
+    siteKey: string,
+    id: string,
+    hint?: { tmdbType?: TMDBMediaType | null; tmdbId?: number | null; season?: number },
+  ) => {
+    const params = new URLSearchParams({ siteKey, id });
+    if (hint?.tmdbType && hint?.tmdbId) {
+      params.set('tmdbType', hint.tmdbType);
+      params.set('tmdbId', String(hint.tmdbId));
+      if (hint.tmdbType === 'tv' && hint.season) {
+        params.set('season', String(hint.season));
+      }
+    }
+    return request<{
       info: VodInfo;
       favorited: boolean;
       favorite: FavoriteItem | null;
       history: WatchHistoryItem | null;
-    }>(
-      `/api/spider/detail?siteKey=${encodeURIComponent(siteKey)}&id=${encodeURIComponent(id)}`,
-    ),
+      fromCache?: boolean;
+      cacheDate?: number;
+      liveError?: string;
+    }>(`/api/spider/detail?${params.toString()}`);
+  },
   spiderSearch: (keyword: string, siteKey?: string, page = 1) => {
     const params = new URLSearchParams({ keyword, page: String(page) });
     if (siteKey) params.set('siteKey', siteKey);

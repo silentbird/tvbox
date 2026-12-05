@@ -18,6 +18,7 @@ import { configService, isSiteExecutable } from './config.js';
 import { jarBridgeService } from './jarBridge.js';
 import { jsSpiderManager, runJsSpider } from './jsSpider.js';
 import { runPythonSpider } from './pythonSpider.js';
+import { parseQuarkSharePayload, quarkPanService } from './quarkPan.js';
 import { store } from './store.js';
 import { xbpqCategory, xbpqDetail, xbpqHome, xbpqPlay, xbpqSearch } from './xbpq.js';
 
@@ -724,6 +725,37 @@ class SpiderService {
     }
 
     if (site.runtime === 'android-jar') {
+      // 王二小新版 Wex / 饭太硬等加密 JAR 爬虫的夸克线路在无头模拟器内常依赖本地 Go/Java 多线程代理或独立扫码，
+      // 识别到夸克分享载荷时直接复用 CatNode 配置中心的夸克 Cookie 转存并取公网高速直链（0 VPS 流量直连播放）
+      const quarkPayload = parseQuarkSharePayload(id, flag);
+      if (quarkPayload) {
+        if (!quarkPanService.hasCookie()) {
+          return {
+            url: '',
+            parse: 0,
+            flag,
+            message: '夸克网盘未配置，请先在网盘配置中心扫码登录夸克网盘',
+            subs: [],
+          };
+        }
+        try {
+          return await quarkPanService.resolveShareToPlay(quarkPayload, flag);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[spider] 夸克网盘直连解析失败 (${site.name}/${flag}): ${msg}`);
+          if (/授权已失效|未配置|分享链接已失效|容量不足/.test(msg)) {
+            return {
+              url: '',
+              parse: 0,
+              flag,
+              message: msg,
+              subs: [],
+            };
+          }
+          // 其他未知异常再回退到 JAR 桥接尝试
+        }
+      }
+
       // 饭太硬等加密 JAR 爬虫的百度网盘（嘟嘟）线路在无头模拟器内无法弹扫码窗口，
       // 识别到百度分享 JSON 载荷时直接复用 CatNode 配置中心的百度 Cookie 转存并取高速直链
       const baiduPayload = parseBaiduSharePayload(id, flag);

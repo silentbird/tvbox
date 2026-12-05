@@ -159,6 +159,77 @@ class SourceStoreService {
     return this.save(type, id, next);
   }
 
+  /**
+   * 当源站实时 detail 失败或返回空线路时，按 siteKey + vodId 查找之前检索持久化的 VodInfo 兜底。
+   * 优先使用传入的 TMDB 提示做 O(1) 读取，其次回退历史/片单关联的 TMDB 记录与内存缓存。
+   */
+  findCachedVod(
+    siteKey: string,
+    vodId: string,
+    hint?: { tmdbType?: TMDBMediaType; tmdbId?: number; season?: number },
+  ): { vodInfo: VodInfo; cacheDate: number } | null {
+    const pickFromEntry = (
+      entry: SourceStoreEntry | null,
+      preferredSeason?: string,
+    ): { vodInfo: VodInfo; cacheDate: number } | null => {
+      if (!entry?.seasons) return null;
+      const orderedLists: StoredResolvedSource[][] = [];
+      if (preferredSeason && Array.isArray(entry.seasons[preferredSeason])) {
+        orderedLists.push(entry.seasons[preferredSeason]);
+      }
+      for (const [k, list] of Object.entries(entry.seasons)) {
+        if (k === preferredSeason || !Array.isArray(list)) continue;
+        orderedLists.push(list);
+      }
+      for (const list of orderedLists) {
+        const hit = list.find(
+          src =>
+            src.siteKey === siteKey &&
+            src.vodInfo?.vod_id === vodId &&
+            Array.isArray(src.vodInfo.sources) &&
+            src.vodInfo.sources.length > 0,
+        );
+        if (hit) {
+          return { vodInfo: hit.vodInfo, cacheDate: entry.date };
+        }
+      }
+      return null;
+    };
+
+    const triedKeys = new Set<string>();
+    const tryTmdb = (
+      type?: TMDBMediaType,
+      id?: number,
+      season?: number,
+    ): { vodInfo: VodInfo; cacheDate: number } | null => {
+      if (!type || !id || !Number.isFinite(id)) return null;
+      const cacheKey = this.key(type, id);
+      if (triedKeys.has(cacheKey)) return null;
+      triedKeys.add(cacheKey);
+      const preferredSeason = type === 'tv' ? String(Math.max(1, season ?? 1)) : '0';
+      return pickFromEntry(this.get(type, id), preferredSeason);
+    };
+
+    const byHint = tryTmdb(hint?.tmdbType, hint?.tmdbId, hint?.season);
+    if (byHint) return byHint;
+
+    const history = store.getWatchHistoryItem(siteKey, vodId);
+    const byHistory = tryTmdb(history?.tmdbType, history?.tmdbId, history?.tmdbSeason);
+    if (byHistory) return byHistory;
+
+    const favorite = store.findFavorite(siteKey, vodId);
+    const byFavorite = tryTmdb(favorite?.tmdbType, favorite?.tmdbId, favorite?.tmdbSeason);
+    if (byFavorite) return byFavorite;
+
+    for (const [cacheKey, entry] of this.memoryCache.entries()) {
+      if (triedKeys.has(cacheKey)) continue;
+      const found = pickFromEntry(entry);
+      if (found) return found;
+    }
+
+    return null;
+  }
+
   clearAll(): void {
     this.memoryCache.clear();
     try {

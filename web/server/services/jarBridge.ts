@@ -987,22 +987,28 @@ class JarBridgeService {
     let baidu = '';
     let ucCookie = '';
     let ucToken = '';
+    let pan115 = '';
+    let pan189 = '';
     try {
       const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
         pan?: {
           quark?: { cookie?: string };
           baidu?: { cookie?: string };
           uc?: { cookie?: string; token?: string };
+          pan115?: { cookie?: string };
+          pan189?: { cookie?: string };
         };
       };
       quark = typeof raw.pan?.quark?.cookie === 'string' ? raw.pan.quark.cookie.trim() : '';
       baidu = typeof raw.pan?.baidu?.cookie === 'string' ? raw.pan.baidu.cookie.trim() : '';
       ucCookie = typeof raw.pan?.uc?.cookie === 'string' ? raw.pan.uc.cookie.trim() : '';
       ucToken = typeof raw.pan?.uc?.token === 'string' ? raw.pan.uc.token.trim() : '';
+      pan115 = typeof raw.pan?.pan115?.cookie === 'string' ? raw.pan.pan115.cookie.trim() : '';
+      pan189 = typeof raw.pan?.pan189?.cookie === 'string' ? raw.pan.pan189.cookie.trim() : '';
     } catch {
       return { synced: false, providers: [] };
     }
-    if (!quark && !baidu && !ucCookie && !ucToken) {
+    if (!quark && !baidu && !ucCookie && !ucToken && !pan115 && !pan189) {
       return { synced: false, providers: [] };
     }
 
@@ -1010,6 +1016,15 @@ class JarBridgeService {
     if (quark) providers.push('quark');
     if (baidu) providers.push('baidu');
     if (ucCookie || ucToken) providers.push('uc');
+    if (pan115) providers.push('pan115');
+    if (pan189) providers.push('pan189');
+
+    // Android 11+ 授予外置存储管理权限，确保 JAR 爬虫可读取 /sdcard/TVBox 与 /sdcard/tvfan
+    await this.runAdb(
+      adbBin,
+      ['-s', serial, 'shell', 'appops', 'set', ANDROID_PACKAGE, 'MANAGE_EXTERNAL_STORAGE', 'allow'],
+      5_000,
+    ).catch(() => {});
 
     const xmlEscape = (text: string) =>
       text
@@ -1103,6 +1118,30 @@ class JarBridgeService {
         );
       } catch {
         // ignore if app data dir not yet created
+      }
+
+      // 热推送到模拟器内置 Wex 配置中心 HTTP 接口（立即刷新运行中 Wex 系 JAR 的内存 Cookie）
+      const bridgeUrl = this.getEffectiveBridgeUrl(cfg);
+      if (bridgeUrl) {
+        const wexActions: Array<[string, string]> = [
+          ['setQuarkCookie', quark],
+          ['setBaiduCookie', baidu],
+          ['setUcCookie', ucCookie],
+          ['setUcToken', ucToken],
+          ['setPan115Cookie', pan115],
+          ['setPan189Cookie', pan189],
+        ];
+        for (const [action, val] of wexActions) {
+          if (!val) continue;
+          try {
+            await fetch(
+              `${bridgeUrl}/proxy?do=pan&action=${action}&value=${encodeURIComponent(val)}`,
+              { signal: AbortSignal.timeout(6_000) },
+            );
+          } catch {
+            // 若当前未加载 Wex 配置中心则忽略
+          }
+        }
       }
 
       return { synced: true, providers };

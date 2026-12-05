@@ -73,11 +73,39 @@ function readCatNodePanCookies() {
     const baidu = typeof pan.baidu?.cookie === 'string' ? pan.baidu.cookie.trim() : '';
     const ucCookie = typeof pan.uc?.cookie === 'string' ? pan.uc.cookie.trim() : '';
     const ucToken = typeof pan.uc?.token === 'string' ? pan.uc.token.trim() : '';
-    if (!quark && !baidu && !ucCookie && !ucToken) return null;
-    return { quark, baidu, ucCookie, ucToken };
+    const pan115 = typeof pan.pan115?.cookie === 'string' ? pan.pan115.cookie.trim() : '';
+    const pan189 = typeof pan.pan189?.cookie === 'string' ? pan.pan189.cookie.trim() : '';
+    if (!quark && !baidu && !ucCookie && !ucToken && !pan115 && !pan189) return null;
+    return { quark, baidu, ucCookie, ucToken, pan115, pan189 };
   } catch {
     return null;
   }
+}
+
+async function pushCookiesToWexProxy(cookies) {
+  if (!cookies) return 0;
+  const pairs = [
+    ['setQuarkCookie', cookies.quark],
+    ['setBaiduCookie', cookies.baidu],
+    ['setUcCookie', cookies.ucCookie],
+    ['setUcToken', cookies.ucToken],
+    ['setPan115Cookie', cookies.pan115],
+    ['setPan189Cookie', cookies.pan189],
+  ];
+  let okCount = 0;
+  for (const [action, val] of pairs) {
+    if (!val) continue;
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${LOCAL_FORWARD_PORT}/proxy?do=pan&action=${action}&value=${encodeURIComponent(val)}`,
+        { signal: AbortSignal.timeout(5_000) },
+      );
+      if (res.ok) okCount += 1;
+    } catch {
+      // ignore if bridge or Wex PanConfig is not running yet
+    }
+  }
+  return okCount;
 }
 
 async function syncCatNodePanCookies(adbBin, serial) {
@@ -88,6 +116,15 @@ async function syncCatNodePanCookies(adbBin, serial) {
   if (cookies.quark) providers.push('quark');
   if (cookies.baidu) providers.push('baidu');
   if (cookies.ucCookie || cookies.ucToken) providers.push('uc');
+  if (cookies.pan115) providers.push('pan115');
+  if (cookies.pan189) providers.push('pan189');
+
+  // Android 11+ 授予外置存储管理权限，确保 JAR 爬虫可读取 /sdcard/TVBox 与 /sdcard/tvfan
+  await runAdb(
+    adbBin,
+    ['-s', serial, 'shell', 'appops', 'set', ANDROID_PACKAGE, 'MANAGE_EXTERNAL_STORAGE', 'allow'],
+    5_000,
+  ).catch(() => {});
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tvbox-pan-sync-'));
   try {
@@ -173,7 +210,12 @@ async function syncCatNodePanCookies(adbBin, serial) {
       // ignore if app data dir not yet created
     }
 
-    console.log(`[mac-jar-daemon] 已同步 CatNode 网盘 Cookie 到模拟器 (${providers.join(', ')})`);
+    // 热推送到运行中的 Wex 内置配置中心接口（立即生效，无需重启模拟器）
+    const wexSynced = await pushCookiesToWexProxy(cookies);
+
+    console.log(
+      `[mac-jar-daemon] 已同步 CatNode 网盘 Cookie 到模拟器 (${providers.join(', ')}, wexApi=${wexSynced})`,
+    );
     return { synced: true, providers };
   } finally {
     try {
@@ -577,6 +619,9 @@ async function doStartEmulator() {
       await new Promise(r => setTimeout(r, 1000));
     }
     if (!health) throw new Error('SpiderBridgeService 已启动但 /bridge/health 无响应');
+
+    // 服务就绪后再补一次 Wex 配置中心 HTTP 热同步
+    await pushCookiesToWexProxy(readCatNodePanCookies()).catch(() => {});
 
     state = 'running';
     lastHealth = health;

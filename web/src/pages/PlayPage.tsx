@@ -273,8 +273,23 @@ export function PlayPage() {
     refetch: refetchDetail,
     isFetching: detailFetching,
   } = useQuery({
-    queryKey: ['spider', 'detail', decodedSiteKey, decodedVodId],
-    queryFn: () => api.spiderDetail(decodedSiteKey, decodedVodId),
+    queryKey: [
+      'spider',
+      'detail',
+      decodedSiteKey,
+      decodedVodId,
+      urlTmdbType ?? '',
+      urlTmdbId ?? '',
+      urlTmdbType === 'tv' ? urlTmdbSeason : '',
+    ],
+    queryFn: () =>
+      api.spiderDetail(
+        decodedSiteKey,
+        decodedVodId,
+        urlTmdbType && urlTmdbId
+          ? { tmdbType: urlTmdbType, tmdbId: urlTmdbId, season: urlTmdbSeason }
+          : undefined,
+      ),
     enabled: Boolean(decodedSiteKey && decodedVodId),
   });
 
@@ -322,7 +337,7 @@ export function PlayPage() {
     staleTime: 10 * 60_000,
   });
 
-  const { data: sourceCacheRes } = useQuery({
+  const { data: sourceCacheRes, isLoading: sourceCacheLoading } = useQuery({
     queryKey: ['tmdb', 'sources', 'cache', tmdbType, tmdbId],
     queryFn: () => api.getSourceCache(tmdbType!, tmdbId!),
     enabled: Boolean(tmdbType && tmdbId),
@@ -453,7 +468,38 @@ export function PlayPage() {
     [queryClient],
   );
 
-  const info = detailData?.info;
+  const cachedSourceMatch = useMemo(() => {
+    const seasons = sourceCacheRes?.entry?.seasons;
+    if (!seasons) return null;
+    const direct = (seasons[seasonKey] ?? []).find(
+      s => s.siteKey === decodedSiteKey && s.vodInfo.vod_id === decodedVodId,
+    );
+    if (direct) return direct;
+    for (const [k, list] of Object.entries(seasons)) {
+      if (k === seasonKey || !Array.isArray(list)) continue;
+      const hit = list.find(
+        s => s.siteKey === decodedSiteKey && s.vodInfo.vod_id === decodedVodId,
+      );
+      if (hit) return hit;
+    }
+    return null;
+  }, [sourceCacheRes?.entry?.seasons, seasonKey, decodedSiteKey, decodedVodId]);
+
+  const fallbackCachedInfo =
+    cachedSourceMatch?.vodInfo && cachedSourceMatch.vodInfo.sources.length > 0
+      ? cachedSourceMatch.vodInfo
+      : undefined;
+
+  const liveInfo = detailData?.info;
+  const usingClientCacheFallback = Boolean(
+    fallbackCachedInfo &&
+      (detailIsError || (liveInfo && liveInfo.sources.length === 0)),
+  );
+  const info = usingClientCacheFallback ? fallbackCachedInfo : liveInfo;
+  const usingCachedDetail = Boolean(detailData?.fromCache || usingClientCacheFallback);
+  const cachedDetailErrorMsg =
+    detailData?.liveError ||
+    (detailError instanceof Error && detailError.message ? detailError.message : '');
 
   // 线路/分集下标容错：防止缓存线路数与实时详情不一致导致 source/ep 越界卡死在空播放器
   const { sourceIdx, epIdx } = useMemo(() => {
@@ -462,11 +508,7 @@ export function PlayPage() {
       return { sourceIdx: rawSourceIdx, epIdx: rawEpIdx };
     }
 
-    const cachedSeasonSources = sourceCacheRes?.entry?.seasons?.[seasonKey] ?? [];
-    const cachedMatch = cachedSeasonSources.find(
-      s => s.siteKey === decodedSiteKey && s.vodInfo.vod_id === decodedVodId,
-    );
-    const cachedSource = cachedMatch?.vodInfo.sources[rawSourceIdx];
+    const cachedSource = cachedSourceMatch?.vodInfo.sources[rawSourceIdx];
     const intendedFlag = urlFlag || cachedSource?.flag || '';
     const intendedEpName = cachedSource?.episodes[rawEpIdx]?.name || '';
 
@@ -524,10 +566,7 @@ export function PlayPage() {
     rawSourceIdx,
     rawEpIdx,
     urlFlag,
-    sourceCacheRes?.entry,
-    seasonKey,
-    decodedSiteKey,
-    decodedVodId,
+    cachedSourceMatch,
     tmdbMeta,
   ]);
 
@@ -2005,7 +2044,7 @@ export function PlayPage() {
     </div>
   ) : null;
 
-  if (detailLoading) {
+  if (detailLoading || (detailIsError && !info && sourceCacheLoading)) {
     return (
       <div className="flex min-h-[60dvh] flex-col items-center justify-center gap-3 text-zinc-400">
         <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
@@ -2014,7 +2053,7 @@ export function PlayPage() {
     );
   }
 
-  if (detailIsError || !info) {
+  if (!info) {
     const errMsg =
       detailError instanceof Error && detailError.message
         ? detailError.message
@@ -2096,6 +2135,25 @@ export function PlayPage() {
               <span className="truncate">
                 {siteName} · {activeRouteItem?.flag || currentSource?.flag}
               </span>
+              {usingCachedDetail && (
+                <button
+                  type="button"
+                  disabled={detailFetching}
+                  onClick={() => void refetchDetail()}
+                  title={
+                    cachedDetailErrorMsg
+                      ? `源站实时详情不可用（${cachedDetailErrorMsg}），当前使用缓存线路播放。点击重试刷新`
+                      : '源站实时详情暂不可用，当前使用缓存线路播放。点击重试刷新'
+                  }
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-400/12 px-2 py-0.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-400/20 disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-2.5 w-2.5 ${detailFetching ? 'animate-spin' : ''}`}
+                    strokeWidth={2}
+                  />
+                  <span>{detailFetching ? '刷新详情…' : '缓存线路'}</span>
+                </button>
+              )}
               {currentCanonical && currentCanonical.candidates.length > 1 && currentEpisode?.name && (
                 <span className="hidden truncate text-zinc-500 sm:inline">
                   · {parseEpisodeFileMeta(currentEpisode.name).displayName}
