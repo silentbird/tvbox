@@ -88,6 +88,17 @@ jobs:
             -derivedDataPath web/shells/ios/DerivedData \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Resolve auto-incrementing build version
+        id: ver
+        run: |
+          RAW_VER=$(grep -E 'MARKETING_VERSION:' web/shells/ios/project.yml | head -n 1 | awk '{print $2}' | tr -d '"')
+          BASE_VER=$(printf '%s' "${RAW_VER:-1.0.0}" | awk -F. '{print $1 "." $2}')
+          BUILD_NUM="${{ github.run_number }}"
+          VERSION="${BASE_VER}.${BUILD_NUM}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "Resolved iOS version: v${VERSION} (build ${BUILD_NUM})"
+
       - name: Build Release iOS App (arm64, unsigned for sideloading)
         run: |
           set -euo pipefail
@@ -97,6 +108,8 @@ jobs:
             -configuration Release \
             -destination "generic/platform=iOS" \
             -derivedDataPath web/shells/ios/DerivedData \
+            MARKETING_VERSION="${{ steps.ver.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build_number }}" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
@@ -104,8 +117,8 @@ jobs:
       - name: Package Unsigned IPA
         run: |
           set -euo pipefail
-          VERSION=$(grep -E 'MARKETING_VERSION:' web/shells/ios/project.yml | head -n 1 | awk '{print $2}' | tr -d '"')
-          VERSION="${VERSION:-1.0.0}"
+          VERSION="${{ steps.ver.outputs.version }}"
+          VERSION="${VERSION:-1.0.${{ github.run_number }}}"
           MODE="${{ inputs.engine_mode || 'ksplayer' }}"
           SUFFIX=""
           if [ "$MODE" = "avplayer" ]; then
@@ -154,7 +167,7 @@ jobs:
             if [ "$RELEASE_TAG" = "latest" ]; then
               gh release create "$RELEASE_TAG" \
                 --target "$GITHUB_SHA" \
-                --prerelease \
+                --latest \
                 --title "CineBox Latest Builds" \
                 --notes "自动构建的最新客户端安装包（支持 Windows .exe、Android .apk 与 iOS .ipa）。" || true
             else
@@ -170,7 +183,7 @@ jobs:
             for name in $existing; do
               gh release delete-asset "$RELEASE_TAG" "$name" --yes || true
             done
-            gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" || true
+            gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" --prerelease=false --latest || true
           fi
 
           gh release upload "$RELEASE_TAG" "${ipas[@]}" --clobber

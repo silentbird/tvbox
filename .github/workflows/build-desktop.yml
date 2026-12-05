@@ -81,6 +81,25 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Stamp auto-incrementing build version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tauriPath = 'web/shells/desktop/src-tauri/tauri.conf.json'
+          $cargoPath = 'web/shells/desktop/src-tauri/Cargo.toml'
+          $tauriJson = Get-Content $tauriPath -Raw | ConvertFrom-Json
+          $parts = ($tauriJson.version -split '\.')
+          $baseVer = if ($parts.Length -ge 2) { "$($parts[0]).$($parts[1])" } else { '1.0' }
+          $nextVer = "$baseVer.${{ github.run_number }}"
+          Write-Host "Resolved Windows Desktop version: v$nextVer"
+
+          $tauriRaw = Get-Content $tauriPath -Raw
+          $tauriUpdated = [regex]::Replace($tauriRaw, '("version"\s*:\s*")[^"]+(")', "`${1}$nextVer`${2}", 1)
+          Set-Content -Path $tauriPath -Value $tauriUpdated -NoNewline -Encoding utf8
+
+          $cargoRaw = Get-Content $cargoPath -Raw
+          $cargoUpdated = [regex]::Replace($cargoRaw, '(?m)^(version\s*=\s*")[^"]+(")', "`${1}$nextVer`${2}", 1)
+          Set-Content -Path $cargoPath -Value $cargoUpdated -NoNewline -Encoding utf8
+
       - name: Run Rust unit tests
         working-directory: web/shells/desktop/src-tauri
         run: cargo test
@@ -151,7 +170,7 @@ jobs:
             if ($tag -eq 'latest') {
               gh release create $tag `
                 --target $env:GITHUB_SHA `
-                --prerelease `
+                --latest `
                 --title 'CineBox Latest Builds' `
                 --notes '自动构建的最新客户端安装包（可直接下载 .apk / .exe，无需解压）。'
             } else {
@@ -171,7 +190,7 @@ jobs:
                 }
               }
             }
-            gh release edit $tag --target $env:GITHUB_SHA *> $null
+            gh release edit $tag --target $env:GITHUB_SHA --prerelease=false --latest *> $null
           }
 
           $assetPaths = $assets | ForEach-Object { $_.FullName }
