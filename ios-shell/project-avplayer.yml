@@ -1,0 +1,52 @@
+name: CineBoxShell
+options:
+  bundleIdPrefix: com.cinebox
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  defaultConfig: Release
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    SUPPORTS_MACCATALYST: "NO"
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: "YES"
+
+targets:
+  CineBoxShell:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: CineBoxShell
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cinebox.shell.ios
+        PRODUCT_NAME: CineBox
+        INFOPLIST_FILE: CineBoxShell/Info.plist
+        CODE_SIGN_STYLE: Automatic
+    scheme:
+      testTargets:
+        - CineBoxShellTests
+
+  CineBoxShellTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: CineBoxShellTests
+    dependencies:
+      - target: CineBoxShell
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cinebox.shell.ios.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/CineBox.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/CineBox"
+        BUNDLE_LOADER: "$(TEST_HOST)"

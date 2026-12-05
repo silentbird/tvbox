@@ -66,7 +66,7 @@ export interface AndroidStreamRulePayload {
   headers?: Record<string, string>;
 }
 
-export interface AndroidNativePlayPayload {
+export interface MobileNativePlayPayload {
   url: string;
   headers?: Record<string, string>;
   title?: string;
@@ -77,7 +77,9 @@ export interface AndroidNativePlayPayload {
   hasPrev?: boolean;
 }
 
-export type AndroidPlayerEventType =
+export type AndroidNativePlayPayload = MobileNativePlayPayload;
+
+export type MobilePlayerEventType =
   | 'progress'
   | 'ended'
   | 'next'
@@ -85,12 +87,16 @@ export type AndroidPlayerEventType =
   | 'closed'
   | 'error';
 
-export interface AndroidPlayerEventDetail {
-  type: AndroidPlayerEventType;
+export type AndroidPlayerEventType = MobilePlayerEventType;
+
+export interface MobilePlayerEventDetail {
+  type: MobilePlayerEventType;
   currentTime?: number;
   duration?: number;
   message?: string;
 }
+
+export type AndroidPlayerEventDetail = MobilePlayerEventDetail;
 
 export interface CineBoxAndroidBridge {
   version: string;
@@ -102,22 +108,48 @@ export interface CineBoxAndroidBridge {
   openServerSettings(): void;
 }
 
+export interface CineBoxIosBridge {
+  version: string;
+  platform: 'ios';
+  isPad?: boolean;
+  hasKsPlayer?: boolean;
+  localProxyBaseUrl: string;
+  getLocalProxyBaseUrl(): string;
+  registerStreamRule(payload: {
+    url: string;
+    headers?: Record<string, string>;
+  }): Promise<{ ok: boolean; proxyUrl?: string; error?: string }>;
+  playNative(payload: MobileNativePlayPayload): Promise<boolean> | void;
+  openExternalPlayer?(payload: {
+    app: 'infuse' | 'vidhub' | 'senplayer' | 'vlc' | 'nplayer';
+    url: string;
+    headers?: Record<string, string>;
+    title?: string;
+  }): Promise<boolean> | void;
+  openServerSettings(): Promise<void> | void;
+}
+
 declare global {
   interface Window {
     __CINEBOX_DESKTOP__?: CineBoxDesktopBridge;
     __CINEBOX_ANDROID__?: CineBoxAndroidBridge;
+    __CINEBOX_IOS__?: CineBoxIosBridge;
   }
 }
 
 export interface NativeShellInfo {
-  kind: 'windows' | 'android';
+  kind: 'windows' | 'android' | 'ios';
   version: string;
   label: string;
   isTv?: boolean;
+  isPad?: boolean;
+  hasKsPlayer?: boolean;
 }
 
 export const ANDROID_PLAYER_EVENT_NAME = 'cinebox-android-player-event';
+export const IOS_PLAYER_EVENT_NAME = 'cinebox-ios-player-event';
 const ANDROID_AUTO_NATIVE_STORAGE_KEY = 'cinebox.android.autoNativePlayer';
+const IOS_AUTO_NATIVE_STORAGE_KEY = 'cinebox.ios.autoNativePlayer';
 
 export function getDesktopShell(): CineBoxDesktopBridge | null {
   if (typeof window === 'undefined') return null;
@@ -133,8 +165,15 @@ export function getAndroidShell(): CineBoxAndroidBridge | null {
   return bridge;
 }
 
+export function getIosShell(): CineBoxIosBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = window.__CINEBOX_IOS__;
+  if (!bridge || bridge.platform !== 'ios') return null;
+  return bridge;
+}
+
 export function isNativeShell(): boolean {
-  return Boolean(getDesktopShell() || getAndroidShell());
+  return Boolean(getDesktopShell() || getAndroidShell() || getIosShell());
 }
 
 export function getNativeShellInfo(): NativeShellInfo | null {
@@ -153,6 +192,16 @@ export function getNativeShellInfo(): NativeShellInfo | null {
       version: android.version || '1.0.0',
       label: '安卓端内置直连',
       isTv: Boolean(android.isTv),
+    };
+  }
+  const ios = getIosShell();
+  if (ios) {
+    return {
+      kind: 'ios',
+      version: ios.version || '1.0.0',
+      label: 'iOS 端内置直连',
+      isPad: Boolean(ios.isPad),
+      hasKsPlayer: Boolean(ios.hasKsPlayer),
     };
   }
   return null;
@@ -219,11 +268,30 @@ export async function registerNativeStreamRule(
     }
   }
 
+  const ios = getIosShell();
+  if (ios) {
+    try {
+      const res = await ios.registerStreamRule({
+        url,
+        headers: headers ?? {},
+      });
+      if (res?.ok && res.proxyUrl) {
+        return { ok: true, proxyUrl: res.proxyUrl };
+      }
+      return { ok: false, error: res?.error || 'iOS 端本地直连桥接未返回代理地址' };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'iOS 端本地直连桥接异常',
+      };
+    }
+  }
+
   return { ok: false, error: '当前不在原生客户端壳环境中' };
 }
 
 /**
- * 在 Windows 桌面壳或 Android APK 壳中将需要自定义请求头/补 CORS 的媒体地址重写为本机 127.0.0.1 代理地址（0 VPS 流量）。
+ * 在 Windows 桌面壳、Android APK 壳或 iOS 客户端壳中将需要自定义请求头/补 CORS 的媒体地址重写为本机 127.0.0.1 代理地址（0 VPS 流量）。
  * 在普通浏览器中直接原样返回。
  */
 export async function rewriteUrlForNativeShell(
@@ -237,30 +305,53 @@ export async function rewriteUrlForNativeShell(
   return res.ok && res.proxyUrl ? res.proxyUrl : url;
 }
 
-export function launchAndroidNativePlayer(payload: AndroidNativePlayPayload): boolean {
+export function launchMobileNativePlayer(payload: MobileNativePlayPayload): boolean {
   const android = getAndroidShell();
-  if (!android) return false;
-  try {
-    android.playNative(JSON.stringify(payload));
-    return true;
-  } catch {
-    return false;
+  if (android) {
+    try {
+      android.playNative(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
   }
+  const ios = getIosShell();
+  if (ios) {
+    try {
+      void Promise.resolve(ios.playNative(payload)).catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function launchAndroidNativePlayer(payload: AndroidNativePlayPayload): boolean {
+  return launchMobileNativePlayer(payload);
+}
+
+export function subscribeMobilePlayerEvents(
+  handler: (detail: MobilePlayerEventDetail) => void,
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const listener = (ev: Event) => {
+    const detail = (ev as CustomEvent<MobilePlayerEventDetail | null>).detail;
+    if (!detail || typeof detail !== 'object' || !detail.type) return;
+    handler(detail);
+  };
+  window.addEventListener(ANDROID_PLAYER_EVENT_NAME, listener);
+  window.addEventListener(IOS_PLAYER_EVENT_NAME, listener);
+  return () => {
+    window.removeEventListener(ANDROID_PLAYER_EVENT_NAME, listener);
+    window.removeEventListener(IOS_PLAYER_EVENT_NAME, listener);
+  };
 }
 
 export function subscribeAndroidPlayerEvents(
   handler: (detail: AndroidPlayerEventDetail) => void,
 ): () => void {
-  if (typeof window === 'undefined') return () => {};
-  const listener = (ev: Event) => {
-    const detail = (ev as CustomEvent<AndroidPlayerEventDetail | null>).detail;
-    if (!detail || typeof detail !== 'object' || !detail.type) return;
-    handler(detail);
-  };
-  window.addEventListener(ANDROID_PLAYER_EVENT_NAME, listener);
-  return () => {
-    window.removeEventListener(ANDROID_PLAYER_EVENT_NAME, listener);
-  };
+  return subscribeMobilePlayerEvents(handler);
 }
 
 export async function openNativeServerSettings(): Promise<boolean> {
@@ -282,27 +373,63 @@ export async function openNativeServerSettings(): Promise<boolean> {
       return false;
     }
   }
+  const ios = getIosShell();
+  if (ios) {
+    try {
+      await Promise.resolve(ios.openServerSettings());
+      return true;
+    } catch {
+      return false;
+    }
+  }
   return false;
 }
 
-export function getAndroidAutoNativePlayer(): boolean {
+export function getMobileAutoNativePlayer(): boolean {
   const android = getAndroidShell();
-  if (!android) return false;
+  if (android) {
+    try {
+      const saved = window.localStorage.getItem(ANDROID_AUTO_NATIVE_STORAGE_KEY);
+      if (saved === '1' || saved === 'true') return true;
+      if (saved === '0' || saved === 'false') return false;
+    } catch {
+      // ignore storage errors
+    }
+    // Android TV 默认自动唤起原生 Media3 播放器以获得完整遥控器与 4K 硬解体验
+    return Boolean(android.isTv);
+  }
+  const ios = getIosShell();
+  if (ios) {
+    try {
+      const saved = window.localStorage.getItem(IOS_AUTO_NATIVE_STORAGE_KEY);
+      if (saved === '1' || saved === 'true') return true;
+      if (saved === '0' || saved === 'false') return false;
+    } catch {
+      // ignore storage errors
+    }
+    // iOS 壳内置 KSPlayer/AVPlayer 时默认保持开启或由用户一键切换：
+    // 若内置 KSPlayer（支持 MKV/HDR 全格式），默认不强行打断选集页，用户可开启「自动原生」或一键拉起
+    return false;
+  }
+  return false;
+}
+
+export function setMobileAutoNativePlayer(enabled: boolean): void {
   try {
-    const saved = window.localStorage.getItem(ANDROID_AUTO_NATIVE_STORAGE_KEY);
-    if (saved === '1' || saved === 'true') return true;
-    if (saved === '0' || saved === 'false') return false;
+    if (getIosShell()) {
+      window.localStorage.setItem(IOS_AUTO_NATIVE_STORAGE_KEY, enabled ? '1' : '0');
+    } else {
+      window.localStorage.setItem(ANDROID_AUTO_NATIVE_STORAGE_KEY, enabled ? '1' : '0');
+    }
   } catch {
     // ignore storage errors
   }
-  // Android TV 默认自动唤起原生 Media3 播放器以获得完整遥控器与 4K 硬解体验
-  return Boolean(android.isTv);
+}
+
+export function getAndroidAutoNativePlayer(): boolean {
+  return getMobileAutoNativePlayer();
 }
 
 export function setAndroidAutoNativePlayer(enabled: boolean): void {
-  try {
-    window.localStorage.setItem(ANDROID_AUTO_NATIVE_STORAGE_KEY, enabled ? '1' : '0');
-  } catch {
-    // ignore storage errors
-  }
+  setMobileAutoNativePlayer(enabled);
 }
