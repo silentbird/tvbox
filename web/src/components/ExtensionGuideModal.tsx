@@ -5,7 +5,12 @@ import {
   LATEST_DIRECT_PLAY_EXT_VERSION,
   triggerExtensionDownloadAndCopy,
 } from '../lib/directPlayExtension';
-import { isNativeShell } from '../lib/nativeShellBridge';
+import {
+  canInstallDesktopExtension,
+  copyTextToClipboard,
+  useBodyScrollLock,
+  useEscapeKey,
+} from '../lib/mobile';
 
 interface ExtensionGuideModalProps {
   open: boolean;
@@ -30,8 +35,13 @@ export function ExtensionGuideModal({
   const [checking, setChecking] = useState(false);
   const [checkHint, setCheckHint] = useState<string | null>(null);
 
+  const supported = canInstallDesktopExtension();
+  const visible = open && supported;
+  useBodyScrollLock(visible);
+  useEscapeKey(visible, onClose);
+
   useEffect(() => {
-    if (!open || isNativeShell()) return;
+    if (!visible) return;
     setCheckHint(null);
     let cancelled = false;
     void triggerExtensionDownloadAndCopy().then(res => {
@@ -40,17 +50,13 @@ export function ExtensionGuideModal({
     return () => {
       cancelled = true;
     };
-  }, [open, mode]);
+  }, [visible, mode]);
 
-  if (!open || isNativeShell()) return null;
+  if (!visible) return null;
 
   const handleCopyUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(target.extensionsUrl);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-    }
+    const ok = await copyTextToClipboard(target.extensionsUrl);
+    setCopied(ok);
   };
 
   const handleDownloadAgain = () => {
@@ -83,13 +89,16 @@ export function ExtensionGuideModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-xs sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-white/10 bg-[#14161b] p-5 text-zinc-100"
+        className="safe-bottom-sheet max-h-[90dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-2xl border-t border-white/10 bg-[#14161b] p-5 text-zinc-100 sm:rounded-2xl sm:border"
         onClick={e => e.stopPropagation()}
       >
+        <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
         <div className="flex items-start justify-between gap-3">
           <div>
             <h3 className="text-base font-medium text-white">
@@ -107,7 +116,7 @@ export function ExtensionGuideModal({
             type="button"
             onClick={onClose}
             aria-label="关闭"
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/8 hover:text-white"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/8 hover:text-white sm:h-8 sm:w-8"
           >
             <X className="h-4 w-4" strokeWidth={1.5} />
           </button>

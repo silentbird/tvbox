@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { tmdbImageUrl } from '../lib/api';
+import { useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import {
   cleanEpisodeName,
   extractEpisodeNumber,
@@ -140,6 +141,8 @@ export function EpisodeShelf({
     fadeLeft: false,
   });
   const [showAllModal, setShowAllModal] = useState(false);
+  useBodyScrollLock(showAllModal);
+  useEscapeKey(showAllModal, () => setShowAllModal(false));
   const [matchTarget, setMatchTarget] = useState<{
     name: string;
     ref: string | null;
@@ -1105,6 +1108,8 @@ export function EpisodeShelf({
       {/* 全部选集弹窗（手机端底部抽屉） */}
       {showAllModal && (
         <div
+          role="dialog"
+          aria-modal="true"
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           onClick={() => setShowAllModal(false)}
         >
@@ -1112,19 +1117,21 @@ export function EpisodeShelf({
             className="safe-bottom flex max-h-[84dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
             onClick={e => e.stopPropagation()}
           >
+            <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-white/15 sm:hidden" />
             <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
               <h2 className="text-base font-medium text-white tabular-nums">
                 全部 {resolvedList.length} 集
               </h2>
               <button
                 type="button"
+                aria-label="关闭"
                 onClick={() => setShowAllModal(false)}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="grid flex-1 grid-cols-2 gap-2 overflow-y-auto p-4 sm:grid-cols-3 md:grid-cols-4">
+            <div className="grid flex-1 grid-cols-2 gap-2 overflow-y-auto overscroll-contain p-4 sm:grid-cols-3 md:grid-cols-4">
               {resolvedList.map(item => {
                 const playable = item.idx !== null;
                 const upcoming = playable

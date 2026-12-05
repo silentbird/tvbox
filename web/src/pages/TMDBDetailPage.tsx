@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, tmdbImageUrl } from '../lib/api';
+import { isMobileDevice, useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import { formatDuration } from '../lib/player';
 import { getTmdbWorkKey, tmdbScanManager } from '../lib/tmdbScanManager';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
@@ -213,6 +214,11 @@ export function TMDBDetailPage() {
   const [showKeywordModal, setShowKeywordModal] = useState(false);
   const [keywordDraft, setKeywordDraft] = useState('');
   const [togglingFav, setTogglingFav] = useState(false);
+  const [overviewExpanded, setOverviewExpanded] = useState(false);
+
+  useBodyScrollLock(showSourcePicker || showKeywordModal);
+  useEscapeKey(showSourcePicker, () => setShowSourcePicker(false));
+  useEscapeKey(showKeywordModal, () => setShowKeywordModal(false));
 
   // 单集手动对应 & AI 匹配
   const [episodeOverrides, setEpisodeOverrides] = useState<Record<string, string>>({});
@@ -887,19 +893,34 @@ export function TMDBDetailPage() {
                 {tvSchedule && <TvScheduleStatusPill schedule={tvSchedule} compact />}
               </div>
 
-              <h1 className="mt-2 text-xl font-semibold leading-snug tracking-tight text-white">
+              <h1 className="mt-2 text-lg font-semibold leading-snug tracking-tight text-white sm:text-xl">
                 {meta.title}
               </h1>
               {meta.originalTitle && meta.originalTitle !== meta.title && (
                 <p className="mt-0.5 truncate text-xs text-zinc-400">{meta.originalTitle}</p>
               )}
-
-              <MultiRatingBar meta={meta} className="mt-2.5" />
+              {meta.genres.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1">
+                  {meta.genres.slice(0, 4).map(g => (
+                    <span
+                      key={g}
+                      className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[11px] text-zinc-300"
+                    >
+                      {g}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
           <div className="flex min-w-0 flex-1 flex-col justify-between">
             <div>
+              {/* 手机端多平台评分单独全宽横向展示，避免在 200px 窄列折成 4-5 行挤走播放按钮 */}
+              <div className="mb-3 md:hidden">
+                <MultiRatingBar meta={meta} />
+              </div>
+
               {/* 桌面端完整标题与元信息 */}
               <div className="hidden md:block">
                 <div className="flex flex-wrap items-center gap-2">
@@ -964,7 +985,7 @@ export function TMDBDetailPage() {
               </div>
 
               {meta.genres.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 md:mt-3">
+                <div className="hidden flex-wrap items-center gap-1.5 md:mt-3 md:flex">
                   {meta.genres.map(g => (
                     <span
                       key={g}
@@ -977,14 +998,29 @@ export function TMDBDetailPage() {
               )}
 
               {meta.overview && (
-                <p className="mt-3 max-w-3xl text-sm leading-6 text-zinc-200/90 md:mt-4">
-                  {meta.overview}
-                </p>
+                <div className="mt-2 max-w-3xl md:mt-4">
+                  <p
+                    className={`text-sm leading-6 text-zinc-200/90 ${
+                      overviewExpanded ? '' : 'line-clamp-3 md:line-clamp-none'
+                    }`}
+                  >
+                    {meta.overview}
+                  </p>
+                  {meta.overview.length > 72 && (
+                    <button
+                      type="button"
+                      onClick={() => setOverviewExpanded(v => !v)}
+                      className="mt-1 inline-flex h-7 items-center text-xs font-medium text-amber-300 md:hidden"
+                    >
+                      {overviewExpanded ? '收起简介' : '展开全部简介'}
+                    </button>
+                  )}
+                </div>
               )}
 
               {/* 多季选择器 */}
               {meta.seasons.length > 1 && (
-                <div className="no-scrollbar mt-4 flex items-center gap-2 overflow-x-auto pb-1 md:mt-5">
+                <div className="scroll-fade-r no-scrollbar mt-3.5 flex items-center gap-2 overflow-x-auto pb-1 pr-4 md:mt-5 md:pr-0">
                   {meta.seasons.map(s => {
                     const active = s.number === season;
                     const isWatchingSeason = watchingSeasonNum === s.number;
@@ -993,7 +1029,7 @@ export function TMDBDetailPage() {
                         key={s.number}
                         type="button"
                         onClick={() => setSearchParams({ season: String(s.number) }, { replace: true })}
-                        className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors tabular-nums ${
+                        className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors tabular-nums sm:h-8 ${
                           active
                             ? 'bg-white text-zinc-950'
                             : 'border border-white/10 bg-[#12141a] text-zinc-300 hover:bg-white/10 hover:text-white'
@@ -1329,6 +1365,8 @@ export function TMDBDetailPage() {
       {/* 切换片源弹窗（手机端底部抽屉） */}
       {showSourcePicker && (
         <div
+          role="dialog"
+          aria-modal="true"
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           onClick={() => setShowSourcePicker(false)}
         >
@@ -1336,6 +1374,7 @@ export function TMDBDetailPage() {
             className="safe-bottom flex max-h-[86dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
             onClick={e => e.stopPropagation()}
           >
+            <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-white/15 sm:hidden" />
             <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
               <div className="min-w-0">
                 <h2 className="text-base font-medium text-white">选择站点与线路</h2>
@@ -1354,14 +1393,15 @@ export function TMDBDetailPage() {
                     triggerFullRescan();
                   }}
                   title="重新检索全部站点"
-                  className="h-8 rounded-lg border border-white/10 px-2.5 text-xs text-zinc-300 hover:bg-white/10 hover:text-white"
+                  className="h-9 rounded-lg border border-white/10 px-2.5 text-xs text-zinc-300 hover:bg-white/10 hover:text-white sm:h-8"
                 >
                   重新检索
                 </button>
                 <button
                   type="button"
+                  aria-label="关闭"
                   onClick={() => setShowSourcePicker(false)}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
+                  className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -1377,7 +1417,7 @@ export function TMDBDetailPage() {
                       type="button"
                       onClick={() => setSourceSortMode(opt.value)}
                       title={opt.hint}
-                      className={`h-7 shrink-0 rounded-lg px-2.5 text-xs font-medium transition-colors ${
+                      className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors sm:h-7 sm:px-2.5 ${
                         sourceSortMode === opt.value
                           ? 'bg-amber-400 text-zinc-950'
                           : 'bg-white/[0.05] text-zinc-300 hover:bg-white/10 hover:text-white'
@@ -1387,13 +1427,13 @@ export function TMDBDetailPage() {
                     </button>
                   ))}
                 </div>
-                <span className="hidden text-[11px] text-zinc-500 sm:inline">
+                <span className="text-[11px] text-zinc-500">
                   {SORT_MODE_OPTIONS.find(o => o.value === sourceSortMode)?.hint}
                 </span>
               </div>
             </div>
 
-            <div className="flex-1 space-y-5 overflow-y-auto p-4">
+            <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain p-4">
               {resolvedSources.length === 0 ? (
                 <p className="py-10 text-center text-xs text-zinc-400">
                   {isFindingSources ? '正在加载更多片源...' : '暂无可用片源'}
@@ -1584,36 +1624,52 @@ export function TMDBDetailPage() {
       {/* 换个片名找源弹窗 */}
       {showKeywordModal && (
         <div
+          role="dialog"
+          aria-modal="true"
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           onClick={() => setShowKeywordModal(false)}
         >
           <form
             onSubmit={handleCustomKeywordSearch}
             onClick={e => e.stopPropagation()}
-            className="safe-bottom w-full max-w-md rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 sm:rounded-2xl sm:border"
+            className="safe-bottom-sheet max-h-[88dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 sm:rounded-2xl sm:border"
           >
-            <h2 className="text-base font-medium text-white">换个片名搜索片源</h2>
-            <p className="mt-1 text-xs text-zinc-400">
-              用别名、原名或更短的关键词在所有已配置站点重新匹配
-            </p>
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-medium text-white">换个片名搜索片源</h2>
+                <p className="mt-1 text-xs text-zinc-400">
+                  用别名、原名或更短的关键词在所有已配置站点重新匹配
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => setShowKeywordModal(false)}
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
             <input
-              type="text"
-              autoFocus
+              type="search"
+              enterKeyHint="search"
+              autoFocus={!isMobileDevice()}
               value={keywordDraft}
               onChange={e => setKeywordDraft(e.target.value)}
-              className="mt-4 h-10 w-full rounded-lg border border-white/10 bg-black/30 px-3 text-sm text-white focus:border-amber-400/60 focus:outline-none"
+              className="mt-4 h-11 w-full rounded-lg border border-white/10 bg-black/30 px-3 text-base text-white focus:border-amber-400/60 focus:outline-none sm:h-10 sm:text-sm"
             />
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowKeywordModal(false)}
-                className="h-9 rounded-lg border border-white/10 px-4 text-xs text-zinc-300 hover:bg-white/10"
+                className="h-10 rounded-lg border border-white/10 px-4 text-xs text-zinc-300 hover:bg-white/10 sm:h-9"
               >
                 取消
               </button>
               <button
                 type="submit"
-                className="h-9 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300"
+                className="h-10 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300 sm:h-9"
               >
                 重新查找
               </button>

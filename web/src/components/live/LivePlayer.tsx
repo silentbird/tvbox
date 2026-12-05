@@ -8,13 +8,14 @@ import {
 } from 'react';
 import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
-import { AlertCircle, Download, Loader2, RefreshCw } from 'lucide-react';
+import { AlertCircle, Download, Loader2, Play, RefreshCw } from 'lucide-react';
 import {
   applyDirectPlayRule,
   clearDirectPlayRule,
   getInstalledExtensionVersionSync,
   useDirectPlayExtension,
 } from '../../lib/directPlayExtension';
+import { canInstallDesktopExtension, isMobileDevice } from '../../lib/mobile';
 import { isNativeShell, rewriteUrlForNativeShell } from '../../lib/nativeShellBridge';
 import type { BufferedRange } from '../../lib/liveSync';
 import type { LiveStreamSource } from '../../lib/liveTypes';
@@ -68,9 +69,15 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
   const retryTimerRef = useRef<number | null>(null);
   const retryAttemptRef = useRef(0);
   const extSlotRef = useRef<number>(1 + ((nextLiveRuleSlot++ - 1) % 15));
-  const { installed: extInstalled, version: extVersion, needsUpdate: extNeedsUpdate, recheck: recheckExt } =
-    useDirectPlayExtension();
+  const {
+    installed: extInstalled,
+    version: extVersion,
+    needsUpdate: extNeedsUpdate,
+    extensionSupported: extSupported,
+    recheck: recheckExt,
+  } = useDirectPlayExtension();
   const [extGuideOpen, setExtGuideOpen] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const onStateChangeRef = useRef(onStateChange);
   const onRefreshRef = useRef(onRequestRefreshSources);
   onStateChangeRef.current = onStateChange;
@@ -196,6 +203,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
 
     setStatus('loading');
     setErrorText('');
+    setAutoplayBlocked(false);
     onStateChangeRef.current?.('loading');
 
     const scheduleFallback = (reason: string) => {
@@ -205,7 +213,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
         retryTimerRef.current = window.setTimeout(() => {
           retryTimerRef.current = null;
           if (!disposed) setSourceIdx(idx => idx + 1);
-        }, 500);
+        }, 400);
         return;
       }
       retryAttemptRef.current += 1;
@@ -222,9 +230,11 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
         return;
       }
       const extHint =
-        needsCustomHeaders && !isNativeShell() && !getInstalledExtensionVersionSync()
+        needsCustomHeaders && canInstallDesktopExtension() && !getInstalledExtensionVersionSync()
           ? '（需要安装直连扩展注入平台请求头，已禁止服务器代理）'
-          : '';
+          : needsCustomHeaders && !isNativeShell() && !canInstallDesktopExtension()
+            ? '（当前移动浏览器限制直连带自定义请求头的流，可切换其他线路或使用安卓客户端）'
+            : '';
       const finalErr = `${reason || '直播流中断'}${extHint}`;
       setStatus('error');
       setErrorText(finalErr);
@@ -234,6 +244,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     const onPlaying = () => {
       if (disposed) return;
       retryAttemptRef.current = 0;
+      setAutoplayBlocked(false);
       setStatus('playing');
       setErrorText('');
       onStateChangeRef.current?.('playing');
@@ -246,8 +257,40 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
       }
     };
 
+    const onVideoError = () => {
+      if (disposed) return;
+      const code = video.error?.code;
+      scheduleFallback(
+        code === 4
+          ? '浏览器不支持当前直播流格式'
+          : code === 3
+            ? '直播视频解码异常'
+            : '原生直播流加载失败',
+      );
+    };
+
+    const tryPlayMedia = (playFn: () => Promise<unknown> | void) => {
+      try {
+        const p = playFn();
+        if (p && typeof (p as Promise<unknown>).catch === 'function') {
+          void (p as Promise<unknown>).catch(() => {
+            if (!disposed) {
+              setAutoplayBlocked(true);
+              setStatus('idle');
+            }
+          });
+        }
+      } catch {
+        if (!disposed) {
+          setAutoplayBlocked(true);
+          setStatus('idle');
+        }
+      }
+    };
+
     video.addEventListener('playing', onPlaying);
     video.addEventListener('waiting', onWaiting);
+    video.addEventListener('error', onVideoError);
 
     const startEngine = async () => {
       let effectiveUrl = playUrl;
@@ -302,15 +345,19 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
           player.attachMediaElement(video);
           player.load();
           if (!paused && !syncManaged) {
-            void Promise.resolve(player.play()).catch(() => {});
+            tryPlayMedia(() => player.play());
           }
+        } else if (src.type === 'flv' && !mpegts.isSupported()) {
+          // iOS Safari 等不支持 MSE 的环境无法直接播 FLV，立即切到下一条（通常是 HLS）
+          scheduleFallback('当前浏览器不支持 FLV，正在切换 HLS 线路');
         } else if (src.type === 'hls' && Hls.isSupported()) {
+          const mobile = isMobileDevice();
           const hls = new Hls({
             enableWorker: true,
             lowLatencyMode: !syncManaged,
-            backBufferLength: syncManaged ? 150 : 30,
-            maxBufferLength: syncManaged ? 120 : 30,
-            maxMaxBufferLength: syncManaged ? 150 : 60,
+            backBufferLength: syncManaged ? 150 : mobile ? 15 : 30,
+            maxBufferLength: syncManaged ? 120 : mobile ? 20 : 30,
+            maxMaxBufferLength: syncManaged ? 150 : mobile ? 30 : 60,
             liveSyncDuration: syncManaged ? 3 : 2,
             liveMaxLatencyDuration: syncManaged ? Infinity : 12,
           });
@@ -322,7 +369,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
           });
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
             if (!disposed && !paused && !syncManaged) {
-              void video.play().catch(() => {});
+              tryPlayMedia(() => video.play());
             }
           });
           hls.loadSource(effectiveUrl);
@@ -330,7 +377,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
         } else {
           video.src = effectiveUrl;
           if (!paused && !syncManaged) {
-            void video.play().catch(() => {});
+            tryPlayMedia(() => video.play());
           }
         }
       } catch (err) {
@@ -344,24 +391,57 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
       disposed = true;
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('waiting', onWaiting);
+      video.removeEventListener('error', onVideoError);
       void clearDirectPlayRule(extSlotRef.current);
       cleanupEngine();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sources, sourceIdx, reloadNonce, syncManaged]);
 
+  const x5Attrs = {
+    'webkit-playsinline': 'true',
+    'x5-playsinline': 'true',
+    'x5-video-player-type': 'h5-page',
+    'x5-video-player-fullscreen': 'true',
+  } as Record<string, string>;
+
   return (
     <div className={`relative h-full w-full overflow-hidden bg-[#06070a] ${className}`}>
       <video
         ref={videoRef}
         playsInline
+        {...x5Attrs}
         autoPlay={!paused && !syncManaged}
         muted={muted}
         className="h-full w-full object-contain"
         style={videoStyle}
       />
 
-      {status === 'loading' && (
+      {autoplayBlocked && status !== 'error' && (
+        <button
+          type="button"
+          onClick={() => {
+            const v = videoRef.current;
+            if (!v) return;
+            setAutoplayBlocked(false);
+            setStatus('loading');
+            void v.play().catch(() => {
+              v.muted = true;
+              void v.play().catch(() => setAutoplayBlocked(true));
+            });
+          }}
+          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-black/55 backdrop-blur-[1px]"
+        >
+          <span className="flex h-12 w-12 items-center justify-center rounded-full border border-white/20 bg-amber-400 text-zinc-950 shadow-lg">
+            <Play className="ml-0.5 h-5 w-5 fill-current" />
+          </span>
+          <span className="rounded-md bg-black/70 px-2.5 py-1 text-xs font-medium text-zinc-100">
+            点击开始播放直播
+          </span>
+        </button>
+      )}
+
+      {status === 'loading' && !autoplayBlocked && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#06070a]/55">
           <Loader2 className="h-5 w-5 animate-spin text-amber-400" strokeWidth={1.75} />
           {label && <span className="text-xs text-zinc-400">{label} 连接中</span>}
@@ -373,11 +453,11 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
           <AlertCircle className="h-5 w-5 text-red-400" strokeWidth={1.5} />
           <div className="max-w-xs text-xs text-zinc-300">{errorText || '直播流连接中断'}</div>
           <div className="flex flex-wrap items-center justify-center gap-2">
-            {!isNativeShell() && (!extInstalled || extNeedsUpdate) && (
+            {extSupported && !isNativeShell() && (!extInstalled || extNeedsUpdate) && (
               <button
                 type="button"
                 onClick={() => setExtGuideOpen(true)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition-colors hover:bg-white"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition-colors hover:bg-white sm:h-8"
               >
                 <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{extNeedsUpdate ? '更新插件' : '前往安装插件'}</span>
@@ -391,7 +471,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
                 onRefreshRef.current?.();
                 setReloadNonce(n => n + 1);
               }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/12 bg-[#191c24] px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#212530]"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#191c24] px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#212530] sm:h-8"
             >
               <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>重新连接</span>

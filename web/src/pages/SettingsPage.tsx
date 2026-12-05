@@ -2,7 +2,9 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookmarkCheck,
+  Check,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
@@ -20,6 +22,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { copyTextToClipboard } from '../lib/mobile';
 import { useDocumentTitle, useSiteName } from '../lib/useDocumentTitle';
 import { BrandLogo } from '../components/BrandLogo';
 import { DirectPlayExtensionSection } from '../components/DirectPlayExtensionSection';
@@ -557,22 +560,17 @@ export function SettingsPage() {
     }
   };
 
-  const handleImportFile = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (
-      importMode === 'replace' &&
-      !window.confirm('覆盖导入将替换现有的历史、收藏、TMDB 覆盖与设置，确认继续吗？')
-    ) {
-      return;
-    }
+  const [confirmRemoveSubId, setConfirmRemoveSubId] = useState<string | null>(null);
+  const [pendingReplaceFile, setPendingReplaceFile] = useState<File | null>(null);
+  const [copiedLanUrl, setCopiedLanUrl] = useState<string | null>(null);
+
+  const executeImportFile = async (file: File, mode: 'merge' | 'replace') => {
     setBackupBusy(true);
     setBackupMsg(null);
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as unknown;
-      const res = await api.importBackup(parsed, importMode);
+      const res = await api.importBackup(parsed, mode);
       await queryClient.invalidateQueries();
       setBackupMsg({
         type: 'ok',
@@ -588,9 +586,49 @@ export function SettingsPage() {
     }
   };
 
+  const handleImportFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (importMode === 'replace') {
+      setPendingReplaceFile(file);
+      return;
+    }
+    await executeImportFile(file, 'merge');
+  };
+
+  const SETTINGS_JUMP_TABS = [
+    { id: 'sec-sources', label: '视频源' },
+    { id: 'sec-sites', label: '站点管理' },
+    { id: 'sec-tmdb', label: 'TMDB' },
+    { id: 'sec-danmaku', label: '弹幕' },
+    { id: 'sec-backup', label: '备份' },
+    { id: 'sec-status', label: '服务状态' },
+  ];
+
   return (
-    <div className="mx-auto max-w-4xl space-y-5 px-4 pb-10 pt-4 sm:space-y-6 sm:px-6 sm:pb-16 sm:pt-6">
-      <h1 className="text-lg font-semibold text-white sm:text-xl">设置与视频源管理</h1>
+    <div className="mx-auto max-w-4xl space-y-5 px-4 pb-10 pt-3 sm:space-y-6 sm:px-6 sm:pb-16 sm:pt-6">
+      <div className="space-y-2.5">
+        <h1 className="text-lg font-semibold text-white sm:text-xl">设置与视频源管理</h1>
+        {/* 手机端吸顶分组快跳条，避免在长设置页里反复长距离翻找 */}
+        <nav
+          aria-label="设置分组跳转"
+          className="safe-sticky-live scroll-fade-r no-scrollbar sticky z-20 -mx-4 flex items-center gap-1.5 overflow-x-auto border-b border-white/6 bg-[#0b0c10]/94 px-4 py-2 backdrop-blur-md sm:hidden"
+        >
+          {SETTINGS_JUMP_TABS.map(tab => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                document.getElementById(tab.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }}
+              className="h-8 shrink-0 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-200 transition-colors active:bg-amber-400/20"
+            >
+              {tab.label}
+            </button>
+          ))}
+        </nav>
+      </div>
 
       {/* 站点名称与外观 */}
       <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
@@ -690,7 +728,7 @@ export function SettingsPage() {
       </section>
 
       {/* 配置源导入与多源统一聚合池 */}
-      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
+      <section id="sec-sources" className="scroll-mt-28 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-base font-medium text-white">TVBox / CatNode 多源统一聚合池</h2>
@@ -733,7 +771,11 @@ export function SettingsPage() {
 
         <form onSubmit={e => void handleLoad(e, undefined, 'merge')} className="flex flex-col gap-2.5 sm:flex-row">
           <input
-            type="text"
+            type="url"
+            inputMode="url"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
             value={urlInput}
             onChange={e => setUrlInput(e.target.value)}
             placeholder="https://example.com/index.js.md5 或 TVBox JSON / 加密配置地址"
@@ -848,7 +890,7 @@ export function SettingsPage() {
                         {sub.lastError && (
                           <span
                             title={sub.lastError}
-                            className="max-w-[220px] truncate rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300"
+                            className="break-words rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300"
                           >
                             异常: {sub.lastError}
                           </span>
@@ -864,7 +906,8 @@ export function SettingsPage() {
                         disabled={busy || loading}
                         onClick={() => void handleSyncSubscription(sub.id)}
                         title="重新拉取同步"
-                        className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-amber-300 disabled:opacity-40"
+                        aria-label="重新拉取同步"
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-amber-300 disabled:opacity-40 sm:h-8 sm:w-8"
                       >
                         <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
                       </button>
@@ -872,7 +915,7 @@ export function SettingsPage() {
                         type="button"
                         disabled={busy || loading}
                         onClick={() => void handleToggleSubscription(sub.id, !sub.enabled)}
-                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                        className={`h-9 rounded-lg px-2.5 text-[11px] font-medium transition sm:h-8 ${
                           sub.enabled
                             ? 'bg-emerald-500/15 text-emerald-300 hover:bg-rose-500/20 hover:text-rose-200'
                             : 'border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white'
@@ -883,11 +926,23 @@ export function SettingsPage() {
                       <button
                         type="button"
                         disabled={busy || loading}
-                        onClick={() => void handleRemoveSubscription(sub.id)}
-                        title="移除订阅"
-                        className="rounded-lg p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                        onClick={() => {
+                          if (confirmRemoveSubId !== sub.id) {
+                            setConfirmRemoveSubId(sub.id);
+                            return;
+                          }
+                          setConfirmRemoveSubId(null);
+                          void handleRemoveSubscription(sub.id);
+                        }}
+                        title={confirmRemoveSubId === sub.id ? '再次点击确认移除订阅' : '移除订阅'}
+                        aria-label={confirmRemoveSubId === sub.id ? '确认移除订阅' : '移除订阅'}
+                        className={`inline-flex h-9 items-center justify-center rounded-lg transition disabled:opacity-40 sm:h-8 ${
+                          confirmRemoveSubId === sub.id
+                            ? 'bg-rose-500/20 px-2 text-[11px] font-medium text-rose-200'
+                            : 'w-9 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300 sm:w-8'
+                        }`}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {confirmRemoveSubId === sub.id ? '确认删' : <Trash2 className="h-3.5 w-3.5" />}
                       </button>
                     </div>
                   </div>
@@ -905,12 +960,12 @@ export function SettingsPage() {
               {config!.apiHistory.map(histUrl => (
                 <div
                   key={histUrl}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-white/6 bg-black/20 px-3 py-2 text-xs"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-white/6 bg-black/20 px-3 py-1.5 text-xs"
                 >
                   <button
                     type="button"
                     onClick={() => void handleLoad(undefined, histUrl, 'merge')}
-                    className="min-w-0 flex-1 truncate text-left text-zinc-300 hover:text-amber-300"
+                    className="min-w-0 flex-1 truncate py-1.5 text-left text-zinc-300 hover:text-amber-300"
                     title={`${histUrl}（点击并入多源池）`}
                   >
                     {histUrl}
@@ -921,8 +976,9 @@ export function SettingsPage() {
                       await api.removeApiHistory(histUrl);
                       await queryClient.invalidateQueries({ queryKey: ['config'] });
                     }}
-                    className="shrink-0 text-zinc-500 hover:text-rose-300"
+                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300 sm:h-7 sm:w-7"
                     title="移除"
+                    aria-label="移除历史地址"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -947,7 +1003,7 @@ export function SettingsPage() {
       />
 
       {/* TMDB 刮削设置 */}
-      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
+      <section id="sec-tmdb" className="scroll-mt-28 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-amber-400" />
@@ -1242,7 +1298,7 @@ export function SettingsPage() {
       </section>
 
       {/* 弹幕设置 */}
-      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
+      <section id="sec-danmaku" className="scroll-mt-28 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <MessageSquareText className="h-4 w-4 text-amber-400" />
@@ -1312,7 +1368,7 @@ export function SettingsPage() {
 
           {/* 自定义 / 备选弹幕库列表 */}
           <div className="space-y-2.5 rounded-xl border border-white/8 bg-black/20 p-3.5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="text-xs font-medium text-zinc-200">
                 自定义 / 备选弹幕库（{dmCustomSources.length}）
               </span>
@@ -1370,8 +1426,9 @@ export function SettingsPage() {
                       <button
                         type="button"
                         onClick={() => handleRemoveDanmakuSource(src.id)}
-                        className="rounded-lg p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
                         title="移除此弹幕库"
+                        aria-label="移除此弹幕库"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -1390,7 +1447,11 @@ export function SettingsPage() {
                 className="rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
               />
               <input
-                type="text"
+                type="url"
+                inputMode="url"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
                 value={dmNewUrl}
                 onChange={e => setDmNewUrl(e.target.value)}
                 placeholder="https://your-danmu-api.example.com"
@@ -1498,7 +1559,7 @@ export function SettingsPage() {
       <LiveSettingsSection />
 
       {/* 数据备份与恢复 */}
-      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
+      <section id="sec-backup" className="scroll-mt-28 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <HardDrive className="h-4 w-4 text-amber-400" />
@@ -1511,54 +1572,85 @@ export function SettingsPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
           <a
             href="/api/backup/export"
             download
-            className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-4 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 sm:h-9"
           >
             <Download className="h-3.5 w-3.5" />
             导出备份 JSON
           </a>
 
-          <div className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/25 p-1 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-black/25 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => setImportMode('merge')}
+                className={`h-8 rounded-lg px-2.5 transition sm:h-7 ${
+                  importMode === 'merge' ? 'bg-white/15 font-medium text-white' : 'text-zinc-400'
+                }`}
+              >
+                合并导入
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportMode('replace')}
+                className={`h-8 rounded-lg px-2.5 transition sm:h-7 ${
+                  importMode === 'replace' ? 'bg-rose-500/25 font-medium text-rose-200' : 'text-zinc-400'
+                }`}
+              >
+                覆盖导入
+              </button>
+            </div>
+
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={e => void handleImportFile(e)}
+              className="hidden"
+            />
             <button
               type="button"
-              onClick={() => setImportMode('merge')}
-              className={`rounded-lg px-2.5 py-1 transition ${
-                importMode === 'merge' ? 'bg-white/15 font-medium text-white' : 'text-zinc-400'
-              }`}
+              disabled={backupBusy}
+              onClick={() => importInputRef.current?.click()}
+              className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-4 text-xs font-medium text-zinc-100 transition hover:bg-white/12 disabled:opacity-50 sm:h-9 sm:flex-none"
             >
-              合并导入
-            </button>
-            <button
-              type="button"
-              onClick={() => setImportMode('replace')}
-              className={`rounded-lg px-2.5 py-1 transition ${
-                importMode === 'replace' ? 'bg-rose-500/25 font-medium text-rose-200' : 'text-zinc-400'
-              }`}
-            >
-              覆盖导入
+              {backupBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+              选择备份文件导入
             </button>
           </div>
-
-          <input
-            ref={importInputRef}
-            type="file"
-            accept="application/json,.json"
-            onChange={e => void handleImportFile(e)}
-            className="hidden"
-          />
-          <button
-            type="button"
-            disabled={backupBusy}
-            onClick={() => importInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-4 py-2 text-xs font-medium text-zinc-100 transition hover:bg-white/12 disabled:opacity-50"
-          >
-            {backupBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-            选择备份文件导入
-          </button>
         </div>
+
+        {pendingReplaceFile && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-400/35 bg-rose-500/12 px-3.5 py-2.5 text-xs text-rose-200">
+            <span>
+              覆盖导入「{pendingReplaceFile.name}」将替换现有历史、收藏与设置，确认继续吗？
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingReplaceFile(null)}
+                className="h-8 rounded-lg border border-white/15 px-3 text-xs text-zinc-200 hover:bg-white/10"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={() => {
+                  const f = pendingReplaceFile;
+                  setPendingReplaceFile(null);
+                  void executeImportFile(f, 'replace');
+                }}
+                className="h-8 rounded-lg bg-rose-500 px-3 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+              >
+                确认覆盖
+              </button>
+            </div>
+          </div>
+        )}
 
         {backupMsg && (
           <div
@@ -1574,7 +1666,7 @@ export function SettingsPage() {
       </section>
 
       {/* Mac mini 服务器状态 */}
-      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
+      <section id="sec-status" className="scroll-mt-28 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
         <div className="mb-4 flex items-center gap-2">
           <Server className="h-4 w-4 text-amber-400" />
           <h2 className="text-base font-medium text-white">服务端运行状态</h2>
@@ -1615,12 +1707,36 @@ export function SettingsPage() {
               <Globe className="h-3.5 w-3.5 text-sky-400" />
               局域网访问地址（手机/平板浏览器打开）
             </div>
-            <div className="mt-2 space-y-1 text-xs text-zinc-200">
+            <div className="mt-2 space-y-1.5 text-xs text-zinc-200">
               {(sysInfo?.lanUrls.length ?? 0) > 0 ? (
                 sysInfo!.lanUrls.map(u => (
-                  <p key={u} className="font-mono text-amber-200">
-                    {u}
-                  </p>
+                  <div key={u} className="flex items-center justify-between gap-2">
+                    <p className="min-w-0 break-all font-mono text-amber-200">{u}</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextToClipboard(u).then(ok => {
+                          if (ok) {
+                            setCopiedLanUrl(u);
+                            setTimeout(() => setCopiedLanUrl(null), 1800);
+                          }
+                        });
+                      }}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 text-[11px] text-zinc-300 hover:bg-white/10"
+                    >
+                      {copiedLanUrl === u ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-400" />
+                          已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          复制
+                        </>
+                      )}
+                    </button>
+                  </div>
                 ))
               ) : (
                 <p className="text-zinc-500">请使用本机 IP 访问</p>

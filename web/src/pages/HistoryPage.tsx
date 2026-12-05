@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, Loader2, Play, Trash2 } from 'lucide-react';
@@ -8,6 +9,13 @@ import { useDocumentTitle } from '../lib/useDocumentTitle';
 export function HistoryPage() {
   useDocumentTitle('观看历史');
   const queryClient = useQueryClient();
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  useEffect(() => {
+    if (!confirmClear) return;
+    const t = window.setTimeout(() => setConfirmClear(false), 3500);
+    return () => window.clearTimeout(t);
+  }, [confirmClear]);
 
   const { data, isLoading } = useQuery({
     queryKey: ['history'],
@@ -22,7 +30,11 @@ export function HistoryPage() {
   };
 
   const handleClear = async () => {
-    if (!window.confirm('确认清空全部观看历史吗？')) return;
+    if (!confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    setConfirmClear(false);
     await api.clearHistory();
     await queryClient.invalidateQueries({ queryKey: ['history'] });
   };
@@ -42,10 +54,14 @@ export function HistoryPage() {
           <button
             type="button"
             onClick={() => void handleClear()}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs text-zinc-300 transition-colors hover:border-rose-400/40 hover:text-rose-200"
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs transition-colors ${
+              confirmClear
+                ? 'border-rose-400/50 bg-rose-500/20 font-medium text-rose-200'
+                : 'border-white/10 bg-[#12141a] text-zinc-300 hover:border-rose-400/40 hover:text-rose-200'
+            }`}
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-            清空历史
+            {confirmClear ? '再次点击确认清空' : '清空历史'}
           </button>
         )}
       </div>

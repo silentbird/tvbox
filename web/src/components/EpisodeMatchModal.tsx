@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, Film, Search, X } from 'lucide-react';
 import { tmdbImageUrl } from '../lib/api';
+import { useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import type { TMDBEpisode, VodMetadata } from '../lib/types';
 
 interface EpisodeMatchModalProps {
@@ -24,6 +25,8 @@ export function EpisodeMatchModal({
 }: EpisodeMatchModalProps) {
   const [filter, setFilter] = useState('');
   const [saving, setSaving] = useState(false);
+  useBodyScrollLock(open);
+  useEscapeKey(open, onClose);
 
   if (!open) return null;
 
@@ -89,6 +92,8 @@ export function EpisodeMatchModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
@@ -96,6 +101,7 @@ export function EpisodeMatchModal({
         className="safe-bottom flex max-h-[86dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
         onClick={e => e.stopPropagation()}
       >
+        <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-white/15 sm:hidden" />
         <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="min-w-0">
             <h2 className="text-base font-medium text-white">对应 TMDB 分集</h2>
@@ -105,8 +111,9 @@ export function EpisodeMatchModal({
           </div>
           <button
             type="button"
+            aria-label="关闭"
             onClick={onClose}
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
           >
             <X className="h-4 w-4" />
           </button>
@@ -116,16 +123,17 @@ export function EpisodeMatchModal({
           <div className="relative">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
             <input
-              type="text"
+              type="search"
+              enterKeyHint="search"
               value={filter}
               onChange={e => setFilter(e.target.value)}
               placeholder="筛选集数、日期或标题..."
-              className="w-full rounded-xl border border-white/10 bg-black/30 py-2 pl-8 pr-3 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              className="h-10 w-full rounded-xl border border-white/10 bg-black/30 pl-8 pr-3 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none sm:h-9 sm:text-xs"
             />
           </div>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-3">
+        <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain p-3">
           {regular.length > 0 && (
             <div className="space-y-1.5">
               <p className="px-1 text-[11px] font-medium text-zinc-400">
@@ -149,13 +157,13 @@ export function EpisodeMatchModal({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/8 bg-black/25 px-4 py-3">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/8 bg-[#12141a] px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={saving}
               onClick={() => void pick('none')}
-              className="text-xs text-rose-300 hover:text-rose-200 disabled:opacity-50"
+              className="inline-flex h-9 items-center rounded-lg px-2.5 text-xs text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 disabled:opacity-50"
             >
               不对应任何分集
             </button>
@@ -164,7 +172,7 @@ export function EpisodeMatchModal({
                 type="button"
                 disabled={saving}
                 onClick={() => void pick(null)}
-                className="text-xs text-amber-300 hover:text-amber-200 disabled:opacity-50"
+                className="inline-flex h-9 items-center rounded-lg px-2.5 text-xs text-amber-300 hover:bg-amber-400/10 hover:text-amber-200 disabled:opacity-50"
               >
                 恢复自动匹配
               </button>
@@ -173,7 +181,7 @@ export function EpisodeMatchModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/10"
+            className="h-9 rounded-lg border border-white/10 px-3.5 text-xs text-zinc-300 hover:bg-white/10"
           >
             取消
           </button>

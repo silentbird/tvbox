@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { WATCH_STATUS_META } from '../lib/watchStatus';
+import { useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import type { FavoriteItem, WatchStatus } from '../lib/types';
 
 interface WatchStatusControlProps {
@@ -41,6 +42,11 @@ export function WatchStatusControl({
   const [ratingDraft, setRatingDraft] = useState<number>(favorite?.personalRating ?? 0);
   const [noteDraft, setNoteDraft] = useState<string>(favorite?.note ?? '');
   const [savingMeta, setSavingMeta] = useState(false);
+
+  const isMobileSheetOpen =
+    editorOpen && typeof window !== 'undefined' && window.innerWidth < 640;
+  useBodyScrollLock(isMobileSheetOpen);
+  useEscapeKey(editorOpen, () => setEditorOpen(false));
 
   useEffect(() => {
     setRatingDraft(favorite?.personalRating ?? 0);
@@ -83,7 +89,7 @@ export function WatchStatusControl({
               disabled={busy}
               onClick={() => handleClickStatus(value)}
               title={active ? `点击取消「${label}」` : `标记为「${label}」`}
-              className={`inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 sm:flex-none sm:px-3 ${
+              className={`inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 sm:h-8 sm:flex-none sm:px-3 ${
                 active
                   ? WATCH_STATUS_META[value].pillActiveClass
                   : 'border-transparent text-zinc-300 hover:bg-white/8 hover:text-white'
@@ -133,13 +139,19 @@ export function WatchStatusControl({
             className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs sm:hidden"
             onClick={() => setEditorOpen(false)}
           />
-          <div className="safe-bottom fixed inset-x-0 bottom-0 z-50 rounded-t-2xl border-t border-white/12 bg-[#141720] p-5 sm:absolute sm:inset-auto sm:left-0 sm:top-full sm:z-30 sm:mt-2 sm:w-80 sm:rounded-2xl sm:border sm:p-4 sm:shadow-2xl sm:shadow-black/70">
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="safe-bottom-sheet fixed inset-x-0 bottom-0 z-50 max-h-[86dvh] overflow-y-auto overscroll-contain rounded-t-2xl border-t border-white/12 bg-[#141720] p-5 sm:absolute sm:inset-auto sm:left-0 sm:top-full sm:z-30 sm:mt-2 sm:max-h-none sm:w-80 sm:overflow-visible sm:rounded-2xl sm:border sm:p-4 sm:shadow-2xl sm:shadow-black/70"
+          >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
             <div className="mb-3 flex items-center justify-between">
               <span className="text-sm font-medium text-white sm:text-xs">我的评分与短评</span>
               <button
                 type="button"
+                aria-label="关闭"
                 onClick={() => setEditorOpen(false)}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -152,7 +164,7 @@ export function WatchStatusControl({
                   <button
                     type="button"
                     onClick={() => setRatingDraft(0)}
-                    className="text-zinc-400 hover:text-zinc-200"
+                    className="inline-flex h-8 items-center rounded-md px-2 text-zinc-400 hover:bg-white/8 hover:text-zinc-200"
                   >
                     清除评分
                   </button>
@@ -164,7 +176,7 @@ export function WatchStatusControl({
                     key={n}
                     type="button"
                     onClick={() => setRatingDraft(ratingDraft === n ? 0 : n)}
-                    className={`h-9 rounded-lg text-xs font-medium tabular-nums transition-colors sm:h-7 sm:rounded-md ${
+                    className={`h-10 rounded-lg text-xs font-medium tabular-nums transition-colors sm:h-7 sm:rounded-md ${
                       ratingDraft === n
                         ? 'bg-amber-400 text-zinc-950'
                         : n <= ratingDraft

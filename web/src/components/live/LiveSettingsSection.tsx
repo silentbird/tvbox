@@ -1,11 +1,12 @@
 import { useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Radio, Trash2 } from 'lucide-react';
+import { Eye, EyeOff, Radio, Trash2 } from 'lucide-react';
 import { liveApi } from '../../lib/liveApi';
 
 export function LiveSettingsSection() {
   const queryClient = useQueryClient();
   const [cookieInput, setCookieInput] = useState('');
+  const [showCookie, setShowCookie] = useState(false);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const { data: settings } = useQuery({
@@ -50,29 +51,39 @@ export function LiveSettingsSection() {
 
       <form onSubmit={handleSubmit} className="space-y-3">
         <div>
-          <div className="mb-1.5 flex items-center justify-between text-xs">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-zinc-300">哔哩哔哩 Cookie（可选）</span>
-            <span className="font-mono text-[11px] text-zinc-500">
+            <span className="max-w-full truncate font-mono text-[11px] text-zinc-500">
               {settings?.hasBilibiliCookie ? settings.bilibiliCookieMasked : '当前游客模式'}
             </span>
           </div>
           <div className="flex flex-col gap-2 sm:flex-row">
-            <input
-              type="password"
-              value={cookieInput}
-              onChange={e => setCookieInput(e.target.value)}
-              placeholder={
-                settings?.hasBilibiliCookie
-                  ? '输入新 Cookie 以覆盖现有配置'
-                  : '粘贴浏览器中的 SESSDATA=...; buvid3=...; DedeUserID=...'
-              }
-              className="h-9 flex-1 rounded-xl border border-white/10 bg-black/30 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
-            />
+            <div className="relative flex-1">
+              <input
+                type={showCookie ? 'text' : 'password'}
+                value={cookieInput}
+                onChange={e => setCookieInput(e.target.value)}
+                placeholder={
+                  settings?.hasBilibiliCookie
+                    ? '输入新 Cookie 以覆盖现有配置'
+                    : '粘贴浏览器中的 SESSDATA=...; buvid3=...; DedeUserID=...'
+                }
+                className="h-10 w-full rounded-xl border border-white/10 bg-black/30 pl-3 pr-10 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none sm:h-9 sm:text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => setShowCookie(v => !v)}
+                aria-label={showCookie ? '隐藏 Cookie' : '显示 Cookie'}
+                className="absolute right-1 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-zinc-400 hover:text-zinc-200"
+              >
+                {showCookie ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="submit"
                 disabled={saveMut.isPending || !cookieInput.trim()}
-                className="h-9 rounded-xl bg-amber-400 px-4 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40"
+                className="h-10 rounded-xl bg-amber-400 px-4 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40 sm:h-9"
               >
                 保存 Cookie
               </button>
@@ -84,7 +95,7 @@ export function LiveSettingsSection() {
                     setMsg(null);
                     saveMut.mutate({ bilibiliCookie: '' });
                   }}
-                  className="inline-flex h-9 items-center gap-1 rounded-xl border border-white/10 bg-white/[0.05] px-3 text-xs text-zinc-300 hover:bg-white/10 hover:text-rose-300"
+                  className="inline-flex h-10 items-center gap-1 rounded-xl border border-white/10 bg-white/[0.05] px-3 text-xs text-zinc-300 hover:bg-white/10 hover:text-rose-300 sm:h-9"
                 >
                   <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                   <span>清除</span>
@@ -102,7 +113,7 @@ export function LiveSettingsSection() {
                 key={sec}
                 type="button"
                 onClick={() => saveMut.mutate({ defaultBaseBuffer: sec })}
-                className={`rounded-md px-2.5 py-1 font-mono text-xs transition ${
+                className={`h-8 rounded-md px-3 font-mono text-xs transition sm:h-7 sm:px-2.5 ${
                   (settings?.defaultBaseBuffer ?? 3) === sec
                     ? 'bg-white/15 font-medium text-white'
                     : 'text-zinc-400 hover:text-zinc-200'

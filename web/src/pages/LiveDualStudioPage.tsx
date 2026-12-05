@@ -18,6 +18,7 @@ import {
   EyeOff,
   Maximize2,
   MessageSquare,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
@@ -31,6 +32,7 @@ import {
 import { LiveFavoritesPanel } from '../components/live/LiveFavoritesPanel';
 import { LivePlayer, type LivePlayerHandle } from '../components/live/LivePlayer';
 import { LiveShell } from '../components/live/LiveShell';
+import { isIosDevice, isMobileDevice } from '../lib/mobile';
 import { liveApi, subscribeLiveDanmaku } from '../lib/liveApi';
 import {
   ChatDelayQueue,
@@ -717,12 +719,49 @@ export function LiveDualStudioPage() {
     setDraftCrop(null);
   };
 
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
   const handleFullscreen = () => {
     const el = stageRef.current;
     if (!el) return;
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void el.requestFullscreen?.();
+    const orientation = (
+      screen as Screen & {
+        orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
+      }
+    ).orientation;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+      try {
+        orientation?.unlock?.();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const mainVideo = (mix.main === 'a' ? playerARef : playerBRef).current?.getVideo() as
+      | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+      | null;
+    if (typeof el.requestFullscreen === 'function') {
+      void el
+        .requestFullscreen()
+        .then(() => {
+          if (isMobileDevice()) void orientation?.lock?.('landscape').catch(() => {});
+        })
+        .catch(() => {
+          mainVideo?.webkitEnterFullscreen?.();
+        });
+      return;
+    }
+    mainVideo?.webkitEnterFullscreen?.();
   };
+
+  const iosDevice = isIosDevice();
 
   const renderChannelVideo = (key: 'a' | 'b', isMiniSlot: boolean) => {
     const isA = key === 'a';
@@ -949,12 +988,12 @@ export function LiveDualStudioPage() {
                     </div>
                   )}
 
-                  {/* 主画面左上角通道标 */}
+                  {/* 主画面左上角通道标（手机端限宽避免压到右上角全屏按钮） */}
                   {mainKey && (
-                    <div className="pointer-events-none absolute left-3 top-3 z-10 flex items-center gap-2">
-                      <div className="inline-flex h-7 items-center gap-2 rounded-md border border-white/12 bg-[#08090d]/80 px-2.5 text-xs text-zinc-100">
+                    <div className="pointer-events-none absolute left-2.5 top-2.5 z-10 flex max-w-[calc(100%-60px)] items-center gap-1.5 sm:left-3 sm:top-3 sm:gap-2">
+                      <div className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md border border-white/12 bg-[#08090d]/80 px-2 text-xs text-zinc-100 sm:gap-2 sm:px-2.5">
                         <span
-                          className={`inline-flex h-4 items-center rounded px-1 font-mono text-[10px] font-semibold ${
+                          className={`inline-flex h-4 shrink-0 items-center rounded px-1 font-mono text-[10px] font-semibold ${
                             mainKey === 'a'
                               ? 'bg-[#5bb8f5]/20 text-[#5bb8f5]'
                               : 'bg-amber-400/20 text-amber-400'
@@ -962,11 +1001,11 @@ export function LiveDualStudioPage() {
                         >
                           {mainKey.toUpperCase()}
                         </span>
-                        <span className="max-w-[200px] truncate">
+                        <span className="max-w-[96px] truncate sm:max-w-[200px]">
                           {mainKey === 'a' ? resolvedA?.anchorName : resolvedB?.anchorName}
                         </span>
                       </div>
-                      <div className="inline-flex h-7 items-center rounded-md border border-white/12 bg-[#08090d]/80 px-2 font-mono text-[11px] tabular-nums text-amber-400">
+                      <div className="inline-flex h-7 shrink-0 items-center rounded-md border border-white/12 bg-[#08090d]/80 px-2 font-mono text-[11px] tabular-nums text-amber-400">
                         偏移 {offset > 0 ? `+${offset.toFixed(1)}s` : `${offset.toFixed(1)}s`}
                       </div>
                     </div>
@@ -976,23 +1015,27 @@ export function LiveDualStudioPage() {
                   <button
                     type="button"
                     onClick={handleFullscreen}
-                    aria-label="全屏舞台"
-                    className="absolute right-3 top-3 z-10 inline-flex h-8 w-8 items-center justify-center rounded-md border border-white/12 bg-[#08090d]/80 text-zinc-200 hover:bg-[#191c24]"
+                    aria-label={isFullscreen ? '退出全屏' : '全屏舞台'}
+                    className="absolute right-2.5 top-2.5 z-10 inline-flex h-9 w-9 items-center justify-center rounded-md border border-white/12 bg-[#08090d]/80 text-zinc-200 hover:bg-[#191c24] sm:right-3 sm:top-3 sm:h-8 sm:w-8"
                   >
-                    <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    {isFullscreen ? (
+                      <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    ) : (
+                      <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    )}
                   </button>
 
                   {/* 画面滚动合并弹幕 */}
                   {mix.showStageDanmaku && stageBullets.length > 0 && (
-                    <div className="pointer-events-none absolute inset-x-0 top-12 bottom-1/3 z-10 overflow-hidden">
+                    <div className="pointer-events-none absolute inset-x-0 top-11 bottom-1/3 z-10 overflow-hidden sm:top-12">
                       {stageBullets.map(b => (
                         <div
                           key={b.key}
-                          className="absolute right-4 max-w-[72%] truncate text-sm font-medium drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]"
+                          className="absolute left-full whitespace-nowrap text-xs font-medium drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] sm:text-sm"
                           style={{
-                            top: `${b.lane * 28}px`,
+                            top: `${(b.lane % 4) * 24}px`,
                             color: b.color,
-                            animation: 'live-dm-slide 6.5s linear forwards',
+                            animation: 'live-dm-slide 7.5s linear forwards',
                           }}
                         >
                           {b.text}
@@ -1001,7 +1044,7 @@ export function LiveDualStudioPage() {
                     </div>
                   )}
 
-                  {/* 可拖拽 + 可框选裁切 + 可调透明度的画中画小窗 */}
+                  {/* 可拖拽 + 可框选裁切 + 可调透明度的画中画小窗（手机端自动限宽防超出 16:9 舞台） */}
                   {miniKey && (
                     <div
                       ref={miniRef}
@@ -1013,18 +1056,33 @@ export function LiveDualStudioPage() {
                         if (cleanMini) setCleanMini(false);
                       }}
                       style={{
-                        width: editingCrop ? 'min(82%, 520px)' : `${miniPos.width}px`,
+                        width: editingCrop
+                          ? 'min(82%, 520px)'
+                          : `min(${miniPos.width}px, 46%)`,
                         opacity: editingCrop ? 1 : 1 - miniTransparency / 100,
                         ...(editingCrop
                           ? { left: '50%', top: '50%', transform: 'translate(-50%, -50%)' }
                           : miniPos.left >= 0
                             ? { left: `${miniPos.left}px`, top: `${miniPos.top}px` }
-                            : { right: '16px', bottom: '16px' }),
+                            : { right: '10px', bottom: '10px' }),
                       }}
-                      className={`absolute z-20 overflow-hidden rounded-[10px] border border-white/20 bg-[#08090d] shadow-2xl ${
+                      className={`absolute z-20 touch-none overflow-hidden rounded-[10px] border border-white/20 bg-[#08090d] shadow-2xl ${
                         editingCrop ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
                       }`}
                     >
+                      {cleanMini && (
+                        <button
+                          type="button"
+                          onPointerDown={e => e.stopPropagation()}
+                          onClick={e => {
+                            e.stopPropagation();
+                            setCleanMini(false);
+                          }}
+                          className="absolute right-1 top-1 z-30 rounded bg-black/75 px-1.5 py-0.5 text-[10px] text-zinc-200 hover:bg-black"
+                        >
+                          恢复框
+                        </button>
+                      )}
                       {!cleanMini && (
                         <div className="flex h-7 items-center justify-between border-b border-white/[0.08] bg-[#0b0c10]/95 px-2 text-[11px]">
                           <div className="flex min-w-0 items-center gap-1.5">
@@ -1041,7 +1099,7 @@ export function LiveDualStudioPage() {
                               {miniKey === 'a' ? resolvedA?.anchorName : resolvedB?.anchorName}
                             </span>
                           </div>
-                          <span className="font-mono text-[10px] text-zinc-500">
+                          <span className="hidden font-mono text-[10px] text-zinc-500 sm:inline">
                             {editingCrop ? '拖动框选保留区域' : '拖动移动'}
                           </span>
                         </div>
@@ -1052,7 +1110,7 @@ export function LiveDualStudioPage() {
                         onPointerDown={editingCrop ? onCropPointerDown : undefined}
                         onPointerMove={editingCrop ? onCropPointerMove : undefined}
                         onPointerUp={editingCrop ? onCropPointerUp : undefined}
-                        className="relative w-full overflow-hidden bg-black"
+                        className="relative w-full touch-none overflow-hidden bg-black"
                         style={{ aspectRatio: String(miniAspect) }}
                       >
                         {renderChannelVideo(miniKey, true)}
@@ -1222,13 +1280,13 @@ export function LiveDualStudioPage() {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {[-1, -0.5, -0.1].map(step => (
                       <button
                         key={step}
                         type="button"
                         onClick={() => updateOffset(offset + step)}
-                        className="h-7 rounded-md border border-white/[0.08] bg-[#191c24] px-2 font-mono text-xs text-zinc-200 hover:bg-[#212530]"
+                        className="h-8 rounded-md border border-white/[0.08] bg-[#191c24] px-2.5 font-mono text-xs text-zinc-200 hover:bg-[#212530] sm:h-7 sm:px-2"
                       >
                         {step}s
                       </button>
@@ -1239,7 +1297,7 @@ export function LiveDualStudioPage() {
                         pauseLagRef.current = 0;
                         updateOffset(0);
                       }}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.08] bg-[#191c24] px-2 text-xs text-zinc-300 hover:bg-[#212530]"
+                      className="inline-flex h-8 items-center gap-1 rounded-md border border-white/[0.08] bg-[#191c24] px-2.5 text-xs text-zinc-300 hover:bg-[#212530] sm:h-7 sm:px-2"
                     >
                       <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
                       <span>归零</span>
@@ -1249,7 +1307,7 @@ export function LiveDualStudioPage() {
                         key={step}
                         type="button"
                         onClick={() => updateOffset(offset + step)}
-                        className="h-7 rounded-md border border-white/[0.08] bg-[#191c24] px-2 font-mono text-xs text-zinc-200 hover:bg-[#212530]"
+                        className="h-8 rounded-md border border-white/[0.08] bg-[#191c24] px-2.5 font-mono text-xs text-zinc-200 hover:bg-[#212530] sm:h-7 sm:px-2"
                       >
                         +{step}s
                       </button>
@@ -1262,7 +1320,7 @@ export function LiveDualStudioPage() {
                       value={baseBuffer}
                       onChange={e => setBaseBuffer(Number(e.target.value) as 3 | 5 | 8)}
                       aria-label="基础缓冲"
-                      className="h-7 rounded-md border border-white/[0.08] bg-[#191c24] px-2 font-mono text-xs text-zinc-200 focus:outline-none"
+                      className="no-mobile-zoom-guard h-8 rounded-md border border-white/[0.08] bg-[#191c24] px-2 font-mono text-xs text-zinc-200 focus:outline-none sm:h-7"
                     >
                       <option value={3}>3s</option>
                       <option value={5}>5s</option>
@@ -1292,17 +1350,19 @@ export function LiveDualStudioPage() {
                       )}
                       <span>总音 {mutedAll ? '静音' : `${mix.masterVolume}%`}</span>
                     </button>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={mix.masterVolume}
-                      onChange={e =>
-                        setMix(prev => ({ ...prev, masterVolume: Number(e.target.value) }))
-                      }
-                      aria-label="总音量"
-                      className="h-1 w-16 accent-amber-400"
-                    />
+                    {!iosDevice && (
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={mix.masterVolume}
+                        onChange={e =>
+                          setMix(prev => ({ ...prev, masterVolume: Number(e.target.value) }))
+                        }
+                        aria-label="总音量"
+                        className="h-1 w-16 accent-amber-400"
+                      />
+                    )}
                   </div>
                 </div>
 
@@ -1319,7 +1379,7 @@ export function LiveDualStudioPage() {
                   return (
                     <div
                       key={key}
-                      className="flex items-center gap-2.5 rounded-lg border border-white/[0.08] bg-[#191c24] px-2.5 py-2"
+                      className="flex flex-wrap items-center gap-2 rounded-lg border border-white/[0.08] bg-[#191c24] px-2.5 py-2 sm:flex-nowrap sm:gap-2.5"
                     >
                       <span
                         className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded font-mono text-[11px] font-semibold ${
@@ -1331,7 +1391,7 @@ export function LiveDualStudioPage() {
                         {key.toUpperCase()}
                       </span>
 
-                      <div className="min-w-0 flex-1">
+                      <div className="min-w-[120px] flex-1">
                         <div className="truncate text-xs font-medium text-zinc-100">
                           {resolved?.anchorName || roomRef?.anchorName || `未选择 ${key.toUpperCase()} 路`}
                         </div>
@@ -1353,7 +1413,7 @@ export function LiveDualStudioPage() {
                                 );
                               }
                             }}
-                            className="mt-0.5 h-5 rounded bg-[#12141a] px-1 font-mono text-[10px] text-zinc-400 focus:outline-none"
+                            className="no-mobile-zoom-guard mt-1 h-7 rounded bg-[#12141a] px-1.5 font-mono text-[11px] text-zinc-300 focus:outline-none sm:mt-0.5 sm:h-5 sm:px-1 sm:text-[10px] sm:text-zinc-400"
                           >
                             {resolved.qualities.map(q => (
                               <option key={q.value} value={q.value}>
@@ -1364,18 +1424,20 @@ export function LiveDualStudioPage() {
                         )}
                       </div>
 
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={volume}
-                        onChange={e => {
-                          const v = Number(e.target.value);
-                          setMix(prev => (isA ? { ...prev, volumeA: v } : { ...prev, volumeB: v }));
-                        }}
-                        aria-label={`${key.toUpperCase()} 路音量`}
-                        className="h-1 w-20 accent-zinc-200"
-                      />
+                      {!iosDevice && (
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={volume}
+                          onChange={e => {
+                            const v = Number(e.target.value);
+                            setMix(prev => (isA ? { ...prev, volumeA: v } : { ...prev, volumeB: v }));
+                          }}
+                          aria-label={`${key.toUpperCase()} 路音量`}
+                          className="h-1 w-20 accent-zinc-200"
+                        />
+                      )}
 
                       <div className="flex items-center gap-1">
                         <button
@@ -1625,7 +1687,7 @@ export function LiveDualStudioPage() {
       )}
 
       {toast && (
-        <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191c24] px-3.5 py-2 text-xs text-zinc-100 shadow-lg">
+        <div className="safe-toast-play fixed left-1/2 z-50 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191c24] px-3.5 py-2 text-xs text-zinc-100 shadow-lg">
           {toast}
         </div>
       )}

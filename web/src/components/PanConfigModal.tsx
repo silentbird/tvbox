@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
   ExternalLink,
   HardDrive,
   KeyRound,
@@ -12,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { isMobileDevice, useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import { PAN_CONFIG_LIST, PAN_CONFIG_MAP, type PanConfigMeta } from '../lib/panConfig';
 import type { PanProvider } from '../lib/sourceRanking';
 
@@ -368,23 +370,30 @@ export function PanConfigModal({
     window.open('/website', '_blank', 'noopener,noreferrer');
   };
 
+  useBodyScrollLock(open);
+  useEscapeKey(open, onClose);
+
   if (!open) return null;
 
   const hasQr = meta.qrOptions.length > 0;
   const hasManual = meta.manualFields.length > 0;
   const activeQrOption = meta.qrOptions.find(o => o.id === selectedQrId) ?? meta.qrOptions[0];
+  const mobile = isMobileDevice();
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
-        className="safe-bottom flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
+        className="safe-bottom flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
         onClick={e => e.stopPropagation()}
       >
+        <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-white/15 sm:hidden" />
         {/* 顶部标题栏 */}
-        <div className="flex items-center justify-between border-b border-white/8 px-5 py-4">
+        <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-400/15 text-amber-300 ring-1 ring-amber-400/30">
               <HardDrive className="h-4 w-4" strokeWidth={1.75} />
@@ -403,7 +412,7 @@ export function PanConfigModal({
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
             aria-label="关闭"
           >
             <X className="h-4 w-4" />
@@ -411,9 +420,9 @@ export function PanConfigModal({
         </div>
 
         {/* 内容滚动区 */}
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">
           {/* 网盘切换条 */}
-          <div className="flex gap-1.5 overflow-x-auto pb-1">
+          <div className="scroll-fade-r no-scrollbar flex gap-1.5 overflow-x-auto pb-1 pr-4 sm:pr-0">
             {PAN_CONFIG_LIST.map(item => {
               const st = item.catNodeKey ? providerStatuses[item.catNodeKey] : undefined;
               const isSelected = item.provider === selectedProvider;
@@ -653,19 +662,50 @@ export function PanConfigModal({
                   {qrTask?.msg || activeQrOption?.hint}
                 </p>
 
-                <button
-                  type="button"
-                  disabled={qrLoading || Boolean(statusError)}
-                  onClick={() => void handleStartQr()}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 transition hover:bg-amber-300 disabled:opacity-50"
-                >
-                  {qrLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <QrCode className="h-3.5 w-3.5" />
+                {mobile && (
+                  <p className="max-w-xs rounded-lg border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-[11px] leading-relaxed text-sky-200/90">
+                    手机端可保存/截屏下方二维码后在 {meta.shortLabel} App 内选择「相册扫码」
+                    {hasManual ? '，或直接切换到「手动填写」粘贴 Cookie。' : '。'}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    disabled={qrLoading || Boolean(statusError)}
+                    onClick={() => void handleStartQr()}
+                    className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 transition hover:bg-amber-300 disabled:opacity-50 sm:h-9"
+                  >
+                    {qrLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <QrCode className="h-3.5 w-3.5" />
+                    )}
+                    {qrTask ? '刷新二维码' : `生成${meta.shortLabel}登录二维码`}
+                  </button>
+
+                  {qrTask?.qrImage && qrTask.status !== 'expired' && (
+                    <a
+                      href={qrTask.qrImage}
+                      download={`${meta.provider}-qr.png`}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.06] px-3.5 text-xs font-medium text-zinc-100 hover:bg-white/12 sm:h-9"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      保存二维码
+                    </a>
                   )}
-                  {qrTask ? '刷新二维码' : `生成${meta.shortLabel}登录二维码`}
-                </button>
+
+                  {mobile && hasManual && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('manual')}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-3.5 text-xs text-zinc-200 hover:bg-white/10 sm:h-9"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                      改用手动填写
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -682,20 +722,22 @@ export function PanConfigModal({
                       </span>
                       <input
                         type="text"
+                        autoComplete="username"
                         value={pan123Account}
                         onChange={e => setPan123Account(e.target.value)}
                         placeholder="输入 123 云盘登录账号"
-                        className="h-9 w-full rounded-lg border border-white/10 bg-black/30 px-3 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+                        className="h-10 w-full rounded-lg border border-white/10 bg-black/30 px-3 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none sm:h-9 sm:text-xs"
                       />
                     </label>
                     <label className="block">
                       <span className="mb-1 block text-xs font-medium text-zinc-300">密码</span>
                       <input
                         type="password"
+                        autoComplete="current-password"
                         value={pan123Password}
                         onChange={e => setPan123Password(e.target.value)}
                         placeholder="输入 123 云盘密码"
-                        className="h-9 w-full rounded-lg border border-white/10 bg-black/30 px-3 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+                        className="h-10 w-full rounded-lg border border-white/10 bg-black/30 px-3 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none sm:h-9 sm:text-xs"
                       />
                     </label>
                   </div>

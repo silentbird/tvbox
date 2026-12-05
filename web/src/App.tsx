@@ -1,8 +1,9 @@
 import { lazy, Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2 } from 'lucide-react';
+import { Loader2, RefreshCw, WifiOff } from 'lucide-react';
 import { api } from './lib/api';
+import { useOnlineStatus } from './lib/mobile';
 import { AuthGate } from './components/AuthGate';
 import { BackgroundScanDock } from './components/BackgroundScanDock';
 import { MobileBottomNav, Navbar } from './components/Navbar';
@@ -47,14 +48,27 @@ function RouteFallback() {
 
 function AppShell() {
   const { pathname } = useLocation();
+  const isOnline = useOnlineStatus();
   const isPlayRoute =
     pathname.startsWith('/play/') ||
     pathname.startsWith('/live/watch/') ||
     pathname.startsWith('/live/studio');
+  const isVodPlayRoute = pathname.startsWith('/play/');
 
   return (
     <div className="cinebox-app-shell min-h-[100dvh] bg-[#0b0c10] text-zinc-100">
-      <Navbar />
+      <div className={isVodPlayRoute ? 'hidden sm:block' : undefined}>
+        <Navbar />
+      </div>
+      {!isOnline && (
+        <div
+          role="status"
+          className="flex items-center justify-center gap-2 border-b border-amber-400/25 bg-amber-500/15 px-4 py-2 text-xs text-amber-200"
+        >
+          <WifiOff className="h-3.5 w-3.5 shrink-0" />
+          <span>当前网络已断开，恢复连接后将自动继续</span>
+        </div>
+      )}
       <main className={isPlayRoute ? 'safe-bottom' : 'pb-mobile-nav'}>
         <Suspense fallback={<RouteFallback />}>
           <Routes>
@@ -83,7 +97,13 @@ function AppShell() {
 
 export function App() {
   const queryClient = useQueryClient();
-  const { data: auth, isLoading } = useQuery({
+  const {
+    data: auth,
+    isLoading,
+    isError,
+    refetch,
+    isFetching,
+  } = useQuery({
     queryKey: ['auth', 'status'],
     queryFn: api.authStatus,
     staleTime: 60_000,
@@ -93,6 +113,31 @@ export function App() {
     return (
       <div className="flex min-h-[100dvh] items-center justify-center bg-[#0b0c10]">
         <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
+      </div>
+    );
+  }
+
+  if (isError && !auth) {
+    return (
+      <div className="safe-top safe-bottom flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-[#0b0c10] px-6 text-center">
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-400/25 bg-amber-400/10 text-amber-300">
+          <WifiOff className="h-6 w-6" />
+        </div>
+        <div className="max-w-xs space-y-1.5">
+          <h1 className="text-base font-semibold text-white">无法连接到 CineBox 服务</h1>
+          <p className="text-xs leading-relaxed text-zinc-400">
+            请确认手机与服务处于同一网络，或检查服务端是否已启动后重试。
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void refetch()}
+          disabled={isFetching}
+          className="inline-flex h-11 items-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} />
+          {isFetching ? '正在重连…' : '重新连接'}
+        </button>
       </div>
     );
   }

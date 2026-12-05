@@ -212,7 +212,31 @@ export function LiveLobbyPage() {
         </form>
       }
     >
-      <div className="flex flex-col gap-6">
+      <div className="flex flex-col gap-5 sm:gap-6">
+        {/* 移动端搜索框置顶，避免被收藏主播挤出首屏 */}
+        <form onSubmit={handleSearchSubmit} className="flex gap-2 sm:hidden">
+          <div className="relative flex-1">
+            <Search
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
+              strokeWidth={1.5}
+            />
+            <input
+              type="search"
+              enterKeyHint="search"
+              value={searchDraft}
+              onChange={e => setSearchDraft(e.target.value)}
+              placeholder="搜索主播或房间"
+              className="h-10 w-full rounded-lg border border-white/[0.08] bg-[#12141a] pl-9 pr-3 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-white/20 focus:outline-none"
+            />
+          </div>
+          <button
+            type="submit"
+            className="h-10 shrink-0 rounded-lg bg-zinc-100 px-4 text-sm font-medium text-[#0b0c10]"
+          >
+            搜索
+          </button>
+        </form>
+
         {/* 顶部直达输入条 */}
         <form
           onSubmit={handleDirectSubmit}
@@ -228,14 +252,14 @@ export function LiveLobbyPage() {
                 if (directError) setDirectError('');
               }}
               placeholder="粘贴 B 站房间号，或虎牙 / 斗鱼 / B 站直播间完整链接直达播放"
-              className="h-8 w-full bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+              className="h-9 w-full bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none sm:h-8"
             />
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-end gap-2">
             {directError && <span className="px-2 text-xs text-red-400">{directError}</span>}
             <button
               type="submit"
-              className="h-8 shrink-0 rounded-lg border border-white/10 bg-[#191c24] px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#212530]"
+              className="h-9 shrink-0 rounded-lg border border-white/10 bg-[#191c24] px-3.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#212530] sm:h-8 sm:px-3"
             >
               解析进入
             </button>
@@ -327,32 +351,9 @@ export function LiveLobbyPage() {
           </section>
         </div>
 
-        {/* 移动端搜索框 */}
-        <form onSubmit={handleSearchSubmit} className="flex gap-2 sm:hidden">
-          <div className="relative flex-1">
-            <Search
-              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
-              strokeWidth={1.5}
-            />
-            <input
-              type="search"
-              value={searchDraft}
-              onChange={e => setSearchDraft(e.target.value)}
-              placeholder="搜索主播或房间"
-              className="h-10 w-full rounded-lg border border-white/[0.08] bg-[#12141a] pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-white/20 focus:outline-none"
-            />
-          </div>
-          <button
-            type="submit"
-            className="h-10 shrink-0 rounded-lg bg-zinc-100 px-4 text-sm font-medium text-[#0b0c10]"
-          >
-            搜索
-          </button>
-        </form>
-
         {/* 平台与分区筛选条 */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-1 rounded-[10px] border border-white/[0.08] bg-[#12141a] p-1">
+          <div className="no-scrollbar inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-[10px] border border-white/[0.08] bg-[#12141a] p-1">
             {PLATFORM_TABS.map(tab => (
               <button
                 key={tab.id}
@@ -361,7 +362,7 @@ export function LiveLobbyPage() {
                   setPlatform(tab.id);
                   setPage(1);
                 }}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors ${
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors sm:h-7 ${
                   platform === tab.id
                     ? 'bg-[#191c24] text-zinc-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
                     : 'text-zinc-400 hover:text-zinc-200'
@@ -539,7 +540,13 @@ export function LiveLobbyPage() {
                     </div>
 
                     <div className="flex flex-1 flex-col justify-between gap-3 p-3.5">
-                      <div className="flex items-start gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate(`/live/watch/${room.platform}/${encodeURIComponent(room.roomId)}`)
+                        }
+                        className="flex items-start gap-2.5 text-left"
+                      >
                         <div className="h-8 w-8 shrink-0 overflow-hidden rounded-lg border border-white/[0.08] bg-[#08090d]">
                           {avatarSrc ? (
                             <img
@@ -572,13 +579,13 @@ export function LiveLobbyPage() {
                             )}
                           </div>
                         </div>
-                      </div>
+                      </button>
 
                       <div className="flex items-center gap-1.5 border-t border-white/[0.06] pt-2.5">
                         <button
                           type="button"
                           onClick={() => handleAddToMulti(room)}
-                          className="h-7 flex-1 rounded-md border border-white/[0.08] bg-[#191c24] px-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/15 hover:bg-[#212530]"
+                          className="h-9 flex-1 rounded-md border border-white/[0.08] bg-[#191c24] px-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/15 hover:bg-[#212530] sm:h-7"
                         >
                           + 多屏
                         </button>
@@ -586,7 +593,7 @@ export function LiveLobbyPage() {
                           type="button"
                           onClick={() => handleAssignDual('a', room)}
                           title="设为双房合并 A 路（通常为二路解说）"
-                          className="h-7 rounded-md border border-white/[0.08] bg-[#191c24] px-2 font-mono text-xs text-[#5bb8f5] transition-colors hover:border-[#5bb8f5]/40 hover:bg-[#212530]"
+                          className="h-9 rounded-md border border-white/[0.08] bg-[#191c24] px-2.5 font-mono text-xs text-[#5bb8f5] transition-colors hover:border-[#5bb8f5]/40 hover:bg-[#212530] sm:h-7 sm:px-2"
                         >
                           设 A
                         </button>
@@ -594,7 +601,7 @@ export function LiveLobbyPage() {
                           type="button"
                           onClick={() => handleAssignDual('b', room)}
                           title="设为双房合并 B 路（通常为主画面）"
-                          className="h-7 rounded-md border border-white/[0.08] bg-[#191c24] px-2 font-mono text-xs text-amber-400 transition-colors hover:border-amber-400/40 hover:bg-[#212530]"
+                          className="h-9 rounded-md border border-white/[0.08] bg-[#191c24] px-2.5 font-mono text-xs text-amber-400 transition-colors hover:border-amber-400/40 hover:bg-[#212530] sm:h-7 sm:px-2"
                         >
                           设 B
                         </button>
@@ -603,7 +610,7 @@ export function LiveLobbyPage() {
                           onClick={() => toggleFavoriteMut.mutate(room)}
                           title={isFav ? '取消收藏' : '收藏主播'}
                           aria-label={isFav ? '取消收藏' : '收藏主播'}
-                          className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                          className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition-colors sm:h-7 sm:w-7 ${
                             isFav
                               ? 'border-amber-400/35 bg-amber-400/10 text-amber-400'
                               : 'border-white/[0.08] bg-[#191c24] text-zinc-400 hover:border-white/15 hover:text-zinc-100'
@@ -658,7 +665,7 @@ export function LiveLobbyPage() {
       </div>
 
       {toast && (
-        <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191c24] px-3.5 py-2 text-xs text-zinc-100 shadow-lg">
+        <div className="safe-toast-nav fixed left-1/2 z-50 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191c24] px-3.5 py-2 text-xs text-zinc-100 shadow-lg">
           {toast}
         </div>
       )}

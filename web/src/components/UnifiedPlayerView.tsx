@@ -3,21 +3,35 @@ import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
 import type AVPlayer from '@libmedia/avplayer';
 import {
+  Activity,
   Loader2,
   Maximize,
+  MessageSquareText,
   Minimize,
   Monitor,
+  MoreHorizontal,
   Pause,
   Play,
   SkipForward,
   Tv,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { loadAVPlayer } from '../lib/loadAvPlayer';
+import { isMobileDevice, useBodyScrollLock } from '../lib/mobile';
 import { getDesktopShell, type DesktopMpvBounds } from '../lib/nativeShellBridge';
 import { formatDuration } from '../lib/player';
+import {
+  evaluateTelemetry,
+  formatBufferSec,
+  formatSpeedBps,
+  type PlayerTelemetrySnapshot,
+  type TelemetrySpeedSource,
+} from '../lib/playerTelemetry';
 import type { DanmakuItem, DanmakuSettings, SubtitleTrack } from '../lib/types';
+
+export type { PlayerTelemetrySnapshot };
 
 export type PlayerEngineKind = 'native' | 'wasm' | 'mpv';
 
@@ -41,6 +55,18 @@ export interface UnifiedPlayerViewProps {
   streamKind: 'auto' | 'hls' | 'flv' | 'dash' | 'native';
   /** 源文件名扩展名提示（如 mkv / mp4 / flv / ts），供前端 WASM 解封装器识别无后缀网盘直链 */
   fileExtHint?: string;
+  /** 片源文件体积（字节），用于原生直连播放时估算实时码率与拉流速率 */
+  fileSizeBytes?: number;
+  /** 片源标称帧率（如 60 / 24），用于判断是否掉帧 */
+  sourceFps?: number;
+  /** 传输链路展示文案（如 "扩展直连 · 0 流量"） */
+  routeLabel?: string;
+  /** 外部受控：是否展开右上角「实时播放状态」浮层 */
+  showStatsPanel?: boolean;
+  /** 外部受控：切换「实时播放状态」浮层开关 */
+  onToggleStatsPanel?: () => void;
+  /** 每秒上报一次实时播放状态（网速、缓冲、解码/转码与掉帧诊断） */
+  onTelemetry?: (snapshot: PlayerTelemetrySnapshot) => void;
   title?: string;
   poster?: string;
   initialTime?: number;
@@ -48,7 +74,9 @@ export interface UnifiedPlayerViewProps {
   subs?: SubtitleTrack[];
   danmaku?: DanmakuItem[];
   danmakuSettings?: DanmakuSettings;
-  /** 安卓壳环境下的一键唤起原生 Media3 播放器回调 */
+  /** 播放器内部弹幕开关切换（移动端/全屏下无需退出即可开关弹幕） */
+  onToggleDanmaku?: () => void;
+  /** 移动客户端壳（Android / iOS）环境下的一键唤起原生硬解播放器回调 */
   onLaunchNativePlayer?: () => void;
   onEngineChange?: (engine: PlayerEngineKind, reason?: string) => void;
   onMediaInfo?: (info: PlayerMediaInfo) => void;
@@ -104,6 +132,85 @@ const FIT_OPTIONS: { value: VideoFitMode; label: string; desc: string }[] = [
 function formatPlaybackRate(rate: number): string {
   const rounded = Math.round(rate * 100) / 100;
   return Number.isInteger(rounded) ? `${rounded.toFixed(1)}x` : `${rounded}x`;
+}
+
+function getVideoActiveBufferEnd(video: HTMLVideoElement): number {
+  const cur = video.currentTime || 0;
+  const ranges = video.buffered;
+  for (let i = 0; i < ranges.length; i += 1) {
+    const start = ranges.start(i);
+    const end = ranges.end(i);
+    if (cur >= start - 0.5 && cur <= end + 0.5) {
+      return end;
+    }
+  }
+  if (ranges.length > 0) {
+    const lastEnd = ranges.end(ranges.length - 1);
+    if (lastEnd >= cur) return lastEnd;
+  }
+  return cur;
+}
+
+function TelemetrySparkline({
+  series,
+  avgBitrateBps,
+  tone,
+}: {
+  series: number[];
+  avgBitrateBps: number | null;
+  tone: 'ok' | 'warn' | 'bad';
+}) {
+  const stroke = tone === 'bad' ? '#f87171' : tone === 'warn' ? '#fbbf24' : '#34d399';
+  if (series.length < 2) {
+    return (
+      <div className="flex h-9 items-center justify-center text-[10px] text-zinc-500">
+        正在采样拉流速率…
+      </div>
+    );
+  }
+  const w = 260;
+  const h = 36;
+  const pad = 3;
+  const maxVal = Math.max(
+    ...series,
+    avgBitrateBps ? avgBitrateBps * 1.25 : 0,
+    256 * 1024,
+  );
+  const pts = series.map((v, idx) => {
+    const x = (idx / (series.length - 1)) * w;
+    const y = h - pad - Math.min(1, Math.max(0, v) / maxVal) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const areaPts = `0,${h} ${pts.join(' ')} ${w},${h}`;
+  const needY =
+    avgBitrateBps && avgBitrateBps > 0
+      ? h - pad - Math.min(1, avgBitrateBps / maxVal) * (h - pad * 2)
+      : null;
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="block h-9 w-full" preserveAspectRatio="none">
+      {needY !== null && (
+        <line
+          x1="0"
+          y1={needY.toFixed(1)}
+          x2={w}
+          y2={needY.toFixed(1)}
+          stroke="rgba(252,211,77,0.55)"
+          strokeWidth="1"
+          strokeDasharray="3 3"
+        />
+      )}
+      <polygon points={areaPts} fill={stroke} fillOpacity="0.14" />
+      <polyline
+        points={pts.join(' ')}
+        fill="none"
+        stroke={stroke}
+        strokeWidth="1.75"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
 }
 
 const VIDEO_CODEC_NAME_MAP: Record<number, string> = {
@@ -368,6 +475,12 @@ export function UnifiedPlayerView({
   headers,
   streamKind,
   fileExtHint,
+  fileSizeBytes,
+  sourceFps,
+  routeLabel,
+  showStatsPanel,
+  onToggleStatsPanel,
+  onTelemetry,
   title,
   poster,
   initialTime = 0,
@@ -375,6 +488,7 @@ export function UnifiedPlayerView({
   subs = [],
   danmaku = [],
   danmakuSettings,
+  onToggleDanmaku,
   onLaunchNativePlayer,
   onEngineChange,
   onMediaInfo,
@@ -415,9 +529,55 @@ export function UnifiedPlayerView({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [hoverTime, setHoverTime] = useState<{ ratio: number; sec: number } | null>(null);
-  const [openMenu, setOpenMenu] = useState<'none' | 'fit' | 'speed' | 'audio' | 'sub'>('none');
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [gestureSeek, setGestureSeek] = useState<{ targetSec: number; deltaSec: number } | null>(null);
+  const [openMenu, setOpenMenu] = useState<'none' | 'fit' | 'speed' | 'audio' | 'sub' | 'more'>('none');
   const [toastText, setToastText] = useState<string | null>(null);
   const [longPress2x, setLongPress2x] = useState(false);
+  const [internalStatsOpen, setInternalStatsOpen] = useState(false);
+  const [telemetry, setTelemetry] = useState<PlayerTelemetrySnapshot | null>(null);
+  const danmakuStateRef = useRef<{
+    nextIdx: number;
+    lastTimeSec: number;
+    seq: number;
+    active: ActiveDanmaku[];
+  }>({ nextIdx: 0, lastTimeSec: -1, seq: 0, active: [] });
+  const touchGestureRef = useRef<{
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    startTimeSec: number;
+    mode: 'none' | 'pending' | 'seek' | 'longpress';
+    longPressTimer: number | null;
+    savedRate: number;
+    lastTapAt: number;
+    lastTapZone: 'left' | 'center' | 'right' | null;
+    singleTapTimer: number | null;
+    targetSec: number;
+  }>({
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    startTimeSec: 0,
+    mode: 'none',
+    longPressTimer: null,
+    savedRate: 1,
+    lastTapAt: 0,
+    lastTapZone: null,
+    singleTapTimer: null,
+    targetSec: 0,
+  });
+  const scrubTrackRef = useRef<HTMLDivElement | null>(null);
+  const scrubDraggingRef = useRef(false);
+
+  const statsPanelOpen = showStatsPanel ?? internalStatsOpen;
+  const toggleStatsPanel = useCallback(() => {
+    if (onToggleStatsPanel) {
+      onToggleStatsPanel();
+    } else {
+      setInternalStatsOpen(v => !v);
+    }
+  }, [onToggleStatsPanel]);
 
   const [audioTracks, setAudioTracks] = useState<InternalAudioTrack[]>([]);
   const [selectedAudioId, setSelectedAudioId] = useState<number>(-1);
@@ -439,6 +599,13 @@ export function UnifiedPlayerView({
   const fitModeRef = useRef<VideoFitMode>('contain');
   const volumeRef = useRef(0.9);
   const mutedRef = useRef(false);
+  const loadingRef = useRef(true);
+  const bufferedEndRef = useRef(0);
+  const fileSizeBytesRef = useRef<number | undefined>(fileSizeBytes);
+  const sourceFpsRef = useRef<number | undefined>(sourceFps);
+  const hlsSpeedSampleRef = useRef<{ bps: number; at: number } | null>(null);
+  const mpegtsSpeedSampleRef = useRef<{ bps: number; at: number } | null>(null);
+  const hlsBitrateBpsRef = useRef<number | null>(null);
 
   currentTimeRef.current = currentTime;
   durationRef.current = duration;
@@ -447,10 +614,15 @@ export function UnifiedPlayerView({
   fitModeRef.current = fitMode;
   volumeRef.current = volume;
   mutedRef.current = muted;
+  loadingRef.current = loading;
+  bufferedEndRef.current = bufferedEnd;
+  fileSizeBytesRef.current = fileSizeBytes;
+  sourceFpsRef.current = sourceFps;
 
   const callbacksRef = useRef({
     onEngineChange,
     onMediaInfo,
+    onTelemetry,
     onReady,
     onTimeTick,
     onProgress,
@@ -462,6 +634,7 @@ export function UnifiedPlayerView({
   callbacksRef.current = {
     onEngineChange,
     onMediaInfo,
+    onTelemetry,
     onReady,
     onTimeTick,
     onProgress,
@@ -658,6 +831,13 @@ export function UnifiedPlayerView({
       if (!disposed) setLoading(true);
     };
 
+    const onBufferProgress = () => {
+      if (disposed) return;
+      if (video.buffered.length > 0) {
+        setBufferedEnd(getVideoActiveBufferEnd(video));
+      }
+    };
+
     const onTimeUpdate = () => {
       if (disposed) return;
       const sec = video.currentTime || 0;
@@ -665,7 +845,7 @@ export function UnifiedPlayerView({
       reportTime(sec, dur);
 
       if (video.buffered.length > 0) {
-        setBufferedEnd(video.buffered.end(video.buffered.length - 1));
+        setBufferedEnd(getVideoActiveBufferEnd(video));
       }
 
       // 静默检测「有画无声」（如 MKV 内 AC-3 / E-AC-3 / DTS / TrueHD 音轨导致 Chrome 解出 0 音频字节）
@@ -714,6 +894,7 @@ export function UnifiedPlayerView({
     video.addEventListener('playing', onPlaying);
     video.addEventListener('pause', onPause);
     video.addEventListener('waiting', onWaiting);
+    video.addEventListener('progress', onBufferProgress);
     video.addEventListener('timeupdate', onTimeUpdate);
     video.addEventListener('ended', onEndedEvent);
     video.addEventListener('error', onErrorEvent);
@@ -733,11 +914,12 @@ export function UnifiedPlayerView({
         if (Hls.isSupported()) {
           let netRetries = 0;
           let mediaRetries = 0;
+          const mobile = isMobileDevice();
           const hls = new Hls({
             enableWorker: true,
             lowLatencyMode: false,
-            backBufferLength: 60,
-            maxBufferLength: 60,
+            backBufferLength: mobile ? 20 : 60,
+            maxBufferLength: mobile ? 30 : 60,
             manifestLoadingMaxRetry: 1,
             levelLoadingMaxRetry: 1,
           });
@@ -748,6 +930,9 @@ export function UnifiedPlayerView({
             if (disposed) return;
             const lvl = hls.levels[data.level];
             if (!lvl) return;
+            if (lvl.bitrate && lvl.bitrate > 0) {
+              hlsBitrateBpsRef.current = lvl.bitrate / 8;
+            }
             callbacksRef.current.onMediaInfo?.({
               width: lvl.width || video.videoWidth || 0,
               height: lvl.height || video.videoHeight || 0,
@@ -757,6 +942,17 @@ export function UnifiedPlayerView({
               audioCodec: normalizeHlsCodec(lvl.audioCodec),
               fps: lvl.frameRate && lvl.frameRate > 0 ? Math.round(lvl.frameRate) : undefined,
             });
+          });
+          hls.on(Hls.Events.FRAG_LOADED, (_ev, data) => {
+            if (disposed) return;
+            const stats = data.frag?.stats;
+            if (stats && stats.loaded > 0) {
+              const durMs = Math.max(1, (stats.loading?.end || 0) - (stats.loading?.start || 0));
+              const bps = (stats.loaded * 1000) / durMs;
+              if (Number.isFinite(bps) && bps > 0) {
+                hlsSpeedSampleRef.current = { bps, at: performance.now() };
+              }
+            }
           });
           hls.on(Hls.Events.ERROR, (_ev, data) => {
             if (!data.fatal || disposed) return;
@@ -788,6 +984,13 @@ export function UnifiedPlayerView({
             isLive: false,
           });
           mpegtsRef.current = player;
+          player.on(mpegts.Events.STATISTICS_INFO, info => {
+            if (disposed) return;
+            const kbPerSec = Number((info as { speed?: number } | null)?.speed ?? 0);
+            if (Number.isFinite(kbPerSec) && kbPerSec >= 0) {
+              mpegtsSpeedSampleRef.current = { bps: kbPerSec * 1024, at: performance.now() };
+            }
+          });
           player.on(mpegts.Events.ERROR, (_type, detail) => {
             handleNativeFailure(`流加载失败 (${String(detail)})`, true);
           });
@@ -811,6 +1014,7 @@ export function UnifiedPlayerView({
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('pause', onPause);
       video.removeEventListener('waiting', onWaiting);
+      video.removeEventListener('progress', onBufferProgress);
       video.removeEventListener('timeupdate', onTimeUpdate);
       video.removeEventListener('ended', onEndedEvent);
       video.removeEventListener('error', onErrorEvent);
@@ -1194,6 +1398,287 @@ export function UnifiedPlayerView({
     };
   }, [engine, url, rawUrl, headers, title, subs, introSkipSec, reportTime, showToast]);
 
+  // 实时播放状态采样器（每秒采集拉流速度、前方缓冲、帧率与丢帧，并生成瓶颈诊断）
+  useEffect(() => {
+    if (!url) return;
+    hlsSpeedSampleRef.current = null;
+    mpegtsSpeedSampleRef.current = null;
+    hlsBitrateBpsRef.current = null;
+    setTelemetry(null);
+
+    let lastTickMs = performance.now();
+    let prevBufEnd: number | null = null;
+    let prevCurTime: number | null = null;
+    let prevDecodedBytes: number | null = null;
+    let prevTotalFrames: number | null = null;
+    let prevDroppedFrames: number | null = null;
+    let prevWasmReceiveBytes: number | null = null;
+    let smoothedSpeedBps: number | null = null;
+    let inferredAvgBitrateBps: number | null = null;
+    let stallStartMs: number | null = null;
+    let history: number[] = [];
+
+    const sampleOnce = () => {
+      const now = performance.now();
+      const dt = Math.max(0.25, (now - lastTickMs) / 1000);
+      lastTickMs = now;
+
+      const isLoading = loadingRef.current;
+      const isPaused = pausedRef.current;
+      if (isLoading) {
+        if (stallStartMs === null) stallStartMs = now;
+      } else {
+        stallStartMs = null;
+      }
+      const stallDurationSec = stallStartMs !== null ? (now - stallStartMs) / 1000 : 0;
+
+      const durSec = durationRef.current;
+      const fSize = fileSizeBytesRef.current;
+      const srcFps = sourceFpsRef.current && sourceFpsRef.current > 0 ? sourceFpsRef.current : null;
+
+      let avgBitrateBps: number | null =
+        fSize && fSize > 0 && durSec > 10
+          ? fSize / durSec
+          : hlsBitrateBpsRef.current || inferredAvgBitrateBps;
+
+      let rawSpeedBps: number | null = null;
+      let speedSource: TelemetrySpeedSource = 'none';
+      let speedEstimated = false;
+      let bufferIdleFull = false;
+      let bufferAheadSec = 0;
+      let currentFps: number | null = null;
+      let totalFrames = prevTotalFrames ?? 0;
+      let droppedFrames = prevDroppedFrames ?? 0;
+      let recentDropRate = 0;
+      let networkStateLabel = isLoading ? '拉流等待中' : '播放中';
+
+      if (engine === 'native') {
+        const video = videoRef.current;
+        if (video) {
+          const curTime = video.currentTime || 0;
+          const activeBufEnd = getVideoActiveBufferEnd(video);
+          bufferAheadSec = Math.max(0, activeBufEnd - curTime);
+          if (video.buffered.length > 0 && Math.abs(activeBufEnd - bufferedEndRef.current) > 0.25) {
+            setBufferedEnd(activeBufEnd);
+          }
+
+          if (video.networkState === 0) {
+            networkStateLabel = '初始化连接';
+          } else if (video.networkState === 1) {
+            networkStateLabel = bufferAheadSec >= 12 ? '缓冲充足' : '连接空闲';
+          } else if (video.networkState === 2) {
+            networkStateLabel = isLoading ? '网络拉流等待' : '正在缓冲';
+          } else if (video.networkState === 3) {
+            networkStateLabel = '无可用媒体源';
+          }
+
+          bufferIdleFull = video.networkState === 1 && bufferAheadSec >= 12 && !isLoading;
+
+          const extVideo = video as HTMLVideoElement & {
+            webkitVideoDecodedByteCount?: number;
+            webkitAudioDecodedByteCount?: number;
+          };
+          const vBytes = extVideo.webkitVideoDecodedByteCount;
+          const aBytes = extVideo.webkitAudioDecodedByteCount;
+          let decodedRateBps: number | null = null;
+          if (typeof vBytes === 'number' || typeof aBytes === 'number') {
+            const totalDec = (vBytes || 0) + (aBytes || 0);
+            if (prevDecodedBytes !== null && totalDec >= prevDecodedBytes) {
+              const dDec = totalDec - prevDecodedBytes;
+              decodedRateBps = dDec / dt;
+              if (
+                prevCurTime !== null &&
+                !isPaused &&
+                !isLoading &&
+                curTime - prevCurTime >= 0.35 &&
+                curTime - prevCurTime <= 3.0 &&
+                dDec > 0
+              ) {
+                const instAvg = dDec / (curTime - prevCurTime);
+                inferredAvgBitrateBps =
+                  inferredAvgBitrateBps === null
+                    ? instAvg
+                    : inferredAvgBitrateBps * 0.75 + instAvg * 0.25;
+                if (!avgBitrateBps) avgBitrateBps = inferredAvgBitrateBps;
+              }
+            }
+            prevDecodedBytes = totalDec;
+          }
+
+          if (hlsRef.current) {
+            const hlsSample = hlsSpeedSampleRef.current;
+            if (hlsSample && now - hlsSample.at <= 6000) {
+              rawSpeedBps = hlsSample.bps;
+              speedSource = 'hls';
+              speedEstimated = false;
+            } else if (!bufferIdleFull && hlsRef.current.bandwidthEstimate > 0) {
+              rawSpeedBps = hlsRef.current.bandwidthEstimate / 8;
+              speedSource = 'hls';
+              speedEstimated = false;
+            }
+          } else if (mpegtsRef.current) {
+            const tsSample = mpegtsSpeedSampleRef.current;
+            if (tsSample && now - tsSample.at <= 5000) {
+              rawSpeedBps = tsSample.bps;
+              speedSource = 'mpegts';
+              speedEstimated = false;
+            }
+          } else {
+            const seekJumped = prevCurTime !== null && Math.abs(curTime - prevCurTime) > 3.5;
+            if (!seekJumped && prevBufEnd !== null) {
+              const dBufEnd = activeBufEnd - prevBufEnd;
+              if (dBufEnd > 0.02 && dBufEnd < 180 && avgBitrateBps && avgBitrateBps > 0) {
+                rawSpeedBps = (dBufEnd / dt) * avgBitrateBps;
+                speedSource = 'buffered';
+                speedEstimated = true;
+              } else if (
+                dBufEnd <= 0.02 &&
+                !bufferIdleFull &&
+                (isLoading || video.networkState === 2)
+              ) {
+                rawSpeedBps = 0;
+                speedSource = 'buffered';
+                speedEstimated = true;
+              }
+            }
+            if (
+              rawSpeedBps === null &&
+              decodedRateBps !== null &&
+              !isPaused &&
+              !isLoading &&
+              !bufferIdleFull
+            ) {
+              rawSpeedBps = decodedRateBps;
+              speedSource = 'decoded';
+              speedEstimated = true;
+            }
+          }
+
+          prevBufEnd = activeBufEnd;
+          prevCurTime = curTime;
+
+          const quality = video.getVideoPlaybackQuality?.();
+          if (quality) {
+            totalFrames = quality.totalVideoFrames;
+            droppedFrames = quality.droppedVideoFrames;
+            if (prevTotalFrames !== null && totalFrames >= prevTotalFrames) {
+              const dTotal = totalFrames - prevTotalFrames;
+              const dDrop = Math.max(0, droppedFrames - (prevDroppedFrames ?? droppedFrames));
+              if (!isPaused && !isLoading && dTotal > 0) {
+                currentFps = Math.max(0, dTotal - dDrop) / dt;
+                recentDropRate = dDrop / dTotal;
+              }
+            }
+            prevTotalFrames = totalFrames;
+            prevDroppedFrames = droppedFrames;
+          }
+        }
+      } else if (engine === 'wasm') {
+        networkStateLabel = isLoading ? 'AVPlayer 拉流缓冲' : 'AVPlayer 播放中';
+        try {
+          const stats = avPlayerRef.current?.getStats();
+          if (stats) {
+            const recv = Number(stats.bufferReceiveBytes ?? 0);
+            if (prevWasmReceiveBytes !== null && recv >= prevWasmReceiveBytes) {
+              rawSpeedBps = (recv - prevWasmReceiveBytes) / dt;
+              speedSource = 'wasm';
+              speedEstimated = false;
+            } else if (Number(stats.bandwidth ?? 0) > 0) {
+              rawSpeedBps = Number(stats.bandwidth);
+              speedSource = 'wasm';
+              speedEstimated = false;
+            }
+            prevWasmReceiveBytes = recv;
+
+            const vRate = Number(stats.videoBitrate ?? 0);
+            const aRate = Number(stats.audioBitrate ?? 0);
+            if (!avgBitrateBps && vRate + aRate > 0) {
+              avgBitrateBps = (vRate + aRate) / 8;
+            }
+
+            const renderFps = Number(stats.videoRenderFramerate ?? 0);
+            if (renderFps > 0) currentFps = renderFps;
+            const rendered = Number(stats.videoFrameRenderCount ?? 0);
+            const dropped = Number(stats.videoFrameDropCount ?? 0);
+            totalFrames = rendered + dropped;
+            droppedFrames = dropped;
+            if (prevTotalFrames !== null && totalFrames >= prevTotalFrames) {
+              const dTotal = totalFrames - prevTotalFrames;
+              const dDrop = Math.max(0, droppedFrames - (prevDroppedFrames ?? droppedFrames));
+              if (dTotal > 0) recentDropRate = dDrop / dTotal;
+            }
+            prevTotalFrames = totalFrames;
+            prevDroppedFrames = droppedFrames;
+
+            const lastDts = Number(stats.lastVideoMuxDts ?? 0);
+            const curPts = Number(stats.videoCurrentTime ?? 0);
+            if (lastDts > curPts && lastDts - curPts < 300_000) {
+              bufferAheadSec = (lastDts - curPts) / 1000;
+            } else if (Number(stats.videoPacketQueueLength ?? 0) > 0) {
+              bufferAheadSec = Number(stats.videoPacketQueueLength) / (srcFps || 30);
+            }
+          }
+        } catch {
+          // ignore transient avplayer stats read errors during teardown
+        }
+      } else if (engine === 'mpv') {
+        const curTime = currentTimeRef.current;
+        const bufEnd = bufferedEndRef.current;
+        bufferAheadSec = Math.max(0, bufEnd - curTime);
+        networkStateLabel = isLoading ? 'libmpv 缓冲中' : bufferAheadSec >= 12 ? '缓冲充足' : 'libmpv 直连中';
+        const seekJumped = prevCurTime !== null && Math.abs(curTime - prevCurTime) > 3.5;
+        if (!seekJumped && prevBufEnd !== null && avgBitrateBps && avgBitrateBps > 0) {
+          const dBufEnd = bufEnd - prevBufEnd;
+          if (dBufEnd > 0.02 && dBufEnd < 180) {
+            rawSpeedBps = (dBufEnd / dt) * avgBitrateBps;
+            speedSource = 'mpv';
+            speedEstimated = true;
+          } else if (dBufEnd <= 0.02 && isLoading) {
+            rawSpeedBps = 0;
+            speedSource = 'mpv';
+            speedEstimated = true;
+          }
+        }
+        prevBufEnd = bufEnd;
+        prevCurTime = curTime;
+      }
+
+      if (bufferIdleFull) {
+        smoothedSpeedBps = null;
+      } else if (rawSpeedBps !== null && Number.isFinite(rawSpeedBps)) {
+        smoothedSpeedBps =
+          smoothedSpeedBps === null ? rawSpeedBps : smoothedSpeedBps * 0.45 + rawSpeedBps * 0.55;
+        history = [...history.slice(-14), smoothedSpeedBps];
+      }
+
+      const snapshot = evaluateTelemetry({
+        engine,
+        speedBps: smoothedSpeedBps,
+        speedSource,
+        speedEstimated,
+        bufferIdleFull,
+        bufferAheadSec,
+        avgBitrateBps,
+        currentFps,
+        sourceFps: srcFps,
+        totalFrames,
+        droppedFrames,
+        recentDropRate,
+        loading: isLoading,
+        paused: isPaused,
+        stallDurationSec,
+        networkStateLabel,
+        speedHistoryBps: history,
+      });
+
+      setTelemetry(snapshot);
+      callbacksRef.current.onTelemetry?.(snapshot);
+    };
+
+    const timer = window.setInterval(sampleOnce, 1000);
+    return () => window.clearInterval(timer);
+  }, [engine, url]);
+
   // Windows 桌面端 libmpv 窗口几何位置与可见性同步（ResizeObserver + 滚动/窗口缩放）
   useEffect(() => {
     if (engine !== 'mpv') return;
@@ -1278,13 +1763,12 @@ export function UnifiedPlayerView({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const dmState = danmakuStateRef.current;
     let rafId = 0;
-    let nextIdx = 0;
-    let lastTimeSec = -1;
+    let running = false;
     let lastFrameAt = performance.now();
-    let seq = 0;
-    let active: ActiveDanmaku[] = [];
-    const trackLastRight = new Map<number, { x: number; width: number }>();
+    let cachedWidth = 0;
+    let cachedHeight = 0;
 
     const syncSize = () => {
       const rect = canvas.getBoundingClientRect();
@@ -1296,13 +1780,22 @@ export function UnifiedPlayerView({
         canvas.height = h;
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      return { width: rect.width, height: rect.height };
+      cachedWidth = rect.width;
+      cachedHeight = rect.height;
     };
 
+    syncSize();
+
+    // 弹幕关闭或无弹幕时清空画布并完全停止 rAF，避免手机端 60/120fps 空转耗电
+    if (!danmakuEnabled || sortedDanmaku.length === 0) {
+      dmState.active = [];
+      dmState.lastTimeSec = -1;
+      ctx.clearRect(0, 0, cachedWidth, cachedHeight);
+      return;
+    }
+
     const resetAt = (sec: number) => {
-      active = [];
-      trackLastRight.clear();
-      // 二分定位到当前时间点
+      dmState.active = [];
       let lo = 0;
       let hi = sortedDanmaku.length;
       while (lo < hi) {
@@ -1310,85 +1803,144 @@ export function UnifiedPlayerView({
         if (sortedDanmaku[mid].time < sec) lo = mid + 1;
         else hi = mid;
       }
-      nextIdx = lo;
+      dmState.nextIdx = lo;
+    };
+
+    const drawFrame = (dt: number, now: number) => {
+      const width = cachedWidth;
+      const height = cachedHeight;
+      ctx.clearRect(0, 0, width, height);
+      if (width <= 80 || height <= 60) return;
+
+      const sec = currentTimeRef.current;
+      if (
+        dmState.lastTimeSec < 0 ||
+        sec < dmState.lastTimeSec - 0.5 ||
+        sec > dmState.lastTimeSec + 2.5
+      ) {
+        resetAt(sec);
+      }
+      dmState.lastTimeSec = sec;
+
+      const fontSize = Math.max(
+        13,
+        Math.min(28, Math.round((danmakuFontSize / 22) * (width < 640 ? 14 : 20))),
+      );
+      const lineHeight = fontSize + 7;
+      const topOffset = width < 640 ? 28 : 38;
+      const maxTracks = Math.max(
+        2,
+        Math.floor(((height * danmakuArea) / 100 - topOffset) / lineHeight),
+      );
+      const durationSec = Math.max(4.5, 13 - danmakuSpeed * 0.7);
+      ctx.font = `500 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+      ctx.textBaseline = 'top';
+
+      if (!pausedRef.current) {
+        while (dmState.nextIdx < sortedDanmaku.length && sortedDanmaku[dmState.nextIdx].time <= sec) {
+          const item = sortedDanmaku[dmState.nextIdx];
+          dmState.nextIdx += 1;
+          if (sec - item.time > 1.2) continue;
+          const textW = ctx.measureText(item.text).width;
+          let chosenTrack = -1;
+          for (let t = 0; t < maxTracks; t += 1) {
+            const prev = dmState.active.find(a => a.track === t && a.x + a.width > width - 24);
+            if (!prev) {
+              chosenTrack = t;
+              break;
+            }
+          }
+          if (chosenTrack < 0) continue;
+          dmState.active.push({
+            id: ++dmState.seq,
+            text: item.text,
+            color: item.color || '#ffffff',
+            mode: item.mode ?? 0,
+            track: chosenTrack,
+            x: width + 8,
+            width: textW,
+            speedPx: (width + textW + 16) / durationSec,
+            bornAt: now,
+          });
+        }
+      }
+
+      ctx.globalAlpha = danmakuOpacity;
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+
+      const remaining: ActiveDanmaku[] = [];
+      for (const d of dmState.active) {
+        if (!pausedRef.current) {
+          d.x -= d.speedPx * dt * playbackRateRef.current;
+        }
+        if (d.x + d.width < -16) continue;
+        const y = topOffset + d.track * lineHeight;
+        ctx.strokeText(d.text, d.x, y);
+        ctx.fillStyle = d.color;
+        ctx.fillText(d.text, d.x, y);
+        remaining.push(d);
+      }
+      dmState.active = remaining;
+      ctx.globalAlpha = 1;
     };
 
     const tick = (now: number) => {
+      if (!running) return;
+      if (document.hidden || pausedRef.current) {
+        running = false;
+        rafId = 0;
+        return;
+      }
       const dt = Math.min(0.05, Math.max(0, (now - lastFrameAt) / 1000));
       lastFrameAt = now;
-      const { width, height } = syncSize();
-      ctx.clearRect(0, 0, width, height);
-
-      if (danmakuEnabled && sortedDanmaku.length > 0 && width > 80 && height > 60) {
-        const sec = currentTimeRef.current;
-        if (lastTimeSec < 0 || sec < lastTimeSec - 0.5 || sec > lastTimeSec + 2.5) {
-          resetAt(sec);
-        }
-        lastTimeSec = sec;
-
-        const fontSize = Math.max(13, Math.min(28, Math.round((danmakuFontSize / 22) * (width < 640 ? 15 : 20))));
-        const lineHeight = fontSize + 8;
-        const topOffset = 38;
-        const maxTracks = Math.max(2, Math.floor(((height * danmakuArea) / 100 - topOffset) / lineHeight));
-        const durationSec = Math.max(4.5, 13 - danmakuSpeed * 0.7);
-        ctx.font = `500 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
-        ctx.textBaseline = 'top';
-
-        if (!pausedRef.current) {
-          while (nextIdx < sortedDanmaku.length && sortedDanmaku[nextIdx].time <= sec) {
-            const item = sortedDanmaku[nextIdx];
-            nextIdx += 1;
-            if (sec - item.time > 1.2) continue;
-            const textW = ctx.measureText(item.text).width;
-            let chosenTrack = -1;
-            for (let t = 0; t < maxTracks; t += 1) {
-              const prev = active.find(a => a.track === t && a.x + a.width > width - 24);
-              if (!prev) {
-                chosenTrack = t;
-                break;
-              }
-            }
-            if (chosenTrack < 0) continue;
-            active.push({
-              id: ++seq,
-              text: item.text,
-              color: item.color || '#ffffff',
-              mode: item.mode ?? 0,
-              track: chosenTrack,
-              x: width + 8,
-              width: textW,
-              speedPx: (width + textW + 16) / durationSec,
-              bornAt: now,
-            });
-          }
-        }
-
-        ctx.globalAlpha = danmakuOpacity;
-        ctx.lineWidth = 2.5;
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
-
-        const remaining: ActiveDanmaku[] = [];
-        for (const d of active) {
-          if (!pausedRef.current) {
-            d.x -= d.speedPx * dt * playbackRateRef.current;
-          }
-          if (d.x + d.width < -16) continue;
-          const y = topOffset + d.track * lineHeight;
-          ctx.strokeText(d.text, d.x, y);
-          ctx.fillStyle = d.color;
-          ctx.fillText(d.text, d.x, y);
-          remaining.push(d);
-        }
-        active = remaining;
-        ctx.globalAlpha = 1;
-      }
-
+      drawFrame(dt, now);
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [sortedDanmaku, danmakuEnabled, danmakuOpacity, danmakuFontSize, danmakuSpeed, danmakuArea]);
+    const startLoop = () => {
+      if (running || document.hidden || pausedRef.current) return;
+      running = true;
+      lastFrameAt = performance.now();
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            syncSize();
+            drawFrame(0, performance.now());
+          })
+        : null;
+    ro?.observe(canvas);
+
+    const onVisibility = () => {
+      if (!document.hidden && !pausedRef.current) {
+        startLoop();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    drawFrame(0, performance.now());
+    if (!paused) {
+      startLoop();
+    }
+
+    return () => {
+      running = false;
+      if (rafId) cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [
+    sortedDanmaku,
+    danmakuEnabled,
+    danmakuOpacity,
+    danmakuFontSize,
+    danmakuSpeed,
+    danmakuArea,
+    paused,
+  ]);
 
   // 统一播放控制方法（透明代理给 Native、WASM 或桌面端 libmpv 内核）
   const togglePlay = useCallback(() => {
@@ -1516,28 +2068,438 @@ export function UnifiedPlayerView({
   const toggleFullscreen = useCallback(() => {
     const el = stageRef.current;
     if (!el) return;
+    const orientation = (
+      screen as Screen & {
+        orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
+      }
+    ).orientation;
+
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => {});
-    } else {
+      try {
+        orientation?.unlock?.();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (isWebFullscreen) {
       setIsWebFullscreen(false);
-      void el.requestFullscreen().catch(() => {});
+      return;
+    }
+
+    const video = videoRef.current as
+      | (HTMLVideoElement & {
+          webkitEnterFullscreen?: () => void;
+          webkitExitFullscreen?: () => void;
+          webkitDisplayingFullscreen?: boolean;
+        })
+      | null;
+
+    if (video?.webkitDisplayingFullscreen && video.webkitExitFullscreen) {
+      try {
+        video.webkitExitFullscreen();
+        return;
+      } catch {
+        // ignore
+      }
+    }
+
+    setIsWebFullscreen(false);
+    if (typeof el.requestFullscreen === 'function') {
+      void el
+        .requestFullscreen()
+        .then(() => {
+          if (isMobileDevice()) {
+            void orientation?.lock?.('landscape').catch(() => {});
+          }
+        })
+        .catch(() => {
+          if (engineRef.current === 'native' && video?.webkitEnterFullscreen) {
+            try {
+              video.webkitEnterFullscreen();
+              return;
+            } catch {
+              // fallback to web fullscreen
+            }
+          }
+          setIsWebFullscreen(true);
+        });
+      return;
+    }
+
+    // iPhone Safari 等不支持容器 requestFullscreen 的环境：优先原生视频全屏，WASM 模式回退网页全屏
+    if (engineRef.current === 'native' && video?.webkitEnterFullscreen) {
+      try {
+        video.webkitEnterFullscreen();
+        return;
+      } catch {
+        // fallback to web fullscreen
+      }
+    }
+    setIsWebFullscreen(true);
+  }, [isWebFullscreen]);
+
+  useEffect(() => {
+    const orientation = (
+      screen as Screen & {
+        orientation?: { unlock?: () => void };
+      }
+    ).orientation;
+    const onFs = () => {
+      const active = Boolean(document.fullscreenElement);
+      setIsFullscreen(active);
+      if (!active) {
+        try {
+          orientation?.unlock?.();
+        } catch {
+          // ignore
+        }
+      }
+    };
+    const video = videoRef.current;
+    const onWebkitBegin = () => setIsFullscreen(true);
+    const onWebkitEnd = () => setIsFullscreen(false);
+    document.addEventListener('fullscreenchange', onFs);
+    video?.addEventListener('webkitbeginfullscreen', onWebkitBegin);
+    video?.addEventListener('webkitendfullscreen', onWebkitEnd);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFs);
+      video?.removeEventListener('webkitbeginfullscreen', onWebkitBegin);
+      video?.removeEventListener('webkitendfullscreen', onWebkitEnd);
+    };
+  }, []);
+
+  useBodyScrollLock(isWebFullscreen);
+
+  // Media Session API：支持锁屏/通知栏/耳机切集与快进退
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        ms.metadata = new MediaMetadata({
+          title: title || 'CineBox',
+          artist: 'CineBox',
+          ...(poster ? { artwork: [{ src: poster, sizes: '512x512', type: 'image/jpeg' }] } : {}),
+        });
+      }
+      ms.setActionHandler('play', () => {
+        if (pausedRef.current) togglePlay();
+      });
+      ms.setActionHandler('pause', () => {
+        if (!pausedRef.current) togglePlay();
+      });
+      ms.setActionHandler('seekbackward', details => {
+        seekTo(currentTimeRef.current - (details.seekOffset || 10));
+      });
+      ms.setActionHandler('seekforward', details => {
+        seekTo(currentTimeRef.current + (details.seekOffset || 10));
+      });
+      ms.setActionHandler('seekto', details => {
+        if (typeof details.seekTime === 'number') seekTo(details.seekTime);
+      });
+      ms.setActionHandler('previoustrack', callbacksRef.current.onPrevEpisode ? () => callbacksRef.current.onPrevEpisode?.() : null);
+      ms.setActionHandler('nexttrack', callbacksRef.current.onNextEpisode ? () => callbacksRef.current.onNextEpisode?.() : null);
+    } catch {
+      // ignore unsupported mediaSession actions
+    }
+    return () => {
+      try {
+        ms.setActionHandler('play', null);
+        ms.setActionHandler('pause', null);
+        ms.setActionHandler('seekbackward', null);
+        ms.setActionHandler('seekforward', null);
+        ms.setActionHandler('seekto', null);
+        ms.setActionHandler('previoustrack', null);
+        ms.setActionHandler('nexttrack', null);
+      } catch {
+        // ignore
+      }
+    };
+  }, [title, poster, togglePlay, seekTo]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.playbackState = paused ? 'paused' : 'playing';
+    } catch {
+      // ignore
+    }
+  }, [paused]);
+
+  // Screen Wake Lock API：WASM 画布播放时防止移动设备自动熄屏锁屏
+  useEffect(() => {
+    if (engine !== 'wasm' || paused) return;
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+    };
+    if (!nav.wakeLock) return;
+    let sentinel: { release: () => Promise<void> } | null = null;
+    let cancelled = false;
+
+    const acquire = async () => {
+      try {
+        const lock = await nav.wakeLock!.request('screen');
+        if (cancelled) {
+          void lock.release().catch(() => {});
+        } else {
+          sentinel = lock;
+        }
+      } catch {
+        // ignore wakeLock permission/battery errors
+      }
+    };
+
+    void acquire();
+    const onVisibility = () => {
+      if (!document.hidden && !sentinel) void acquire();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+        sentinel = null;
+      }
+    };
+  }, [engine, paused]);
+
+  // 清理触控手势定时器
+  useEffect(() => {
+    return () => {
+      const g = touchGestureRef.current;
+      if (g.longPressTimer !== null) window.clearTimeout(g.longPressTimer);
+      if (g.singleTapTimer !== null) window.clearTimeout(g.singleTapTimer);
+    };
+  }, []);
+
+  // 触控舞台手势：轻触显隐控制栏（不误暂停）、双击左右±10s/中间播停、长按2x倍速、左右滑寻址
+  const handleStagePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType !== 'touch') return;
+      const g = touchGestureRef.current;
+      if (g.longPressTimer !== null) {
+        window.clearTimeout(g.longPressTimer);
+        g.longPressTimer = null;
+      }
+      g.pointerId = e.pointerId;
+      g.startX = e.clientX;
+      g.startY = e.clientY;
+      g.startTimeSec = currentTimeRef.current;
+      g.targetSec = currentTimeRef.current;
+      g.mode = 'pending';
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      g.longPressTimer = window.setTimeout(() => {
+        if (g.mode !== 'pending') return;
+        g.mode = 'longpress';
+        g.savedRate = playbackRateRef.current;
+        applyRate(2);
+        setLongPress2x(true);
+      }, 380);
+    },
+    [applyRate],
+  );
+
+  const handleStagePointerMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerType !== 'touch') return;
+    const g = touchGestureRef.current;
+    if (g.pointerId !== e.pointerId) return;
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    if (g.mode === 'pending') {
+      if (Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy) * 1.2 && durationRef.current > 0) {
+        if (g.longPressTimer !== null) {
+          window.clearTimeout(g.longPressTimer);
+          g.longPressTimer = null;
+        }
+        g.mode = 'seek';
+      } else if (Math.abs(dy) > 14) {
+        if (g.longPressTimer !== null) {
+          window.clearTimeout(g.longPressTimer);
+          g.longPressTimer = null;
+        }
+        g.mode = 'none';
+      }
+    }
+    if (g.mode === 'seek' && durationRef.current > 0) {
+      const stageW = Math.max(240, stageRef.current?.clientWidth || 360);
+      const maxSpan = Math.min(180, Math.max(60, durationRef.current * 0.25));
+      const deltaSec = (dx / stageW) * maxSpan;
+      const targetSec = Math.max(0, Math.min(durationRef.current, g.startTimeSec + deltaSec));
+      g.targetSec = targetSec;
+      setGestureSeek({ targetSec, deltaSec: targetSec - g.startTimeSec });
     }
   }, []);
 
-  useEffect(() => {
-    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFs);
-    return () => document.removeEventListener('fullscreenchange', onFs);
+  const handleStagePointerEnd = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType !== 'touch') return;
+      const g = touchGestureRef.current;
+      if (g.pointerId !== e.pointerId) return;
+      if (g.longPressTimer !== null) {
+        window.clearTimeout(g.longPressTimer);
+        g.longPressTimer = null;
+      }
+      const mode = g.mode;
+      g.mode = 'none';
+      g.pointerId = null;
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+
+      if (mode === 'longpress') {
+        applyRate(g.savedRate);
+        setLongPress2x(false);
+        return;
+      }
+      if (mode === 'seek') {
+        setGestureSeek(null);
+        seekTo(g.targetSec);
+        bumpControls();
+        return;
+      }
+      if (mode !== 'pending') return;
+
+      const rect = e.currentTarget.getBoundingClientRect();
+      const relX = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+      const zone: 'left' | 'center' | 'right' =
+        relX < 0.3 ? 'left' : relX > 0.7 ? 'right' : 'center';
+      const now = Date.now();
+
+      if (now - g.lastTapAt < 280 && g.lastTapZone === zone) {
+        if (g.singleTapTimer !== null) {
+          window.clearTimeout(g.singleTapTimer);
+          g.singleTapTimer = null;
+        }
+        g.lastTapAt = 0;
+        g.lastTapZone = null;
+        if (zone === 'left') {
+          seekTo(currentTimeRef.current - 10);
+          showToast('快退 10 秒', 900);
+          bumpControls();
+        } else if (zone === 'right') {
+          seekTo(currentTimeRef.current + 10);
+          showToast('快进 10 秒', 900);
+          bumpControls();
+        } else {
+          togglePlay();
+        }
+        return;
+      }
+
+      g.lastTapAt = now;
+      g.lastTapZone = zone;
+      if (g.singleTapTimer !== null) window.clearTimeout(g.singleTapTimer);
+      g.singleTapTimer = window.setTimeout(() => {
+        g.singleTapTimer = null;
+        if (openMenu !== 'none') {
+          setOpenMenu('none');
+          return;
+        }
+        if (controlsVisible && !pausedRef.current) {
+          setControlsVisible(false);
+          setOpenMenu('none');
+        } else {
+          bumpControls();
+        }
+      }, 240);
+    },
+    [applyRate, seekTo, bumpControls, showToast, togglePlay, controlsVisible, openMenu],
+  );
+
+  const handleMouseStageClick = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      // 触控端交由 Pointer 手势逻辑处理，避免轻触误暂停
+      if (e.detail === 0 || (e.nativeEvent as PointerEvent).pointerType === 'touch') return;
+      if (touchGestureRef.current.lastTapAt > 0 && Date.now() - touchGestureRef.current.lastTapAt < 450) {
+        return;
+      }
+      togglePlay();
+    },
+    [togglePlay],
+  );
+
+  const handleMouseStageDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if ((e.nativeEvent as PointerEvent).pointerType === 'touch') return;
+      if (touchGestureRef.current.lastTapAt > 0 && Date.now() - touchGestureRef.current.lastTapAt < 450) {
+        return;
+      }
+      toggleFullscreen();
+    },
+    [toggleFullscreen],
+  );
+
+  const computeScrubFromClientX = useCallback((clientX: number) => {
+    const track = scrubTrackRef.current;
+    if (!track || durationRef.current <= 0) return null;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return { ratio, sec: ratio * durationRef.current };
   }, []);
 
-  useEffect(() => {
-    if (!isWebFullscreen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [isWebFullscreen]);
+  const handleScrubPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (durationRef.current <= 0) return;
+      e.stopPropagation();
+      scrubDraggingRef.current = true;
+      setIsScrubbing(true);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const next = computeScrubFromClientX(e.clientX);
+      if (next) setHoverTime(next);
+      bumpControls();
+    },
+    [computeScrubFromClientX, bumpControls],
+  );
+
+  const handleScrubPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (durationRef.current <= 0) return;
+      if (!scrubDraggingRef.current && e.pointerType === 'touch') return;
+      const next = computeScrubFromClientX(e.clientX);
+      if (next) setHoverTime(next);
+    },
+    [computeScrubFromClientX],
+  );
+
+  const handleScrubPointerEnd = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!scrubDraggingRef.current) return;
+      e.stopPropagation();
+      scrubDraggingRef.current = false;
+      setIsScrubbing(false);
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      const next = computeScrubFromClientX(e.clientX);
+      setHoverTime(null);
+      if (next) {
+        seekTo(next.sec);
+      }
+      bumpControls();
+    },
+    [computeScrubFromClientX, seekTo, bumpControls],
+  );
 
   // WASM 模式下容器尺寸变化（网页全屏 / 全屏 / 窗口缩放）时同步画布尺寸与填充模式
   useEffect(() => {
@@ -1616,6 +2578,9 @@ export function UnifiedPlayerView({
       } else if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
         toggleMute();
+      } else if (e.key === 'i' || e.key === 'I') {
+        e.preventDefault();
+        toggleStatsPanel();
       } else if (e.key === 'p' || e.key === 'P') {
         callbacksRef.current.onPrevEpisode?.();
       } else if (e.key === 'n' || e.key === 'N') {
@@ -1646,7 +2611,7 @@ export function UnifiedPlayerView({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [togglePlay, seekTo, applyVolume, applyRate, toggleFullscreen, toggleWebFullscreen, isWebFullscreen, toggleMute, bumpControls, showToast]);
+  }, [togglePlay, seekTo, applyVolume, applyRate, toggleFullscreen, toggleWebFullscreen, isWebFullscreen, toggleMute, toggleStatsPanel, bumpControls, showToast]);
 
   const activeCueText = useMemo(() => {
     if (engine !== 'native' || parsedCues.length === 0) return '';
@@ -1667,10 +2632,27 @@ export function UnifiedPlayerView({
   const currentFitLabel =
     fitMode === 'contain' ? '画面' : fitMode === 'cover' ? '平铺' : '拉伸';
 
+  const displayProgressPct =
+    isScrubbing && hoverTime
+      ? hoverTime.ratio * 100
+      : gestureSeek && duration > 0
+        ? Math.min(100, Math.max(0, (gestureSeek.targetSec / duration) * 100))
+        : progressPct;
+  const isExpandedStage = isWebFullscreen || isFullscreen;
+  const x5VideoAttrs = {
+    'webkit-playsinline': 'true',
+    'x5-playsinline': 'true',
+    'x5-video-player-type': 'h5-page',
+    'x5-video-player-fullscreen': 'true',
+  } as Record<string, string>;
+
   return (
     <div
       ref={stageRef}
-      onMouseMove={bumpControls}
+      onMouseMove={e => {
+        if ((e.nativeEvent as PointerEvent).pointerType === 'touch') return;
+        bumpControls();
+      }}
       onMouseLeave={() => {
         if (!paused) {
           setControlsVisible(false);
@@ -1679,16 +2661,20 @@ export function UnifiedPlayerView({
       }}
       className={
         isWebFullscreen && !isFullscreen
-          ? `fixed inset-0 z-50 h-screen w-screen overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none`
-          : `relative aspect-video w-full overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:rounded-xl sm:border sm:border-white/8`
+          ? `fixed inset-0 z-50 h-[100dvh] w-[100dvw] overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none`
+          : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[78dvh] sm:rounded-xl sm:border sm:border-white/8`
       }
     >
       {/* Windows 桌面端 libmpv 透明交互舞台（底层由 Win32 libmpv 窗口零拷贝渲染） */}
       {engine === 'mpv' && (
         <div
-          onClick={togglePlay}
-          onDoubleClick={toggleFullscreen}
-          className="absolute inset-0 cursor-pointer bg-transparent"
+          onClick={handleMouseStageClick}
+          onDoubleClick={handleMouseStageDoubleClick}
+          onPointerDown={handleStagePointerDown}
+          onPointerMove={handleStagePointerMove}
+          onPointerUp={handleStagePointerEnd}
+          onPointerCancel={handleStagePointerEnd}
+          className="absolute inset-0 cursor-pointer touch-pan-y bg-transparent"
         />
       )}
 
@@ -1697,17 +2683,26 @@ export function UnifiedPlayerView({
         ref={videoRef}
         poster={poster}
         playsInline
-        onClick={togglePlay}
-        onDoubleClick={toggleFullscreen}
-        className={`h-full w-full cursor-pointer ${videoFitClass} ${engine === 'native' ? 'block' : 'hidden'}`}
+        {...x5VideoAttrs}
+        onClick={handleMouseStageClick}
+        onDoubleClick={handleMouseStageDoubleClick}
+        onPointerDown={handleStagePointerDown}
+        onPointerMove={handleStagePointerMove}
+        onPointerUp={handleStagePointerEnd}
+        onPointerCancel={handleStagePointerEnd}
+        className={`h-full w-full cursor-pointer touch-pan-y ${videoFitClass} ${engine === 'native' ? 'block' : 'hidden'}`}
       />
 
       {/* 前端 WASM 全能解码视图（WebCodecs GPU 视频 + WASM 音轨） */}
       <div
         ref={wasmHostRef}
-        onClick={togglePlay}
-        onDoubleClick={toggleFullscreen}
-        className={`h-full w-full cursor-pointer [&_canvas]:h-full [&_canvas]:w-full ${wasmCanvasFitClass} ${
+        onClick={handleMouseStageClick}
+        onDoubleClick={handleMouseStageDoubleClick}
+        onPointerDown={handleStagePointerDown}
+        onPointerMove={handleStagePointerMove}
+        onPointerUp={handleStagePointerEnd}
+        onPointerCancel={handleStagePointerEnd}
+        className={`h-full w-full cursor-pointer touch-pan-y [&_canvas]:h-full [&_canvas]:w-full ${wasmCanvasFitClass} ${
           engine === 'wasm' ? 'block' : 'hidden'
         }`}
       />
@@ -1720,10 +2715,28 @@ export function UnifiedPlayerView({
 
       {/* 原生外挂文本字幕层 */}
       {activeCueText && (
-        <div className="pointer-events-none absolute inset-x-6 bottom-14 z-10 flex justify-center text-center">
-          <span className="whitespace-pre-line rounded bg-black/60 px-3 py-1 text-sm font-normal text-zinc-50 sm:text-base">
+        <div
+          className={`pointer-events-none absolute inset-x-4 z-10 flex justify-center text-center transition-[bottom] duration-200 sm:inset-x-6 ${
+            controlsVisible || paused ? 'bottom-16 sm:bottom-16' : 'bottom-4 sm:bottom-8'
+          }`}
+        >
+          <span className="whitespace-pre-line rounded bg-black/60 px-3 py-1 text-xs font-normal text-zinc-50 sm:text-base">
             {activeCueText}
           </span>
+        </div>
+      )}
+
+      {/* 滑动寻址中央时间提示 */}
+      {gestureSeek && (
+        <div className="pointer-events-none absolute left-1/2 top-1/2 z-30 -translate-x-1/2 -translate-y-1/2 rounded-xl border border-white/15 bg-[#0d0e11]/90 px-4 py-2.5 text-center backdrop-blur-md tabular-nums">
+          <div className="font-mono text-sm font-semibold text-white">
+            {formatDuration(gestureSeek.targetSec)}
+            <span className="text-zinc-500"> / {formatDuration(duration)}</span>
+          </div>
+          <div className="mt-0.5 text-[11px] font-medium text-amber-300">
+            {gestureSeek.deltaSec >= 0 ? '+' : ''}
+            {Math.round(gestureSeek.deltaSec)} 秒
+          </div>
         </div>
       )}
 
@@ -1746,15 +2759,218 @@ export function UnifiedPlayerView({
         </div>
       )}
 
-      {/* 缓冲加载指示 */}
+      {/* 缓冲加载指示（附实时网速、缓冲与是否转码说明） */}
       {loading && (
-        <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-black/25">
+        <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-black/28 px-4">
           <Loader2 className="h-7 w-7 animate-spin text-amber-400" strokeWidth={1.75} />
-          {engine === 'wasm' && (
-            <span className="text-xs text-zinc-300">前端兼容解码加载中…</span>
-          )}
-          {engine === 'mpv' && (
-            <span className="text-xs text-zinc-300">libmpv 硬件解码加载中…</span>
+          <div className="flex max-w-[92%] flex-col items-center gap-1 rounded-xl border border-white/12 bg-[#0d0e11]/84 px-3.5 py-2 backdrop-blur-md tabular-nums">
+            <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 font-mono text-xs text-zinc-100">
+              <span>
+                {engine === 'wasm'
+                  ? '前端拆封装缓冲'
+                  : engine === 'mpv'
+                    ? 'libmpv 缓冲中'
+                    : '缓冲中'}
+              </span>
+              {telemetry && (
+                <>
+                  <span className="text-zinc-600">·</span>
+                  <span
+                    className={`font-semibold ${
+                      telemetry.tone === 'bad'
+                        ? 'text-rose-300'
+                        : telemetry.tone === 'ok'
+                          ? 'text-emerald-300'
+                          : 'text-amber-300'
+                    }`}
+                  >
+                    {telemetry.bufferIdleFull
+                      ? '缓冲充足'
+                      : telemetry.speedBps !== null
+                        ? `↓ ${formatSpeedBps(telemetry.speedBps)}`
+                        : '测速中…'}
+                  </span>
+                  <span className="text-zinc-600">·</span>
+                  <span className="text-zinc-200">
+                    已缓冲 {formatBufferSec(telemetry.bufferAheadSec)}
+                  </span>
+                </>
+              )}
+            </div>
+            <p className="text-center text-[11px] text-zinc-400">
+              {telemetry
+                ? telemetry.loadingHint
+                : engine === 'wasm'
+                  ? '前端兼容解码（无服务端转码）'
+                  : engine === 'mpv'
+                    ? 'libmpv 硬解（未转码）'
+                    : '原生直解（未转码）'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* 右上角可折叠「实时播放状态」浮层（快捷键 I 或点击顶部状态胶囊/状态按钮开关） */}
+      {statsPanelOpen && (
+        <div
+          onClick={e => e.stopPropagation()}
+          onDoubleClick={e => e.stopPropagation()}
+          className="absolute right-3 top-3 z-30 max-h-[calc(100%-24px)] w-[276px] max-w-[calc(100%-24px)] overflow-y-auto overscroll-contain rounded-xl border border-white/12 bg-[#0e1015]/92 p-3 text-zinc-200 shadow-2xl backdrop-blur-md tabular-nums sm:w-[292px]"
+        >
+          <div className="mb-2 flex items-center justify-between border-b border-white/8 pb-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-50">
+              <Activity className="h-3.5 w-3.5 text-amber-400" strokeWidth={2} />
+              <span>实时播放状态</span>
+            </div>
+            <button
+              type="button"
+              onClick={toggleStatsPanel}
+              aria-label="收起实时播放状态"
+              className="inline-flex h-7 w-7 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-white/10 hover:text-white sm:h-5 sm:w-5"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-[68px_1fr] items-center gap-x-2 gap-y-1.5 text-[11px]">
+            <span className="text-zinc-500">传输链路</span>
+            <span className="truncate font-mono text-zinc-100">
+              {routeLabel ||
+                (engine === 'mpv'
+                  ? 'libmpv 直连 · 0 流量'
+                  : engine === 'wasm'
+                    ? '前端兼容解码 · 0 流量'
+                    : '前端直连 · 0 流量')}
+            </span>
+
+            <span className="text-zinc-500">转码/解码</span>
+            <span className="flex items-center justify-between gap-1.5 font-mono text-zinc-100">
+              <span className="truncate">
+                {telemetry?.decodeLabel ||
+                  (engine === 'mpv'
+                    ? 'libmpv 硬解'
+                    : engine === 'wasm'
+                      ? 'WebCodecs + WASM'
+                      : '浏览器原生直解')}
+              </span>
+              <span
+                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                  telemetry?.transcodeTone === 'bad'
+                    ? 'border border-rose-400/30 bg-rose-400/15 text-rose-300'
+                    : telemetry?.transcodeTone === 'warn'
+                      ? 'border border-amber-400/30 bg-amber-400/15 text-amber-300'
+                      : 'border border-emerald-400/30 bg-emerald-400/15 text-emerald-300'
+                }`}
+              >
+                {telemetry?.transcodeTag || (engine === 'wasm' ? '前端软拆封装' : '未转码')}
+              </span>
+            </span>
+
+            <span className="text-zinc-500">实时网速</span>
+            <span className="flex items-center justify-between gap-1.5 font-mono">
+              <span
+                className={`font-semibold ${
+                  telemetry?.bufferIdleFull
+                    ? 'text-emerald-300'
+                    : telemetry?.tone === 'bad'
+                      ? 'text-rose-300'
+                      : telemetry?.tone === 'ok'
+                        ? 'text-emerald-300'
+                        : 'text-amber-300'
+                }`}
+              >
+                {telemetry
+                  ? telemetry.bufferIdleFull
+                    ? '缓冲已满'
+                    : formatSpeedBps(telemetry.speedBps)
+                  : '测速中…'}
+              </span>
+              {telemetry?.avgBitrateBps && (
+                <span className="text-[10px] text-zinc-500">
+                  需 ≥{formatSpeedBps(telemetry.avgBitrateBps)}
+                </span>
+              )}
+            </span>
+
+            <span className="text-zinc-500">缓冲余量</span>
+            <div className="flex flex-col gap-1 font-mono">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-zinc-100">
+                  {telemetry ? formatBufferSec(telemetry.bufferAheadSec) : '0.0s'}
+                </span>
+                <span className="text-[10px] text-zinc-500">
+                  {telemetry?.networkStateLabel || '初始化中'}
+                </span>
+              </div>
+              <div className="h-1 w-full overflow-hidden rounded-full bg-white/12">
+                <div
+                  className={`h-full rounded-full transition-[width] duration-300 ${
+                    (telemetry?.bufferAheadSec ?? 0) < 2.5
+                      ? 'bg-rose-400'
+                      : (telemetry?.bufferAheadSec ?? 0) < 8
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400'
+                  }`}
+                  style={{
+                    width: `${Math.min(100, Math.max(3, ((telemetry?.bufferAheadSec ?? 0) / 20) * 100))}%`,
+                  }}
+                />
+              </div>
+            </div>
+
+            <span className="text-zinc-500">解码帧率</span>
+            <span className="flex items-center justify-between gap-1.5 font-mono text-zinc-100">
+              <span>
+                {telemetry?.currentFps !== null && telemetry?.currentFps !== undefined
+                  ? `${telemetry.currentFps.toFixed(1)}${telemetry.sourceFps ? ` / ${telemetry.sourceFps}` : ''} fps`
+                  : telemetry?.sourceFps
+                    ? `— / ${telemetry.sourceFps} fps`
+                    : '—'}
+              </span>
+              <span
+                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                  (telemetry?.recentDropRate ?? 0) >= 0.12
+                    ? 'border border-rose-400/30 bg-rose-400/15 text-rose-300'
+                    : (telemetry?.droppedFrames ?? 0) > 10
+                      ? 'border border-amber-400/30 bg-amber-400/15 text-amber-300'
+                      : 'border border-emerald-400/30 bg-emerald-400/15 text-emerald-300'
+                }`}
+              >
+                掉帧 {telemetry?.droppedFrames ?? 0}
+              </span>
+            </span>
+          </div>
+
+          <div className="mt-2.5 rounded-lg border border-white/8 bg-white/[0.03] px-2 py-1.5">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-zinc-400">
+              <span>
+                近 15 秒拉流速率{telemetry?.speedEstimated ? '（估算）' : ''}
+              </span>
+              {telemetry?.avgBitrateBps && (
+                <span className="text-amber-300/90">
+                  虚线 = 均码率 {formatSpeedBps(telemetry.avgBitrateBps)}
+                </span>
+              )}
+            </div>
+            <TelemetrySparkline
+              series={telemetry?.speedHistoryBps ?? []}
+              avgBitrateBps={telemetry?.avgBitrateBps ?? null}
+              tone={telemetry?.tone ?? 'ok'}
+            />
+          </div>
+
+          {telemetry?.diagnosis && (
+            <div
+              className={`mt-2 rounded-lg border px-2.5 py-1.5 text-[11px] leading-relaxed ${
+                telemetry.tone === 'bad'
+                  ? 'border-rose-400/28 bg-rose-400/12 text-rose-200'
+                  : telemetry.tone === 'warn'
+                    ? 'border-amber-400/28 bg-amber-400/12 text-amber-200'
+                    : 'border-emerald-400/25 bg-emerald-400/10 text-emerald-200'
+              }`}
+            >
+              {telemetry.diagnosis}
+            </div>
           )}
         </div>
       )}
@@ -1771,21 +2987,95 @@ export function UnifiedPlayerView({
         </button>
       )}
 
-      {/* 顶部标题轻浮层（仅随控制栏显示） */}
+      {/* 顶部标题轻浮层（仅随控制栏显示，全屏/网页全屏自动避让安全区） */}
       {title && (
         <div
-          className={`pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/65 to-transparent px-4 pb-6 pt-3 transition-opacity duration-200 ${
-            controlsVisible ? 'opacity-100' : 'opacity-0'
-          }`}
+          className={`pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/65 to-transparent pb-6 transition-opacity duration-200 ${
+            isExpandedStage
+              ? 'pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[max(0.75rem,env(safe-area-inset-top))]'
+              : 'px-4 pt-3'
+          } ${controlsVisible ? 'opacity-100' : 'opacity-0'}`}
         >
           <p className="truncate text-xs font-medium text-zinc-200/90">{title}</p>
         </div>
       )}
 
-      {/* 音轨 / 字幕 / 倍速弹出菜单 */}
+      {/* 音轨 / 字幕 / 画面 / 倍速 / 移动端更多菜单（自动限高可滚动，防窄屏竖屏截断） */}
+      {openMenu === 'more' && (
+        <div
+          className="absolute bottom-14 right-2 z-30 max-h-[calc(100%-64px)] w-52 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md"
+          onClick={e => e.stopPropagation()}
+        >
+          <div className="px-2 py-1 text-[11px] text-zinc-500">播放选项</div>
+          <button
+            type="button"
+            onClick={() => {
+              toggleMute();
+              setOpenMenu('none');
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/8"
+          >
+            <span>{muted || volume === 0 ? '取消静音' : '静音'}</span>
+            <span className="text-[11px] text-zinc-400">{muted || volume === 0 ? '已静音' : '开启'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setOpenMenu('fit')}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/8"
+          >
+            <span>画面比例</span>
+            <span className="text-[11px] text-amber-300">{currentFitLabel} ›</span>
+          </button>
+          {audioTracks.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setOpenMenu('audio')}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/8"
+            >
+              <span>音频轨道</span>
+              <span className="text-[11px] text-amber-300">{audioTracks.length} 轨 ›</span>
+            </button>
+          )}
+          {subTracks.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setOpenMenu('sub')}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/8"
+            >
+              <span>字幕轨道</span>
+              <span className="text-[11px] text-amber-300">{selectedSubId >= 0 ? '已开' : '关闭'} ›</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              toggleStatsPanel();
+              setOpenMenu('none');
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/8"
+          >
+            <span>实时播放状态</span>
+            <span className="text-[11px] text-zinc-400">{statsPanelOpen ? '已开' : '关闭'}</span>
+          </button>
+          {onLaunchNativePlayer && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpenMenu('none');
+                onLaunchNativePlayer();
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs font-medium text-amber-200 hover:bg-amber-400/12"
+            >
+              <span>原生播放器硬解</span>
+              <Tv className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
       {openMenu === 'audio' && audioTracks.length > 0 && (
         <div
-          className="absolute bottom-14 right-3 z-30 w-56 rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 backdrop-blur-md"
+          className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-56 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md"
           onClick={e => e.stopPropagation()}
         >
           <div className="px-2 py-1 text-[11px] text-zinc-500">音频轨道</div>
@@ -1802,7 +3092,7 @@ export function UnifiedPlayerView({
                   void avPlayerRef.current?.selectAudio(track.id).catch(() => {});
                 }
               }}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors sm:py-1.5 ${
                 selectedAudioId === track.id
                   ? 'bg-amber-400/15 text-amber-200'
                   : 'text-zinc-300 hover:bg-white/8 hover:text-white'
@@ -1817,7 +3107,7 @@ export function UnifiedPlayerView({
 
       {openMenu === 'sub' && subTracks.length > 0 && (
         <div
-          className="absolute bottom-14 right-3 z-30 w-56 rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 backdrop-blur-md"
+          className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-56 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md"
           onClick={e => e.stopPropagation()}
         >
           <div className="px-2 py-1 text-[11px] text-zinc-500">字幕轨道</div>
@@ -1832,7 +3122,7 @@ export function UnifiedPlayerView({
                 avPlayerRef.current?.setSubtitleEnable(false);
               }
             }}
-            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors sm:py-1.5 ${
               selectedSubId < 0
                 ? 'bg-amber-400/15 text-amber-200'
                 : 'text-zinc-300 hover:bg-white/8 hover:text-white'
@@ -1855,7 +3145,7 @@ export function UnifiedPlayerView({
                   void avPlayerRef.current?.selectSubtitle(track.id).catch(() => {});
                 }
               }}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors sm:py-1.5 ${
                 selectedSubId === track.id
                   ? 'bg-amber-400/15 text-amber-200'
                   : 'text-zinc-300 hover:bg-white/8 hover:text-white'
@@ -1870,7 +3160,7 @@ export function UnifiedPlayerView({
 
       {openMenu === 'fit' && (
         <div
-          className="absolute bottom-14 right-24 z-30 w-40 rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 backdrop-blur-md"
+          className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-44 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md sm:right-24"
           onClick={e => e.stopPropagation()}
         >
           <div className="px-2 py-1 text-[11px] text-zinc-500">画面比例</div>
@@ -1882,7 +3172,7 @@ export function UnifiedPlayerView({
                 applyFitMode(opt.value);
                 setOpenMenu('none');
               }}
-              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors sm:py-1.5 ${
                 fitMode === opt.value
                   ? 'bg-amber-400/15 text-amber-200'
                   : 'text-zinc-300 hover:bg-white/8 hover:text-white'
@@ -1900,7 +3190,7 @@ export function UnifiedPlayerView({
 
       {openMenu === 'speed' && (
         <div
-          className="absolute bottom-14 right-16 z-30 w-28 rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 backdrop-blur-md"
+          className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-28 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md sm:right-16"
           onClick={e => e.stopPropagation()}
         >
           {SPEED_OPTIONS.map(r => (
@@ -1911,7 +3201,7 @@ export function UnifiedPlayerView({
                 applyRate(r);
                 setOpenMenu('none');
               }}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs tabular-nums transition-colors ${
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs tabular-nums transition-colors sm:py-1.5 ${
                 playbackRate === r
                   ? 'bg-amber-400/15 text-amber-200'
                   : 'text-zinc-300 hover:bg-white/8 hover:text-white'
@@ -1924,62 +3214,65 @@ export function UnifiedPlayerView({
         </div>
       )}
 
-      {/* 统一底部 OSD 控制栏（Native 与 WASM 100% 相同） */}
+      {/* 统一底部 OSD 控制栏（桌面端完整显示，移动端竖屏紧凑零溢出） */}
       <div
         onClick={e => e.stopPropagation()}
-        className={`absolute inset-x-0 bottom-0 z-20 flex flex-col gap-1.5 bg-gradient-to-t from-black/88 via-black/45 to-transparent px-3.5 pb-2.5 pt-7 transition-opacity duration-200 ${
-          controlsVisible || paused ? 'opacity-100' : 'pointer-events-none opacity-0'
-        }`}
+        className={`absolute inset-x-0 bottom-0 z-20 flex flex-col gap-1 bg-gradient-to-t from-black/90 via-black/48 to-transparent pt-6 transition-opacity duration-200 ${
+          isExpandedStage
+            ? 'pl-[max(0.875rem,env(safe-area-inset-left))] pr-[max(0.875rem,env(safe-area-inset-right))] pb-[max(0.625rem,env(safe-area-inset-bottom))]'
+            : 'px-3 pb-2 sm:px-3.5 sm:pb-2.5'
+        } ${controlsVisible || paused || isScrubbing ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
       >
-        {/* 进度条 */}
+        {/* 可触控拖拽大热区进度条 */}
         <div
-          className="group relative flex h-3 cursor-pointer items-center"
-          onMouseMove={e => {
-            if (duration <= 0) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-            setHoverTime({ ratio, sec: ratio * duration });
-          }}
-          onMouseLeave={() => setHoverTime(null)}
-          onClick={e => {
-            if (duration <= 0) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-            seekTo(ratio * duration);
+          ref={scrubTrackRef}
+          className="group relative flex h-7 cursor-pointer touch-none items-center sm:h-5"
+          onPointerDown={handleScrubPointerDown}
+          onPointerMove={handleScrubPointerMove}
+          onPointerUp={handleScrubPointerEnd}
+          onPointerCancel={handleScrubPointerEnd}
+          onMouseLeave={() => {
+            if (!scrubDraggingRef.current) setHoverTime(null);
           }}
         >
           {hoverTime && (
             <span
-              style={{ left: `${hoverTime.ratio * 100}%` }}
-              className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded bg-[#0d0e11]/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-100 tabular-nums"
+              style={{ left: `${Math.min(92, Math.max(8, hoverTime.ratio * 100))}%` }}
+              className="pointer-events-none absolute -top-6 -translate-x-1/2 rounded bg-[#0d0e11]/92 px-1.5 py-0.5 font-mono text-[11px] text-zinc-100 tabular-nums"
             >
               {formatDuration(hoverTime.sec)}
             </span>
           )}
-          <div className="relative h-[3px] w-full overflow-hidden rounded-full bg-white/20 transition-[height] group-hover:h-[5px]">
+          <div
+            className={`relative w-full overflow-hidden rounded-full bg-white/22 transition-[height] ${
+              isScrubbing ? 'h-[5px]' : 'h-[3.5px] group-hover:h-[5px]'
+            }`}
+          >
             <div
-              className="absolute inset-y-0 left-0 bg-white/25"
+              className="absolute inset-y-0 left-0 bg-white/28"
               style={{ width: `${bufferedPct}%` }}
             />
             <div
               className="absolute inset-y-0 left-0 bg-[#e5a93c]"
-              style={{ width: `${progressPct}%` }}
+              style={{ width: `${displayProgressPct}%` }}
             />
           </div>
           <span
-            style={{ left: `${progressPct}%` }}
-            className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 rounded-full bg-zinc-100 opacity-0 transition-opacity group-hover:opacity-100"
+            style={{ left: `${displayProgressPct}%` }}
+            className={`pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-zinc-100 shadow transition-opacity sm:h-2.5 sm:w-2.5 ${
+              isScrubbing ? 'opacity-100' : 'opacity-90 sm:opacity-0 sm:group-hover:opacity-100'
+            }`}
           />
         </div>
 
         {/* 控件行 */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+        <div className="flex items-center justify-between gap-1.5 sm:gap-3">
+          <div className="flex min-w-0 items-center gap-1 sm:gap-2.5">
             <button
               type="button"
               onClick={togglePlay}
               aria-label={paused ? '播放' : '暂停'}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-100 transition-colors hover:bg-white/10"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-zinc-100 transition-colors hover:bg-white/10 sm:h-7 sm:w-7"
             >
               {paused ? (
                 <Play className="h-4 w-4 fill-current" strokeWidth={1.5} />
@@ -1994,13 +3287,13 @@ export function UnifiedPlayerView({
                 onClick={onNextEpisode}
                 title="下一集 (N)"
                 aria-label="下一集"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-zinc-200 transition-colors hover:bg-white/10 hover:text-white sm:h-7 sm:w-7"
               >
                 <SkipForward className="h-4 w-4" strokeWidth={1.5} />
               </button>
             )}
 
-            <div className="group/vol flex items-center gap-1.5">
+            <div className="group/vol hidden items-center gap-1.5 sm:flex">
               <button
                 type="button"
                 onClick={toggleMute}
@@ -2021,26 +3314,43 @@ export function UnifiedPlayerView({
                 value={muted ? 0 : volume}
                 onChange={e => applyVolume(Number(e.target.value))}
                 aria-label="音量"
-                className="hidden h-1 w-16 cursor-pointer accent-[#e5a93c] sm:block"
+                className="h-1 w-16 cursor-pointer accent-[#e5a93c]"
               />
             </div>
 
-            <span className="font-mono text-[11.5px] text-zinc-200 tabular-nums">
-              {formatDuration(currentTime)}
+            <span className="truncate whitespace-nowrap font-mono text-[11px] text-zinc-200 tabular-nums sm:text-[11.5px]">
+              {formatDuration(isScrubbing && hoverTime ? hoverTime.sec : currentTime)}
               <span className="text-zinc-500"> / {formatDuration(duration)}</span>
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
             {onLaunchNativePlayer && (
               <button
                 type="button"
                 onClick={onLaunchNativePlayer}
-                title="使用安卓原生 Media3 播放器全屏硬解播放"
-                className="inline-flex h-7 items-center gap-1 rounded-md bg-amber-400/15 px-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/25"
+                title="使用客户端原生播放器全屏硬解播放"
+                className="hidden h-7 shrink-0 items-center gap-1 rounded-md bg-amber-400/15 px-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/25 sm:inline-flex"
               >
                 <Tv className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>原生播放</span>
+              </button>
+            )}
+
+            {onToggleDanmaku && (
+              <button
+                type="button"
+                onClick={onToggleDanmaku}
+                title={danmakuEnabled ? '关闭弹幕' : '开启弹幕'}
+                aria-label={danmakuEnabled ? '关闭弹幕' : '开启弹幕'}
+                className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md transition-colors sm:h-7 sm:w-auto sm:gap-1 sm:px-2 sm:text-xs sm:font-medium ${
+                  danmakuEnabled && sortedDanmaku.length > 0
+                    ? 'text-amber-300 hover:bg-white/10'
+                    : 'text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
+                }`}
+              >
+                <MessageSquareText className="h-4 w-4 sm:h-3.5 sm:w-3.5" strokeWidth={1.75} />
+                <span className="hidden md:inline">弹幕</span>
               </button>
             )}
 
@@ -2048,7 +3358,7 @@ export function UnifiedPlayerView({
               <button
                 type="button"
                 onClick={() => setOpenMenu(m => (m === 'audio' ? 'none' : 'audio'))}
-                className={`h-7 rounded-md px-2 text-xs font-medium transition-colors ${
+                className={`hidden h-7 shrink-0 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors sm:inline-flex sm:items-center ${
                   openMenu === 'audio'
                     ? 'bg-white/12 text-amber-300'
                     : 'text-zinc-200 hover:bg-white/10 hover:text-white'
@@ -2062,7 +3372,7 @@ export function UnifiedPlayerView({
               <button
                 type="button"
                 onClick={() => setOpenMenu(m => (m === 'sub' ? 'none' : 'sub'))}
-                className={`h-7 rounded-md px-2 text-xs font-medium transition-colors ${
+                className={`hidden h-7 shrink-0 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors sm:inline-flex sm:items-center ${
                   openMenu === 'sub'
                     ? 'bg-white/12 text-amber-300'
                     : 'text-zinc-200 hover:bg-white/10 hover:text-white'
@@ -2074,9 +3384,25 @@ export function UnifiedPlayerView({
 
             <button
               type="button"
+              onClick={toggleStatsPanel}
+              title="实时网速与解码状态 (快捷键 I)"
+              className={`hidden h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors sm:inline-flex ${
+                statsPanelOpen
+                  ? 'bg-amber-400/16 text-amber-300'
+                  : telemetry?.tone === 'bad'
+                    ? 'text-rose-300 hover:bg-white/10'
+                    : 'text-zinc-200 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>状态</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setOpenMenu(m => (m === 'fit' ? 'none' : 'fit'))}
               title="画面填充模式（适应 / 平铺 / 拉伸）"
-              className={`h-7 rounded-md px-2 text-xs font-medium transition-colors ${
+              className={`hidden h-7 shrink-0 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors sm:inline-flex sm:items-center ${
                 openMenu === 'fit' || fitMode !== 'contain'
                   ? 'text-amber-300 hover:bg-white/10'
                   : 'text-zinc-200 hover:bg-white/10 hover:text-white'
@@ -2088,7 +3414,7 @@ export function UnifiedPlayerView({
             <button
               type="button"
               onClick={() => setOpenMenu(m => (m === 'speed' ? 'none' : 'speed'))}
-              className={`h-7 rounded-md px-2 text-xs font-medium tabular-nums transition-colors ${
+              className={`inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-md px-2 text-xs font-medium tabular-nums transition-colors sm:h-7 ${
                 openMenu === 'speed' || playbackRate !== 1
                   ? 'text-amber-300 hover:bg-white/10'
                   : 'text-zinc-200 hover:bg-white/10 hover:text-white'
@@ -2097,12 +3423,26 @@ export function UnifiedPlayerView({
               {formatPlaybackRate(playbackRate)}
             </button>
 
+            {/* 手机竖屏收纳入口：静音、画面比例、音轨、字幕、状态、原生硬解 */}
+            <button
+              type="button"
+              onClick={() => setOpenMenu(m => (m === 'more' ? 'none' : 'more'))}
+              aria-label="更多播放选项"
+              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md transition-colors sm:hidden ${
+                openMenu === 'more' || statsPanelOpen || muted || fitMode !== 'contain'
+                  ? 'bg-white/12 text-amber-300'
+                  : 'text-zinc-200 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <MoreHorizontal className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+
             <button
               type="button"
               onClick={toggleWebFullscreen}
               title={isWebFullscreen ? '退出网页全屏 (W)' : '网页全屏 (W)'}
               aria-label="网页全屏"
-              className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+              className={`hidden h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors sm:inline-flex ${
                 isWebFullscreen
                   ? 'bg-white/12 text-amber-300'
                   : 'text-zinc-200 hover:bg-white/10 hover:text-white'
@@ -2116,9 +3456,9 @@ export function UnifiedPlayerView({
               onClick={toggleFullscreen}
               title="全屏 (F)"
               aria-label="全屏"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-zinc-200 transition-colors hover:bg-white/10 hover:text-white sm:h-7 sm:w-7"
             >
-              {isFullscreen ? (
+              {isFullscreen || isWebFullscreen ? (
                 <Minimize className="h-4 w-4" strokeWidth={1.5} />
               ) : (
                 <Maximize className="h-4 w-4" strokeWidth={1.5} />

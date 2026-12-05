@@ -51,7 +51,7 @@ export function BackgroundScanDock() {
   if (visible.length === 0) return null;
 
   return (
-    <div className="pointer-events-none fixed bottom-20 right-3 left-3 z-40 flex flex-col items-end gap-2 sm:bottom-5 sm:right-5 sm:left-auto">
+    <div className="safe-dock-bottom pointer-events-none fixed right-3 left-3 z-40 flex flex-col items-end gap-2 sm:right-5 sm:left-auto">
       {visible.map(snap => {
         const targetUrl =
           snap.mediaType === 'tv' && snap.season > 1

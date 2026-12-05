@@ -8,6 +8,7 @@ import {
   Maximize2,
   MessageSquare,
   MessageSquareOff,
+  Minimize2,
   PictureInPicture2,
   RefreshCw,
   Volume2,
@@ -16,6 +17,7 @@ import {
 import { LivePlayer, type LivePlayerHandle } from '../components/live/LivePlayer';
 import { LiveShell } from '../components/live/LiveShell';
 import { proxyImageUrl } from '../lib/api';
+import { isIosDevice, isMobileDevice } from '../lib/mobile';
 import { liveApi, subscribeLiveDanmaku } from '../lib/liveApi';
 import {
   addRoomToMultiSlots,
@@ -171,15 +173,49 @@ export function LiveWatchPage() {
     title: resolved?.title || '',
   };
 
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
   const handleFullscreen = () => {
     const el = stageContainerRef.current;
     if (!el) return;
+    const orientation = (
+      screen as Screen & {
+        orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
+      }
+    ).orientation;
     if (document.fullscreenElement) {
-      void document.exitFullscreen();
-    } else {
-      void el.requestFullscreen?.();
+      void document.exitFullscreen().catch(() => {});
+      try {
+        orientation?.unlock?.();
+      } catch {
+        // ignore
+      }
+      return;
     }
+    const video = playerRef.current?.getVideo() as
+      | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+      | null;
+    if (typeof el.requestFullscreen === 'function') {
+      void el
+        .requestFullscreen()
+        .then(() => {
+          if (isMobileDevice()) void orientation?.lock?.('landscape').catch(() => {});
+        })
+        .catch(() => {
+          video?.webkitEnterFullscreen?.();
+        });
+      return;
+    }
+    video?.webkitEnterFullscreen?.();
   };
+
+  const iosDevice = isIosDevice();
 
   return (
     <LiveShell
@@ -259,14 +295,14 @@ export function LiveWatchPage() {
                 <h1 className="truncate text-sm font-medium text-zinc-100">
                   {resolved?.title || `${meta.name} ${roomId}`}
                 </h1>
-                <div className="mt-0.5 flex items-center gap-2 text-xs text-zinc-400">
+                <div className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-zinc-400">
                   <span
-                    className="h-1.5 w-1.5 rounded-full"
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
                     style={{ backgroundColor: meta.dotColor }}
                   />
-                  <span>{resolved?.anchorName || roomId}</span>
-                  <span>·</span>
-                  <span className="font-mono tabular-nums text-zinc-500">
+                  <span className="truncate">{resolved?.anchorName || roomId}</span>
+                  <span className="shrink-0">·</span>
+                  <span className="shrink-0 font-mono tabular-nums text-zinc-500">
                     {resolved?.isLive
                       ? `在线 ${formatOnlineCount(resolved.online)}`
                       : isLoading
@@ -280,17 +316,17 @@ export function LiveWatchPage() {
             <button
               type="button"
               onClick={() => void refetch()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#191c24] px-2.5 text-xs text-zinc-300 hover:bg-[#212530]"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#191c24] px-2.5 text-xs text-zinc-300 hover:bg-[#212530] sm:h-8"
             >
               <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>刷新流</span>
             </button>
           </div>
 
-          {/* 16:9 播放舞台 */}
+          {/* 16:9 播放舞台（手机端吸顶，翻弹幕不丢画面；全屏态内嵌退出按钮） */}
           <div
             ref={stageContainerRef}
-            className="relative aspect-video w-full overflow-hidden bg-[#06070a]"
+            className="safe-sticky-live sticky z-20 aspect-video w-full overflow-hidden bg-[#06070a] lg:static"
           >
             {error ? (
               <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
@@ -300,7 +336,7 @@ export function LiveWatchPage() {
                 <button
                   type="button"
                   onClick={() => void refetch()}
-                  className="h-8 rounded-lg border border-white/10 bg-[#191c24] px-3 text-xs text-zinc-200 hover:bg-[#212530]"
+                  className="h-9 rounded-lg border border-white/10 bg-[#191c24] px-3 text-xs text-zinc-200 hover:bg-[#212530] sm:h-8"
                 >
                   重试解析
                 </button>
@@ -324,17 +360,44 @@ export function LiveWatchPage() {
               />
             )}
 
-            {/* 画面弹幕层 */}
+            {/* 全屏状态下内嵌退出全屏与静音快捷浮钮，避免 Android 全屏后控制栏被隐藏在容器外 */}
+            {isFullscreen && (
+              <div className="absolute bottom-4 right-4 z-30 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMuted(m => !m)}
+                  aria-label={muted ? '取消静音' : '静音'}
+                  className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/15 bg-black/75 text-zinc-100 backdrop-blur-sm"
+                >
+                  {muted || volume === 0 ? (
+                    <VolumeX className="h-4 w-4" strokeWidth={1.5} />
+                  ) : (
+                    <Volume2 className="h-4 w-4" strokeWidth={1.5} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleFullscreen}
+                  aria-label="退出全屏"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-black/75 px-3 text-xs font-medium text-zinc-100 backdrop-blur-sm"
+                >
+                  <Minimize2 className="h-4 w-4" strokeWidth={1.5} />
+                  <span>退出全屏</span>
+                </button>
+              </div>
+            )}
+
+            {/* 画面弹幕层（由右边缘左移穿透整个舞台，手机端限 4 轨防裁剪） */}
             {showStageDanmaku && stageBullets.length > 0 && (
-              <div className="pointer-events-none absolute inset-x-0 top-3 bottom-1/2 overflow-hidden">
+              <div className="pointer-events-none absolute inset-x-0 top-2 bottom-1/3 overflow-hidden sm:top-3 sm:bottom-1/2">
                 {stageBullets.map(b => (
                   <div
                     key={b.key}
-                    className="absolute right-4 max-w-[72%] truncate text-sm font-medium drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]"
+                    className="absolute left-full whitespace-nowrap text-xs font-medium drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] sm:text-sm"
                     style={{
-                      top: `${b.lane * 28 + 4}px`,
+                      top: `${(b.lane % 4) * 24 + 4}px`,
                       color: b.color,
-                      animation: 'live-dm-slide 6.5s linear forwards',
+                      animation: 'live-dm-slide 7.5s linear forwards',
                     }}
                   >
                     {b.text}
@@ -345,7 +408,7 @@ export function LiveWatchPage() {
           </div>
 
           {/* 底部导播控制条 */}
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-[#0b0c10] px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 bg-[#0b0c10] px-4 py-2.5 sm:gap-3 sm:py-3">
             <div className="flex flex-wrap items-center gap-2">
               {resolved && resolved.qualities.length > 0 && (
                 <select
@@ -355,7 +418,7 @@ export function LiveWatchPage() {
                     setQuality(Number(e.target.value));
                     setSourceIdx(0);
                   }}
-                  className="h-8 rounded-lg border border-white/[0.08] bg-[#12141a] px-2.5 text-xs text-zinc-200 focus:border-white/20 focus:outline-none"
+                  className="h-9 rounded-lg border border-white/[0.08] bg-[#12141a] px-2.5 text-xs text-zinc-200 focus:border-white/20 focus:outline-none sm:h-8"
                 >
                   {resolved.qualities.map(q => (
                     <option key={q.value} value={q.value}>
@@ -376,7 +439,7 @@ export function LiveWatchPage() {
                       setSourceIdx(Number(e.target.value));
                     }
                   }}
-                  className="h-8 rounded-lg border border-white/[0.08] bg-[#12141a] px-2.5 text-xs text-zinc-200 focus:border-white/20 focus:outline-none"
+                  className="h-9 rounded-lg border border-white/[0.08] bg-[#12141a] px-2.5 text-xs text-zinc-200 focus:border-white/20 focus:outline-none sm:h-8"
                 >
                   {resolved.lines.map(l => (
                     <option key={l.value} value={l.value}>
@@ -389,7 +452,7 @@ export function LiveWatchPage() {
               <button
                 type="button"
                 onClick={() => setShowStageDanmaku(v => !v)}
-                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors ${
+                className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors sm:h-8 ${
                   showStageDanmaku
                     ? 'border-white/15 bg-[#191c24] text-zinc-100'
                     : 'border-white/[0.08] bg-[#12141a] text-zinc-400'
@@ -404,12 +467,12 @@ export function LiveWatchPage() {
               </button>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2.5">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setMuted(m => !m)}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-[#12141a] text-zinc-300 hover:bg-[#191c24]"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.08] bg-[#12141a] text-zinc-300 hover:bg-[#191c24] sm:h-8 sm:w-8"
                   aria-label={muted ? '取消静音' : '静音'}
                 >
                   {muted || volume === 0 ? (
@@ -418,25 +481,27 @@ export function LiveWatchPage() {
                     <Volume2 className="h-4 w-4" strokeWidth={1.5} />
                   )}
                 </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={muted ? 0 : volume}
-                  onChange={e => {
-                    const v = Number(e.target.value);
-                    setVolume(v);
-                    if (v > 0 && muted) setMuted(false);
-                  }}
-                  aria-label="音量"
-                  className="h-1 w-24 accent-amber-400"
-                />
+                {!iosDevice && (
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={muted ? 0 : volume}
+                    onChange={e => {
+                      const v = Number(e.target.value);
+                      setVolume(v);
+                      if (v > 0 && muted) setMuted(false);
+                    }}
+                    aria-label="音量"
+                    className="h-1 w-20 accent-amber-400 sm:w-24"
+                  />
+                )}
               </div>
 
               <button
                 type="button"
                 onClick={handleFullscreen}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-[#12141a] text-zinc-300 hover:bg-[#191c24]"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.08] bg-[#12141a] text-zinc-300 hover:bg-[#191c24] sm:h-8 sm:w-8"
                 aria-label="全屏"
               >
                 <Maximize2 className="h-4 w-4" strokeWidth={1.5} />
@@ -445,8 +510,8 @@ export function LiveWatchPage() {
           </div>
         </div>
 
-        {/* 右侧实时弹幕栏 */}
-        <aside className="flex h-[460px] flex-col bg-[#0b0c10] lg:h-[calc(100dvh-108px)]">
+        {/* 右侧实时弹幕栏（手机端自适应剩余视口高度，减少双层滚动冲突） */}
+        <aside className="flex h-[calc(100dvh-390px)] min-h-[260px] flex-col bg-[#0b0c10] lg:h-[calc(100dvh-108px)]">
           <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3">
             <span className="text-sm font-medium text-zinc-100">实时弹幕</span>
             <span className="font-mono text-[11px] text-zinc-400">{danmakuStatus}</span>
@@ -486,7 +551,7 @@ export function LiveWatchPage() {
       </div>
 
       {toast && (
-        <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191c24] px-3.5 py-2 text-xs text-zinc-100 shadow-lg">
+        <div className="safe-toast-play fixed left-1/2 z-50 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191c24] px-3.5 py-2 text-xs text-zinc-100 shadow-lg">
           {toast}
         </div>
       )}

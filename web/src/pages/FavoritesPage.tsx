@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, proxyImageUrl } from '../lib/api';
+import { useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import { formatDuration } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
@@ -87,12 +88,16 @@ export function FavoritesPage() {
   const [sortBy, setSortBy] = useState<SortBy>('updatedAt');
   const [keyword, setKeyword] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
   // 编辑个人评分/短评弹窗
   const [editingItem, setEditingItem] = useState<FavoriteItem | null>(null);
   const [ratingDraft, setRatingDraft] = useState<number>(0);
   const [noteDraft, setNoteDraft] = useState<string>('');
   const [savingEdit, setSavingEdit] = useState(false);
+
+  useBodyScrollLock(Boolean(editingItem));
+  useEscapeKey(Boolean(editingItem), () => setEditingItem(null));
 
   const { data, isLoading } = useQuery({
     queryKey: ['favorites'],
@@ -173,6 +178,11 @@ export function FavoritesPage() {
   };
 
   const handleRemove = async (id: string) => {
+    if (confirmRemoveId !== id) {
+      setConfirmRemoveId(id);
+      return;
+    }
+    setConfirmRemoveId(null);
     setBusyId(id);
     try {
       await api.deleteFavorite(id);
@@ -479,7 +489,7 @@ export function FavoritesPage() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleStatusChange(item, value)}
-                            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                            className={`inline-flex h-8 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors disabled:opacity-50 sm:h-7 ${
                               active
                                 ? WATCH_STATUS_META[value].pillActiveClass
                                 : 'border-transparent bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
@@ -497,7 +507,7 @@ export function FavoritesPage() {
                         type="button"
                         onClick={() => openEditor(item)}
                         title="编辑个人评分与短评"
-                        className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-zinc-400 transition-colors hover:bg-white/10 hover:text-amber-200"
+                        className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-[11px] text-zinc-400 transition-colors hover:bg-white/10 hover:text-amber-200 sm:h-7"
                       >
                         <MessageSquare className="h-3 w-3" />
                         {item.personalRating || item.note ? '编辑' : '短评'}
@@ -506,11 +516,15 @@ export function FavoritesPage() {
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleRemove(item.id)}
-                        title="移出片单"
-                        aria-label="移出片单"
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-50"
+                        title={confirmRemoveId === item.id ? '再次点击确认移出片单' : '移出片单'}
+                        aria-label={confirmRemoveId === item.id ? '确认移出片单' : '移出片单'}
+                        className={`inline-flex h-8 items-center justify-center rounded-md transition-colors disabled:opacity-50 sm:h-7 ${
+                          confirmRemoveId === item.id
+                            ? 'bg-rose-500/20 px-2 text-[11px] font-medium text-rose-200'
+                            : 'w-8 text-zinc-500 hover:bg-rose-500/20 hover:text-rose-300 sm:w-7'
+                        }`}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {confirmRemoveId === item.id ? '确认移出' : <Trash2 className="h-3.5 w-3.5" />}
                       </button>
                     </div>
                   </div>
@@ -524,13 +538,16 @@ export function FavoritesPage() {
       {/* 个人评分/短评编辑弹窗（手机端底部抽屉） */}
       {editingItem && (
         <div
+          role="dialog"
+          aria-modal="true"
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           onClick={() => setEditingItem(null)}
         >
           <div
-            className="safe-bottom w-full max-w-md rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 sm:rounded-2xl sm:border"
+            className="safe-bottom-sheet max-h-[88dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 sm:rounded-2xl sm:border"
             onClick={e => e.stopPropagation()}
           >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
             <div className="mb-4 flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <h2 className="truncate text-base font-medium text-white">{editingItem.vodName}</h2>
@@ -538,8 +555,9 @@ export function FavoritesPage() {
               </div>
               <button
                 type="button"
+                aria-label="关闭"
                 onClick={() => setEditingItem(null)}
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
               >
                 <X className="h-4 w-4" />
               </button>

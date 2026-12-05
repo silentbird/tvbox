@@ -62,8 +62,8 @@ export type DiscoverFilterPanelProps = TMDBFilterPanelProps | DoubanFilterPanelP
 
 function pillClass(active: boolean): string {
   return active
-    ? 'inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-amber-400/18 px-3 text-xs font-medium text-amber-300 ring-1 ring-amber-400/35 transition-colors'
-    : 'inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-3 text-xs text-zinc-400 transition-colors hover:bg-white/8 hover:text-zinc-200';
+    ? 'inline-flex h-9 shrink-0 items-center gap-1 rounded-lg bg-amber-400/18 px-3 text-xs font-medium text-amber-300 ring-1 ring-amber-400/35 transition-colors sm:h-8'
+    : 'inline-flex h-9 shrink-0 items-center gap-1 rounded-lg px-3 text-xs text-zinc-400 transition-colors hover:bg-white/8 hover:text-zinc-200 sm:h-8';
 }
 
 export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
@@ -107,13 +107,13 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
 
     return (
       <div className="mb-6 rounded-2xl border border-white/8 bg-[#12141a] p-4">
-        {/* 场景快捷预设行 */}
-        <div className="flex items-center gap-3">
+        {/* 场景快捷预设行 + 顶部展开/收起按钮（手机端无需滑到底部收起） */}
+        <div className="flex items-center gap-2.5">
           <div className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-zinc-300">
             <SlidersHorizontal className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
             <span>灵感</span>
           </div>
-          <div className="no-scrollbar flex flex-1 items-center gap-2 overflow-x-auto py-0.5">
+          <div className="scroll-fade-r no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-0.5 pr-4">
             {TMDB_PRESETS.map(preset => {
               const active = activePreset?.id === preset.id;
               return (
@@ -122,7 +122,7 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
                   type="button"
                   title={preset.hint}
                   onClick={() => onChange({ ...preset.state, genres: [...preset.state.genres] })}
-                  className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors ${
+                  className={`h-9 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors sm:h-8 ${
                     active
                       ? 'bg-amber-400 text-zinc-950'
                       : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:bg-amber-400/10 hover:text-amber-200'
@@ -133,6 +133,23 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
               );
             })}
           </div>
+          <button
+            type="button"
+            onClick={() => setCollapsed(v => !v)}
+            className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs text-zinc-200 transition-colors hover:bg-white/10 sm:hidden"
+          >
+            {collapsed ? (
+              <>
+                筛选
+                <ChevronDown className="h-3.5 w-3.5" />
+              </>
+            ) : (
+              <>
+                收起
+                <ChevronUp className="h-3.5 w-3.5" />
+              </>
+            )}
+          </button>
         </div>
 
         {/* 详细多维筛选条件：手机端单行横向滑动，桌面端自动换行 */}
@@ -169,7 +186,7 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
             <div className="flex items-center gap-3 sm:items-start">
               <div className="flex w-12 shrink-0 flex-col sm:mt-1">
                 <span className="text-xs text-zinc-500">题材</span>
-                <span className="hidden text-[11px] text-zinc-600 sm:inline">多选</span>
+                <span className="text-[10px] text-zinc-500 sm:text-[11px] sm:text-zinc-600">多选</span>
               </div>
               <div className="no-scrollbar flex min-w-0 flex-1 flex-nowrap gap-1.5 overflow-x-auto sm:flex-wrap">
                 <button
@@ -385,12 +402,12 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
 
   return (
     <div className="mb-6 rounded-2xl border border-white/8 bg-[#12141a] p-4">
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-2.5">
         <div className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-zinc-300">
           <SlidersHorizontal className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
           <span>灵感</span>
         </div>
-        <div className="no-scrollbar flex flex-1 items-center gap-2 overflow-x-auto py-0.5">
+        <div className="scroll-fade-r no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-0.5 pr-4">
           {DOUBAN_PRESETS.map(preset => {
             const active = activePreset?.id === preset.id;
             return (
@@ -399,7 +416,7 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
                 type="button"
                 title={preset.hint}
                 onClick={() => onChange({ ...preset.state, genres: [...preset.state.genres] })}
-                className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors ${
+                className={`h-9 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors sm:h-8 ${
                   active
                     ? 'bg-amber-400 text-zinc-950'
                     : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/35 hover:bg-amber-400/10 hover:text-amber-200'
@@ -410,6 +427,23 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
             );
           })}
         </div>
+        <button
+          type="button"
+          onClick={() => setCollapsed(v => !v)}
+          className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs text-zinc-200 transition-colors hover:bg-white/10 sm:hidden"
+        >
+          {collapsed ? (
+            <>
+              筛选
+              <ChevronDown className="h-3.5 w-3.5" />
+            </>
+          ) : (
+            <>
+              收起
+              <ChevronUp className="h-3.5 w-3.5" />
+            </>
+          )}
+        </button>
       </div>
 
       {!collapsed && (
@@ -433,7 +467,7 @@ export function DiscoverFilterPanel(props: DiscoverFilterPanelProps) {
           <div className="flex items-center gap-3 sm:items-start">
             <div className="flex w-12 shrink-0 flex-col sm:mt-1">
               <span className="text-xs text-zinc-500">类型</span>
-              <span className="hidden text-[11px] text-zinc-600 sm:inline">多选</span>
+              <span className="text-[10px] text-zinc-500 sm:text-[11px] sm:text-zinc-600">多选</span>
             </div>
             <div className="no-scrollbar flex min-w-0 flex-1 flex-nowrap gap-1.5 overflow-x-auto sm:flex-wrap">
               <button

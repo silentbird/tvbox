@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { canInstallDesktopExtension, copyTextToClipboard } from './mobile';
 import {
   getNativeShellInfo,
   isNativeShell,
@@ -71,13 +72,7 @@ export async function triggerExtensionDownloadAndCopy(): Promise<{
     a.click();
     document.body.removeChild(a);
   }
-  let copied = false;
-  try {
-    await navigator.clipboard.writeText(target.extensionsUrl);
-    copied = true;
-  } catch {
-    copied = false;
-  }
+  const copied = await copyTextToClipboard(target.extensionsUrl);
   return { target, copied };
 }
 
@@ -241,6 +236,7 @@ export function useDirectPlayExtension() {
 
   const installed = Boolean(nativeShell) || Boolean(version);
   const needsUpdate = !nativeShell && installed && isExtensionOutdated(version);
+  const extensionSupported = canInstallDesktopExtension();
 
   return {
     installed,
@@ -248,6 +244,7 @@ export function useDirectPlayExtension() {
     needsUpdate,
     latestVersion: LATEST_DIRECT_PLAY_EXT_VERSION,
     nativeShell,
+    extensionSupported,
     recheck,
   };
 }

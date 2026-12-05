@@ -12,7 +12,7 @@ export function LiveIptvPlaceholderPage() {
       <div className="mx-auto max-w-4xl py-8">
         <div className="rounded-xl border border-white/[0.08] bg-[#12141a] p-6 sm:p-8">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#191c24] text-[#4cc38a]">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#191c24] text-[#4cc38a]">
               <Tv className="h-5 w-5" strokeWidth={1.5} />
             </div>
             <div>

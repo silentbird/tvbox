@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import type {
   DanmakuCandidate,
   DanmakuItem,
@@ -101,6 +102,9 @@ export function DanmakuModal({
   useEffect(() => {
     setUrlInput(defaultUrl);
   }, [defaultUrl]);
+
+  useBodyScrollLock(open);
+  useEscapeKey(open, onClose);
 
   useEffect(() => {
     setSearchSourceId(settings.activeSourceId || 'auto');
@@ -203,6 +207,8 @@ export function DanmakuModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
@@ -210,6 +216,7 @@ export function DanmakuModal({
         className="safe-bottom flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
         onClick={e => e.stopPropagation()}
       >
+        <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-white/15 sm:hidden" />
         <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <MessageSquareText className="h-4 w-4 shrink-0 text-amber-400" strokeWidth={1.75} />
@@ -227,7 +234,7 @@ export function DanmakuModal({
               <button
                 type="button"
                 onClick={onClearDanmaku}
-                className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/10 px-2.5 text-xs text-zinc-300 hover:border-rose-400/40 hover:text-rose-200"
+                className="inline-flex h-9 items-center gap-1 rounded-lg border border-white/10 px-2.5 text-xs text-zinc-300 hover:border-rose-400/40 hover:text-rose-200 sm:h-8"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 清空
@@ -235,15 +242,16 @@ export function DanmakuModal({
             )}
             <button
               type="button"
+              aria-label="关闭"
               onClick={onClose}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
+        <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain p-4 sm:p-5">
           {/* 1. 弹幕库选择与同剧锁定状态 */}
           <section className="space-y-3 rounded-xl border border-white/8 bg-white/[0.025] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -321,7 +329,7 @@ export function DanmakuModal({
 
           {/* 2. 自动匹配候选（一键切换备选版本/平台/季） */}
           <section className="space-y-2.5 rounded-xl border border-white/8 bg-white/[0.025] p-4">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Sparkles className="h-3.5 w-3.5 text-amber-400" />
                 <h3 className="text-xs font-semibold text-white">

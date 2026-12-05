@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Copy, Download, RefreshCw, Settings2, ShieldCheck, Zap } from 'lucide-react';
+import { CheckCircle2, Copy, Download, RefreshCw, Settings2, ShieldCheck, Smartphone, Zap } from 'lucide-react';
 import {
   detectBrowserExtensionTarget,
   DIRECT_PLAY_EXT_DOWNLOAD_URL,
   useDirectPlayExtension,
 } from '../lib/directPlayExtension';
+import { copyTextToClipboard, isAndroidDevice, isIosDevice } from '../lib/mobile';
 import { openNativeServerSettings } from '../lib/nativeShellBridge';
 
 export function DirectPlayExtensionSection() {
-  const { installed, version, needsUpdate, latestVersion, nativeShell, recheck } =
+  const { installed, version, needsUpdate, latestVersion, nativeShell, extensionSupported, recheck } =
     useDirectPlayExtension();
   const browserTarget = detectBrowserExtensionTarget();
   const [checking, setChecking] = useState(false);
@@ -25,6 +26,7 @@ export function DirectPlayExtensionSection() {
 
   if (nativeShell) {
     const isDesktop = nativeShell.kind === 'windows';
+    const isIos = nativeShell.kind === 'ios';
     return (
       <section
         id="direct-play-extension"
@@ -44,11 +46,23 @@ export function DirectPlayExtensionSection() {
                   TV 模式
                 </span>
               )}
+              {nativeShell.isPad && (
+                <span className="inline-flex items-center rounded-full border border-white/12 bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium text-zinc-300">
+                  iPad
+                </span>
+              )}
+              {isIos && nativeShell.hasKsPlayer && (
+                <span className="inline-flex items-center rounded-full border border-amber-400/25 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-200">
+                  KSPlayer + AVPlayer 双内核
+                </span>
+              )}
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
               {isDesktop
                 ? '当前运行于 CineBox Windows 桌面客户端，网盘与直播流由内置 libmpv 及本机直连桥直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'
-                : '当前运行于 CineBox 安卓客户端，网盘与直播流由本机直连桥与原生 Media3 播放器直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'}
+                : isIos
+                  ? '当前运行于 CineBox iOS 客户端，网盘与直播流由本机 127.0.0.1 直连代理与原生播放器（KSPlayer / AVPlayer，支持 4K HDR / 画中画 / AirPlay）直接拉流，保持 0 VPS 媒体流量。'
+                  : '当前运行于 CineBox 安卓客户端，网盘与直播流由本机直连桥与原生 Media3 播放器直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'}
             </p>
           </div>
 
@@ -65,6 +79,37 @@ export function DirectPlayExtensionSection() {
     );
   }
 
+  if (!extensionSupported) {
+    return (
+      <section
+        id="direct-play-extension"
+        className="scroll-mt-20 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5"
+      >
+        <div className="flex items-start gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-amber-300">
+            <Smartphone className="h-4 w-4" strokeWidth={1.75} />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-white sm:text-base">移动浏览器播放模式</h2>
+              <span className="inline-flex items-center rounded-full border border-white/12 bg-white/[0.05] px-2 py-0.5 text-[11px] font-medium text-zinc-300">
+                服务端代理自动接管
+              </span>
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+              手机浏览器不支持桌面端 Chrome/Edge 扩展，点播网盘直链会自动由服务端代理转发，无需手动安装插件。
+              {isIosDevice()
+                ? ' 如需 0 服务器流量直连与原生 4K MKV / HDR 硬解，建议使用 CineBox iOS 客户端，或在播放页一键拉起 Infuse / VLC 播放。'
+                : isAndroidDevice()
+                  ? ' 如需 0 服务器流量直连与原生 Media3 硬解，建议使用 CineBox 安卓客户端或在播放页调用 VLC。'
+                  : ' 桌面端 Chrome/Edge 访问本页时可安装直连加速扩展。'}
+            </p>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   const handleRecheck = async () => {
     setChecking(true);
     try {
@@ -75,12 +120,10 @@ export function DirectPlayExtensionSection() {
   };
 
   const handleCopyExtUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(browserTarget.extensionsUrl);
+    const ok = await copyTextToClipboard(browserTarget.extensionsUrl);
+    if (ok) {
       setCopiedAddr(true);
       setTimeout(() => setCopiedAddr(false), 1800);
-    } catch {
-      // ignore
     }
   };
 

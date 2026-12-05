@@ -28,15 +28,6 @@
     touch-action: manipulation;
   }
 
-  /* 防止 iOS Safari 聚焦小于 16px 的输入框时自动放大页面 */
-  @media (max-width: 639px) {
-    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
-    select,
-    textarea {
-      font-size: 16px;
-    }
-  }
-
   /* 优雅滚动条 */
   ::-webkit-scrollbar {
     width: 6px;
@@ -62,12 +53,76 @@
   scrollbar-width: none;
 }
 
+/* 放在未分层样式中，确保优先级高于 Tailwind v4 @layer utilities（text-xs/text-sm），真正阻止 iOS Safari 聚焦自动放大 */
+@media (max-width: 639px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not(.no-mobile-zoom-guard),
+  select:not(.no-mobile-zoom-guard),
+  textarea:not(.no-mobile-zoom-guard) {
+    font-size: 16px;
+  }
+}
+
 .safe-top {
   padding-top: env(safe-area-inset-top);
 }
 
 .safe-bottom {
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* 供带内边距（如 p-5）的移动端底部抽屉使用，避免 env(safe-area-inset-bottom)=0 时底部边距塌陷为 0 */
+@media (max-width: 639px) {
+  .safe-bottom-sheet {
+    padding-bottom: calc(1.25rem + env(safe-area-inset-bottom));
+  }
+}
+
+.safe-dock-bottom {
+  bottom: calc(4.75rem + env(safe-area-inset-bottom));
+}
+
+@media (min-width: 640px) {
+  .safe-dock-bottom {
+    bottom: 1.25rem;
+  }
+}
+
+.safe-toast-nav {
+  bottom: calc(4.75rem + env(safe-area-inset-bottom));
+}
+
+@media (min-width: 640px) {
+  .safe-toast-nav {
+    bottom: 1.5rem;
+  }
+}
+
+.safe-toast-play {
+  bottom: calc(1.25rem + env(safe-area-inset-bottom));
+}
+
+.safe-sticky-live {
+  top: calc(3.5rem + env(safe-area-inset-top));
+}
+
+@media (min-width: 640px) {
+  .safe-sticky-live {
+    top: calc(3.75rem + env(safe-area-inset-top));
+  }
+}
+
+/* 横向可滚动条右侧微渐隐，提示可继续滑动 */
+.scroll-fade-r {
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 92%, transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 92%, transparent 100%);
+}
+
+/* 移动端通用轻按压反馈 */
+@media (hover: none) and (pointer: coarse) {
+  button:not(:disabled):active,
+  a:active {
+    opacity: 0.86;
+  }
 }
 
 .pb-mobile-nav {
@@ -82,11 +137,11 @@
 
 @keyframes live-dm-slide {
   0% {
-    transform: translateX(100%);
-    opacity: 0.95;
+    transform: translate3d(0, 0, 0);
+    opacity: 0.96;
   }
   100% {
-    transform: translateX(-160%);
-    opacity: 0.95;
+    transform: translate3d(calc(-100% - var(--dm-travel, 100vw)), 0, 0);
+    opacity: 0.96;
   }
 }

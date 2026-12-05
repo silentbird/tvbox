@@ -116,28 +116,30 @@ function MultiViewCell({
         </div>
 
         {/* 右上角快捷操作 */}
-        <div className="absolute right-2.5 top-2.5 flex items-center gap-1">
+        <div className="absolute right-2 top-2 flex items-center gap-1.5 sm:right-2.5 sm:top-2.5 sm:gap-1">
           <button
             type="button"
             onClick={onOpenWatch}
             title="全屏单看此直播间"
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/10 bg-[#08090d]/80 text-zinc-300 hover:bg-[#191c24] hover:text-white"
+            aria-label="全屏单看此直播间"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#08090d]/85 text-zinc-300 hover:bg-[#191c24] hover:text-white sm:h-6 sm:w-6"
           >
-            <ExternalLink className="h-3 w-3" strokeWidth={1.5} />
+            <ExternalLink className="h-3.5 w-3.5 sm:h-3 sm:w-3" strokeWidth={1.5} />
           </button>
           <button
             type="button"
             onClick={onRemove}
             title="移除此屏"
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/10 bg-[#08090d]/80 text-zinc-300 hover:bg-[#191c24] hover:text-red-400"
+            aria-label="移除此屏"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#08090d]/85 text-zinc-300 hover:bg-[#191c24] hover:text-red-400 sm:h-6 sm:w-6"
           >
-            <X className="h-3 w-3" strokeWidth={1.5} />
+            <X className="h-3.5 w-3.5 sm:h-3 sm:w-3" strokeWidth={1.5} />
           </button>
         </div>
       </div>
 
       {/* 底部单格控制条 */}
-      <div className="flex h-11 items-center justify-between gap-2 border-t border-white/[0.08] bg-[#0b0c10] px-3">
+      <div className="flex min-h-[44px] items-center justify-between gap-2 border-t border-white/[0.08] bg-[#0b0c10] px-3 py-1.5">
         <div className="min-w-0 flex-1 truncate text-xs text-zinc-300">
           {resolved?.title || slot.title || (isLoading ? '正在获取直播流…' : slot.roomId)}
         </div>
@@ -148,7 +150,7 @@ function MultiViewCell({
               aria-label="切换此屏画质"
               value={quality ?? resolved.requestedQuality}
               onChange={e => setQuality(Number(e.target.value))}
-              className="h-6 rounded border border-white/[0.08] bg-[#191c24] px-1.5 text-[11px] text-zinc-300 focus:outline-none"
+              className="no-mobile-zoom-guard h-8 rounded border border-white/[0.08] bg-[#191c24] px-1.5 text-xs text-zinc-300 focus:outline-none sm:h-6 sm:text-[11px]"
             >
               {resolved.qualities.map(q => (
                 <option key={q.value} value={q.value}>
@@ -168,16 +170,16 @@ function MultiViewCell({
                 onSolo();
               }
             }}
-            className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+            className={`inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors sm:h-6 sm:px-2 sm:text-[11px] ${
               isSolo && !manualMute
                 ? 'border-transparent bg-amber-400 text-[#0b0c10]'
                 : 'border-white/[0.08] bg-[#191c24] text-zinc-300 hover:border-white/15'
             }`}
           >
             {effectiveMuted ? (
-              <VolumeX className="h-3 w-3" strokeWidth={1.5} />
+              <VolumeX className="h-3.5 w-3.5 sm:h-3 sm:w-3" strokeWidth={1.5} />
             ) : (
-              <Volume2 className="h-3 w-3" strokeWidth={1.75} />
+              <Volume2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" strokeWidth={1.75} />
             )}
             <span>{isSolo && !manualMute ? '独奏中' : '仅听此屏'}</span>
           </button>
@@ -186,14 +188,15 @@ function MultiViewCell({
             type="button"
             onClick={onToggleFav}
             title={isFav ? '取消收藏' : '收藏主播'}
-            className={`inline-flex h-6 w-6 items-center justify-center rounded-md border ${
+            aria-label={isFav ? '取消收藏' : '收藏主播'}
+            className={`inline-flex h-8 w-8 items-center justify-center rounded-md border sm:h-6 sm:w-6 ${
               isFav
                 ? 'border-amber-400/35 bg-amber-400/10 text-amber-400'
                 : 'border-white/[0.08] bg-[#191c24] text-zinc-400 hover:text-zinc-100'
             }`}
           >
             <Bookmark
-              className="h-3 w-3"
+              className="h-3.5 w-3.5 sm:h-3 sm:w-3"
               strokeWidth={1.5}
               fill={isFav ? 'currentColor' : 'none'}
             />
@@ -399,7 +402,7 @@ export function LiveMultiPage() {
             <span>{pickerOpen ? '收起选房栏' : '从收藏选房'}</span>
           </button>
 
-          <div className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#12141a] p-1">
+          <div className="hidden items-center gap-1 rounded-lg border border-white/[0.08] bg-[#12141a] p-1 md:inline-flex">
             {LAYOUT_OPTIONS.map(opt => (
               <button
                 key={opt.id}
@@ -444,24 +447,26 @@ export function LiveMultiPage() {
       <div className="mx-auto flex max-w-[1600px] flex-col gap-4 p-4">
         {/* 快捷添加、预设恢复与一键填满栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#12141a] p-3">
-          <form onSubmit={handleAddByInput} className="flex min-w-[260px] flex-1 items-center gap-2">
-            <input
-              type="text"
-              value={addInput}
-              onChange={e => {
-                setAddInput(e.target.value);
-                if (addError) setAddError('');
-              }}
-              placeholder="输入 B 站房间号或虎牙 / 斗鱼链接添加到多屏墙"
-              className="h-8 flex-1 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-white/20 focus:outline-none"
-            />
-            <button
-              type="submit"
-              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-[#191c24] px-3 text-xs text-zinc-100 hover:bg-[#212530]"
-            >
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
-              <span>加屏</span>
-            </button>
+          <form onSubmit={handleAddByInput} className="flex min-w-0 flex-1 flex-col gap-1.5 sm:min-w-[260px]">
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={addInput}
+                onChange={e => {
+                  setAddInput(e.target.value);
+                  if (addError) setAddError('');
+                }}
+                placeholder="输入 B 站房间号或虎牙 / 斗鱼链接添加到多屏墙"
+                className="h-9 flex-1 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-white/20 focus:outline-none sm:h-8"
+              />
+              <button
+                type="submit"
+                className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-[#191c24] px-3 text-xs text-zinc-100 hover:bg-[#212530] sm:h-8"
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>加屏</span>
+              </button>
+            </div>
             {addError && <span className="text-xs text-red-400">{addError}</span>}
           </form>
 
@@ -655,7 +660,7 @@ export function LiveMultiPage() {
       )}
 
       {toast && (
-        <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191c24] px-3.5 py-2 text-xs text-zinc-100 shadow-lg">
+        <div className="safe-toast-nav fixed left-1/2 z-50 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191c24] px-3.5 py-2 text-xs text-zinc-100 shadow-lg">
           {toast}
         </div>
       )}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { FastForward, Trash2, X } from 'lucide-react';
+import { useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import { formatDuration } from '../lib/player';
 import type { SkipConfig } from '../lib/types';
 
@@ -24,6 +25,9 @@ export function SkipConfigModal({
   const [outroSec, setOutroSec] = useState(config.outroSec);
   const [autoNext, setAutoNext] = useState(config.autoNext);
   const [saving, setSaving] = useState(false);
+
+  useBodyScrollLock(open);
+  useEscapeKey(open, onClose);
 
   useEffect(() => {
     if (!open) return;
@@ -62,13 +66,16 @@ export function SkipConfigModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
-        className="safe-bottom w-full max-w-md rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 sm:rounded-2xl sm:border"
+        className="safe-bottom-sheet max-h-[88dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 sm:rounded-2xl sm:border"
         onClick={e => e.stopPropagation()}
       >
+        <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FastForward className="h-4 w-4 text-amber-400" strokeWidth={1.75} />
@@ -79,8 +86,9 @@ export function SkipConfigModal({
           </div>
           <button
             type="button"
+            aria-label="关闭"
             onClick={onClose}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
           >
             <X className="h-4 w-4" />
           </button>
@@ -97,17 +105,18 @@ export function SkipConfigModal({
             <div className="flex items-center gap-2">
               <input
                 type="number"
+                inputMode="numeric"
                 min={0}
                 max={1800}
                 value={introSec}
                 onChange={e => setIntroSec(Math.max(0, Number(e.target.value) || 0))}
-                className="h-9 w-24 rounded-lg border border-white/10 bg-black/30 px-3 text-xs text-white focus:border-amber-400/60 focus:outline-none sm:w-28"
+                className="h-10 w-24 rounded-lg border border-white/10 bg-black/30 px-3 text-sm text-white focus:border-amber-400/60 focus:outline-none sm:h-9 sm:w-28 sm:text-xs"
               />
               <button
                 type="button"
                 disabled={currentTime <= 0}
                 onClick={() => setIntroSec(Math.min(1800, Math.floor(currentTime)))}
-                className="h-9 flex-1 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20 disabled:opacity-40 tabular-nums"
+                className="h-10 flex-1 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20 disabled:opacity-40 tabular-nums sm:h-9"
               >
                 设为当前 ({formatDuration(currentTime)})
               </button>
@@ -124,17 +133,18 @@ export function SkipConfigModal({
             <div className="flex items-center gap-2">
               <input
                 type="number"
+                inputMode="numeric"
                 min={0}
                 max={1800}
                 value={outroSec}
                 onChange={e => setOutroSec(Math.max(0, Number(e.target.value) || 0))}
-                className="h-9 w-24 rounded-lg border border-white/10 bg-black/30 px-3 text-xs text-white focus:border-amber-400/60 focus:outline-none sm:w-28"
+                className="h-10 w-24 rounded-lg border border-white/10 bg-black/30 px-3 text-sm text-white focus:border-amber-400/60 focus:outline-none sm:h-9 sm:w-28 sm:text-xs"
               />
               <button
                 type="button"
                 disabled={remainingSec <= 0 || remainingSec > 1800}
                 onClick={() => setOutroSec(remainingSec)}
-                className="h-9 flex-1 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20 disabled:opacity-40 tabular-nums"
+                className="h-10 flex-1 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20 disabled:opacity-40 tabular-nums sm:h-9"
               >
                 设为剩余 ({formatDuration(remainingSec)})
               </button>

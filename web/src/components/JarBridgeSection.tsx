@@ -176,21 +176,23 @@ export function JarBridgeSection() {
 
       {/* 运行状态概览 */}
       <div className="mb-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        <div className="rounded-xl border border-white/6 bg-black/25 px-3 py-2.5">
+        <div className="min-w-0 rounded-xl border border-white/6 bg-black/25 px-3 py-2.5">
           <div className="text-[11px] text-zinc-500">运行环境</div>
-          <div className="mt-0.5 flex items-center gap-1.5 text-xs font-medium text-zinc-100">
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-100">
             {status?.state === 'running' ? (
-              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
             ) : status?.state === 'error' ? (
-              <XCircle className="h-3.5 w-3.5 text-rose-400" />
+              <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
             ) : (
-              <Cpu className="h-3.5 w-3.5 text-zinc-400" />
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
             )}
-            {status?.state === 'running'
-              ? `Android ${status.androidVersion ?? '?'} (${status.abi ?? 'arm64'})`
-              : mode === 'emulator'
-                ? `AVD: ${status?.avdName ?? avdName}`
-                : '外部局域网设备'}
+            <span className="truncate">
+              {status?.state === 'running'
+                ? `Android ${status.androidVersion ?? '?'} (${status.abi ?? 'arm64'})`
+                : mode === 'emulator'
+                  ? `AVD: ${status?.avdName ?? avdName}`
+                  : '外部局域网设备'}
+            </span>
           </div>
         </div>
 

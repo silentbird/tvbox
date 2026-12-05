@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react';
-import { Link, NavLink, useNavigate } from 'react-router-dom';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Bookmark,
   Clock,
@@ -18,9 +18,23 @@ import { BrandLogo } from './BrandLogo';
 
 export function Navbar() {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const queryClient = useQueryClient();
   const [keyword, setKeyword] = useState('');
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
+  const isSearchPage = pathname === '/search';
+
+  useEffect(() => {
+    setMobileSearchOpen(false);
+    setConfirmLogout(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!confirmLogout) return;
+    const t = window.setTimeout(() => setConfirmLogout(false), 3000);
+    return () => window.clearTimeout(t);
+  }, [confirmLogout]);
 
   const { data: config } = useQuery({
     queryKey: ['config'],
@@ -126,38 +140,50 @@ export function Navbar() {
             </a>
           )}
 
-          <button
-            type="button"
-            onClick={() => setMobileSearchOpen(v => !v)}
-            aria-label={mobileSearchOpen ? '收起搜索' : '搜索影片'}
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-300 transition-colors hover:bg-white/10 hover:text-white sm:hidden"
-          >
-            {mobileSearchOpen ? (
-              <X className="h-4 w-4" strokeWidth={1.75} />
-            ) : (
-              <Search className="h-4 w-4" strokeWidth={1.75} />
-            )}
-          </button>
+          {!isSearchPage && (
+            <button
+              type="button"
+              onClick={() => setMobileSearchOpen(v => !v)}
+              aria-label={mobileSearchOpen ? '收起搜索' : '搜索影片'}
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-300 transition-colors hover:bg-white/10 hover:text-white sm:hidden"
+            >
+              {mobileSearchOpen ? (
+                <X className="h-4 w-4" strokeWidth={1.75} />
+              ) : (
+                <Search className="h-4 w-4" strokeWidth={1.75} />
+              )}
+            </button>
+          )}
 
           {auth?.passwordEnabled && (
             <button
               type="button"
               onClick={async () => {
+                if (!confirmLogout) {
+                  setConfirmLogout(true);
+                  return;
+                }
+                setConfirmLogout(false);
                 await api.logout();
                 await queryClient.invalidateQueries({ queryKey: ['auth', 'status'] });
               }}
-              title="退出登录"
-              aria-label="退出登录"
-              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-400 transition-colors hover:bg-white/10 hover:text-white sm:h-9 sm:w-9"
+              title={confirmLogout ? '再次点击确认退出登录' : '退出登录'}
+              aria-label={confirmLogout ? '确认退出登录' : '退出登录'}
+              className={`inline-flex h-10 shrink-0 items-center justify-center gap-1 rounded-lg border transition-colors sm:h-9 ${
+                confirmLogout
+                  ? 'border-rose-400/50 bg-rose-500/20 px-2.5 text-xs font-medium text-rose-200'
+                  : 'w-10 border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white sm:w-9'
+              }`}
             >
-              <LogOut className="h-4 w-4" strokeWidth={1.75} />
+              <LogOut className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+              {confirmLogout && <span>确认退出</span>}
             </button>
           )}
         </div>
       </div>
 
       {/* 手机端展开的搜索栏 */}
-      {mobileSearchOpen && (
+      {mobileSearchOpen && !isSearchPage && (
         <div className="border-t border-white/8 px-4 py-2.5 sm:hidden">
           <form onSubmit={handleSubmit} className="flex items-center gap-2">
             <div className="relative flex-1">
@@ -167,6 +193,7 @@ export function Navbar() {
               />
               <input
                 type="search"
+                enterKeyHint="search"
                 autoFocus
                 value={keyword}
                 onChange={e => setKeyword(e.target.value)}

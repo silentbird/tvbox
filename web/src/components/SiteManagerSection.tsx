@@ -199,7 +199,7 @@ export function SiteManagerSection({
   const pinnedCount = manageableSites.filter(s => pinnedSet.has(s.key)).length;
 
   return (
-    <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
+    <section id="sec-sites" className="scroll-mt-28 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <Activity className="h-4 w-4 text-amber-400" />
@@ -295,7 +295,7 @@ export function SiteManagerSection({
             className="w-full rounded-xl border border-white/10 bg-black/30 py-1.5 pl-8 pr-3 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
           />
         </div>
-        <div className="flex flex-wrap gap-1">
+        <div className="scroll-fade-r no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto pr-4 sm:flex-wrap sm:pr-0">
           {(
             [
               { id: 'all', label: `可执行 (${manageableSites.length})` },
@@ -312,7 +312,7 @@ export function SiteManagerSection({
               key={tab.id}
               type="button"
               onClick={() => setFilterTab(tab.id)}
-              className={`rounded-lg px-2.5 py-1 text-xs transition ${
+              className={`h-8 shrink-0 rounded-lg px-2.5 text-xs transition ${
                 filterTab === tab.id
                   ? 'bg-white/15 font-medium text-white'
                   : 'text-zinc-400 hover:bg-white/8 hover:text-zinc-200'
@@ -324,8 +324,8 @@ export function SiteManagerSection({
         </div>
       </div>
 
-      {/* 站点列表 */}
-      <div className="max-h-[380px] divide-y divide-white/6 overflow-y-auto rounded-xl border border-white/8 bg-black/20">
+      {/* 站点列表（移动端避免嵌套滚动陷阱，桌面端固定高度内滚） */}
+      <div className="divide-y divide-white/6 rounded-xl border border-white/8 bg-black/20 sm:max-h-[380px] sm:overflow-y-auto">
         {filteredSites.length === 0 ? (
           <p className="py-8 text-center text-xs text-zinc-500">没有符合条件的站点</p>
         ) : (
@@ -338,7 +338,7 @@ export function SiteManagerSection({
             return (
               <div
                 key={site.key}
-                className={`flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition ${
+                className={`flex flex-col gap-2 px-3.5 py-2.5 text-xs transition sm:flex-row sm:items-center sm:justify-between sm:gap-3 ${
                   isDisabled || !isExec ? 'opacity-60' : ''
                 }`}
               >
@@ -367,14 +367,19 @@ export function SiteManagerSection({
                   <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
                     {!isExec && site.unavailableReason ? site.unavailableReason : site.key}
                   </p>
+                  {probe && !probe.ok && probe.error && (
+                    <p className="mt-1 break-words text-[11px] text-rose-300/90">
+                      异常原因：{probe.error}
+                    </p>
+                  )}
                 </div>
 
                 {isExec ? (
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex shrink-0 items-center justify-end gap-2">
                     {probe && (
                       <span
                         title={probe.error || `返回 ${probe.count} 条分类/视频`}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] tabular-nums ${
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] tabular-nums sm:py-0.5 ${
                           probe.ok
                             ? probe.latencyMs < 1500
                               ? 'bg-emerald-500/15 text-emerald-300'
@@ -401,7 +406,8 @@ export function SiteManagerSection({
                       disabled={saving}
                       onClick={() => togglePin(site.key)}
                       title={isPinned ? '取消置顶' : '置顶此站点（首页与搜索优先）'}
-                      className={`rounded-lg p-1.5 transition ${
+                      aria-label={isPinned ? '取消置顶' : '置顶此站点'}
+                      className={`inline-flex h-9 w-9 items-center justify-center rounded-lg transition sm:h-7 sm:w-7 ${
                         isPinned
                           ? 'bg-amber-400/20 text-amber-300 hover:bg-amber-400/30'
                           : 'text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
@@ -414,7 +420,7 @@ export function SiteManagerSection({
                       type="button"
                       disabled={saving}
                       onClick={() => toggleDisable(site.key)}
-                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                      className={`h-9 rounded-lg px-3 text-xs font-medium transition sm:h-7 sm:px-2.5 sm:text-[11px] ${
                         isDisabled
                           ? 'border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white'
                           : 'bg-emerald-500/15 text-emerald-300 hover:bg-rose-500/20 hover:text-rose-200'

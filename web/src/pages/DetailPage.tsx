@@ -33,6 +33,7 @@ export function DetailPage() {
 
   const [selectedSourceIdx, setSelectedSourceIdx] = useState<number | null>(null);
   const [showMatchModal, setShowMatchModal] = useState(false);
+  const [overviewExpanded, setOverviewExpanded] = useState(false);
   const [togglingFav, setTogglingFav] = useState(false);
 
   const { data, isLoading, error } = useQuery({
@@ -323,24 +324,27 @@ export function DetailPage() {
                   </span>
                 )}
               </div>
-              <h1 className="mt-2 text-xl font-semibold leading-snug tracking-tight text-white">
+              <h1 className="mt-2 text-lg font-semibold leading-snug tracking-tight text-white sm:text-xl">
                 {displayTitle}
               </h1>
               {info.vod_remarks && (
                 <p className="mt-1 text-xs font-medium text-amber-300/90">{info.vod_remarks}</p>
               )}
-              <MultiRatingBar
-                meta={null}
-                fallbackTitle={info.vod_name}
-                fallbackYear={info.vod_year}
-                fallbackRating={info.vod_score}
-                className="mt-2.5"
-              />
             </div>
           </div>
 
           <div className="flex min-w-0 flex-1 flex-col justify-between">
             <div>
+              {/* 手机端评分全宽展示，避免窄列折行把播放按钮推下首屏 */}
+              <div className="mb-3 md:hidden">
+                <MultiRatingBar
+                  meta={null}
+                  fallbackTitle={info.vod_name}
+                  fallbackYear={info.vod_year}
+                  fallbackRating={info.vod_score}
+                />
+              </div>
+
               <div className="hidden md:block">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="rounded bg-rose-500/15 px-2 py-0.5 text-xs font-medium text-rose-300 ring-1 ring-rose-400/25">
@@ -394,9 +398,24 @@ export function DetailPage() {
                   </p>
                 )}
                 {displayOverview && (
-                  <p className="max-w-3xl pt-1 text-sm leading-6 text-zinc-200/90">
-                    {displayOverview}
-                  </p>
+                  <div className="max-w-3xl pt-1">
+                    <p
+                      className={`text-sm leading-6 text-zinc-200/90 ${
+                        overviewExpanded ? '' : 'line-clamp-3 md:line-clamp-none'
+                      }`}
+                    >
+                      {displayOverview}
+                    </p>
+                    {displayOverview.length > 72 && (
+                      <button
+                        type="button"
+                        onClick={() => setOverviewExpanded(v => !v)}
+                        className="mt-1 inline-flex h-7 items-center text-xs font-medium text-amber-300 md:hidden"
+                      >
+                        {overviewExpanded ? '收起简介' : '展开全部简介'}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -455,13 +474,13 @@ export function DetailPage() {
                   <span className="inline-flex items-center rounded-lg bg-amber-400/15 px-2.5 py-1 text-xs font-medium text-amber-300 ring-1 ring-amber-400/25">
                     {siteName}
                   </span>
-                  <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto">
+                  <div className="scroll-fade-r no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto pr-4 sm:pr-0">
                     {info.sources.map((src, idx) => (
                       <button
                         key={`${src.flag}_${idx}`}
                         type="button"
                         onClick={() => setSelectedSourceIdx(idx)}
-                        className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors tabular-nums ${
+                        className={`h-9 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors tabular-nums sm:h-8 ${
                           idx === sourceIdx
                             ? 'bg-amber-400 text-zinc-950'
                             : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12 hover:text-white'

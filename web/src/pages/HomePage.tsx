@@ -548,7 +548,7 @@ export function HomePage() {
                         <Film className="h-5 w-5" strokeWidth={1.5} />
                       </div>
                     )}
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition-opacity group-hover:opacity-100">
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-85 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
                       <Play className="h-5 w-5 fill-white text-white" />
                     </div>
                   </button>
@@ -649,13 +649,13 @@ export function HomePage() {
       {isTmdbView ? (
         <div className="mb-5">
           <div className="mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5">
+            <div className="scroll-fade-r no-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5 pr-4 sm:pr-0">
               {TMDB_DISCOVER_TABS.map(tab => (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => updateUrlParams({ view: 'tmdb', tcat: tab.id, page: null })}
-                  className={`h-8 shrink-0 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                  className={`h-9 shrink-0 rounded-lg border px-3 text-xs font-medium transition-colors sm:h-8 ${
                     tmdbTab === tab.id
                       ? 'border-white/18 bg-white/12 text-white'
                       : 'border-transparent text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
@@ -730,13 +730,13 @@ export function HomePage() {
       ) : (
         <div className="mb-5">
           <div className="mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5">
+            <div className="scroll-fade-r no-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5 pr-4 sm:pr-0">
               {(doubanCats?.categories ?? []).map(cat => (
                 <button
                   key={cat.id}
                   type="button"
                   onClick={() => updateUrlParams({ view: 'douban', dcat: cat.id, page: null })}
-                  className={`h-8 shrink-0 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                  className={`h-9 shrink-0 rounded-lg border px-3 text-xs font-medium transition-colors sm:h-8 ${
                     doubanCat === cat.id
                       ? 'border-white/18 bg-white/12 text-white'
                       : 'border-transparent text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'

@@ -21,12 +21,12 @@ export function LiveShell({ rightSlot, children, fullBleed = false }: LiveShellP
 
   return (
     <div className="min-h-[calc(100dvh-56px)] bg-[#0b0c10] text-zinc-100">
-      {/* 统一直播二级导播栏：网络直播 + 预留电视 IPTV + 双房合并 + 多屏同看 */}
-      <div className="sticky top-14 z-30 border-b border-white/[0.08] bg-[#0b0c10]/95 backdrop-blur-md sm:top-15">
-        <div className="mx-auto flex h-12 max-w-[1480px] items-center justify-between gap-4 px-4 sm:px-6">
+      {/* 统一直播二级导播栏：手机端自动分两行且可横向滑，杜绝 rightSlot 挤扁导航 Tab */}
+      <div className="safe-sticky-live sticky z-30 border-b border-white/[0.08] bg-[#0b0c10]/95 backdrop-blur-md">
+        <div className="mx-auto flex max-w-[1480px] flex-col md:h-12 md:flex-row md:items-center md:justify-between md:gap-4 md:px-6">
           <nav
             aria-label="直播模式导航"
-            className="no-scrollbar flex h-full items-center gap-1 overflow-x-auto"
+            className="scroll-fade-r no-scrollbar flex h-11 items-center gap-1 overflow-x-auto px-3 pr-6 sm:px-4 md:h-full md:px-0 md:pr-0"
           >
             <NavLink to="/live" end className={tabClass}>
               <Radio className="h-4 w-4 shrink-0" strokeWidth={1.5} />
@@ -55,14 +55,18 @@ export function LiveShell({ rightSlot, children, fullBleed = false }: LiveShellP
             </NavLink>
           </nav>
 
-          {rightSlot && <div className="flex shrink-0 items-center gap-2">{rightSlot}</div>}
+          {rightSlot && (
+            <div className="no-scrollbar flex shrink-0 items-center gap-2 overflow-x-auto border-t border-white/[0.06] px-3 py-2 sm:px-4 md:border-t-0 md:px-0 md:py-0">
+              {rightSlot}
+            </div>
+          )}
         </div>
       </div>
 
       {fullBleed ? (
         children
       ) : (
-        <div className="mx-auto max-w-[1480px] px-4 py-6 sm:px-6">{children}</div>
+        <div className="mx-auto max-w-[1480px] px-4 py-5 sm:px-6 sm:py-6">{children}</div>
       )}
     </div>
   );

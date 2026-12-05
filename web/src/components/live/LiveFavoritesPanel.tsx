@@ -300,7 +300,7 @@ export function LiveFavoritesPanel({
                     handleCardClick();
                   }
                 }}
-                className={`group relative flex min-w-0 cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 py-2 transition-colors ${
+                className={`group relative flex min-w-0 cursor-pointer flex-col gap-2 rounded-lg border px-2.5 py-2 transition-colors sm:flex-row sm:items-center sm:gap-2.5 ${
                   isSelectedMulti
                     ? 'border-amber-400/55 bg-amber-400/[0.08]'
                     : isDualA
@@ -310,6 +310,7 @@ export function LiveFavoritesPanel({
                         : 'border-white/[0.08] bg-[#191c24] hover:border-white/15 hover:bg-[#212530]'
                 } ${!isLive && Object.keys(statuses).length > 0 ? 'opacity-60 hover:opacity-95' : ''}`}
               >
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
                 {/* Avatar wrapper WITHOUT overflow-hidden so the live dot stays crisp and unclipped */}
                 <div className="relative h-9 w-9 shrink-0">
                   <div className="h-9 w-9 overflow-hidden rounded-lg border border-white/[0.08] bg-[#08090d]">
@@ -352,19 +353,20 @@ export function LiveFavoritesPanel({
                     <span className="truncate">{title}</span>
                   </div>
                 </div>
+                </div>
 
-                {/* Mode-specific right indicator / hover actions */}
+                {/* Mode-specific right indicator / actions (移动端直接展示底部操作条，桌面端悬停浮现) */}
                 {mode === 'lobby' && (
                   <div
                     onClick={e => e.stopPropagation()}
-                    className="pointer-events-none absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-1 rounded-md bg-gradient-to-r from-[#212530]/0 via-[#212530] to-[#212530] py-1 pl-3 pr-1 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
+                    className="flex items-center justify-end gap-1.5 border-t border-white/[0.06] pt-1.5 sm:pointer-events-none sm:absolute sm:right-1.5 sm:top-1/2 sm:-translate-y-1/2 sm:border-t-0 sm:bg-gradient-to-r sm:from-[#212530]/0 sm:via-[#212530] sm:to-[#212530] sm:py-1 sm:pl-3 sm:pr-1 sm:opacity-0 sm:transition-opacity sm:group-focus-within:pointer-events-auto sm:group-focus-within:opacity-100 sm:group-hover:pointer-events-auto sm:group-hover:opacity-100"
                   >
                     {onAddToMulti && (
                       <button
                         type="button"
                         onClick={() => onAddToMulti(toSourceRef(fav))}
                         title="加入多屏同看"
-                        className="h-6 rounded border border-white/15 bg-[#12141a] px-1.5 font-mono text-[11px] text-zinc-200 hover:bg-[#191c24]"
+                        className="h-7 rounded border border-white/15 bg-[#12141a] px-2 font-mono text-[11px] text-zinc-200 hover:bg-[#191c24] sm:h-6 sm:px-1.5"
                       >
                         +屏
                       </button>
@@ -375,7 +377,7 @@ export function LiveFavoritesPanel({
                           type="button"
                           onClick={() => onAssignDual('a', toSourceRef(fav))}
                           title="设为双房合并 A 路"
-                          className="h-6 rounded border border-white/15 bg-[#12141a] px-1.5 font-mono text-[11px] text-[#5bb8f5] hover:border-[#5bb8f5]/45"
+                          className="h-7 rounded border border-white/15 bg-[#12141a] px-2 font-mono text-[11px] text-[#5bb8f5] hover:border-[#5bb8f5]/45 sm:h-6 sm:px-1.5"
                         >
                           A
                         </button>
@@ -383,7 +385,7 @@ export function LiveFavoritesPanel({
                           type="button"
                           onClick={() => onAssignDual('b', toSourceRef(fav))}
                           title="设为双房合并 B 路"
-                          className="h-6 rounded border border-white/15 bg-[#12141a] px-1.5 font-mono text-[11px] text-amber-400 hover:border-amber-400/45"
+                          className="h-7 rounded border border-white/15 bg-[#12141a] px-2 font-mono text-[11px] text-amber-400 hover:border-amber-400/45 sm:h-6 sm:px-1.5"
                         >
                           B
                         </button>
@@ -395,7 +397,7 @@ export function LiveFavoritesPanel({
                         onClick={() => onRemoveFavorite(fav)}
                         title="取消收藏"
                         aria-label={`取消收藏 ${anchorName}`}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-white/15 bg-[#12141a] text-zinc-400 hover:border-red-400/45 hover:text-red-400"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/15 bg-[#12141a] text-zinc-400 hover:border-red-400/45 hover:text-red-400 sm:h-6 sm:w-6"
                       >
                         <X className="h-3 w-3" strokeWidth={1.5} />
                       </button>
@@ -457,7 +459,7 @@ export function LiveFavoritesPanel({
         <div className="mt-3 flex items-center justify-between border-t border-white/[0.06] pt-2.5">
           <span className="text-[11px] text-zinc-500">
             {mode === 'lobby'
-              ? '悬停卡片可直接 +屏、设 A/B 或取消收藏'
+              ? '点卡片进入直播间，可直接 +屏、设 A/B 或取消收藏'
               : mode === 'multi'
                 ? '点击卡片即可加入或移出多屏墙'
                 : '点击右侧 A / B 即可填入对应合并通道'}
