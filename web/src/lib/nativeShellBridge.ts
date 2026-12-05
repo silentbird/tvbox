@@ -106,6 +106,7 @@ export interface CineBoxAndroidBridge {
   registerStreamRule(payloadJson: string): string;
   playNative(payloadJson: string): void;
   openServerSettings(): void;
+  setWebFullscreen?(enabled: boolean): void;
 }
 
 export interface CineBoxIosBridge {
@@ -127,6 +128,7 @@ export interface CineBoxIosBridge {
     title?: string;
   }): Promise<boolean> | void;
   openServerSettings(): Promise<void> | void;
+  setWebFullscreen?(enabled: boolean): Promise<boolean> | void;
 }
 
 declare global {
@@ -377,6 +379,33 @@ export async function openNativeServerSettings(): Promise<boolean> {
   if (ios) {
     try {
       await Promise.resolve(ios.openServerSettings());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * 通知移动原生壳（iOS / Android）切换网页模拟全屏状态：
+ * 进入时隐藏系统状态栏、底部指示条与悬浮按钮并允许水平重力感应横屏；退出时恢复。
+ * 若运行在旧版壳或普通移动浏览器中则静默跳过，由 Web 侧 CSS 模拟旋转兜底。
+ */
+export async function setNativeWebFullscreen(enabled: boolean): Promise<boolean> {
+  const ios = getIosShell();
+  if (ios && typeof ios.setWebFullscreen === 'function') {
+    try {
+      await Promise.resolve(ios.setWebFullscreen(enabled));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const android = getAndroidShell();
+  if (android && typeof android.setWebFullscreen === 'function') {
+    try {
+      android.setWebFullscreen(enabled);
       return true;
     } catch {
       return false;

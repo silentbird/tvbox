@@ -5,6 +5,7 @@ import mpegts from 'mpegts.js';
 import type AVPlayer from '@libmedia/avplayer';
 import {
   Activity,
+  ArrowLeft,
   Loader2,
   Maximize,
   MessageSquareText,
@@ -14,6 +15,7 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  RotateCw,
   SkipForward,
   Tv,
   Volume2,
@@ -22,7 +24,7 @@ import {
 } from 'lucide-react';
 import { PipMiniHud, PipStagePlaceholder } from './PipMiniHud';
 import { loadAVPlayer } from '../lib/loadAvPlayer';
-import { isMobileDevice, useBodyScrollLock } from '../lib/mobile';
+import { isMobileDevice } from '../lib/mobile';
 import { getDesktopShell, type DesktopMpvBounds } from '../lib/nativeShellBridge';
 import { formatDuration } from '../lib/player';
 import {
@@ -33,6 +35,10 @@ import {
   type TelemetrySpeedSource,
 } from '../lib/playerTelemetry';
 import { useDanmakuPip } from '../lib/useDanmakuPip';
+import {
+  useMobileLandscapeFullscreen,
+  type LandscapeRotationDeg,
+} from '../lib/useMobileLandscapeFullscreen';
 import type { DanmakuItem, DanmakuSettings, SubtitleTrack } from '../lib/types';
 
 export type { PlayerTelemetrySnapshot };
@@ -538,7 +544,6 @@ export function UnifiedPlayerView({
   const [muted, setMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [fitMode, setFitMode] = useState<VideoFitMode>('contain');
-  const [isWebFullscreen, setIsWebFullscreen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [hoverTime, setHoverTime] = useState<{ ratio: number; sec: number } | null>(null);
@@ -743,6 +748,15 @@ export function UnifiedPlayerView({
       }
     }, 3000);
   }, []);
+
+  const webFs = useMobileLandscapeFullscreen({
+    onEnter: bumpControls,
+    onExit: bumpControls,
+  });
+  const isWebFullscreen = webFs.active;
+  const simRotationDegRef = useRef<LandscapeRotationDeg>(0);
+  simRotationDegRef.current = webFs.rotationDeg;
+  const danmakuSyncSizeRef = useRef<(() => void) | null>(null);
 
   // 重置新视频状态（仅当播放地址或流类型变化时重置，不随外部传入的 initialTime 刷新而误触发）
   useEffect(() => {
@@ -1997,18 +2011,22 @@ export function UnifiedPlayerView({
 
     const syncSize = () => {
       const rect = canvas.getBoundingClientRect();
+      // CSS 模拟横屏旋转 90°/-90° 时 getBoundingClientRect 宽高会互换，优先取未旋转的局部逻辑尺寸
+      const logicalW = canvas.clientWidth || rect.width;
+      const logicalH = canvas.clientHeight || rect.height;
       const hostWin = getHostWindow();
       const dpr = Math.min(hostWin.devicePixelRatio || 1, 2);
-      const w = Math.max(1, Math.floor(rect.width * dpr));
-      const h = Math.max(1, Math.floor(rect.height * dpr));
+      const w = Math.max(1, Math.floor(logicalW * dpr));
+      const h = Math.max(1, Math.floor(logicalH * dpr));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      cachedWidth = rect.width;
-      cachedHeight = rect.height;
+      cachedWidth = logicalW;
+      cachedHeight = logicalH;
     };
+    danmakuSyncSizeRef.current = syncSize;
 
     syncSize();
 
@@ -2337,9 +2355,8 @@ export function UnifiedPlayerView({
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => {});
     }
-    setIsWebFullscreen(prev => !prev);
-    bumpControls();
-  }, [bumpControls]);
+    webFs.toggle();
+  }, [webFs]);
 
   const toggleFullscreen = useCallback(() => {
     const el = stageRef.current;
@@ -2360,62 +2377,25 @@ export function UnifiedPlayerView({
       return;
     }
 
-    if (isWebFullscreen) {
-      setIsWebFullscreen(false);
+    if (webFs.active) {
+      webFs.exit();
       return;
     }
 
-    const video = videoRef.current as
-      | (HTMLVideoElement & {
-          webkitEnterFullscreen?: () => void;
-          webkitExitFullscreen?: () => void;
-          webkitDisplayingFullscreen?: boolean;
-        })
-      | null;
-
-    if (video?.webkitDisplayingFullscreen && video.webkitExitFullscreen) {
-      try {
-        video.webkitExitFullscreen();
-        return;
-      } catch {
-        // ignore
-      }
+    // 移动端统一走网页模拟横屏全屏（带动画、弹幕、外挂字幕与水平重力感应旋转），绝不调起丑陋的系统原生播放器
+    if (isMobileDevice()) {
+      webFs.enter();
+      return;
     }
 
-    setIsWebFullscreen(false);
     if (typeof el.requestFullscreen === 'function') {
-      void el
-        .requestFullscreen()
-        .then(() => {
-          if (isMobileDevice()) {
-            void orientation?.lock?.('landscape').catch(() => {});
-          }
-        })
-        .catch(() => {
-          if (engineRef.current === 'native' && video?.webkitEnterFullscreen) {
-            try {
-              video.webkitEnterFullscreen();
-              return;
-            } catch {
-              // fallback to web fullscreen
-            }
-          }
-          setIsWebFullscreen(true);
-        });
+      void el.requestFullscreen().catch(() => {
+        webFs.enter();
+      });
       return;
     }
-
-    // iPhone Safari 等不支持容器 requestFullscreen 的环境：优先原生视频全屏，WASM 模式回退网页全屏
-    if (engineRef.current === 'native' && video?.webkitEnterFullscreen) {
-      try {
-        video.webkitEnterFullscreen();
-        return;
-      } catch {
-        // fallback to web fullscreen
-      }
-    }
-    setIsWebFullscreen(true);
-  }, [isWebFullscreen]);
+    webFs.enter();
+  }, [webFs]);
 
   useEffect(() => {
     const orientation = (
@@ -2434,20 +2414,19 @@ export function UnifiedPlayerView({
         }
       }
     };
-    const video = videoRef.current;
-    const onWebkitBegin = () => setIsFullscreen(true);
-    const onWebkitEnd = () => setIsFullscreen(false);
     document.addEventListener('fullscreenchange', onFs);
-    video?.addEventListener('webkitbeginfullscreen', onWebkitBegin);
-    video?.addEventListener('webkitendfullscreen', onWebkitEnd);
     return () => {
       document.removeEventListener('fullscreenchange', onFs);
-      video?.removeEventListener('webkitbeginfullscreen', onWebkitBegin);
-      video?.removeEventListener('webkitendfullscreen', onWebkitEnd);
     };
   }, []);
 
-  useBodyScrollLock(isWebFullscreen);
+  // 模拟横屏进入/退出/重力旋转时平滑同步弹幕 Canvas 尺寸（不清空当前飞行弹幕）
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => {
+      danmakuSyncSizeRef.current?.();
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [isWebFullscreen, isFullscreen, webFs.rotationDeg, webFs.viewport.width, webFs.viewport.height]);
 
   // Media Session API：支持锁屏/通知栏/耳机切集与快进退
   useEffect(() => {
@@ -2605,8 +2584,12 @@ export function UnifiedPlayerView({
 
       const onWindowMove = (ev: PointerEvent) => {
         if (ev.pointerId !== g.pointerId) return;
-        const dx = ev.clientX - g.startX;
-        const dy = ev.clientY - g.startY;
+        const rawDx = ev.clientX - g.startX;
+        const rawDy = ev.clientY - g.startY;
+        const rot = simRotationDegRef.current;
+        // 模拟横屏旋转 90°/-90° 时将物理触控位移映射到播放器视觉水平/垂直轴
+        const dx = rot === 90 ? rawDy : rot === -90 ? -rawDy : rawDx;
+        const dy = rot === 90 ? -rawDx : rot === -90 ? rawDx : rawDy;
         if (g.mode === 'pending') {
           if (Math.abs(dx) > 18 && Math.abs(dx) > Math.abs(dy) * 1.4 && durationRef.current > 0) {
             if (g.longPressTimer !== null) {
@@ -2623,7 +2606,12 @@ export function UnifiedPlayerView({
           }
         }
         if (g.mode === 'seek' && durationRef.current > 0) {
-          const stageW = Math.max(240, stageRef.current?.clientWidth || 360);
+          const rect = stageRef.current?.getBoundingClientRect();
+          const visualW =
+            rot !== 0
+              ? rect?.height || stageRef.current?.clientWidth || 360
+              : rect?.width || stageRef.current?.clientWidth || 360;
+          const stageW = Math.max(240, visualW);
           const maxSpan = Math.min(180, Math.max(60, durationRef.current * 0.25));
           const deltaSec = (dx / stageW) * maxSpan;
           const targetSec = Math.max(0, Math.min(durationRef.current, g.startTimeSec + deltaSec));
@@ -2666,7 +2654,17 @@ export function UnifiedPlayerView({
         if (mode !== 'pending') return;
 
         const rect = stageRef.current?.getBoundingClientRect();
-        const relX = rect && rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0.5;
+        const rot = simRotationDegRef.current;
+        let relX = 0.5;
+        if (rect) {
+          if (rot === 90 && rect.height > 0) {
+            relX = (ev.clientY - rect.top) / rect.height;
+          } else if (rot === -90 && rect.height > 0) {
+            relX = (rect.bottom - ev.clientY) / rect.height;
+          } else if (rect.width > 0) {
+            relX = (ev.clientX - rect.left) / rect.width;
+          }
+        }
         const zone: 'left' | 'center' | 'right' =
           relX < 0.3 ? 'left' : relX > 0.7 ? 'right' : 'center';
         const now = Date.now();
@@ -2771,12 +2769,23 @@ export function UnifiedPlayerView({
     [toggleFullscreen, isTouchSynthesizedMouseEvent],
   );
 
-  const computeScrubFromClientX = useCallback((clientX: number) => {
+  const computeScrubFromClientPoint = useCallback((clientX: number, clientY: number) => {
     const track = scrubTrackRef.current;
     if (!track || durationRef.current <= 0) return null;
     const rect = track.getBoundingClientRect();
-    if (rect.width <= 0) return null;
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const rot = simRotationDegRef.current;
+    let rawRatio = 0;
+    if (rot === 90) {
+      if (rect.height <= 0) return null;
+      rawRatio = (clientY - rect.top) / rect.height;
+    } else if (rot === -90) {
+      if (rect.height <= 0) return null;
+      rawRatio = (rect.bottom - clientY) / rect.height;
+    } else {
+      if (rect.width <= 0) return null;
+      rawRatio = (clientX - rect.left) / rect.width;
+    }
+    const ratio = Math.max(0, Math.min(1, rawRatio));
     return { ratio, sec: ratio * durationRef.current };
   }, []);
 
@@ -2801,11 +2810,11 @@ export function UnifiedPlayerView({
       scrubPointerIdRef.current = e.pointerId;
       setIsScrubbing(true);
 
-      const initial = computeScrubFromClientX(e.clientX);
+      const initial = computeScrubFromClientPoint(e.clientX, e.clientY);
       if (initial) setHoverTime(initial);
       bumpControls();
 
-      const finishScrub = (commit: boolean, clientX?: number) => {
+      const finishScrub = (commit: boolean, clientX?: number, clientY?: number) => {
         if (!scrubDraggingRef.current) return;
         scrubDraggingRef.current = false;
         scrubPointerIdRef.current = null;
@@ -2813,8 +2822,8 @@ export function UnifiedPlayerView({
         scrubCleanupRef.current = null;
         setIsScrubbing(false);
         setHoverTime(null);
-        if (commit && typeof clientX === 'number') {
-          const next = computeScrubFromClientX(clientX);
+        if (commit && typeof clientX === 'number' && typeof clientY === 'number') {
+          const next = computeScrubFromClientPoint(clientX, clientY);
           if (next) seekTo(next.sec);
         }
         bumpControls();
@@ -2822,14 +2831,14 @@ export function UnifiedPlayerView({
 
       const onWindowMove = (ev: PointerEvent) => {
         if (ev.pointerId !== scrubPointerIdRef.current) return;
-        const next = computeScrubFromClientX(ev.clientX);
+        const next = computeScrubFromClientPoint(ev.clientX, ev.clientY);
         if (next) setHoverTime(next);
       };
 
       const onWindowUp = (ev: PointerEvent) => {
         if (ev.pointerId !== scrubPointerIdRef.current) return;
         if (ev.pointerType !== 'mouse') touchGestureRef.current.lastTouchAt = Date.now();
-        finishScrub(true, ev.clientX);
+        finishScrub(true, ev.clientX, ev.clientY);
       };
 
       const onWindowCancel = (ev: PointerEvent) => {
@@ -2855,7 +2864,7 @@ export function UnifiedPlayerView({
       window.addEventListener('pointercancel', onWindowCancel, { passive: true });
       window.addEventListener('blur', onWindowBlur);
     },
-    [computeScrubFromClientX, seekTo, bumpControls],
+    [computeScrubFromClientPoint, seekTo, bumpControls],
   );
 
   const handleScrubPointerMove = useCallback(
@@ -2869,28 +2878,30 @@ export function UnifiedPlayerView({
       ) {
         return;
       }
-      const next = computeScrubFromClientX(e.clientX);
+      const next = computeScrubFromClientPoint(e.clientX, e.clientY);
       if (next) setHoverTime(next);
     },
-    [computeScrubFromClientX],
+    [computeScrubFromClientPoint],
   );
 
-  // WASM 模式下容器尺寸变化（网页全屏 / 全屏 / 窗口缩放）时同步画布尺寸与填充模式
+  // WASM 模式下容器尺寸变化（网页全屏 / 全屏 / 窗口缩放 / 模拟旋转）时同步画布尺寸与填充模式
   useEffect(() => {
     if (engine !== 'wasm') return;
     const host = wasmHostRef.current;
     if (!host || typeof ResizeObserver === 'undefined') return;
     const syncSize = () => {
       const rect = host.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        avPlayerRef.current?.resize(Math.floor(rect.width), Math.floor(rect.height));
+      const logicalW = host.clientWidth || rect.width;
+      const logicalH = host.clientHeight || rect.height;
+      if (logicalW > 0 && logicalH > 0) {
+        avPlayerRef.current?.resize(Math.floor(logicalW), Math.floor(logicalH));
       }
     };
     const ro = new ResizeObserver(syncSize);
     ro.observe(host);
     syncSize();
     return () => ro.disconnect();
-  }, [engine, isWebFullscreen, isFullscreen]);
+  }, [engine, isWebFullscreen, isFullscreen, webFs.rotationDeg]);
 
   // 统一快捷键（空格、左右步进/长按 2x、[ / ] 倍速、F 全屏、M 静音、P / N 上下集）
   useEffect(() => {
@@ -2948,7 +2959,7 @@ export function UnifiedPlayerView({
         toggleWebFullscreen();
       } else if (e.key === 'Escape' && isWebFullscreen) {
         e.preventDefault();
-        setIsWebFullscreen(false);
+        webFs.exit();
       } else if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
         toggleMute();
@@ -2985,7 +2996,7 @@ export function UnifiedPlayerView({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [togglePlay, seekTo, applyVolume, applyRate, toggleFullscreen, toggleWebFullscreen, isWebFullscreen, toggleMute, toggleStatsPanel, bumpControls, showToast]);
+  }, [togglePlay, seekTo, applyVolume, applyRate, toggleFullscreen, toggleWebFullscreen, isWebFullscreen, webFs, toggleMute, toggleStatsPanel, bumpControls, showToast]);
 
   const activeCueText = useMemo(() => {
     if (engine !== 'native' || parsedCues.length === 0) return '';
@@ -3022,31 +3033,42 @@ export function UnifiedPlayerView({
   } as Record<string, string>;
 
   return (
-    <div
-      ref={stageRef}
-      onMouseMove={e => {
-        const ptrType = (e.nativeEvent as PointerEvent).pointerType;
-        if (ptrType === 'touch' || ptrType === 'pen') return;
-        if (
-          touchGestureRef.current.lastTouchAt > 0 &&
-          Date.now() - touchGestureRef.current.lastTouchAt < 1000
-        ) {
-          return;
+    <>
+      {/* 模拟/网页横屏全屏时的沉浸黑底幕（覆盖旋转入场/退场过渡期间的底层页面，防止露底闪白） */}
+      {isWebFullscreen && !isFullscreen && (
+        <div
+          aria-hidden="true"
+          className={`fixed inset-0 z-[58] bg-black transition-opacity duration-200 ${
+            webFs.entered && !webFs.leaving ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+      )}
+      <div
+        ref={stageRef}
+        style={isWebFullscreen && !isFullscreen ? webFs.stageStyle : undefined}
+        onMouseMove={e => {
+          const ptrType = (e.nativeEvent as PointerEvent).pointerType;
+          if (ptrType === 'touch' || ptrType === 'pen') return;
+          if (
+            touchGestureRef.current.lastTouchAt > 0 &&
+            Date.now() - touchGestureRef.current.lastTouchAt < 1000
+          ) {
+            return;
+          }
+          bumpControls();
+        }}
+        onMouseLeave={() => {
+          if (!paused) {
+            setControlsVisible(false);
+            setOpenMenu('none');
+          }
+        }}
+        className={
+          isWebFullscreen && !isFullscreen
+            ? `overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none`
+            : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[78dvh] sm:rounded-xl sm:border sm:border-white/8`
         }
-        bumpControls();
-      }}
-      onMouseLeave={() => {
-        if (!paused) {
-          setControlsVisible(false);
-          setOpenMenu('none');
-        }
-      }}
-      className={
-        isWebFullscreen && !isFullscreen
-          ? `fixed inset-0 z-50 h-[100dvh] w-[100dvw] overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none`
-          : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[78dvh] sm:rounded-xl sm:border sm:border-white/8`
-      }
-    >
+      >
       {/* 持久化媒体层容器（供 Document PiP 零断流物理搬移至置顶小窗，包含视频与弹幕 Canvas） */}
       <div
         ref={mediaSlotRef}
@@ -3449,16 +3471,67 @@ export function UnifiedPlayerView({
         </button>
       )}
 
-      {/* 顶部标题轻浮层（仅随控制栏显示，全屏/网页全屏自动避让安全区） */}
-      {title && (
+      {/* 顶部标题与全屏返回/旋转轻浮层（仅随控制栏显示，模拟旋转横屏自动避让刘海与安全区） */}
+      {(title || isExpandedStage) && (
         <div
-          className={`pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/65 to-transparent pb-6 transition-opacity duration-200 ${
+          style={isWebFullscreen && !isFullscreen ? webFs.safePaddingStyle.topBar : undefined}
+          className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/72 via-black/32 to-transparent pb-6 transition-opacity duration-200 ${
             isExpandedStage
-              ? 'pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[max(0.75rem,env(safe-area-inset-top))]'
+              ? isWebFullscreen && !isFullscreen
+                ? ''
+                : 'pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[max(0.75rem,env(safe-area-inset-top))]'
               : 'px-4 pt-3'
-          } ${controlsVisible ? 'opacity-100' : 'opacity-0'}`}
+          } ${controlsVisible || paused ? 'opacity-100' : 'opacity-0'}`}
         >
-          <p className="truncate text-xs font-medium text-zinc-200/90">{title}</p>
+          <div className="flex min-w-0 items-center gap-1.5">
+            {isExpandedStage && (
+              <button
+                type="button"
+                onPointerDown={e => {
+                  if (e.pointerType !== 'mouse') touchGestureRef.current.lastTouchAt = Date.now();
+                  e.stopPropagation();
+                }}
+                onClick={e => {
+                  e.stopPropagation();
+                  toggleFullscreen();
+                }}
+                aria-label="退出全屏"
+                className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/35 text-zinc-100 backdrop-blur-xs transition-colors hover:bg-white/15 ${
+                  controlsVisible || paused ? 'pointer-events-auto' : 'pointer-events-none'
+                }`}
+              >
+                <ArrowLeft className="h-4 w-4" strokeWidth={2} />
+              </button>
+            )}
+            {title && (
+              <p className="truncate text-xs font-medium text-zinc-100/92 drop-shadow-xs">
+                {title}
+              </p>
+            )}
+          </div>
+
+          {webFs.isRotated && (
+            <button
+              type="button"
+              onPointerDown={e => {
+                if (e.pointerType !== 'mouse') touchGestureRef.current.lastTouchAt = Date.now();
+                e.stopPropagation();
+              }}
+              onClick={e => {
+                e.stopPropagation();
+                webFs.flipOrientation();
+                bumpControls();
+              }}
+              title="翻转横屏方向"
+              aria-label="翻转横屏方向"
+              className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-white/14 bg-black/45 px-2.5 text-[11px] font-medium text-zinc-100 backdrop-blur-xs transition-colors hover:bg-white/15 ${
+                controlsVisible || paused ? 'pointer-events-auto' : 'pointer-events-none'
+              }`}
+            >
+              <RotateCw className="h-3.5 w-3.5" strokeWidth={1.8} />
+              <span>翻转</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -3691,9 +3764,12 @@ export function UnifiedPlayerView({
 
       {/* 统一底部 OSD 控制栏（外层渐变不拦截触控，仅进度条与控件行响应交互） */}
       <div
+        style={isWebFullscreen && !isFullscreen ? webFs.safePaddingStyle.bottomBar : undefined}
         className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col gap-1 bg-gradient-to-t from-black/90 via-black/48 to-transparent pt-6 transition-opacity duration-200 ${
           isExpandedStage
-            ? 'pl-[max(0.875rem,env(safe-area-inset-left))] pr-[max(0.875rem,env(safe-area-inset-right))] pb-[max(0.625rem,env(safe-area-inset-bottom))]'
+            ? isWebFullscreen && !isFullscreen
+              ? ''
+              : 'pl-[max(0.875rem,env(safe-area-inset-left))] pr-[max(0.875rem,env(safe-area-inset-right))] pb-[max(0.625rem,env(safe-area-inset-bottom))]'
             : 'px-3 pb-2 sm:px-3.5 sm:pb-2.5'
         } ${controlsVisible || paused || isScrubbing ? 'opacity-100' : 'opacity-0'}`}
       >
@@ -3968,5 +4044,6 @@ export function UnifiedPlayerView({
         </div>
       </div>
     </div>
+    </>
   );
 }

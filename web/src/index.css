@@ -22,6 +22,16 @@
     background-color: transparent !important;
   }
 
+  /* 移动端/网页模拟横屏全屏时，抬升吸顶播放器容器层级并隐藏页面导航栏，确保舞台与弹幕盖满整屏 */
+  html[data-cinebox-web-fullscreen="true"] .cinebox-player-sticky-wrap {
+    z-index: 60 !important;
+  }
+  html[data-cinebox-web-fullscreen="true"] header,
+  html[data-cinebox-web-fullscreen="true"] nav[aria-label="底部导航"] {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+
   button,
   a,
   [role="button"] {

@@ -297,17 +297,20 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
 
       const syncSize = () => {
         const rect = canvas.getBoundingClientRect();
+        // CSS 模拟横屏旋转 90°/-90° 时 getBoundingClientRect 宽高互换，优先取局部逻辑尺寸
+        const logicalW = canvas.clientWidth || rect.width;
+        const logicalH = canvas.clientHeight || rect.height;
         const hostWin = getHostWindow();
         const dpr = Math.min(hostWin.devicePixelRatio || 1, 2);
-        const w = Math.max(1, Math.floor(rect.width * dpr));
-        const h = Math.max(1, Math.floor(rect.height * dpr));
+        const w = Math.max(1, Math.floor(logicalW * dpr));
+        const h = Math.max(1, Math.floor(logicalH * dpr));
         if (canvas.width !== w || canvas.height !== h) {
           canvas.width = w;
           canvas.height = h;
         }
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        cachedWidth = rect.width;
-        cachedHeight = rect.height;
+        cachedWidth = logicalW;
+        cachedHeight = logicalH;
       };
 
       const clearCanvas = () => {

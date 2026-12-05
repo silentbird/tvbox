@@ -29,6 +29,7 @@ final class WebShellViewController: UIViewController {
     private let errorSettingsButton = UIButton(type: .system)
 
     private let floatingSettingsButton = UIButton(type: .system)
+    private var isWebFullscreen = false
 
     init(
         configStore: ServerConfigStore,
@@ -47,6 +48,19 @@ final class WebShellViewController: UIViewController {
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+    override var prefersStatusBarHidden: Bool { isWebFullscreen }
+    override var prefersHomeIndicatorAutoHidden: Bool { isWebFullscreen }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        OrientationController.shared.currentMask
+    }
+
+    private func applyWebFullscreen(_ enabled: Bool) {
+        isWebFullscreen = enabled
+        floatingSettingsButton.isHidden = enabled || !loadingOverlay.isHidden || !errorOverlay.isHidden
+        setNeedsStatusBarAppearanceUpdate()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        OrientationController.shared.setWebLandscape(enabled, in: view.window?.windowScene)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -133,7 +147,7 @@ final class WebShellViewController: UIViewController {
         let proxyBase = localStreamProxy.getBaseUrl()
         return """
         (function() {
-          if (window.__CINEBOX_IOS__ && window.__CINEBOX_IOS__.version === '1.0.0') {
+          if (window.__CINEBOX_IOS__ && typeof window.__CINEBOX_IOS__.setWebFullscreen === 'function') {
             window.__CINEBOX_IOS__.localProxyBaseUrl = '\(proxyBase)';
             return;
           }
@@ -172,6 +186,9 @@ final class WebShellViewController: UIViewController {
             },
             openServerSettings: function() {
               return callNative('openServerSettings', {});
+            },
+            setWebFullscreen: function(enabled) {
+              return callNative('setWebFullscreen', { enabled: Boolean(enabled) });
             }
           };
           try {
@@ -545,6 +562,11 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
             openServerSettings()
             replyHandler(true, nil)
 
+        case "setWebFullscreen":
+            let enabled = (payload["enabled"] as? Bool) ?? false
+            applyWebFullscreen(enabled)
+            replyHandler(true, nil)
+
         default:
             replyHandler(nil, "Unknown bridge action: \(action)")
         }
@@ -563,7 +585,7 @@ extension WebShellViewController: WKNavigationDelegate, WKUIDelegate {
         loadingOverlay.isHidden = true
         loadingSpinner.stopAnimating()
         errorOverlay.isHidden = true
-        floatingSettingsButton.isHidden = false
+        floatingSettingsButton.isHidden = isWebFullscreen
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

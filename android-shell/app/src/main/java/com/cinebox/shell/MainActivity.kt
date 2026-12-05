@@ -55,6 +55,8 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var originalOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    private var isWebFullscreen: Boolean = false
+    private var webFsOriginalOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 
     private val settingsLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -287,11 +289,38 @@ class MainActivity : AppCompatActivity() {
         controller.show(WindowInsetsCompat.Type.systemBars())
     }
 
+    private fun applyWebFullscreen(enabled: Boolean) {
+        if (isWebFullscreen == enabled) return
+        isWebFullscreen = enabled
+        if (enabled) {
+            webFsOriginalOrientation = requestedOrientation
+            if (!isTvDevice) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+            binding.floatingSettingsBtn.visibility = View.GONE
+            enterImmersiveFullscreen()
+        } else {
+            if (!isTvDevice) {
+                requestedOrientation = webFsOriginalOrientation
+            }
+            binding.floatingSettingsBtn.visibility = View.VISIBLE
+            exitImmersiveFullscreen()
+        }
+    }
+
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (customView != null) {
                     exitCustomFullscreenView()
+                    return
+                }
+                if (isWebFullscreen) {
+                    binding.webView.evaluateJavascript(
+                        "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));",
+                        null
+                    )
+                    applyWebFullscreen(false)
                     return
                 }
                 if (binding.errorOverlay.visibility == View.VISIBLE) {
@@ -434,6 +463,11 @@ class MainActivity : AppCompatActivity() {
                 },
                 openServerSettings: function() {
                   native.openServerSettings();
+                },
+                setWebFullscreen: function(enabled) {
+                  if (typeof native.setWebFullscreen === 'function') {
+                    native.setWebFullscreen(Boolean(enabled));
+                  }
                 }
               };
               try {
@@ -507,6 +541,13 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openServerSettings() {
             this@MainActivity.openServerSettings()
+        }
+
+        @JavascriptInterface
+        fun setWebFullscreen(enabled: Boolean) {
+            runOnUiThread {
+                this@MainActivity.applyWebFullscreen(enabled)
+            }
         }
     }
 

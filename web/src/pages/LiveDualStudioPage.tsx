@@ -22,6 +22,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  RotateCw,
   Save,
   Sliders,
   Square,
@@ -40,6 +41,7 @@ import { LivePlayer, type LivePlayerHandle } from '../components/live/LivePlayer
 import { LiveShell } from '../components/live/LiveShell';
 import { isIosDevice, isMobileDevice } from '../lib/mobile';
 import { liveApi, subscribeLiveDanmaku } from '../lib/liveApi';
+import { useMobileLandscapeFullscreen } from '../lib/useMobileLandscapeFullscreen';
 import {
   ChatDelayQueue,
   clamp,
@@ -719,6 +721,8 @@ export function LiveDualStudioPage() {
   };
 
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const webFs = useMobileLandscapeFullscreen();
+  const isAnyFullscreen = isFullscreen || webFs.active;
 
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -743,21 +747,22 @@ export function LiveDualStudioPage() {
       }
       return;
     }
-    const mainVideo = (mix.main === 'a' ? playerARef : playerBRef).current?.getVideo() as
-      | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
-      | null;
-    if (typeof el.requestFullscreen === 'function') {
-      void el
-        .requestFullscreen()
-        .then(() => {
-          if (isMobileDevice()) void orientation?.lock?.('landscape').catch(() => {});
-        })
-        .catch(() => {
-          mainVideo?.webkitEnterFullscreen?.();
-        });
+    if (webFs.active) {
+      webFs.exit();
       return;
     }
-    mainVideo?.webkitEnterFullscreen?.();
+    // 移动端统一使用带双路画中画与合并弹幕的网页模拟横屏全屏，不调起原生播放器
+    if (isMobileDevice()) {
+      webFs.enter();
+      return;
+    }
+    if (typeof el.requestFullscreen === 'function') {
+      void el.requestFullscreen().catch(() => {
+        webFs.enter();
+      });
+      return;
+    }
+    webFs.enter();
   };
 
   const iosDevice = isIosDevice();
@@ -964,10 +969,25 @@ export function LiveDualStudioPage() {
         {/* 主体：左侧舞台 + 控制导播台，右侧双路合并弹幕 */}
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px]">
           <div className="flex flex-col border-b border-white/[0.08] lg:border-b-0 lg:border-r">
+            {/* 模拟横屏全屏沉浸黑幕 */}
+            {webFs.active && !isFullscreen && (
+              <div
+                aria-hidden="true"
+                className={`fixed inset-0 z-[58] bg-black transition-opacity duration-200 ${
+                  webFs.entered && !webFs.leaving ? 'opacity-100' : 'opacity-0'
+                }`}
+              />
+            )}
+
             {/* 合并舞台 */}
             <div
               ref={stageRef}
-              className="relative aspect-video w-full overflow-hidden bg-[#06070a]"
+              style={webFs.active && !isFullscreen ? webFs.stageStyle : undefined}
+              className={
+                webFs.active && !isFullscreen
+                  ? 'overflow-hidden bg-[#06070a] select-none'
+                  : 'relative aspect-video w-full overflow-hidden bg-[#06070a]'
+              }
             >
               {!running ? (
                 <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
@@ -1010,19 +1030,32 @@ export function LiveDualStudioPage() {
                     </div>
                   )}
 
-                  {/* 右上角全屏按钮 */}
-                  <button
-                    type="button"
-                    onClick={handleFullscreen}
-                    aria-label={isFullscreen ? '退出全屏' : '全屏舞台'}
-                    className="absolute right-2.5 top-2.5 z-10 inline-flex h-9 w-9 items-center justify-center rounded-md border border-white/12 bg-[#08090d]/80 text-zinc-200 hover:bg-[#191c24] sm:right-3 sm:top-3 sm:h-8 sm:w-8"
-                  >
-                    {isFullscreen ? (
-                      <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    ) : (
-                      <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  {/* 右上角全屏与旋转按钮 */}
+                  <div className="absolute right-2.5 top-2.5 z-10 flex items-center gap-1.5 sm:right-3 sm:top-3">
+                    {webFs.isRotated && (
+                      <button
+                        type="button"
+                        onClick={webFs.flipOrientation}
+                        aria-label="翻转横屏方向"
+                        title="翻转横屏方向"
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-white/12 bg-[#08090d]/80 text-zinc-200 hover:bg-[#191c24] sm:h-8 sm:w-8"
+                      >
+                        <RotateCw className="h-3.5 w-3.5" strokeWidth={1.6} />
+                      </button>
                     )}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={handleFullscreen}
+                      aria-label={isAnyFullscreen ? '退出全屏' : '全屏舞台'}
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-white/12 bg-[#08090d]/80 text-zinc-200 hover:bg-[#191c24] sm:h-8 sm:w-8"
+                    >
+                      {isAnyFullscreen ? (
+                        <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      ) : (
+                        <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      )}
+                    </button>
+                  </div>
 
                   {/* Canvas 高清防重叠合并弹幕层 */}
                   <LiveDanmakuOverlay

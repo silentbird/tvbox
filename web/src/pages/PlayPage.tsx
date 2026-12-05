@@ -2292,7 +2292,7 @@ export function PlayPage() {
       <div className="grid grid-cols-1 gap-3 sm:gap-6 lg:grid-cols-[1fr_340px]">
         <div className="space-y-3 sm:space-y-4">
           {/* 手机端满宽贴边 + 吸顶播放器，向下选集时视频常驻顶部 */}
-          <div className="sticky top-0 z-30 -mx-4 bg-[#0b0c10] sm:relative sm:mx-0">
+          <div className="cinebox-player-sticky-wrap sticky top-0 z-30 -mx-4 bg-[#0b0c10] sm:relative sm:mx-0">
             {resolving ? (
               <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-[#07080a] sm:rounded-xl sm:border sm:border-white/8">
                 <Loader2 className="h-7 w-7 animate-spin text-amber-400" />

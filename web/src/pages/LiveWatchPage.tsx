@@ -23,6 +23,7 @@ import {
   PictureInPicture2,
   Play,
   RefreshCw,
+  RotateCw,
   Search,
   Sparkles,
   Trash2,
@@ -53,6 +54,7 @@ import {
 } from '../lib/liveTypes';
 import { useDanmakuPip } from '../lib/useDanmakuPip';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { useMobileLandscapeFullscreen } from '../lib/useMobileLandscapeFullscreen';
 
 const CHAT_USER_PALETTE = [
   '#67c2ff',
@@ -351,6 +353,12 @@ export function LiveWatchPage() {
     };
   }, [pinnedHud, revealHud]);
 
+  const webFs = useMobileLandscapeFullscreen({
+    onEnter: () => revealHud(3600),
+    onExit: () => revealHud(2600),
+  });
+  const isAnyFullscreen = isFullscreen || webFs.active;
+
   const handleFullscreen = useCallback(() => {
     const el = stageContainerRef.current;
     if (!el) return;
@@ -368,22 +376,23 @@ export function LiveWatchPage() {
       }
       return;
     }
-    const video = playerRef.current?.getVideo() as
-      | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
-      | null;
-    if (typeof el.requestFullscreen === 'function') {
-      void el
-        .requestFullscreen()
-        .then(() => {
-          if (isMobileDevice()) void orientation?.lock?.('landscape').catch(() => {});
-        })
-        .catch(() => {
-          video?.webkitEnterFullscreen?.();
-        });
+    if (webFs.active) {
+      webFs.exit();
       return;
     }
-    video?.webkitEnterFullscreen?.();
-  }, []);
+    // 移动端统一使用带弹幕与水平重力感应旋转的网页模拟横屏全屏，不调起原生播放器
+    if (isMobileDevice()) {
+      webFs.enter();
+      return;
+    }
+    if (typeof el.requestFullscreen === 'function') {
+      void el.requestFullscreen().catch(() => {
+        webFs.enter();
+      });
+      return;
+    }
+    webFs.enter();
+  }, [webFs]);
 
   const {
     isPip,
@@ -593,9 +602,20 @@ export function LiveWatchPage() {
             theaterMode ? '' : 'border-b border-white/[0.08] lg:border-b-0 lg:border-r'
           }`}
         >
-          {/* 直播画布舞台：桌面端 flex-1 铺满视口剩余高度不裁底栏，手机端 16:9 吸顶 */}
+          {/* 直播模拟横屏全屏沉浸黑幕 */}
+          {webFs.active && !isFullscreen && (
+            <div
+              aria-hidden="true"
+              className={`fixed inset-0 z-[58] bg-black transition-opacity duration-200 ${
+                webFs.entered && !webFs.leaving ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+          )}
+
+          {/* 直播画布舞台：桌面端 flex-1 铺满视口剩余高度不裁底栏，手机端 16:9 吸顶；全屏态丝滑旋转铺满 */}
           <div
             ref={stageContainerRef}
+            style={webFs.active && !isFullscreen ? webFs.stageStyle : undefined}
             onMouseMove={() => revealHud(2800)}
             onMouseLeave={() => {
               if (!pinnedHud) setHudVisible(false);
@@ -615,7 +635,11 @@ export function LiveWatchPage() {
               if (target.closest('[data-hud-interactive="true"]')) return;
               handleFullscreen();
             }}
-            className="group sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-20 aspect-video w-full overflow-hidden bg-[#050608] sm:top-[calc(3.75rem+env(safe-area-inset-top))] lg:relative lg:top-0 lg:aspect-auto lg:min-h-0 lg:flex-1"
+            className={
+              webFs.active && !isFullscreen
+                ? 'group overflow-hidden bg-[#050608] select-none'
+                : 'group sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-20 aspect-video w-full overflow-hidden bg-[#050608] sm:top-[calc(3.75rem+env(safe-area-inset-top))] lg:relative lg:top-0 lg:aspect-auto lg:min-h-0 lg:flex-1'
+            }
           >
             {/* 持久化媒体层容器（供 Document PiP 零断流搬移至置顶小窗，直播流与弹幕层不断连） */}
             <div ref={liveMediaSlotRef} className="absolute inset-0">
@@ -708,13 +732,28 @@ export function LiveWatchPage() {
                 pipHudContainer,
               )}
 
-            {/* 顶部轻浮状态条（随 HUD 显隐，剧场模式提供一键展开弹幕栏） */}
+            {/* 顶部轻浮状态条（随 HUD 显隐，全屏态提供返回与手动翻转方向，剧场模式提供一键展开弹幕栏） */}
             <div
-              className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/70 via-black/25 to-transparent px-3.5 pb-6 pt-3 transition-opacity duration-200 sm:px-4 ${
-                effectiveHudVisible ? 'opacity-100' : 'opacity-0'
-              }`}
+              style={webFs.active && !isFullscreen ? webFs.safePaddingStyle.topBar : undefined}
+              className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/70 via-black/25 to-transparent pb-6 transition-opacity duration-200 ${
+                webFs.active && !isFullscreen ? '' : 'px-3.5 pt-3 sm:px-4'
+              } ${effectiveHudVisible ? 'opacity-100' : 'opacity-0'}`}
             >
-              <div className="inline-flex min-w-0 items-center gap-2 rounded-full border border-white/12 bg-[#0a0c10]/65 px-2.5 py-1 text-[11px] text-zinc-100 backdrop-blur-md">
+              <div className="flex min-w-0 items-center gap-2">
+                {isAnyFullscreen && (
+                  <button
+                    type="button"
+                    data-hud-interactive="true"
+                    onClick={handleFullscreen}
+                    aria-label="退出全屏"
+                    className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/12 bg-[#0a0c10]/65 text-zinc-100 backdrop-blur-md transition-colors hover:bg-white/15 ${
+                      effectiveHudVisible ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
+                  >
+                    <ArrowLeft className="h-4 w-4" strokeWidth={2} />
+                  </button>
+                )}
+                <div className="inline-flex min-w-0 items-center gap-2 rounded-full border border-white/12 bg-[#0a0c10]/65 px-2.5 py-1 text-[11px] text-zinc-100 backdrop-blur-md">
                 <span
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                     resolved?.isLive
@@ -743,26 +782,51 @@ export function LiveWatchPage() {
                     </span>
                   </>
                 )}
+                </div>
               </div>
 
-              {theaterMode && !isFullscreen && (
-                <button
-                  type="button"
-                  data-hud-interactive="true"
-                  onClick={() => setTheaterMode(false)}
-                  className="pointer-events-auto hidden items-center gap-1.5 rounded-lg border border-white/14 bg-[#0a0c10]/70 px-2.5 py-1 text-xs font-medium text-zinc-100 backdrop-blur-md transition-colors hover:border-white/25 hover:bg-[#171a24]/90 lg:inline-flex"
-                >
-                  <PanelRightOpen className="h-3.5 w-3.5 text-amber-300" strokeWidth={1.7} />
-                  <span>展开弹幕栏</span>
-                </button>
-              )}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {webFs.isRotated && (
+                  <button
+                    type="button"
+                    data-hud-interactive="true"
+                    onClick={() => {
+                      webFs.flipOrientation();
+                      revealHud(3600);
+                    }}
+                    title="翻转横屏方向"
+                    aria-label="翻转横屏方向"
+                    className={`inline-flex h-8 items-center gap-1 rounded-full border border-white/14 bg-[#0a0c10]/70 px-2.5 text-[11px] font-medium text-zinc-100 backdrop-blur-md transition-colors hover:bg-white/15 ${
+                      effectiveHudVisible ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
+                  >
+                    <RotateCw className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    <span>翻转</span>
+                  </button>
+                )}
+
+                {theaterMode && !isAnyFullscreen && (
+                  <button
+                    type="button"
+                    data-hud-interactive="true"
+                    onClick={() => setTheaterMode(false)}
+                    className="pointer-events-auto hidden items-center gap-1.5 rounded-lg border border-white/14 bg-[#0a0c10]/70 px-2.5 py-1 text-xs font-medium text-zinc-100 backdrop-blur-md transition-colors hover:border-white/25 hover:bg-[#171a24]/90 lg:inline-flex"
+                  >
+                    <PanelRightOpen className="h-3.5 w-3.5 text-amber-300" strokeWidth={1.7} />
+                    <span>展开弹幕栏</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* 底部悬浮磨砂播控 HUD（全屏态同样内嵌可用） */}
             <div
               ref={hudPopRootRef}
               data-hud-interactive="true"
-              className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-2.5 pb-2.5 pt-9 transition-opacity duration-200 sm:px-3.5 sm:pb-3 ${
+              style={webFs.active && !isFullscreen ? webFs.safePaddingStyle.bottomBar : undefined}
+              className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-9 transition-opacity duration-200 ${
+                webFs.active && !isFullscreen ? '' : 'px-2.5 pb-2.5 sm:px-3.5 sm:pb-3'
+              } ${
                 effectiveHudVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
               }`}
             >
@@ -1022,7 +1086,7 @@ export function LiveWatchPage() {
                   <div className="mx-0.5 hidden h-4 w-px bg-white/12 sm:block" />
 
                   {/* 剧场模式（桌面端一键收起/展开右侧弹幕栏） */}
-                  {!isFullscreen && (
+                  {!isAnyFullscreen && (
                     <button
                       type="button"
                       onClick={() => setTheaterMode(v => !v)}
@@ -1063,11 +1127,11 @@ export function LiveWatchPage() {
                   <button
                     type="button"
                     onClick={handleFullscreen}
-                    aria-label={isFullscreen ? '退出全屏' : '全屏'}
-                    title={isFullscreen ? '退出全屏 (F)' : '全屏播放 (F)'}
+                    aria-label={isAnyFullscreen ? '退出全屏' : '全屏'}
+                    title={isAnyFullscreen ? '退出全屏 (F)' : '全屏播放 (F)'}
                     className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-100 transition-colors hover:bg-white/10"
                   >
-                    {isFullscreen ? (
+                    {isAnyFullscreen ? (
                       <Minimize2 className="h-4 w-4" strokeWidth={1.8} />
                     ) : (
                       <Maximize2 className="h-4 w-4" strokeWidth={1.8} />
