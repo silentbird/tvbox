@@ -56,6 +56,7 @@ function buildResumePlayUrl(history: WatchHistoryItem): string {
     source: String(history.sourceIndex),
     ep: String(history.episodeIndex),
   });
+  if (history.playFlag) params.set('flag', history.playFlag);
   if (history.tmdbType && history.tmdbId) {
     params.set('tmdbType', history.tmdbType);
     params.set('tmdbId', String(history.tmdbId));

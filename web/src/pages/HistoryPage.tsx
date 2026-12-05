@@ -98,6 +98,7 @@ export function HistoryPage() {
               source: String(item.sourceIndex),
               ep: String(item.episodeIndex),
             });
+            if (item.playFlag) playParams.set('flag', item.playFlag);
             if (item.tmdbType && item.tmdbId) {
               playParams.set('tmdbType', item.tmdbType);
               playParams.set('tmdbId', String(item.tmdbId));

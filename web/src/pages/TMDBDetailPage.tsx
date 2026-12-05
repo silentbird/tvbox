@@ -766,6 +766,9 @@ export function TMDBDetailPage() {
       tmdbType: mediaType,
       tmdbId: String(tmdbId),
     });
+    if (activeFlag.flag) {
+      q.set('flag', activeFlag.flag);
+    }
     if (mediaType === 'tv') {
       q.set('season', String(season));
     }

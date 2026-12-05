@@ -175,6 +175,8 @@ export function DetailPage() {
       source: String(sIdx),
       ep: String(eIdx),
     });
+    const flag = info.sources[sIdx]?.flag;
+    if (flag) q.set('flag', flag);
     navigate(
       `/play/${encodeURIComponent(decodedSiteKey)}/${encodeURIComponent(decodedVodId)}?${q.toString()}`,
       { state: { fromDetail: true } },

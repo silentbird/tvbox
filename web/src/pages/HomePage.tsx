@@ -63,6 +63,7 @@ function buildPlayUrl(item: WatchHistoryItem): string {
     source: String(item.sourceIndex),
     ep: String(item.episodeIndex),
   });
+  if (item.playFlag) params.set('flag', item.playFlag);
   if (item.tmdbType && item.tmdbId) {
     params.set('tmdbType', item.tmdbType);
     params.set('tmdbId', String(item.tmdbId));

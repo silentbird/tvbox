@@ -252,8 +252,9 @@ export function PlayPage() {
   const decodedSiteKey = decodeURIComponent(siteKey);
   const decodedVodId = decodeURIComponent(vodId);
 
-  const sourceIdx = Math.max(0, Number(searchParams.get('source') ?? 0));
-  const epIdx = Math.max(0, Number(searchParams.get('ep') ?? 0));
+  const rawSourceIdx = Math.max(0, Number.parseInt(searchParams.get('source') ?? '0', 10) || 0);
+  const rawEpIdx = Math.max(0, Number.parseInt(searchParams.get('ep') ?? '0', 10) || 0);
+  const urlFlag = searchParams.get('flag')?.trim() || '';
 
   // TMDB 上下文：优先读取 URL 透传参数；若旧入口未携带则自动用片名补全匹配
   const rawTmdbType = searchParams.get('tmdbType');
@@ -264,7 +265,14 @@ export function PlayPage() {
   const urlTmdbSeason =
     urlTmdbType === 'tv' ? Math.max(1, Number.parseInt(searchParams.get('season') || '1', 10) || 1) : 1;
 
-  const { data: detailData, isLoading: detailLoading } = useQuery({
+  const {
+    data: detailData,
+    isLoading: detailLoading,
+    isError: detailIsError,
+    error: detailError,
+    refetch: refetchDetail,
+    isFetching: detailFetching,
+  } = useQuery({
     queryKey: ['spider', 'detail', decodedSiteKey, decodedVodId],
     queryFn: () => api.spiderDetail(decodedSiteKey, decodedVodId),
     enabled: Boolean(decodedSiteKey && decodedVodId),
@@ -279,7 +287,7 @@ export function PlayPage() {
         year: detailData?.info?.vod_year,
         episodeCount: Math.max(1, ...(detailData?.info?.sources ?? []).map(s => s.episodes.length)),
         episodeNames: (
-          detailData?.info?.sources[sourceIdx]?.episodes ??
+          detailData?.info?.sources[rawSourceIdx]?.episodes ??
           detailData?.info?.sources[0]?.episodes ??
           []
         ).map(ep => ep.name),
@@ -446,6 +454,95 @@ export function PlayPage() {
   );
 
   const info = detailData?.info;
+
+  // 线路/分集下标容错：防止缓存线路数与实时详情不一致导致 source/ep 越界卡死在空播放器
+  const { sourceIdx, epIdx } = useMemo(() => {
+    const sources = info?.sources;
+    if (!sources || sources.length === 0) {
+      return { sourceIdx: rawSourceIdx, epIdx: rawEpIdx };
+    }
+
+    const cachedSeasonSources = sourceCacheRes?.entry?.seasons?.[seasonKey] ?? [];
+    const cachedMatch = cachedSeasonSources.find(
+      s => s.siteKey === decodedSiteKey && s.vodInfo.vod_id === decodedVodId,
+    );
+    const cachedSource = cachedMatch?.vodInfo.sources[rawSourceIdx];
+    const intendedFlag = urlFlag || cachedSource?.flag || '';
+    const intendedEpName = cachedSource?.episodes[rawEpIdx]?.name || '';
+
+    let nextSourceIdx = rawSourceIdx;
+    const directSource = sources[rawSourceIdx];
+    const directMatchesFlag = Boolean(
+      directSource && (!urlFlag || directSource.flag === urlFlag),
+    );
+
+    if (!directSource || directSource.episodes.length === 0 || !directMatchesFlag) {
+      const matchedFlagIdx = intendedFlag
+        ? sources.findIndex(s => s.flag === intendedFlag && s.episodes.length > 0)
+        : -1;
+      if (matchedFlagIdx >= 0) {
+        nextSourceIdx = matchedFlagIdx;
+      } else if (!directSource || directSource.episodes.length === 0) {
+        const firstPlayableIdx = sources.findIndex(s => s.episodes.length > 0);
+        nextSourceIdx = firstPlayableIdx >= 0 ? firstPlayableIdx : 0;
+      }
+    }
+
+    const targetSource = sources[nextSourceIdx];
+    const targetEpisodes = targetSource?.episodes ?? [];
+    if (targetEpisodes.length === 0) {
+      return { sourceIdx: nextSourceIdx, epIdx: 0 };
+    }
+
+    let nextEpIdx = rawEpIdx;
+    const routeChanged = nextSourceIdx !== rawSourceIdx;
+
+    if (routeChanged && intendedEpName) {
+      const exactIdx = targetEpisodes.findIndex(e => e.name === intendedEpName);
+      if (exactIdx >= 0) {
+        nextEpIdx = exactIdx;
+      } else if (tmdbMeta && cachedSource) {
+        const cachedGrouping = groupEpisodesByTmdb(cachedSource.episodes, tmdbMeta);
+        const intendedCanonical = cachedGrouping.byEpisodeIndex.get(rawEpIdx);
+        if (intendedCanonical) {
+          const targetGrouping = groupEpisodesByTmdb(targetEpisodes, tmdbMeta);
+          const alignedIdx = targetGrouping.byRef.get(intendedCanonical.ref)?.primary?.idx;
+          if (alignedIdx !== undefined) {
+            nextEpIdx = alignedIdx;
+          }
+        }
+      }
+    }
+
+    if (nextEpIdx < 0 || nextEpIdx >= targetEpisodes.length) {
+      nextEpIdx = Math.max(0, Math.min(nextEpIdx, targetEpisodes.length - 1));
+    }
+
+    return { sourceIdx: nextSourceIdx, epIdx: nextEpIdx };
+  }, [
+    info?.sources,
+    rawSourceIdx,
+    rawEpIdx,
+    urlFlag,
+    sourceCacheRes?.entry,
+    seasonKey,
+    decodedSiteKey,
+    decodedVodId,
+    tmdbMeta,
+  ]);
+
+  useEffect(() => {
+    if (!info || info.sources.length === 0) return;
+    if (sourceIdx === rawSourceIdx && epIdx === rawEpIdx) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('source', String(sourceIdx));
+    next.set('ep', String(epIdx));
+    const resolvedFlag = info.sources[sourceIdx]?.flag;
+    if (resolvedFlag) next.set('flag', resolvedFlag);
+    else next.delete('flag');
+    setSearchParams(next, { replace: true, state: location.state });
+  }, [info, sourceIdx, epIdx, rawSourceIdx, rawEpIdx, searchParams, setSearchParams, location.state]);
+
   const currentSite = config?.sites.find(s => s.key === decodedSiteKey);
   const siteName = currentSite?.name || decodedSiteKey;
   const isAndroidJarSite = currentSite?.runtime === 'android-jar';
@@ -529,7 +626,13 @@ export function PlayPage() {
 
   const initialTime = useMemo(() => {
     const h = detailData?.history;
-    if (h && h.sourceIndex === sourceIdx && h.episodeIndex === epIdx && h.progress > 5) {
+    const sameRoute = Boolean(
+      h && (h.sourceIndex === sourceIdx || (h.playFlag && h.playFlag === currentSourceFlag)),
+    );
+    const sameEp = Boolean(
+      h && (h.episodeIndex === epIdx || (h.episodeName && h.episodeName === currentEpisodeName)),
+    );
+    if (h && sameRoute && sameEp && h.progress > 5) {
       // 已看完的剧集再次点开时从头播放，而不是跳到片尾结束处
       if (h.duration > 0 && h.progress >= h.duration * 0.95) {
         return 0;
@@ -537,14 +640,20 @@ export function PlayPage() {
       return h.progress;
     }
     return 0;
-  }, [detailData?.history, sourceIdx, epIdx]);
+  }, [detailData?.history, sourceIdx, epIdx, currentSourceFlag, currentEpisodeName]);
 
   useEffect(() => {
     const h = detailData?.history;
-    if (h && h.sourceIndex === sourceIdx && h.episodeIndex === epIdx && h.duration > 0) {
+    const sameRoute = Boolean(
+      h && (h.sourceIndex === sourceIdx || (h.playFlag && h.playFlag === currentSourceFlag)),
+    );
+    const sameEp = Boolean(
+      h && (h.episodeIndex === epIdx || (h.episodeName && h.episodeName === currentEpisodeName)),
+    );
+    if (h && sameRoute && sameEp && h.duration > 0) {
       knownDurationRef.current = Math.max(knownDurationRef.current, h.duration);
     }
-  }, [detailData?.history, sourceIdx, epIdx]);
+  }, [detailData?.history, sourceIdx, epIdx, currentSourceFlag, currentEpisodeName]);
 
   useEffect(() => {
     const flushOnLeave = () => {
@@ -591,7 +700,18 @@ export function PlayPage() {
 
   // 解析当前剧集的直链地址（纯前端直连播放，严禁服务端拉流代理、转码与探测）
   useEffect(() => {
-    if (!currentSourceFlag || !currentEpisodeUrl) return;
+    if (!currentSourceFlag || !currentEpisodeUrl) {
+      setResolving(false);
+      setResolved(null);
+      setResolvedEpKey('');
+      setResolveError(null);
+      setFatalError(null);
+      setNeedsExtension(false);
+      setActiveUrl('');
+      setMediaInfo(null);
+      setHeaderFormat(null);
+      return;
+    }
     let cancelled = false;
 
     const run = async () => {
@@ -1231,9 +1351,12 @@ export function PlayPage() {
       const next = new URLSearchParams(searchParams);
       next.set('source', String(sIdx));
       next.set('ep', String(eIdx));
+      const nextFlag = info?.sources[sIdx]?.flag;
+      if (nextFlag) next.set('flag', nextFlag);
+      else next.delete('flag');
       setSearchParams(next, { replace: true, state: location.state });
     },
-    [searchParams, setSearchParams, location.state],
+    [searchParams, setSearchParams, location.state, info?.sources],
   );
 
   const switchToCrossSite = useCallback(
@@ -1254,6 +1377,8 @@ export function PlayPage() {
         source: String(targetFlagIdx),
         ep: String(nextEpIdx),
       });
+      const targetFlag = target.vodInfo.sources[targetFlagIdx]?.flag;
+      if (targetFlag) q.set('flag', targetFlag);
       if (tmdbType && tmdbId) {
         q.set('tmdbType', tmdbType);
         q.set('tmdbId', String(tmdbId));
@@ -1766,18 +1891,6 @@ export function PlayPage() {
   useBodyScrollLock(showSiteSwitcher);
   useEscapeKey(showSiteSwitcher, () => setShowSiteSwitcher(false));
 
-  if (detailLoading || !info) {
-    return (
-      <div className="flex min-h-[60dvh] flex-col items-center justify-center gap-3 text-zinc-400">
-        <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
-        <p className="text-sm">正在准备播放页...</p>
-      </div>
-    );
-  }
-
-  const showExtensionAction = extSupported && !inNativeShell && (!extInstalled || extNeedsUpdate);
-  const showKeyboardHints = !isTouchPrimaryDevice();
-
   const handleBack = () => {
     const historyIdx =
       window.history.state && typeof window.history.state.idx === 'number'
@@ -1789,6 +1902,172 @@ export function PlayPage() {
       navigate(backUrl, { replace: true });
     }
   };
+
+  const siteSwitcherModal = showSiteSwitcher ? (
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      onClick={() => setShowSiteSwitcher(false)}
+    >
+      <div
+        className="safe-bottom flex max-h-[86dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
+        onClick={e => e.stopPropagation()}
+      >
+        <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-white/15 sm:hidden" />
+        <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
+          <div>
+            <h2 className="text-base font-medium text-white">切换其他站点片源</h2>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              自动对齐当前集数，无需退回详情页
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭"
+            onClick={() => setShowSiteSwitcher(false)}
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="flex-1 space-y-2.5 overflow-y-auto overscroll-contain p-4">
+          {crossSiteSources.map(src => {
+            const isCurrentSite =
+              src.siteKey === decodedSiteKey && src.vodInfo.vod_id === decodedVodId;
+            const best = src.rank.bestFlag;
+            return (
+              <div
+                key={src.id}
+                className={`rounded-xl border p-3 ${
+                  isCurrentSite
+                    ? 'border-amber-400/50 bg-amber-400/10'
+                    : 'border-white/8 bg-white/[0.03]'
+                }`}
+              >
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="truncate text-sm font-medium text-white">
+                      {src.siteName}
+                    </span>
+                    {!src.rank.isNonVideo && best?.completeness.label && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          best.completeness.isComplete
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-amber-500/15 text-amber-300'
+                        }`}
+                      >
+                        {best.completeness.label}
+                      </span>
+                    )}
+                    {src.rank.panLabels.map(panLabel => (
+                      <span
+                        key={panLabel}
+                        className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
+                      >
+                        {panLabel}网盘
+                      </span>
+                    ))}
+                    {best?.quality.label && (
+                      <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                        {best.quality.label}
+                        {best.quality.sizeLabel ? ` · ${best.quality.sizeLabel}` : ''}
+                      </span>
+                    )}
+                    <span className="truncate text-xs font-normal text-zinc-400">
+                      {src.vodInfo.vod_name}
+                    </span>
+                  </div>
+                  {isCurrentSite && <Check className="h-4 w-4 shrink-0 text-amber-400" />}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {src.rank.rankedFlags.map(rf => (
+                    <button
+                      key={`${rf.source.flag}_${rf.flagIdx}`}
+                      type="button"
+                      onClick={() => switchToCrossSite(src, rf.flagIdx)}
+                      className={`rounded-lg border px-2.5 py-1 text-xs transition ${
+                        isCurrentSite && rf.flagIdx === sourceIdx
+                          ? 'border-amber-400 bg-amber-400 font-semibold text-zinc-950'
+                          : 'border-white/10 bg-black/30 text-zinc-200 hover:border-amber-400/50 hover:text-amber-200'
+                      }`}
+                    >
+                      {rf.source.flag} ({rf.rawCount})
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  ) : null;
+
+  if (detailLoading) {
+    return (
+      <div className="flex min-h-[60dvh] flex-col items-center justify-center gap-3 text-zinc-400">
+        <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
+        <p className="text-sm">正在准备播放页...</p>
+      </div>
+    );
+  }
+
+  if (detailIsError || !info) {
+    const errMsg =
+      detailError instanceof Error && detailError.message
+        ? detailError.message
+        : '当前站点暂不可用或未返回影片详情';
+    return (
+      <div className="safe-top mx-auto flex min-h-[60dvh] max-w-lg flex-col items-center justify-center gap-4 px-6 py-12 text-center">
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-500/25 bg-rose-500/10">
+          <AlertTriangle className="h-6 w-6 text-rose-400" strokeWidth={1.75} />
+        </div>
+        <div className="space-y-1.5">
+          <h1 className="text-base font-semibold text-white">获取播放详情失败</h1>
+          <p className="text-xs text-zinc-400">
+            站点：{siteName}
+            {tmdbMeta?.title ? ` · ${tmdbMeta.title}` : ''}
+          </p>
+          <p className="break-words text-xs leading-relaxed text-rose-300/90">{errMsg}</p>
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            disabled={detailFetching}
+            onClick={() => void refetchDetail()}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${detailFetching ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+            {detailFetching ? '正在重试…' : '重试加载'}
+          </button>
+          {crossSiteSources.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowSiteSwitcher(true)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-400/12 px-3.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20"
+            >
+              <Layers className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
+              <span className="tabular-nums">换站 ({crossSiteSources.length})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleBack}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
+            返回
+          </button>
+        </div>
+        {siteSwitcherModal}
+      </div>
+    );
+  }
+
+  const showExtensionAction = extSupported && !inNativeShell && (!extInstalled || extNeedsUpdate);
+  const showKeyboardHints = !isTouchPrimaryDevice();
 
   return (
     <div className="safe-top mx-auto max-w-[1440px] px-4 pb-10 pt-2 sm:px-6 sm:pb-16 sm:pt-4">
@@ -1955,7 +2234,7 @@ export function PlayPage() {
       <div className="grid grid-cols-1 gap-3 sm:gap-6 lg:grid-cols-[1fr_340px]">
         <div className="space-y-3 sm:space-y-4">
           {/* 手机端满宽贴边 + 吸顶播放器，向下选集时视频常驻顶部 */}
-          <div className="sticky top-0 z-30 -mx-4 bg-[#0b0c10] sm:static sm:mx-0">
+          <div className="sticky top-0 z-30 -mx-4 bg-[#0b0c10] sm:relative sm:mx-0">
             {resolving ? (
               <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-[#07080a] sm:rounded-xl sm:border sm:border-white/8">
                 <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
@@ -2118,7 +2397,61 @@ export function PlayPage() {
                 onPrevEpisode={prevTargetIdx !== null ? () => goToEpisode(sourceIdx, prevTargetIdx) : undefined}
                 onFatalError={handleFatalError}
               />
-            ) : null}
+            ) : fatalError ? (
+              <div className="aspect-video w-full bg-[#07080a] sm:rounded-xl sm:border sm:border-white/8" />
+            ) : !currentSourceFlag || !currentEpisodeUrl ? (
+              <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-[#0d0e11] p-5 text-center sm:rounded-xl sm:border sm:border-white/8 sm:p-6">
+                <AlertTriangle className="h-7 w-7 text-amber-400" strokeWidth={1.6} />
+                <div className="max-w-md space-y-1">
+                  <p className="text-sm font-medium text-white">
+                    {info.sources.length === 0
+                      ? '当前站点暂无可播线路或剧集'
+                      : '当前线路暂无对应可播分集'}
+                  </p>
+                  <p className="text-xs leading-relaxed text-zinc-400">
+                    可能是源站线路变动或网盘资源已失效，可切换其他线路、换站或重新加载详情。
+                  </p>
+                </div>
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                  {crossSiteSources.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSiteSwitcher(true)}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
+                    >
+                      <Layers className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span className="tabular-nums">换站 ({crossSiteSources.length})</span>
+                    </button>
+                  )}
+                  {routeItems.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={switchToNextSource}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.06] px-3.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-white/12"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      切换下一条线路
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={detailFetching}
+                    onClick={() => void refetchDetail()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${detailFetching ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+                    {detailFetching ? '正在刷新…' : '重新加载'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 bg-[#07080a] sm:rounded-xl sm:border sm:border-white/8">
+                <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
+                <p className="px-4 text-center text-xs text-zinc-400 sm:text-sm">
+                  正在解析视频直链…
+                </p>
+              </div>
+            )}
 
             {/* 片尾 / 播完 5 秒倒计时自动下一集浮层 */}
             {nextCountdown !== null && nextTargetIdx !== null && !fatalError && (
@@ -3046,107 +3379,7 @@ export function PlayPage() {
       </div>
 
       {/* 播放页内跨站切换片源弹窗（手机端底部抽屉） */}
-      {showSiteSwitcher && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
-          onClick={() => setShowSiteSwitcher(false)}
-        >
-          <div
-            className="safe-bottom flex max-h-[86dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-white/15 sm:hidden" />
-            <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
-              <div>
-                <h2 className="text-base font-medium text-white">切换其他站点片源</h2>
-                <p className="mt-0.5 text-xs text-zinc-400">
-                  自动对齐当前集数，无需退回详情页
-                </p>
-              </div>
-              <button
-                type="button"
-                aria-label="关闭"
-                onClick={() => setShowSiteSwitcher(false)}
-                className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex-1 space-y-2.5 overflow-y-auto overscroll-contain p-4">
-              {crossSiteSources.map(src => {
-                const isCurrentSite =
-                  src.siteKey === decodedSiteKey && src.vodInfo.vod_id === decodedVodId;
-                const best = src.rank.bestFlag;
-                return (
-                  <div
-                    key={src.id}
-                    className={`rounded-xl border p-3 ${
-                      isCurrentSite
-                        ? 'border-amber-400/50 bg-amber-400/10'
-                        : 'border-white/8 bg-white/[0.03]'
-                    }`}
-                  >
-                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        <span className="truncate text-sm font-medium text-white">
-                          {src.siteName}
-                        </span>
-                        {!src.rank.isNonVideo && best?.completeness.label && (
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                              best.completeness.isComplete
-                                ? 'bg-emerald-500/15 text-emerald-300'
-                                : 'bg-amber-500/15 text-amber-300'
-                            }`}
-                          >
-                            {best.completeness.label}
-                          </span>
-                        )}
-                        {src.rank.panLabels.map(panLabel => (
-                          <span
-                            key={panLabel}
-                            className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
-                          >
-                            {panLabel}网盘
-                          </span>
-                        ))}
-                        {best?.quality.label && (
-                          <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
-                            {best.quality.label}
-                            {best.quality.sizeLabel ? ` · ${best.quality.sizeLabel}` : ''}
-                          </span>
-                        )}
-                        <span className="truncate text-xs font-normal text-zinc-400">
-                          {src.vodInfo.vod_name}
-                        </span>
-                      </div>
-                      {isCurrentSite && <Check className="h-4 w-4 shrink-0 text-amber-400" />}
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {src.rank.rankedFlags.map(rf => (
-                        <button
-                          key={`${rf.source.flag}_${rf.flagIdx}`}
-                          type="button"
-                          onClick={() => switchToCrossSite(src, rf.flagIdx)}
-                          className={`rounded-lg border px-2.5 py-1 text-xs transition ${
-                            isCurrentSite && rf.flagIdx === sourceIdx
-                              ? 'border-amber-400 bg-amber-400 font-semibold text-zinc-950'
-                              : 'border-white/10 bg-black/30 text-zinc-200 hover:border-amber-400/50 hover:text-amber-200'
-                          }`}
-                        >
-                          {rf.source.flag} ({rf.rawCount})
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
+      {siteSwitcherModal}
 
       <SkipConfigModal
         open={showSkipModal}
