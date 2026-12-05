@@ -32,6 +32,7 @@ const PLATFORM_TABS: Array<{ id: WebLivePlatform | 'all'; label: string; dot?: s
   { id: 'bilibili', label: '哔哩哔哩', dot: PLATFORM_META.bilibili.dotColor },
   { id: 'huya', label: '虎牙', dot: PLATFORM_META.huya.dotColor },
   { id: 'douyu', label: '斗鱼', dot: PLATFORM_META.douyu.dotColor },
+  { id: 'douyin', label: '抖音', dot: PLATFORM_META.douyin.dotColor },
 ];
 
 export function LiveLobbyPage() {
@@ -251,7 +252,7 @@ export function LiveLobbyPage() {
                 setDirectInput(e.target.value);
                 if (directError) setDirectError('');
               }}
-              placeholder="粘贴 B 站房间号，或虎牙 / 斗鱼 / B 站直播间完整链接直达播放"
+              placeholder="粘贴 B 站房间号，或抖音 / 虎牙 / 斗鱼 / B 站直播间链接（支持抖音分享短链）直达播放"
               className="h-9 w-full bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none sm:h-8"
             />
           </div>

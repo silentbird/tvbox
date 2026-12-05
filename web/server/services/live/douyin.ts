@@ -1,0 +1,867 @@
+import crypto from 'node:crypto';
+import type {
+  LiveQualityOption,
+  LiveResolvedRoom,
+  LiveRoomCard,
+  LiveRoomStatus,
+  LiveStreamSource,
+} from './types.js';
+import { normalizeHttpsUrl } from './wbi.js';
+
+const DOUYIN_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const DOUYIN_ORIGIN = 'https://live.douyin.com';
+const DOUYIN_REFERER = 'https://live.douyin.com/';
+
+interface CachedTtwid {
+  value: string;
+  at: number;
+}
+
+interface CachedPartition {
+  items: LiveRoomCard[];
+  at: number;
+}
+
+let cachedTtwid: CachedTtwid | null = null;
+const TTWID_TTL_MS = 30 * 60 * 1000;
+
+const partitionCache = new Map<string, CachedPartition>();
+const PARTITION_TTL_MS = 20_000;
+
+function generateAcNonce(): string {
+  return crypto.randomBytes(11).toString('hex').slice(0, 21);
+}
+
+function extractCookieValue(cookie: string, key: string): string {
+  const m = cookie.match(new RegExp(`(?:^|;\\s*)${key}=([^;]+)`));
+  return m ? m[1].trim() : '';
+}
+
+async function getTtwid(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && cachedTtwid && Date.now() - cachedTtwid.at < TTWID_TTL_MS && cachedTtwid.value) {
+    return cachedTtwid.value;
+  }
+  const res = await fetch(DOUYIN_REFERER, {
+    headers: {
+      'User-Agent': DOUYIN_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+      Cookie: `__ac_nonce=${generateAcNonce()}`,
+    },
+    signal: AbortSignal.timeout(12_000),
+  });
+  const setCookies =
+    typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : [res.headers.get('set-cookie') || ''];
+  const joined = setCookies.join('; ');
+  const m = joined.match(/ttwid=([^;]+)/);
+  if (m && m[1]) {
+    cachedTtwid = { value: m[1].trim(), at: Date.now() };
+    return cachedTtwid.value;
+  }
+  return cachedTtwid?.value || '';
+}
+
+async function buildDouyinCookie(userCookie = '', forceRefreshTtwid = false): Promise<string> {
+  const parts: string[] = [];
+  const trimmed = userCookie.trim();
+  const hasTtwid = Boolean(extractCookieValue(trimmed, 'ttwid'));
+  const hasNonce = Boolean(extractCookieValue(trimmed, '__ac_nonce'));
+
+  if (trimmed) {
+    parts.push(trimmed);
+  }
+  if (!hasTtwid) {
+    const ttwid = await getTtwid(forceRefreshTtwid).catch(() => '');
+    if (ttwid) parts.push(`ttwid=${ttwid}`);
+  }
+  if (!hasNonce) {
+    parts.push(`__ac_nonce=${generateAcNonce()}`);
+  }
+  return parts.join('; ');
+}
+
+function buildEnterUrl(webRid: string): string {
+  const params = new URLSearchParams({
+    aid: '6383',
+    app_name: 'douyin_web',
+    live_id: '1',
+    device_platform: 'web',
+    language: 'zh-CN',
+    enter_from: 'web_live',
+    cookie_enabled: 'true',
+    screen_width: '1920',
+    screen_height: '1080',
+    browser_language: 'zh-CN',
+    browser_platform: 'MacIntel',
+    browser_name: 'Chrome',
+    browser_version: '131.0.0.0',
+    web_rid: webRid,
+  });
+  return `${DOUYIN_ORIGIN}/webcast/room/web/enter/?${params.toString()}`;
+}
+
+function parseOnlineCount(val: unknown): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, Math.round(val));
+  if (typeof val !== 'string') return 0;
+  const s = val.trim().replace(/\+/g, '');
+  if (!s) return 0;
+  const wan = s.match(/^([\d.]+)\s*万/);
+  if (wan) return Math.round(Number(wan[1]) * 10000);
+  const num = Number(s.replace(/[^\d.]/g, ''));
+  return Number.isFinite(num) ? Math.round(num) : 0;
+}
+
+function pickUrlFromList(obj: unknown): string {
+  if (!obj || typeof obj !== 'object') return '';
+  const list = (obj as { url_list?: unknown }).url_list;
+  if (Array.isArray(list)) {
+    for (const u of list) {
+      if (typeof u === 'string' && u.trim()) return normalizeHttpsUrl(u.trim());
+    }
+  }
+  return '';
+}
+
+function toSafeHttpsStreamUrl(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  if (trimmed.startsWith('http://')) return `https://${trimmed.slice('http://'.length)}`;
+  return trimmed;
+}
+
+export function normalizeDouyinRoomId(input: string): string {
+  const s = input.trim();
+  if (/^\d{4,20}$/.test(s)) return s;
+  try {
+    const u = new URL(s);
+    const host = u.hostname.toLowerCase();
+    if (host === 'live.douyin.com' || host.endsWith('.live.douyin.com')) {
+      const seg = u.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+      if (seg && /^\d{4,20}$/.test(seg)) return seg;
+    }
+    if (host === 'www.douyin.com' || host === 'douyin.com') {
+      const m = u.pathname.match(/\/(?:follow\/)?live\/(\d{4,20})/);
+      if (m) return m[1];
+    }
+  } catch {
+    // ignore
+  }
+  throw new Error('无效的抖音直播间号或链接');
+}
+
+async function resolveWebRidFromReflowRoomId(roomId: string): Promise<string | null> {
+  const url = `https://webcast.amemv.com/webcast/room/reflow/info/?type_id=0&live_id=1&room_id=${encodeURIComponent(roomId)}&app_id=1128`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': DOUYIN_UA },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) return null;
+  const json = (await res.json().catch(() => null)) as {
+    data?: { room?: { owner?: { web_rid?: string }; id_str?: string } };
+  } | null;
+  const webRid = json?.data?.room?.owner?.web_rid;
+  return typeof webRid === 'string' && /^\d+$/.test(webRid) ? webRid : null;
+}
+
+/**
+ * 解析抖音直播间链接（支持 live.douyin.com、www.douyin.com/follow/live/、
+ * webcast.amemv.com/douyin/webcast/reflow/ 以及 v.douyin.com 分享短链）
+ */
+export async function resolveDouyinInput(rawUrl: string): Promise<string> {
+  const trimmed = rawUrl.trim();
+  try {
+    return normalizeDouyinRoomId(trimmed);
+  } catch {
+    // continue to short-link / reflow handling
+  }
+
+  let currentUrl: URL;
+  try {
+    currentUrl = new URL(trimmed);
+  } catch {
+    throw new Error('无效的抖音直播间链接');
+  }
+
+  const host = currentUrl.hostname.toLowerCase();
+
+  // 短链 v.douyin.com 跟踪重定向
+  if (host === 'v.douyin.com' || host.endsWith('.v.douyin.com')) {
+    const res = await fetch(currentUrl.href, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: { 'User-Agent': DOUYIN_UA },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const finalHref = res.url || '';
+    if (finalHref) {
+      try {
+        return normalizeDouyinRoomId(finalHref);
+      } catch {
+        currentUrl = new URL(finalHref);
+      }
+    }
+  }
+
+  // 移动端 reflow 链接：https://webcast.amemv.com/douyin/webcast/reflow/{room_id}
+  const reflowHost = currentUrl.hostname.toLowerCase();
+  if (
+    reflowHost.endsWith('amemv.com') ||
+    reflowHost.endsWith('iesdouyin.com') ||
+    reflowHost.endsWith('douyin.com')
+  ) {
+    const reflowMatch = currentUrl.pathname.match(/\/reflow\/(\d{8,25})/);
+    const roomIdParam = currentUrl.searchParams.get('room_id') || reflowMatch?.[1] || '';
+    if (roomIdParam && /^\d+$/.test(roomIdParam)) {
+      const webRid = await resolveWebRidFromReflowRoomId(roomIdParam);
+      if (webRid) return webRid;
+    }
+    const pathDigits = currentUrl.pathname.match(/\/(\d{4,20})(?:\/|$)/);
+    if (pathDigits) return pathDigits[1];
+  }
+
+  throw new Error('未能从该抖音链接中提取到直播间号，请确认是正在直播或有效的直播间分享链接');
+}
+
+interface DouyinEnterRoom {
+  id_str?: string;
+  status?: number;
+  title?: string;
+  user_count_str?: string;
+  cover?: { url_list?: string[] };
+  owner?: {
+    id_str?: string;
+    nickname?: string;
+    avatar_thumb?: { url_list?: string[] };
+  };
+  room_view_stats?: {
+    display_value?: number;
+    display_short?: string;
+  };
+  stats?: {
+    user_count_str?: string;
+  };
+  stream_url?: {
+    flv_pull_url?: Record<string, string>;
+    hls_pull_url_map?: Record<string, string>;
+    live_core_sdk_data?: {
+      pull_data?: {
+        stream_data?: string;
+        options?: {
+          qualities?: Array<{
+            name?: string;
+            sdk_key?: string;
+            level?: number;
+            disable?: number;
+          }>;
+        };
+      };
+    };
+  };
+}
+
+interface DouyinEnterPayload {
+  status_code?: number;
+  data?: {
+    data?: DouyinEnterRoom[];
+    room_status?: number;
+    user?: {
+      id_str?: string;
+      nickname?: string;
+      avatar_thumb?: { url_list?: string[] };
+    };
+  };
+}
+
+async function fetchDouyinEnter(webRid: string, userCookie = ''): Promise<DouyinEnterPayload> {
+  const attempt = async (forceRefresh: boolean): Promise<DouyinEnterPayload | null> => {
+    const cookie = await buildDouyinCookie(userCookie, forceRefresh);
+    const res = await fetch(buildEnterUrl(webRid), {
+      headers: {
+        'User-Agent': DOUYIN_UA,
+        Referer: `${DOUYIN_ORIGIN}/${webRid}`,
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        Cookie: cookie,
+      },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) {
+      throw new Error(`抖音接口请求失败 (HTTP ${res.status})`);
+    }
+    const text = await res.text();
+    if (!text.trim()) return null;
+    return JSON.parse(text) as DouyinEnterPayload;
+  };
+
+  let payload = await attempt(false);
+  if (!payload) {
+    payload = await attempt(true);
+  }
+  if (!payload) {
+    throw new Error('抖音接口未返回数据，请稍后重试或在直播设置中配置抖音 Cookie');
+  }
+  return payload;
+}
+
+const LEGACY_QUALITY_ORDER: Array<{ key: string; value: number; label: string }> = [
+  { key: 'ORIGIN', value: 5, label: '原画' },
+  { key: 'FULL_HD1', value: 4, label: '蓝光' },
+  { key: 'HD1', value: 3, label: '超清' },
+  { key: 'SD2', value: 2, label: '高清' },
+  { key: 'SD1', value: 1, label: '标清' },
+];
+
+const SDK_KEY_LEVEL_FALLBACK: Record<string, { value: number; label: string }> = {
+  origin: { value: 5, label: '原画' },
+  uhd: { value: 4, label: '蓝光' },
+  hd: { value: 3, label: '超清' },
+  sd: { value: 2, label: '高清' },
+  ld: { value: 1, label: '标清' },
+  md: { value: 1, label: '标清' },
+};
+
+function extractDouyinQualitiesAndSources(
+  room: DouyinEnterRoom,
+  requestedQuality: number,
+): {
+  qualities: LiveQualityOption[];
+  selectedQuality: number;
+  sources: LiveStreamSource[];
+  lines: Array<{ value: string; label: string }>;
+} {
+  const streamUrl = room.stream_url;
+  if (!streamUrl) {
+    return { qualities: [], selectedQuality: 0, sources: [], lines: [] };
+  }
+
+  interface QualityBucket {
+    value: number;
+    label: string;
+    flvUrls: string[];
+    hlsUrls: string[];
+  }
+
+  const buckets = new Map<number, QualityBucket>();
+  const addUrl = (bucket: QualityBucket, kind: 'flv' | 'hls', raw?: string) => {
+    if (!raw || typeof raw !== 'string') return;
+    const u = toSafeHttpsStreamUrl(raw);
+    if (!u) return;
+    const arr = kind === 'flv' ? bucket.flvUrls : bucket.hlsUrls;
+    if (!arr.includes(u)) arr.push(u);
+  };
+
+  // 1. 优先解析 live_core_sdk_data（包含原画 origin + 完整多清晰度 FLV/HLS）
+  const pullData = streamUrl.live_core_sdk_data?.pull_data;
+  let sdkStreamMap: Record<string, { main?: { flv?: string; hls?: string } }> = {};
+  if (typeof pullData?.stream_data === 'string' && pullData.stream_data.trim()) {
+    try {
+      const parsed = JSON.parse(pullData.stream_data) as {
+        data?: Record<string, { main?: { flv?: string; hls?: string } }>;
+      };
+      if (parsed?.data && typeof parsed.data === 'object') {
+        sdkStreamMap = parsed.data;
+      }
+    } catch {
+      // ignore malformed sdk stream_data
+    }
+  }
+
+  const rawQualities = Array.isArray(pullData?.options?.qualities) ? pullData.options.qualities : [];
+  for (const q of rawQualities) {
+    const sdkKey = String(q.sdk_key || '').trim();
+    if (!sdkKey || q.disable === 1) continue;
+    const entry = sdkStreamMap[sdkKey]?.main;
+    if (!entry?.flv && !entry?.hls) continue;
+    const fallback = SDK_KEY_LEVEL_FALLBACK[sdkKey];
+    const value =
+      typeof q.level === 'number' && q.level > 0
+        ? q.level
+        : fallback?.value ?? 1;
+    const label = String(q.name || fallback?.label || sdkKey).trim();
+    let bucket = buckets.get(value);
+    if (!bucket) {
+      bucket = { value, label, flvUrls: [], hlsUrls: [] };
+      buckets.set(value, bucket);
+    }
+    addUrl(bucket, 'flv', entry.flv);
+    addUrl(bucket, 'hls', entry.hls);
+  }
+
+  // 如果 options.qualities 为空但 stream_data 有数据，按已知 sdk_key 兜底
+  if (!buckets.size && Object.keys(sdkStreamMap).length) {
+    for (const [sdkKey, meta] of Object.entries(SDK_KEY_LEVEL_FALLBACK)) {
+      const entry = sdkStreamMap[sdkKey]?.main;
+      if (!entry?.flv && !entry?.hls) continue;
+      let bucket = buckets.get(meta.value);
+      if (!bucket) {
+        bucket = { value: meta.value, label: meta.label, flvUrls: [], hlsUrls: [] };
+        buckets.set(meta.value, bucket);
+      }
+      addUrl(bucket, 'flv', entry.flv);
+      addUrl(bucket, 'hls', entry.hls);
+    }
+  }
+
+  // 2. 补充合并 flv_pull_url / hls_pull_url_map（作为备用或兜底流）
+  const flvMap = streamUrl.flv_pull_url || {};
+  const hlsMap = streamUrl.hls_pull_url_map || {};
+  for (const item of LEGACY_QUALITY_ORDER) {
+    const flv = flvMap[item.key];
+    const hls = hlsMap[item.key];
+    if (!flv && !hls) continue;
+    let bucket = buckets.get(item.value);
+    if (!bucket) {
+      bucket = { value: item.value, label: item.label, flvUrls: [], hlsUrls: [] };
+      buckets.set(item.value, bucket);
+    }
+    addUrl(bucket, 'flv', flv);
+    addUrl(bucket, 'hls', hls);
+  }
+
+  // 3. 兜底任何未知 key
+  if (!buckets.size) {
+    const anyFlv = Object.values(flvMap).find(v => typeof v === 'string' && v.trim());
+    const anyHls = Object.values(hlsMap).find(v => typeof v === 'string' && v.trim());
+    if (anyFlv || anyHls) {
+      const bucket: QualityBucket = { value: 4, label: '高清', flvUrls: [], hlsUrls: [] };
+      addUrl(bucket, 'flv', anyFlv);
+      addUrl(bucket, 'hls', anyHls);
+      buckets.set(4, bucket);
+    }
+  }
+
+  const sorted = [...buckets.values()].sort((a, b) => b.value - a.value);
+  if (!sorted.length) {
+    return { qualities: [], selectedQuality: 0, sources: [], lines: [] };
+  }
+
+  const qualities: LiveQualityOption[] = sorted.map(b => ({ value: b.value, label: b.label }));
+  const target =
+    (requestedQuality > 0 ? sorted.find(b => b.value === requestedQuality) : undefined) || sorted[0];
+
+  const sources: LiveStreamSource[] = [];
+  const lines: Array<{ value: string; label: string }> = [];
+
+  // FLV 优先（低延迟），紧跟 HLS（兼容 iOS Safari 与备用）
+  target.flvUrls.forEach((url, idx) => {
+    const label = idx === 0 ? 'FLV 主线' : `FLV 备用${idx}`;
+    lines.push({ value: String(sources.length), label });
+    sources.push({
+      url,
+      type: 'flv',
+      quality: target.value,
+      line: label,
+    });
+  });
+
+  target.hlsUrls.forEach((url, idx) => {
+    const label = idx === 0 ? 'HLS 线路' : `HLS 备用${idx}`;
+    lines.push({ value: String(sources.length), label });
+    sources.push({
+      url,
+      type: 'hls',
+      quality: target.value,
+      line: label,
+    });
+  });
+
+  return {
+    qualities,
+    selectedQuality: target.value,
+    sources,
+    lines,
+  };
+}
+
+export async function resolveDouyinRoom(
+  rawRoomId: string,
+  quality = 0,
+  userCookie = '',
+): Promise<LiveResolvedRoom> {
+  const webRid = await resolveDouyinInput(rawRoomId);
+  const payload = await fetchDouyinEnter(webRid, userCookie);
+  const room = payload.data?.data?.[0];
+  const fallbackUser = payload.data?.user;
+
+  if (!room && !fallbackUser) {
+    throw new Error('抖音直播间不存在或暂时无法访问');
+  }
+
+  const owner = room?.owner || fallbackUser;
+  const anchorName = String(owner?.nickname || `抖音 ${webRid}`);
+  const anchorId = String(owner?.id_str || '');
+  const avatar = pickUrlFromList(owner?.avatar_thumb);
+  const cover = pickUrlFromList(room?.cover);
+  const title = String(room?.title || `${anchorName}的直播间`);
+  const online =
+    parseOnlineCount(room?.room_view_stats?.display_value) ||
+    parseOnlineCount(room?.user_count_str) ||
+    parseOnlineCount(room?.stats?.user_count_str);
+  const isLive = room?.status === 2;
+
+  if (!isLive || !room) {
+    return {
+      platform: 'douyin',
+      roomId: webRid,
+      inputId: webRid,
+      title,
+      anchorName,
+      anchorId,
+      avatar,
+      cover,
+      isLive: false,
+      online: 0,
+      qualities: [],
+      requestedQuality: 0,
+      lines: [],
+      sources: [],
+    };
+  }
+
+  const { qualities, selectedQuality, sources, lines } = extractDouyinQualitiesAndSources(room, quality);
+
+  return {
+    platform: 'douyin',
+    roomId: webRid,
+    inputId: webRid,
+    title,
+    anchorName,
+    anchorId,
+    avatar,
+    cover,
+    isLive: sources.length > 0,
+    online,
+    qualities,
+    requestedQuality: selectedQuality,
+    lines,
+    line: lines[0]?.value,
+    sources,
+  };
+}
+
+export async function getDouyinRoomStatus(
+  rawRoomId: string,
+  userCookie = '',
+): Promise<LiveRoomStatus> {
+  const webRid = await resolveDouyinInput(rawRoomId);
+  const payload = await fetchDouyinEnter(webRid, userCookie);
+  const room = payload.data?.data?.[0];
+  const owner = room?.owner || payload.data?.user;
+  const isLive = room?.status === 2;
+
+  return {
+    platform: 'douyin',
+    roomId: webRid,
+    isLive,
+    title: String(room?.title || `${owner?.nickname || webRid}的直播间`),
+    anchorName: String(owner?.nickname || `抖音 ${webRid}`),
+    avatar: pickUrlFromList(owner?.avatar_thumb),
+    cover: pickUrlFromList(room?.cover),
+    online: isLive
+      ? parseOnlineCount(room?.room_view_stats?.display_value) ||
+        parseOnlineCount(room?.user_count_str) ||
+        parseOnlineCount(room?.stats?.user_count_str)
+      : 0,
+  };
+}
+
+interface DouyinSsrRoomItem {
+  web_rid?: string;
+  tag_name?: string;
+  cover?: string;
+  avatar?: string;
+  room?: {
+    id_str?: string;
+    title?: string;
+    status?: number;
+    user_count_str?: string;
+    cover?: { url_list?: string[] };
+    owner?: {
+      nickname?: string;
+      avatar_thumb?: { url_list?: string[] };
+    };
+    room_view_stats?: {
+      display_value?: number;
+    };
+    stats?: {
+      user_count_str?: string;
+    };
+  };
+}
+
+function findSsrRoomArray(node: unknown): DouyinSsrRoomItem[] | null {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    if (
+      node.length > 0 &&
+      node[0] &&
+      typeof node[0] === 'object' &&
+      'web_rid' in (node[0] as Record<string, unknown>) &&
+      'room' in (node[0] as Record<string, unknown>)
+    ) {
+      return node as DouyinSsrRoomItem[];
+    }
+    for (const child of node) {
+      const found = findSsrRoomArray(child);
+      if (found) return found;
+    }
+    return null;
+  }
+  for (const val of Object.values(node as Record<string, unknown>)) {
+    const found = findSsrRoomArray(val);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function fetchDouyinCategorySsr(
+  partitionKey: string,
+  fallbackCategoryLabel: string,
+  userCookie = '',
+): Promise<LiveRoomCard[]> {
+  const cached = partitionCache.get(partitionKey);
+  if (cached && Date.now() - cached.at < PARTITION_TTL_MS) {
+    return cached.items;
+  }
+
+  const cookie = await buildDouyinCookie(userCookie);
+  const res = await fetch(`${DOUYIN_ORIGIN}/categorynew/${encodeURIComponent(partitionKey)}`, {
+    headers: {
+      'User-Agent': DOUYIN_UA,
+      Referer: DOUYIN_REFERER,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+      Cookie: cookie,
+    },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    throw new Error(`抖音分类页请求失败 (HTTP ${res.status})`);
+  }
+  const html = await res.text();
+  const pushes = html.matchAll(/self\.__pace_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)/g);
+
+  const items: LiveRoomCard[] = [];
+  const seen = new Set<string>();
+
+  for (const match of pushes) {
+    let chunk: string;
+    try {
+      chunk = JSON.parse(`"${match[1]}"`) as string;
+    } catch {
+      continue;
+    }
+    if (!chunk.includes('"web_rid":')) continue;
+    const arrStart = chunk.indexOf('[');
+    if (arrStart < 0) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(chunk.slice(arrStart));
+    } catch {
+      continue;
+    }
+    const rooms = findSsrRoomArray(parsed);
+    if (!rooms) continue;
+
+    for (const entry of rooms) {
+      const webRid = String(entry.web_rid || '').trim();
+      if (!webRid || seen.has(webRid)) continue;
+      seen.add(webRid);
+      const room = entry.room;
+      const owner = room?.owner;
+      const cover = pickUrlFromList(room?.cover) || (entry.cover ? normalizeHttpsUrl(entry.cover) : '');
+      const avatar =
+        pickUrlFromList(owner?.avatar_thumb) || (entry.avatar ? normalizeHttpsUrl(entry.avatar) : '');
+      const online =
+        parseOnlineCount(room?.room_view_stats?.display_value) ||
+        parseOnlineCount(room?.user_count_str) ||
+        parseOnlineCount(room?.stats?.user_count_str);
+
+      items.push({
+        platform: 'douyin',
+        roomId: webRid,
+        title: String(room?.title || `${owner?.nickname || webRid}的直播间`),
+        anchorName: String(owner?.nickname || `抖音 ${webRid}`),
+        avatar,
+        cover,
+        category: String(entry.tag_name || fallbackCategoryLabel || '抖音直播'),
+        online,
+        isLive: true,
+      });
+    }
+  }
+
+  partitionCache.set(partitionKey, { items, at: Date.now() });
+  if (partitionCache.size > 30) {
+    const oldest = partitionCache.keys().next().value;
+    if (oldest) partitionCache.delete(oldest);
+  }
+  return items;
+}
+
+export async function getDouyinRecommend(
+  partition?: { key: string; label?: string },
+  page = 1,
+  userCookie = '',
+): Promise<LiveRoomCard[]> {
+  // 全部热门：并行聚合综合热门(1_720) + 游戏(4_103) + 聊天(4_101)
+  if (!partition) {
+    const buckets =
+      page === 1
+        ? [
+            { key: '1_720', label: '热门' },
+            { key: '4_103', label: '游戏' },
+          ]
+        : page === 2
+          ? [
+              { key: '4_101', label: '聊天' },
+              { key: '4_102', label: '音乐' },
+            ]
+          : [];
+    if (!buckets.length) return [];
+
+    const results = await Promise.all(
+      buckets.map(b => fetchDouyinCategorySsr(b.key, b.label, userCookie).catch(() => [] as LiveRoomCard[])),
+    );
+    const seen = new Set<string>();
+    const merged: LiveRoomCard[] = [];
+    const maxLen = Math.max(...results.map(r => r.length), 0);
+    for (let i = 0; i < maxLen; i++) {
+      for (const arr of results) {
+        const item = arr[i];
+        if (!item || seen.has(item.roomId)) continue;
+        seen.add(item.roomId);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }
+
+  if (page > 1) return [];
+  return fetchDouyinCategorySsr(partition.key, partition.label || '抖音直播', userCookie);
+}
+
+export async function searchDouyinRooms(
+  keyword: string,
+  page = 1,
+  userCookie = '',
+): Promise<LiveRoomCard[]> {
+  const kw = keyword.trim();
+  if (!kw || page > 1) return [];
+
+  // 1. 直接输入抖音链接或纯数字房间号时，直接精准解析该房间
+  if (/douyin\.com|amemv\.com|iesdouyin\.com/i.test(kw) || /^\d{6,16}$/.test(kw)) {
+    try {
+      const status = await getDouyinRoomStatus(kw, userCookie);
+      return [
+        {
+          platform: 'douyin',
+          roomId: status.roomId,
+          title: status.title,
+          anchorName: status.anchorName,
+          avatar: status.avatar,
+          cover: status.cover,
+          category: '抖音直播',
+          online: status.online,
+          isLive: status.isLive,
+        },
+      ];
+    } catch {
+      if (/douyin\.com|amemv\.com|iesdouyin\.com/i.test(kw)) return [];
+    }
+  }
+
+  // 2. 如果用户配置了抖音登录 Cookie，尝试调用官方直播搜索接口
+  if (userCookie.trim()) {
+    try {
+      const cookie = await buildDouyinCookie(userCookie);
+      const params = new URLSearchParams({
+        device_platform: 'webapp',
+        aid: '6383',
+        channel: 'channel_pc_web',
+        search_channel: 'aweme_live',
+        keyword: kw,
+        offset: '0',
+        count: '20',
+      });
+      const res = await fetch(`https://www.douyin.com/aweme/v1/web/live/search/?${params.toString()}`, {
+        headers: {
+          'User-Agent': DOUYIN_UA,
+          Referer: 'https://www.douyin.com/search/',
+          Cookie: cookie,
+        },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.ok) {
+        const json = (await res.json().catch(() => null)) as {
+          status_code?: number;
+          data?: Array<{
+            lives?: {
+              rawdata?: string;
+            };
+          }>;
+        } | null;
+        if (json?.status_code === 0 && Array.isArray(json.data) && json.data.length) {
+          const cards: LiveRoomCard[] = [];
+          const seen = new Set<string>();
+          for (const row of json.data) {
+            const rawStr = row?.lives?.rawdata;
+            if (!rawStr) continue;
+            try {
+              const r = JSON.parse(rawStr) as DouyinEnterRoom & {
+                owner?: { web_rid?: string; nickname?: string; avatar_thumb?: { url_list?: string[] } };
+              };
+              const webRid = String(r.owner?.web_rid || '').trim();
+              if (!webRid || seen.has(webRid)) continue;
+              seen.add(webRid);
+              cards.push({
+                platform: 'douyin',
+                roomId: webRid,
+                title: String(r.title || `${r.owner?.nickname || webRid}的直播间`),
+                anchorName: String(r.owner?.nickname || `抖音 ${webRid}`),
+                avatar: pickUrlFromList(r.owner?.avatar_thumb),
+                cover: pickUrlFromList(r.cover),
+                category: '抖音直播',
+                online:
+                  parseOnlineCount(r.room_view_stats?.display_value) ||
+                  parseOnlineCount(r.user_count_str) ||
+                  parseOnlineCount(r.stats?.user_count_str),
+                isLive: r.status === 2,
+              });
+            } catch {
+              // ignore bad item
+            }
+          }
+          if (cards.length) return cards;
+        }
+      }
+    } catch {
+      // fall through to local partition filter
+    }
+  }
+
+  // 3. 游客模式兜底：在热门/游戏/聊天 SSR 池中按关键词匹配主播名/标题/分区
+  const lower = kw.toLowerCase();
+  const pools = await Promise.all([
+    fetchDouyinCategorySsr('1_720', '热门', userCookie).catch(() => [] as LiveRoomCard[]),
+    fetchDouyinCategorySsr('4_103', '游戏', userCookie).catch(() => [] as LiveRoomCard[]),
+    fetchDouyinCategorySsr('4_101', '聊天', userCookie).catch(() => [] as LiveRoomCard[]),
+  ]);
+  const seen = new Set<string>();
+  const matched: LiveRoomCard[] = [];
+  for (const list of pools) {
+    for (const card of list) {
+      if (seen.has(card.roomId)) continue;
+      const hay = `${card.anchorName} ${card.title} ${card.category} ${card.roomId}`.toLowerCase();
+      if (hay.includes(lower)) {
+        seen.add(card.roomId);
+        matched.push(card);
+      }
+    }
+  }
+  return matched.slice(0, 20);
+}

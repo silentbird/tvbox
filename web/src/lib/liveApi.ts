@@ -136,7 +136,11 @@ export const liveApi = {
   // Settings
   getSettings: () => liveRequest<LiveSettingsResponse>('/api/live/settings'),
 
-  updateSettings: (patch: { bilibiliCookie?: string; defaultBaseBuffer?: 3 | 5 | 8 }) =>
+  updateSettings: (patch: {
+    bilibiliCookie?: string;
+    douyinCookie?: string;
+    defaultBaseBuffer?: 3 | 5 | 8;
+  }) =>
     liveRequest<LiveSettingsResponse>('/api/live/settings', {
       method: 'POST',
       body: JSON.stringify(patch),

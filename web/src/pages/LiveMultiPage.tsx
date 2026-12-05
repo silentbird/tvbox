@@ -456,7 +456,7 @@ export function LiveMultiPage() {
                   setAddInput(e.target.value);
                   if (addError) setAddError('');
                 }}
-                placeholder="输入 B 站房间号或虎牙 / 斗鱼链接添加到多屏墙"
+                placeholder="输入 B 站房间号或抖音 / 虎牙 / 斗鱼链接添加到多屏墙"
                 className="h-9 flex-1 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-white/20 focus:outline-none sm:h-8"
               />
               <button

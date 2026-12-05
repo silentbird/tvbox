@@ -906,6 +906,8 @@ class TmdbScanManager {
       session.batchSession += 1;
       session.loadingDetailBatches = 0;
       session.lastSavedSig = '';
+      session.lastSearchDate = null;
+      session.siteCount = 0;
       session.detailCacheVersion += 1;
       session.jarMsg = null;
     }

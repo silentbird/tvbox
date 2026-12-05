@@ -205,7 +205,7 @@ export function LiveWatchPage() {
   // Subscribe live danmaku via SSE
   useEffect(() => {
     if (platform !== 'bilibili' && platform !== 'huya' && platform !== 'douyu') {
-      setDanmakuStatus('该来源无弹幕');
+      setDanmakuStatus(platform === 'douyin' ? '抖音暂不支持弹幕' : '该来源无弹幕');
       return;
     }
     const targetRoomId = resolved?.roomId || roomId;

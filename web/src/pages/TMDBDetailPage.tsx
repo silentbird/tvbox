@@ -7,6 +7,7 @@ import {
   useSyncExternalStore,
   type FormEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -215,6 +216,8 @@ export function TMDBDetailPage() {
   const [keywordDraft, setKeywordDraft] = useState('');
   const [togglingFav, setTogglingFav] = useState(false);
   const [overviewExpanded, setOverviewExpanded] = useState(false);
+  const sourcePickerBackdropDownRef = useRef(false);
+  const keywordBackdropDownRef = useRef(false);
 
   useBodyScrollLock(showSourcePicker || showKeywordModal);
   useEscapeKey(showSourcePicker, () => setShowSourcePicker(false));
@@ -1373,83 +1376,116 @@ export function TMDBDetailPage() {
         )}
       </div>
 
-      {/* 切换片源弹窗（手机端底部抽屉） */}
-      {showSourcePicker && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
-          onClick={() => setShowSourcePicker(false)}
-        >
+      {/* 切换片源弹窗（Portal 挂载并隔离背景模糊层，避免检索流式刷新时闪烁或误关闭） */}
+      {showSourcePicker &&
+        createPortal(
           <div
-            className="safe-bottom flex max-h-[86dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] sm:rounded-2xl sm:border"
-            onClick={e => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 isolate flex items-end justify-center p-0 sm:items-center sm:p-4"
+            onPointerDown={e => {
+              sourcePickerBackdropDownRef.current = e.target === e.currentTarget;
+            }}
+            onClick={e => {
+              if (sourcePickerBackdropDownRef.current && e.target === e.currentTarget) {
+                setShowSourcePicker(false);
+              }
+              sourcePickerBackdropDownRef.current = false;
+            }}
           >
-            <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-white/15 sm:hidden" />
-            <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
-              <div className="min-w-0">
-                <h2 className="text-base font-medium text-white">选择站点与线路</h2>
-                <p className="mt-0.5 truncate text-xs text-zinc-400 tabular-nums">
-                  {sureSources.length} 个精准匹配，{possibleSources.length} 个可能相关
-                  {cachedSiteCount > 0 && relativeDateText
-                    ? ` · ${relativeDateText} (${cachedSiteCount} 站)`
-                    : ''}
-                </p>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowSourcePicker(false);
-                    triggerFullRescan();
-                  }}
-                  title="重新检索全部站点"
-                  className="h-9 rounded-lg border border-white/10 px-2.5 text-xs text-zinc-300 hover:bg-white/10 hover:text-white sm:h-8"
-                >
-                  重新检索
-                </button>
-                <button
-                  type="button"
-                  aria-label="关闭"
-                  onClick={() => setShowSourcePicker(false)}
-                  className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="border-b border-white/8 bg-white/[0.02] px-4 py-2.5 sm:px-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
-                  {SORT_MODE_OPTIONS.map(opt => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => setSourceSortMode(opt.value)}
-                      title={opt.hint}
-                      className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors sm:h-7 sm:px-2.5 ${
-                        sourceSortMode === opt.value
-                          ? 'bg-amber-400 text-zinc-950'
-                          : 'bg-white/[0.05] text-zinc-300 hover:bg-white/10 hover:text-white'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 bg-black/75 backdrop-blur-sm [transform:translateZ(0)]"
+            />
+            <div
+              className="safe-bottom relative z-10 flex max-h-[86dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] shadow-2xl [transform:translateZ(0)] sm:rounded-2xl sm:border"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-white/15 sm:hidden" />
+              <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
+                <div className="min-w-0">
+                  <h2 className="text-base font-medium text-white">选择站点与线路</h2>
+                  <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-zinc-400 tabular-nums">
+                    <span className="truncate">
+                      {sureSources.length} 个精准匹配，{possibleSources.length} 个可能相关
+                      {!isFindingSources && cachedSiteCount > 0 && relativeDateText
+                        ? ` · ${relativeDateText} (${cachedSiteCount} 站)`
+                        : ''}
+                    </span>
+                    {isFindingSources && (
+                      <span className="inline-flex shrink-0 items-center gap-1 text-amber-300">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        {jarSupplementPhase === 'starting'
+                          ? '唤醒模拟器…'
+                          : jarSupplementPhase === 'searching'
+                            ? `JAR 补搜 ${jarSupplementProgress.finished}/${jarSupplementProgress.total || '…'}`
+                            : searchingSites
+                              ? `检索中 ${searchProgress.finished}/${searchProgress.total || '…'}`
+                              : '加载线路中…'}
+                      </span>
+                    )}
+                  </p>
                 </div>
-                <span className="text-[11px] text-zinc-500">
-                  {SORT_MODE_OPTIONS.find(o => o.value === sourceSortMode)?.hint}
-                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isFindingSources}
+                    onClick={() => triggerFullRescan()}
+                    title={isFindingSources ? '正在检索全部站点…' : '重新检索全部站点'}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 px-2.5 text-xs text-zinc-300 hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-60 sm:h-8"
+                  >
+                    {isFindingSources && <RefreshCw className="h-3 w-3 animate-spin text-amber-400" />}
+                    {isFindingSources ? '检索中' : '重新检索'}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="关闭"
+                    onClick={() => setShowSourcePicker(false)}
+                    className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
-            </div>
 
-            <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain p-4">
-              {resolvedSources.length === 0 ? (
-                <p className="py-10 text-center text-xs text-zinc-400">
-                  {isFindingSources ? '正在加载更多片源...' : '暂无可用片源'}
-                </p>
-              ) : (
+              <div className="border-b border-white/8 bg-white/[0.02] px-4 py-2.5 sm:px-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
+                    {SORT_MODE_OPTIONS.map(opt => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setSourceSortMode(opt.value)}
+                        title={opt.hint}
+                        className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors sm:h-7 sm:px-2.5 ${
+                          sourceSortMode === opt.value
+                            ? 'bg-amber-400 text-zinc-950'
+                            : 'bg-white/[0.05] text-zinc-300 hover:bg-white/10 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[11px] text-zinc-500">
+                    {SORT_MODE_OPTIONS.find(o => o.value === sourceSortMode)?.hint}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain p-4">
+                {resolvedSources.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-2 py-10 text-xs text-zinc-400 tabular-nums">
+                    {isFindingSources && <Loader2 className="h-5 w-5 animate-spin text-amber-400" />}
+                    <p>
+                      {isFindingSources
+                        ? searchingSites
+                          ? `正在检索站点 ${searchProgress.finished}/${searchProgress.total || '…'}，匹配到片源后将实时展示…`
+                          : '正在加载更多片源...'
+                        : '暂无可用片源'}
+                    </p>
+                  </div>
+                ) : (
                 <>
                   {sureSources.length > 0 && (
                     <div>
@@ -1627,67 +1663,82 @@ export function TMDBDetailPage() {
                   )}
                 </>
               )}
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* 换个片名找源弹窗 */}
-      {showKeywordModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
-          onClick={() => setShowKeywordModal(false)}
-        >
-          <form
-            onSubmit={handleCustomKeywordSearch}
-            onClick={e => e.stopPropagation()}
-            className="safe-bottom-sheet max-h-[88dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 sm:rounded-2xl sm:border"
+      {showKeywordModal &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 isolate flex items-end justify-center p-0 sm:items-center sm:p-4"
+            onPointerDown={e => {
+              keywordBackdropDownRef.current = e.target === e.currentTarget;
+            }}
+            onClick={e => {
+              if (keywordBackdropDownRef.current && e.target === e.currentTarget) {
+                setShowKeywordModal(false);
+              }
+              keywordBackdropDownRef.current = false;
+            }}
           >
-            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="text-base font-medium text-white">换个片名搜索片源</h2>
-                <p className="mt-1 text-xs text-zinc-400">
-                  用别名、原名或更短的关键词在所有已配置站点重新匹配
-                </p>
-              </div>
-              <button
-                type="button"
-                aria-label="关闭"
-                onClick={() => setShowKeywordModal(false)}
-                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <input
-              type="search"
-              enterKeyHint="search"
-              autoFocus={!isMobileDevice()}
-              value={keywordDraft}
-              onChange={e => setKeywordDraft(e.target.value)}
-              className="mt-4 h-11 w-full rounded-lg border border-white/10 bg-black/30 px-3 text-base text-white focus:border-amber-400/60 focus:outline-none sm:h-10 sm:text-sm"
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 bg-black/75 backdrop-blur-sm [transform:translateZ(0)]"
             />
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowKeywordModal(false)}
-                className="h-10 rounded-lg border border-white/10 px-4 text-xs text-zinc-300 hover:bg-white/10 sm:h-9"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="h-10 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300 sm:h-9"
-              >
-                重新查找
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+            <form
+              onSubmit={handleCustomKeywordSearch}
+              onClick={e => e.stopPropagation()}
+              className="safe-bottom-sheet relative z-10 max-h-[88dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-2xl border-t border-white/12 bg-[#12141a] p-5 shadow-2xl [transform:translateZ(0)] sm:rounded-2xl sm:border"
+            >
+              <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-medium text-white">换个片名搜索片源</h2>
+                  <p className="mt-1 text-xs text-zinc-400">
+                    用别名、原名或更短的关键词在所有已配置站点重新匹配
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭"
+                  onClick={() => setShowKeywordModal(false)}
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <input
+                type="search"
+                enterKeyHint="search"
+                autoFocus={!isMobileDevice()}
+                value={keywordDraft}
+                onChange={e => setKeywordDraft(e.target.value)}
+                className="mt-4 h-11 w-full rounded-lg border border-white/10 bg-black/30 px-3 text-base text-white focus:border-amber-400/60 focus:outline-none sm:h-10 sm:text-sm"
+              />
+              <div className="mt-4 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowKeywordModal(false)}
+                  className="h-10 rounded-lg border border-white/10 px-4 text-xs text-zinc-300 hover:bg-white/10 sm:h-9"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="h-10 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300 sm:h-9"
+                >
+                  重新查找
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

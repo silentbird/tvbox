@@ -8,6 +8,13 @@ import {
   searchBilibiliRooms,
 } from './bilibili.js';
 import {
+  getDouyinRecommend,
+  getDouyinRoomStatus,
+  resolveDouyinInput,
+  resolveDouyinRoom,
+  searchDouyinRooms,
+} from './douyin.js';
+import {
   getDouyuRecommend,
   getDouyuRoomStatus,
   normalizeDouyuRoomId,
@@ -39,6 +46,7 @@ export const LIVE_CATEGORIES: LiveCategoryItem[] = [
     bilibili: { parentAreaId: 2, areaId: 86 },
     huya: { gameId: 1 },
     douyu: { cate2: '1' },
+    douyin: { key: '1_1010014', label: '英雄联盟' },
   },
   {
     id: 'wzry',
@@ -46,6 +54,7 @@ export const LIVE_CATEGORIES: LiveCategoryItem[] = [
     bilibili: { parentAreaId: 3, areaId: 35 },
     huya: { gameId: 2336 },
     douyu: { cate2: '181' },
+    douyin: { key: '1_1010045', label: '王者荣耀' },
   },
   {
     id: 'dota2',
@@ -60,6 +69,7 @@ export const LIVE_CATEGORIES: LiveCategoryItem[] = [
     bilibili: { parentAreaId: 2, areaId: 329 },
     huya: { gameId: 5937 },
     douyu: { cate2: '1501' },
+    douyin: { key: '1_1010017', label: '无畏契约' },
   },
   {
     id: 'cs2',
@@ -67,6 +77,7 @@ export const LIVE_CATEGORIES: LiveCategoryItem[] = [
     bilibili: { parentAreaId: 2, areaId: 89 },
     huya: { gameId: 862 },
     douyu: { cate2: '6' },
+    douyin: { key: '1_1010003', label: 'CSGO' },
   },
   {
     id: 'host',
@@ -81,6 +92,7 @@ export const LIVE_CATEGORIES: LiveCategoryItem[] = [
     bilibili: { parentAreaId: 1, areaId: 0 },
     huya: { gameId: 1663 },
     douyu: { cate2: '201' },
+    douyin: { key: '4_101', label: '聊天' },
   },
 ];
 
@@ -92,7 +104,7 @@ interface CachedStatus {
 const statusCache = new Map<string, CachedStatus>();
 const STATUS_TTL_MS = 25_000;
 
-export function parseLiveInput(raw: string): { platform: LivePlatform; roomId: string } {
+export async function parseLiveInput(raw: string): Promise<{ platform: LivePlatform; roomId: string }> {
   const text = raw.trim();
   if (!text) {
     throw new Error('请输入房间号或直播间链接');
@@ -100,11 +112,13 @@ export function parseLiveInput(raw: string): { platform: LivePlatform; roomId: s
   if (/^\d+$/.test(text)) {
     return { platform: 'bilibili', roomId: text };
   }
+  // 支持直接粘贴抖音/各平台 App 复制的整段分享文案（自动提取其中的 http/https 链接）
+  const embeddedUrl = text.match(/https?:\/\/[^\s"'<>]+/i)?.[0] || text;
   let url: URL;
   try {
-    url = new URL(text);
+    url = new URL(embeddedUrl);
   } catch {
-    throw new Error('请输入 B 站房间号，或虎牙 / 斗鱼 / B 站直播间完整链接');
+    throw new Error('请输入 B 站房间号，或抖音 / 虎牙 / 斗鱼 / B 站直播间完整链接');
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error('仅支持 http / https 直播链接');
@@ -124,11 +138,18 @@ export function parseLiveInput(raw: string): { platform: LivePlatform; roomId: s
   if (isDomain('douyu.com')) {
     return { platform: 'douyu', roomId: normalizeDouyuRoomId(url.href) };
   }
-  throw new Error('暂仅支持哔哩哔哩、虎牙、斗鱼链接或 .flv/.m3u8 直链');
+  if (isDomain('douyin.com') || isDomain('amemv.com') || isDomain('iesdouyin.com')) {
+    return { platform: 'douyin', roomId: await resolveDouyinInput(url.href) };
+  }
+  throw new Error('暂仅支持哔哩哔哩、虎牙、斗鱼、抖音链接或 .flv/.m3u8 直链');
 }
 
 function getBiliCookie(): string {
   return store.getLiveSettings().bilibiliCookie;
+}
+
+function getDouyinCookie(): string {
+  return store.getLiveSettings().douyinCookie;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -150,9 +171,9 @@ export async function getLiveRecommend(
 ): Promise<{ items: LiveRoomCard[]; errors: Record<string, string>; hasMore: boolean }> {
   const cat = LIVE_CATEGORIES.find(c => c.id === categoryId) || LIVE_CATEGORIES[0];
   const targets: WebLivePlatform[] =
-    platform === 'all' ? ['bilibili', 'huya', 'douyu'] : [platform];
-  // 控制单页卡片数量避免 DOM 与图片代理过载：全部平台每平台 12 个（共 36 个），单平台 24 个
-  const perPlatform = targets.length > 1 ? 12 : 24;
+    platform === 'all' ? ['bilibili', 'huya', 'douyu', 'douyin'] : [platform];
+  // 控制单页卡片数量避免 DOM 与图片代理过载：全部平台每平台 10 个（共 40 个），单平台 24 个
+  const perPlatform = targets.length > 1 ? 10 : 24;
   const safePage = Math.max(1, page);
 
   const errors: Record<string, string> = {};
@@ -171,6 +192,22 @@ export async function getLiveRecommend(
           );
           const sliced = raw.slice(biliOffset, biliOffset + perPlatform);
           if (raw.length >= biliOffset + perPlatform) hasMore = true;
+          return sliced;
+        }
+        if (p === 'douyin') {
+          // 抖音未映射到该细分类目时：聚合模式返回空，单选抖音时兜底热门游戏分区
+          const partition =
+            cat.id === 'all'
+              ? undefined
+              : cat.douyin ?? (targets.length === 1 ? { key: '4_103', label: '游戏' } : null);
+          if (partition === null) return [] as LiveRoomCard[];
+          const raw = await withTimeout(
+            getDouyinRecommend(partition, safePage, getDouyinCookie()),
+            8_000,
+            p,
+          );
+          const sliced = raw.slice(0, perPlatform);
+          if (!partition && safePage < 2 && raw.length > 0) hasMore = true;
           return sliced;
         }
         // 虎牙/斗鱼单页上游通常返回 ~120 条，按 perPlatform 虚拟分页避免一次吐出 120 张卡片
@@ -217,7 +254,7 @@ export async function searchLiveRooms(
   const kw = keyword.trim();
   if (!kw) return { items: [], errors: {} };
   const targets: WebLivePlatform[] =
-    platform === 'all' ? ['bilibili', 'huya', 'douyu'] : [platform];
+    platform === 'all' ? ['bilibili', 'huya', 'douyu', 'douyin'] : [platform];
 
   const errors: Record<string, string> = {};
   const results = await Promise.all(
@@ -225,6 +262,7 @@ export async function searchLiveRooms(
       try {
         if (p === 'bilibili') return await searchBilibiliRooms(kw, page, getBiliCookie());
         if (p === 'huya') return await searchHuyaRooms(kw, page);
+        if (p === 'douyin') return await searchDouyinRooms(kw, page, getDouyinCookie());
         return await searchDouyuRooms(kw, page);
       } catch (err) {
         errors[p] = err instanceof Error ? err.message : String(err);
@@ -262,6 +300,8 @@ export async function resolveLiveRoom(
     resolved = await resolveHuyaRoom(roomId, quality ?? 0);
   } else if (platform === 'douyu') {
     resolved = await resolveDouyuRoom(roomId, quality ?? 0, line ?? '');
+  } else if (platform === 'douyin') {
+    resolved = await resolveDouyinRoom(roomId, quality ?? 0, getDouyinCookie());
   } else if (platform === 'direct') {
     const parsed = new URL(roomId);
     const kind: 'flv' | 'hls' = /\.m3u8$/i.test(parsed.pathname) ? 'hls' : 'flv';
@@ -316,6 +356,8 @@ export async function getLiveRoomStatus(
     status = await getHuyaRoomStatus(roomId);
   } else if (platform === 'douyu') {
     status = await getDouyuRoomStatus(roomId);
+  } else if (platform === 'douyin') {
+    status = await getDouyinRoomStatus(roomId, getDouyinCookie());
   } else {
     status = {
       platform,
@@ -342,7 +384,13 @@ export async function checkFavoritesStatus(
   bypassCache = false,
 ): Promise<Record<string, LiveRoomStatus>> {
   const result: Record<string, LiveRoomStatus> = {};
-  const queue = favorites.filter(f => f.platform === 'bilibili' || f.platform === 'huya' || f.platform === 'douyu');
+  const queue = favorites.filter(
+    f =>
+      f.platform === 'bilibili' ||
+      f.platform === 'huya' ||
+      f.platform === 'douyu' ||
+      f.platform === 'douyin',
+  );
   let cursor = 0;
   const concurrency = Math.min(5, Math.max(1, queue.length));
 

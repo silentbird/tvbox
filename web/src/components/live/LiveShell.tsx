@@ -32,7 +32,7 @@ export function LiveShell({ rightSlot, children, fullBleed = false }: LiveShellP
               <Radio className="h-4 w-4 shrink-0" strokeWidth={1.5} />
               <span>网络直播</span>
               <span className="hidden font-mono text-[11px] text-zinc-500 lg:inline">
-                虎牙 / 斗鱼 / B站
+                B站 / 虎牙 / 斗鱼 / 抖音
               </span>
             </NavLink>
             <NavLink to="/live/studio" className={tabClass}>

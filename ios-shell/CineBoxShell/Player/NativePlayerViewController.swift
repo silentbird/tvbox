@@ -966,6 +966,7 @@ final class NativePlayerViewController: UIViewController {
 
     private func setOsdVisible(_ visible: Bool) {
         isOsdVisible = visible
+        osdContainer.isUserInteractionEnabled = visible
         UIView.animate(withDuration: 0.2) {
             self.osdContainer.alpha = visible ? 1 : 0
         }

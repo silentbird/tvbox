@@ -20,11 +20,15 @@ import { proxyService } from '../services/proxy.js';
 import { store } from '../services/store.js';
 
 function isWebPlatform(v: string): v is WebLivePlatform {
+  return v === 'bilibili' || v === 'huya' || v === 'douyu' || v === 'douyin';
+}
+
+function isDanmakuPlatform(v: string): v is 'bilibili' | 'huya' | 'douyu' {
   return v === 'bilibili' || v === 'huya' || v === 'douyu';
 }
 
 function isLivePlatform(v: string): v is LivePlatform {
-  return v === 'bilibili' || v === 'huya' || v === 'douyu' || v === 'iptv' || v === 'direct';
+  return v === 'bilibili' || v === 'huya' || v === 'douyu' || v === 'douyin' || v === 'iptv' || v === 'direct';
 }
 
 export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
@@ -70,7 +74,7 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/live/parse', async (req, reply) => {
     const body = (req.body ?? {}) as { input?: string };
     try {
-      return parseLiveInput(String(body.input || ''));
+      return await parseLiveInput(String(body.input || ''));
     } catch (err) {
       reply.code(400).send({ error: err instanceof Error ? err.message : '解析失败' });
     }
@@ -123,7 +127,7 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
   }>('/api/live/danmaku/stream', async (req, reply) => {
     const platform = (req.query.platform || '').toLowerCase();
     const roomId = (req.query.roomId || '').trim();
-    if (!isWebPlatform(platform) || !roomId) {
+    if (!isDanmakuPlatform(platform) || !roomId) {
       reply.code(400).send({ error: '暂仅支持 bilibili / huya / douyu 实时弹幕' });
       return;
     }
@@ -274,13 +278,17 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true, items: store.getLiveMultiPresets() };
   });
 
-  // 直播设置（B 站可选 Cookie / 默认基础缓冲）
+  // 直播设置（B 站 / 抖音可选 Cookie / 默认基础缓冲）
   app.get('/api/live/settings', async () => {
     const s = store.getLiveSettings();
     return {
       hasBilibiliCookie: Boolean(s.bilibiliCookie),
       bilibiliCookieMasked: s.bilibiliCookie
         ? `${s.bilibiliCookie.slice(0, 12)}…（已配置）`
+        : '',
+      hasDouyinCookie: Boolean(s.douyinCookie),
+      douyinCookieMasked: s.douyinCookie
+        ? `${s.douyinCookie.slice(0, 12)}…（已配置）`
         : '',
       defaultBaseBuffer: s.defaultBaseBuffer,
     };
@@ -292,6 +300,9 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     if (typeof body.bilibiliCookie === 'string') {
       patch.bilibiliCookie = body.bilibiliCookie;
     }
+    if (typeof body.douyinCookie === 'string') {
+      patch.douyinCookie = body.douyinCookie;
+    }
     if (body.defaultBaseBuffer === 3 || body.defaultBaseBuffer === 5 || body.defaultBaseBuffer === 8) {
       patch.defaultBaseBuffer = body.defaultBaseBuffer;
     }
@@ -300,6 +311,10 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
       hasBilibiliCookie: Boolean(updated.bilibiliCookie),
       bilibiliCookieMasked: updated.bilibiliCookie
         ? `${updated.bilibiliCookie.slice(0, 12)}…（已配置）`
+        : '',
+      hasDouyinCookie: Boolean(updated.douyinCookie),
+      douyinCookieMasked: updated.douyinCookie
+        ? `${updated.douyinCookie.slice(0, 12)}…（已配置）`
         : '',
       defaultBaseBuffer: updated.defaultBaseBuffer,
     };

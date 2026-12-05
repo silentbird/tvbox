@@ -689,6 +689,8 @@ class ProxyService {
     const headers: Record<string, string> = { 'User-Agent': DEFAULT_UA };
     if (rawUrl.includes('doubanio.com') || rawUrl.includes('douban.com')) {
       headers.Referer = 'https://movie.douban.com/';
+    } else if (rawUrl.includes('douyinpic.com')) {
+      headers.Referer = 'https://live.douyin.com/';
     }
 
     try {

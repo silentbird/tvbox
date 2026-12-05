@@ -80,6 +80,7 @@ function sourceToInput(ref: LiveSourceRef | null): string {
   if (ref.platform === 'bilibili') return ref.roomId;
   if (ref.platform === 'huya') return `https://www.huya.com/${ref.roomId}`;
   if (ref.platform === 'douyu') return `https://www.douyu.com/${ref.roomId}`;
+  if (ref.platform === 'douyin') return `https://live.douyin.com/${ref.roomId}`;
   return ref.roomId;
 }
 
@@ -450,7 +451,7 @@ export function LiveDualStudioPage() {
       resolvedA.platform !== 'huya' &&
       resolvedA.platform !== 'douyu'
     ) {
-      setChatStatusA('无弹幕');
+      setChatStatusA(resolvedA.platform === 'douyin' ? '抖音无弹幕' : '无弹幕');
       return;
     }
     return subscribeLiveDanmaku(resolvedA.platform as WebLivePlatform, resolvedA.roomId, ev => {
@@ -477,7 +478,7 @@ export function LiveDualStudioPage() {
       resolvedB.platform !== 'huya' &&
       resolvedB.platform !== 'douyu'
     ) {
-      setChatStatusB('无弹幕');
+      setChatStatusB(resolvedB.platform === 'douyin' ? '抖音无弹幕' : '无弹幕');
       return;
     }
     return subscribeLiveDanmaku(resolvedB.platform as WebLivePlatform, resolvedB.roomId, ev => {
@@ -831,7 +832,7 @@ export function LiveDualStudioPage() {
               type="text"
               value={inputA}
               onChange={e => setInputA(e.target.value)}
-              placeholder="A 路（如二路解说：B站房间号或虎牙/斗鱼链接）"
+              placeholder="A 路（如二路解说：B站房间号或抖音/虎牙/斗鱼链接）"
               className="h-7 w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
           </div>
@@ -845,7 +846,7 @@ export function LiveDualStudioPage() {
               type="text"
               value={inputB}
               onChange={e => setInputB(e.target.value)}
-              placeholder="B 路（如官方赛事流：B站房间号或虎牙/斗鱼链接）"
+              placeholder="B 路（如官方赛事流：B站房间号或抖音/虎牙/斗鱼链接）"
               className="h-7 w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
           </div>

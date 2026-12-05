@@ -103,6 +103,7 @@ const DEFAULT_WATCH_STATUS_SETTINGS: WatchStatusSettings = {
 
 const DEFAULT_LIVE_SETTINGS: LiveSettings = {
   bilibiliCookie: '',
+  douyinCookie: '',
   defaultBaseBuffer: 3,
 };
 
@@ -110,6 +111,7 @@ function normalizeLiveSettings(raw: Partial<LiveSettings> | undefined): LiveSett
   const buf = raw?.defaultBaseBuffer;
   return {
     bilibiliCookie: typeof raw?.bilibiliCookie === 'string' ? raw.bilibiliCookie.trim().slice(0, 4096) : '',
+    douyinCookie: typeof raw?.douyinCookie === 'string' ? raw.douyinCookie.trim().slice(0, 4096) : '',
     defaultBaseBuffer: buf === 5 || buf === 8 ? buf : 3,
   };
 }
@@ -126,6 +128,7 @@ function sanitizeLiveFavorites(raw: unknown): LiveFavoriteItem[] {
       platform !== 'bilibili' &&
       platform !== 'huya' &&
       platform !== 'douyu' &&
+      platform !== 'douyin' &&
       platform !== 'iptv' &&
       platform !== 'direct'
     ) {

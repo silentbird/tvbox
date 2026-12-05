@@ -567,6 +567,9 @@ export function UnifiedPlayerView({
     lastTapZone: 'left' | 'center' | 'right' | null;
     singleTapTimer: number | null;
     targetSec: number;
+    lastTouchAt: number;
+    lastPointerType: string;
+    cleanupWindowListeners: (() => void) | null;
   }>({
     pointerId: null,
     startX: 0,
@@ -579,9 +582,14 @@ export function UnifiedPlayerView({
     lastTapZone: null,
     singleTapTimer: null,
     targetSec: 0,
+    lastTouchAt: 0,
+    lastPointerType: '',
+    cleanupWindowListeners: null,
   });
   const scrubTrackRef = useRef<HTMLDivElement | null>(null);
   const scrubDraggingRef = useRef(false);
+  const scrubPointerIdRef = useRef<number | null>(null);
+  const scrubCleanupRef = useRef<(() => void) | null>(null);
 
   const statsPanelOpen = showStatsPanel ?? internalStatsOpen;
   const toggleStatsPanel = useCallback(() => {
@@ -610,6 +618,8 @@ export function UnifiedPlayerView({
   const currentTimeRef = useRef(0);
   const durationRef = useRef(0);
   const pausedRef = useRef(false);
+  const controlsVisibleRef = useRef(true);
+  const openMenuRef = useRef<'none' | 'fit' | 'speed' | 'audio' | 'sub' | 'more'>('none');
   const playbackRateRef = useRef(1);
   const fitModeRef = useRef<VideoFitMode>('contain');
   const volumeRef = useRef(0.9);
@@ -626,6 +636,8 @@ export function UnifiedPlayerView({
   currentTimeRef.current = currentTime;
   durationRef.current = duration;
   pausedRef.current = paused;
+  controlsVisibleRef.current = controlsVisible;
+  openMenuRef.current = openMenu;
   playbackRateRef.current = playbackRate;
   fitModeRef.current = fitMode;
   volumeRef.current = volume;
@@ -2531,20 +2543,55 @@ export function UnifiedPlayerView({
     };
   }, [engine, paused]);
 
-  // 清理触控手势定时器
+  // 清理触控手势定时器与全局指针监听
   useEffect(() => {
     return () => {
       const g = touchGestureRef.current;
       if (g.longPressTimer !== null) window.clearTimeout(g.longPressTimer);
       if (g.singleTapTimer !== null) window.clearTimeout(g.singleTapTimer);
+      g.cleanupWindowListeners?.();
+      g.cleanupWindowListeners = null;
+      scrubCleanupRef.current?.();
+      scrubCleanupRef.current = null;
     };
   }, []);
 
+  // 取消当前未完成的触控手势（不触发点击也不提交寻址）
+  const cancelActiveStageTouchGesture = useCallback(() => {
+    const g = touchGestureRef.current;
+    if (g.longPressTimer !== null) {
+      window.clearTimeout(g.longPressTimer);
+      g.longPressTimer = null;
+    }
+    g.cleanupWindowListeners?.();
+    g.cleanupWindowListeners = null;
+    const prevMode = g.mode;
+    g.mode = 'none';
+    g.pointerId = null;
+    if (prevMode === 'longpress') {
+      applyRate(g.savedRate);
+      setLongPress2x(false);
+    }
+    if (prevMode === 'seek') {
+      setGestureSeek(null);
+    }
+  }, [applyRate]);
+
   // 触控舞台手势：轻触显隐控制栏（不误暂停）、双击左右±10s/中间播停、长按2x倍速、左右滑寻址
+  // 避开在 <video> 上调用 setPointerCapture，改用 window 级监听以兼容 iOS WKWebView / Safari
   const handleStagePointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
-      if (e.pointerType !== 'touch') return;
       const g = touchGestureRef.current;
+      g.lastPointerType = e.pointerType || '';
+      if (e.pointerType === 'mouse') return;
+
+      g.lastTouchAt = Date.now();
+      // 多指触控时直接中止手势，避免双指缩放/误触触发寻址或点击
+      if (!e.isPrimary || g.pointerId !== null) {
+        cancelActiveStageTouchGesture();
+        return;
+      }
+
       if (g.longPressTimer !== null) {
         window.clearTimeout(g.longPressTimer);
         g.longPressTimer = null;
@@ -2555,154 +2602,173 @@ export function UnifiedPlayerView({
       g.startTimeSec = currentTimeRef.current;
       g.targetSec = currentTimeRef.current;
       g.mode = 'pending';
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
+
+      const onWindowMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== g.pointerId) return;
+        const dx = ev.clientX - g.startX;
+        const dy = ev.clientY - g.startY;
+        if (g.mode === 'pending') {
+          if (Math.abs(dx) > 18 && Math.abs(dx) > Math.abs(dy) * 1.4 && durationRef.current > 0) {
+            if (g.longPressTimer !== null) {
+              window.clearTimeout(g.longPressTimer);
+              g.longPressTimer = null;
+            }
+            g.mode = 'seek';
+          } else if (Math.abs(dy) > 14) {
+            if (g.longPressTimer !== null) {
+              window.clearTimeout(g.longPressTimer);
+              g.longPressTimer = null;
+            }
+            g.mode = 'none';
+          }
+        }
+        if (g.mode === 'seek' && durationRef.current > 0) {
+          const stageW = Math.max(240, stageRef.current?.clientWidth || 360);
+          const maxSpan = Math.min(180, Math.max(60, durationRef.current * 0.25));
+          const deltaSec = (dx / stageW) * maxSpan;
+          const targetSec = Math.max(0, Math.min(durationRef.current, g.startTimeSec + deltaSec));
+          g.targetSec = targetSec;
+          setGestureSeek({ targetSec, deltaSec: targetSec - g.startTimeSec });
+        }
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onWindowMove);
+        window.removeEventListener('pointerup', onWindowUp);
+        window.removeEventListener('pointercancel', onWindowCancel);
+        window.removeEventListener('blur', onWindowBlur);
+      };
+
+      const onWindowUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== g.pointerId) return;
+        g.lastTouchAt = Date.now();
+        cleanup();
+        g.cleanupWindowListeners = null;
+        if (g.longPressTimer !== null) {
+          window.clearTimeout(g.longPressTimer);
+          g.longPressTimer = null;
+        }
+        const mode = g.mode;
+        g.mode = 'none';
+        g.pointerId = null;
+
+        if (mode === 'longpress') {
+          applyRate(g.savedRate);
+          setLongPress2x(false);
+          return;
+        }
+        if (mode === 'seek') {
+          setGestureSeek(null);
+          seekTo(g.targetSec);
+          bumpControls();
+          return;
+        }
+        if (mode !== 'pending') return;
+
+        const rect = stageRef.current?.getBoundingClientRect();
+        const relX = rect && rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0.5;
+        const zone: 'left' | 'center' | 'right' =
+          relX < 0.3 ? 'left' : relX > 0.7 ? 'right' : 'center';
+        const now = Date.now();
+
+        if (now - g.lastTapAt < 280 && g.lastTapZone === zone) {
+          if (g.singleTapTimer !== null) {
+            window.clearTimeout(g.singleTapTimer);
+            g.singleTapTimer = null;
+          }
+          g.lastTapAt = 0;
+          g.lastTapZone = null;
+          if (zone === 'left') {
+            seekTo(currentTimeRef.current - 10);
+            showToast('快退 10 秒', 900);
+            bumpControls();
+          } else if (zone === 'right') {
+            seekTo(currentTimeRef.current + 10);
+            showToast('快进 10 秒', 900);
+            bumpControls();
+          } else {
+            togglePlay();
+          }
+          return;
+        }
+
+        g.lastTapAt = now;
+        g.lastTapZone = zone;
+        if (g.singleTapTimer !== null) window.clearTimeout(g.singleTapTimer);
+        g.singleTapTimer = window.setTimeout(() => {
+          g.singleTapTimer = null;
+          if (openMenuRef.current !== 'none') {
+            setOpenMenu('none');
+            return;
+          }
+          if (controlsVisibleRef.current && !pausedRef.current) {
+            setControlsVisible(false);
+            setOpenMenu('none');
+          } else {
+            bumpControls();
+          }
+        }, 240);
+      };
+
+      const onWindowCancel = (ev: PointerEvent) => {
+        if (ev.pointerId !== g.pointerId) return;
+        g.lastTouchAt = Date.now();
+        cancelActiveStageTouchGesture();
+      };
+
+      const onWindowBlur = () => {
+        cancelActiveStageTouchGesture();
+      };
+
+      g.cleanupWindowListeners = cleanup;
+      window.addEventListener('pointermove', onWindowMove, { passive: true });
+      window.addEventListener('pointerup', onWindowUp, { passive: true });
+      window.addEventListener('pointercancel', onWindowCancel, { passive: true });
+      window.addEventListener('blur', onWindowBlur);
+
       g.longPressTimer = window.setTimeout(() => {
-        if (g.mode !== 'pending') return;
+        if (g.mode !== 'pending' || pausedRef.current) return;
         g.mode = 'longpress';
         g.savedRate = playbackRateRef.current;
         applyRate(2);
         setLongPress2x(true);
-      }, 380);
+      }, 400);
     },
-    [applyRate],
+    [applyRate, seekTo, bumpControls, showToast, togglePlay, cancelActiveStageTouchGesture],
   );
 
-  const handleStagePointerMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    if (e.pointerType !== 'touch') return;
-    const g = touchGestureRef.current;
-    if (g.pointerId !== e.pointerId) return;
-    const dx = e.clientX - g.startX;
-    const dy = e.clientY - g.startY;
-    if (g.mode === 'pending') {
-      if (Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy) * 1.2 && durationRef.current > 0) {
-        if (g.longPressTimer !== null) {
-          window.clearTimeout(g.longPressTimer);
-          g.longPressTimer = null;
-        }
-        g.mode = 'seek';
-      } else if (Math.abs(dy) > 14) {
-        if (g.longPressTimer !== null) {
-          window.clearTimeout(g.longPressTimer);
-          g.longPressTimer = null;
-        }
-        g.mode = 'none';
-      }
-    }
-    if (g.mode === 'seek' && durationRef.current > 0) {
-      const stageW = Math.max(240, stageRef.current?.clientWidth || 360);
-      const maxSpan = Math.min(180, Math.max(60, durationRef.current * 0.25));
-      const deltaSec = (dx / stageW) * maxSpan;
-      const targetSec = Math.max(0, Math.min(durationRef.current, g.startTimeSec + deltaSec));
-      g.targetSec = targetSec;
-      setGestureSeek({ targetSec, deltaSec: targetSec - g.startTimeSec });
-    }
+  const markTouchInteraction = useCallback(() => {
+    touchGestureRef.current.lastTouchAt = Date.now();
   }, []);
 
-  const handleStagePointerEnd = useCallback(
-    (e: React.PointerEvent<HTMLElement>) => {
-      if (e.pointerType !== 'touch') return;
-      const g = touchGestureRef.current;
-      if (g.pointerId !== e.pointerId) return;
-      if (g.longPressTimer !== null) {
-        window.clearTimeout(g.longPressTimer);
-        g.longPressTimer = null;
-      }
-      const mode = g.mode;
-      g.mode = 'none';
-      g.pointerId = null;
-      try {
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        }
-      } catch {
-        // ignore
-      }
-
-      if (mode === 'longpress') {
-        applyRate(g.savedRate);
-        setLongPress2x(false);
-        return;
-      }
-      if (mode === 'seek') {
-        setGestureSeek(null);
-        seekTo(g.targetSec);
-        bumpControls();
-        return;
-      }
-      if (mode !== 'pending') return;
-
-      const rect = e.currentTarget.getBoundingClientRect();
-      const relX = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
-      const zone: 'left' | 'center' | 'right' =
-        relX < 0.3 ? 'left' : relX > 0.7 ? 'right' : 'center';
-      const now = Date.now();
-
-      if (now - g.lastTapAt < 280 && g.lastTapZone === zone) {
-        if (g.singleTapTimer !== null) {
-          window.clearTimeout(g.singleTapTimer);
-          g.singleTapTimer = null;
-        }
-        g.lastTapAt = 0;
-        g.lastTapZone = null;
-        if (zone === 'left') {
-          seekTo(currentTimeRef.current - 10);
-          showToast('快退 10 秒', 900);
-          bumpControls();
-        } else if (zone === 'right') {
-          seekTo(currentTimeRef.current + 10);
-          showToast('快进 10 秒', 900);
-          bumpControls();
-        } else {
-          togglePlay();
-        }
-        return;
-      }
-
-      g.lastTapAt = now;
-      g.lastTapZone = zone;
-      if (g.singleTapTimer !== null) window.clearTimeout(g.singleTapTimer);
-      g.singleTapTimer = window.setTimeout(() => {
-        g.singleTapTimer = null;
-        if (openMenu !== 'none') {
-          setOpenMenu('none');
-          return;
-        }
-        if (controlsVisible && !pausedRef.current) {
-          setControlsVisible(false);
-          setOpenMenu('none');
-        } else {
-          bumpControls();
-        }
-      }, 240);
-    },
-    [applyRate, seekTo, bumpControls, showToast, togglePlay, controlsVisible, openMenu],
-  );
+  const isTouchSynthesizedMouseEvent = useCallback((e: React.MouseEvent<HTMLElement>) => {
+    const g = touchGestureRef.current;
+    const nativePtrType = (e.nativeEvent as PointerEvent).pointerType;
+    if (nativePtrType === 'touch' || nativePtrType === 'pen') return true;
+    if (g.lastTouchAt > 0 && Date.now() - g.lastTouchAt < 1000) return true;
+    if (g.lastPointerType && g.lastPointerType !== 'mouse') return true;
+    return false;
+  }, []);
 
   const handleMouseStageClick = useCallback(
     (e: React.MouseEvent<HTMLElement>) => {
-      // 触控端交由 Pointer 手势逻辑处理，避免轻触误暂停
-      if (e.detail === 0 || (e.nativeEvent as PointerEvent).pointerType === 'touch') return;
-      if (touchGestureRef.current.lastTapAt > 0 && Date.now() - touchGestureRef.current.lastTapAt < 450) {
+      // 触控/手写笔与 iOS WKWebView 合成的延迟 click 全部忽略，避免轻触误暂停
+      if (e.detail === 0 || isTouchSynthesizedMouseEvent(e)) return;
+      if (openMenuRef.current !== 'none') {
+        setOpenMenu('none');
         return;
       }
       togglePlay();
     },
-    [togglePlay],
+    [togglePlay, isTouchSynthesizedMouseEvent],
   );
 
   const handleMouseStageDoubleClick = useCallback(
     (e: React.MouseEvent<HTMLElement>) => {
-      if ((e.nativeEvent as PointerEvent).pointerType === 'touch') return;
-      if (touchGestureRef.current.lastTapAt > 0 && Date.now() - touchGestureRef.current.lastTapAt < 450) {
-        return;
-      }
+      if (isTouchSynthesizedMouseEvent(e)) return;
       toggleFullscreen();
     },
-    [toggleFullscreen],
+    [toggleFullscreen, isTouchSynthesizedMouseEvent],
   );
 
   const computeScrubFromClientX = useCallback((clientX: number) => {
@@ -2717,52 +2783,96 @@ export function UnifiedPlayerView({
   const handleScrubPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (durationRef.current <= 0) return;
+      if (!controlsVisibleRef.current && !pausedRef.current && !scrubDraggingRef.current) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       e.stopPropagation();
-      scrubDraggingRef.current = true;
-      setIsScrubbing(true);
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // ignore
+
+      if (e.pointerType !== 'mouse') {
+        touchGestureRef.current.lastTouchAt = Date.now();
+        touchGestureRef.current.lastPointerType = e.pointerType || 'touch';
+      } else {
+        touchGestureRef.current.lastPointerType = 'mouse';
       }
-      const next = computeScrubFromClientX(e.clientX);
-      if (next) setHoverTime(next);
+
+      scrubCleanupRef.current?.();
+      scrubCleanupRef.current = null;
+
+      scrubDraggingRef.current = true;
+      scrubPointerIdRef.current = e.pointerId;
+      setIsScrubbing(true);
+
+      const initial = computeScrubFromClientX(e.clientX);
+      if (initial) setHoverTime(initial);
       bumpControls();
+
+      const finishScrub = (commit: boolean, clientX?: number) => {
+        if (!scrubDraggingRef.current) return;
+        scrubDraggingRef.current = false;
+        scrubPointerIdRef.current = null;
+        scrubCleanupRef.current?.();
+        scrubCleanupRef.current = null;
+        setIsScrubbing(false);
+        setHoverTime(null);
+        if (commit && typeof clientX === 'number') {
+          const next = computeScrubFromClientX(clientX);
+          if (next) seekTo(next.sec);
+        }
+        bumpControls();
+      };
+
+      const onWindowMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== scrubPointerIdRef.current) return;
+        const next = computeScrubFromClientX(ev.clientX);
+        if (next) setHoverTime(next);
+      };
+
+      const onWindowUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== scrubPointerIdRef.current) return;
+        if (ev.pointerType !== 'mouse') touchGestureRef.current.lastTouchAt = Date.now();
+        finishScrub(true, ev.clientX);
+      };
+
+      const onWindowCancel = (ev: PointerEvent) => {
+        if (ev.pointerId !== scrubPointerIdRef.current) return;
+        if (ev.pointerType !== 'mouse') touchGestureRef.current.lastTouchAt = Date.now();
+        finishScrub(false);
+      };
+
+      const onWindowBlur = () => {
+        finishScrub(false);
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onWindowMove);
+        window.removeEventListener('pointerup', onWindowUp);
+        window.removeEventListener('pointercancel', onWindowCancel);
+        window.removeEventListener('blur', onWindowBlur);
+      };
+
+      scrubCleanupRef.current = cleanup;
+      window.addEventListener('pointermove', onWindowMove, { passive: true });
+      window.addEventListener('pointerup', onWindowUp, { passive: true });
+      window.addEventListener('pointercancel', onWindowCancel, { passive: true });
+      window.addEventListener('blur', onWindowBlur);
     },
-    [computeScrubFromClientX, bumpControls],
+    [computeScrubFromClientX, seekTo, bumpControls],
   );
 
   const handleScrubPointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (durationRef.current <= 0) return;
-      if (!scrubDraggingRef.current && e.pointerType === 'touch') return;
+      if (scrubDraggingRef.current || durationRef.current <= 0) return;
+      // 仅桌面端真实鼠标悬停时显示时间气泡，忽略触控及 iOS 合成的鼠标移动事件
+      if (e.pointerType !== 'mouse') return;
+      if (
+        touchGestureRef.current.lastTouchAt > 0 &&
+        Date.now() - touchGestureRef.current.lastTouchAt < 1000
+      ) {
+        return;
+      }
       const next = computeScrubFromClientX(e.clientX);
       if (next) setHoverTime(next);
     },
     [computeScrubFromClientX],
-  );
-
-  const handleScrubPointerEnd = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      if (!scrubDraggingRef.current) return;
-      e.stopPropagation();
-      scrubDraggingRef.current = false;
-      setIsScrubbing(false);
-      try {
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        }
-      } catch {
-        // ignore
-      }
-      const next = computeScrubFromClientX(e.clientX);
-      setHoverTime(null);
-      if (next) {
-        seekTo(next.sec);
-      }
-      bumpControls();
-    },
-    [computeScrubFromClientX, seekTo, bumpControls],
   );
 
   // WASM 模式下容器尺寸变化（网页全屏 / 全屏 / 窗口缩放）时同步画布尺寸与填充模式
@@ -2915,7 +3025,14 @@ export function UnifiedPlayerView({
     <div
       ref={stageRef}
       onMouseMove={e => {
-        if ((e.nativeEvent as PointerEvent).pointerType === 'touch') return;
+        const ptrType = (e.nativeEvent as PointerEvent).pointerType;
+        if (ptrType === 'touch' || ptrType === 'pen') return;
+        if (
+          touchGestureRef.current.lastTouchAt > 0 &&
+          Date.now() - touchGestureRef.current.lastTouchAt < 1000
+        ) {
+          return;
+        }
         bumpControls();
       }}
       onMouseLeave={() => {
@@ -2930,27 +3047,14 @@ export function UnifiedPlayerView({
           : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[78dvh] sm:rounded-xl sm:border sm:border-white/8`
       }
     >
-      {/* Windows 桌面端 libmpv 透明交互舞台（底层由 Win32 libmpv 窗口零拷贝渲染） */}
-      {engine === 'mpv' && (
-        <div
-          onClick={handleMouseStageClick}
-          onDoubleClick={handleMouseStageDoubleClick}
-          onPointerDown={handleStagePointerDown}
-          onPointerMove={handleStagePointerMove}
-          onPointerUp={handleStagePointerEnd}
-          onPointerCancel={handleStagePointerEnd}
-          className="absolute inset-0 cursor-pointer touch-pan-y bg-transparent"
-        />
-      )}
-
       {/* 持久化媒体层容器（供 Document PiP 零断流物理搬移至置顶小窗，包含视频与弹幕 Canvas） */}
       <div
         ref={mediaSlotRef}
-        className={`h-full w-full ${engine === 'mpv' ? 'pointer-events-none' : ''}`}
+        className="pointer-events-none h-full w-full"
       >
         <div
           ref={mediaHostRef}
-          className={`relative h-full w-full overflow-hidden ${engine === 'mpv' ? 'pointer-events-none' : ''}`}
+          className="pointer-events-none relative h-full w-full overflow-hidden"
         >
           {/* 原生硬解视图 */}
           <video
@@ -2958,25 +3062,13 @@ export function UnifiedPlayerView({
             poster={poster}
             playsInline
             {...x5VideoAttrs}
-            onClick={handleMouseStageClick}
-            onDoubleClick={handleMouseStageDoubleClick}
-            onPointerDown={handleStagePointerDown}
-            onPointerMove={handleStagePointerMove}
-            onPointerUp={handleStagePointerEnd}
-            onPointerCancel={handleStagePointerEnd}
-            className={`h-full w-full cursor-pointer touch-pan-y ${videoFitClass} ${engine === 'native' ? 'block' : 'hidden'}`}
+            className={`pointer-events-none h-full w-full ${videoFitClass} ${engine === 'native' ? 'block' : 'hidden'}`}
           />
 
           {/* 前端 WASM 全能解码视图（WebCodecs GPU 视频 + WASM 音轨） */}
           <div
             ref={wasmHostRef}
-            onClick={handleMouseStageClick}
-            onDoubleClick={handleMouseStageDoubleClick}
-            onPointerDown={handleStagePointerDown}
-            onPointerMove={handleStagePointerMove}
-            onPointerUp={handleStagePointerEnd}
-            onPointerCancel={handleStagePointerEnd}
-            className={`h-full w-full cursor-pointer touch-pan-y [&_canvas]:h-full [&_canvas]:w-full ${wasmCanvasFitClass} ${
+            className={`pointer-events-none h-full w-full [&_canvas]:h-full [&_canvas]:w-full ${wasmCanvasFitClass} ${
               engine === 'wasm' ? 'block' : 'hidden'
             }`}
           />
@@ -2988,6 +3080,18 @@ export function UnifiedPlayerView({
           />
         </div>
       </div>
+
+      {/* 统一透明交互舞台层：位于媒体层之上、控制栏与居中播放按钮之下，规避 iOS WKWebView 在 <video> 上捕获指针异常 */}
+      <div
+        onClick={handleMouseStageClick}
+        onDoubleClick={handleMouseStageDoubleClick}
+        onPointerDown={handleStagePointerDown}
+        onTouchStart={markTouchInteraction}
+        onTouchEnd={markTouchInteraction}
+        className={`absolute inset-0 z-[5] cursor-pointer bg-transparent ${
+          isExpandedStage ? 'touch-none' : 'touch-pan-y'
+        }`}
+      />
 
       {/* Document PiP 开启时在主窗口展示置顶小窗占位引导 */}
       {pipMode === 'document' && (
@@ -3326,13 +3430,20 @@ export function UnifiedPlayerView({
         </div>
       )}
 
-      {/* 暂停时居中的克制播放图标 */}
+      {/* 暂停时居中的克制播放图标（层级高于底部渐变遮罩，避免竖屏小窗下被底栏遮挡） */}
       {paused && !loading && (
         <button
           type="button"
-          onClick={togglePlay}
+          onPointerDown={e => {
+            if (e.pointerType !== 'mouse') touchGestureRef.current.lastTouchAt = Date.now();
+            e.stopPropagation();
+          }}
+          onClick={e => {
+            e.stopPropagation();
+            togglePlay();
+          }}
           aria-label="继续播放"
-          className="absolute left-1/2 top-1/2 z-10 flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#0d0e11]/75 text-white backdrop-blur-xs transition-colors hover:bg-[#0d0e11]/90"
+          className="absolute left-1/2 top-1/2 z-[25] flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#0d0e11]/75 text-white backdrop-blur-xs transition-colors hover:bg-[#0d0e11]/90"
         >
           <Play className="ml-0.5 h-5 w-5 fill-current" strokeWidth={1.5} />
         </button>
@@ -3578,23 +3689,23 @@ export function UnifiedPlayerView({
         </div>
       )}
 
-      {/* 统一底部 OSD 控制栏（桌面端完整显示，移动端竖屏紧凑零溢出） */}
+      {/* 统一底部 OSD 控制栏（外层渐变不拦截触控，仅进度条与控件行响应交互） */}
       <div
-        onClick={e => e.stopPropagation()}
-        className={`absolute inset-x-0 bottom-0 z-20 flex flex-col gap-1 bg-gradient-to-t from-black/90 via-black/48 to-transparent pt-6 transition-opacity duration-200 ${
+        className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col gap-1 bg-gradient-to-t from-black/90 via-black/48 to-transparent pt-6 transition-opacity duration-200 ${
           isExpandedStage
             ? 'pl-[max(0.875rem,env(safe-area-inset-left))] pr-[max(0.875rem,env(safe-area-inset-right))] pb-[max(0.625rem,env(safe-area-inset-bottom))]'
             : 'px-3 pb-2 sm:px-3.5 sm:pb-2.5'
-        } ${controlsVisible || paused || isScrubbing ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
+        } ${controlsVisible || paused || isScrubbing ? 'opacity-100' : 'opacity-0'}`}
       >
         {/* 可触控拖拽大热区进度条 */}
         <div
           ref={scrubTrackRef}
-          className="group relative flex h-7 cursor-pointer touch-none items-center sm:h-5"
+          className={`group relative flex h-6 cursor-pointer touch-none items-center sm:h-5 ${
+            controlsVisible || paused || isScrubbing ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+          onClick={e => e.stopPropagation()}
           onPointerDown={handleScrubPointerDown}
           onPointerMove={handleScrubPointerMove}
-          onPointerUp={handleScrubPointerEnd}
-          onPointerCancel={handleScrubPointerEnd}
           onMouseLeave={() => {
             if (!scrubDraggingRef.current) setHoverTime(null);
           }}
@@ -3630,7 +3741,16 @@ export function UnifiedPlayerView({
         </div>
 
         {/* 控件行 */}
-        <div className="flex items-center justify-between gap-1.5 sm:gap-3">
+        <div
+          onClick={e => e.stopPropagation()}
+          onPointerDown={e => {
+            if (e.pointerType !== 'mouse') touchGestureRef.current.lastTouchAt = Date.now();
+            e.stopPropagation();
+          }}
+          className={`flex items-center justify-between gap-1.5 sm:gap-3 ${
+            controlsVisible || paused || isScrubbing ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+        >
           <div className="flex min-w-0 items-center gap-1 sm:gap-2.5">
             <button
               type="button"

@@ -477,8 +477,11 @@ class SharedRoomChannel {
         await this.connectBilibili();
       } else if (this.platform === 'huya') {
         await this.connectHuya();
-      } else {
+      } else if (this.platform === 'douyu') {
         await this.connectDouyu();
+      } else {
+        this.emitStatus('该平台暂不支持实时弹幕');
+        return;
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '弹幕连接失败';

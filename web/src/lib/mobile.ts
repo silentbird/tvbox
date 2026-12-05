@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getAndroidShell, getIosShell, isNativeShell } from './nativeShellBridge';
 
 /** 检测是否为移动设备（手机 / 平板浏览器，含 iPadOS 桌面 UA 伪装） */
@@ -117,17 +117,20 @@ export function useBodyScrollLock(locked: boolean): void {
 
 /** 弹窗 ESC 关闭监听 */
 export function useEscapeKey(active: boolean, onEscape: () => void): void {
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+
   useEffect(() => {
     if (!active || typeof window === 'undefined') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onEscape();
+        onEscapeRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [active, onEscape]);
+  }, [active]);
 }
 
 /** 监听浏览器在线/离线状态 */

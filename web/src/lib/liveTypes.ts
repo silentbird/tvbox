@@ -1,5 +1,5 @@
-export type LivePlatform = 'bilibili' | 'huya' | 'douyu' | 'iptv' | 'direct';
-export type WebLivePlatform = 'bilibili' | 'huya' | 'douyu';
+export type LivePlatform = 'bilibili' | 'huya' | 'douyu' | 'douyin' | 'iptv' | 'direct';
+export type WebLivePlatform = 'bilibili' | 'huya' | 'douyu' | 'douyin';
 
 export interface LiveCategoryItem {
   id: string;
@@ -153,6 +153,8 @@ export interface LiveMultiPreset {
 export interface LiveSettingsResponse {
   hasBilibiliCookie: boolean;
   bilibiliCookieMasked: string;
+  hasDouyinCookie: boolean;
+  douyinCookieMasked: string;
   defaultBaseBuffer: 3 | 5 | 8;
 }
 
@@ -163,6 +165,7 @@ export const PLATFORM_META: Record<
   bilibili: { name: '哔哩哔哩', short: 'B 站', dotColor: '#fb7299' },
   huya: { name: '虎牙', short: '虎牙', dotColor: '#f59e0b' },
   douyu: { name: '斗鱼', short: '斗鱼', dotColor: '#ff6b35' },
+  douyin: { name: '抖音', short: '抖音', dotColor: '#fe2c55' },
   iptv: { name: '电视 IPTV', short: 'IPTV', dotColor: '#4cc38a' },
   direct: { name: '直播直链', short: '直链', dotColor: '#9ca3b4' },
 };

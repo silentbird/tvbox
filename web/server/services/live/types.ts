@@ -1,5 +1,5 @@
-export type LivePlatform = 'bilibili' | 'huya' | 'douyu' | 'iptv' | 'direct';
-export type WebLivePlatform = 'bilibili' | 'huya' | 'douyu';
+export type LivePlatform = 'bilibili' | 'huya' | 'douyu' | 'douyin' | 'iptv' | 'direct';
+export type WebLivePlatform = 'bilibili' | 'huya' | 'douyu' | 'douyin';
 
 export interface LiveCategoryItem {
   id: string;
@@ -7,6 +7,7 @@ export interface LiveCategoryItem {
   bilibili?: { parentAreaId: number; areaId: number };
   huya?: { gameId: number };
   douyu?: { cate2: string };
+  douyin?: { key: string; label?: string };
 }
 
 export interface LiveRoomCard {
@@ -155,5 +156,6 @@ export interface LiveMultiPreset {
 
 export interface LiveSettings {
   bilibiliCookie: string;
+  douyinCookie: string;
   defaultBaseBuffer: 3 | 5 | 8;
 }
