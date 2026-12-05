@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -37,6 +38,7 @@ import {
 } from '../components/live/LiveDanmakuOverlay';
 import { LivePlayer, type LivePlayerHandle } from '../components/live/LivePlayer';
 import { LiveShell } from '../components/live/LiveShell';
+import { PipMiniHud, PipStagePlaceholder } from '../components/PipMiniHud';
 import { proxyImageUrl } from '../lib/api';
 import { copyTextToClipboard, isIosDevice, isMobileDevice } from '../lib/mobile';
 import { liveApi, subscribeLiveDanmaku } from '../lib/liveApi';
@@ -49,6 +51,7 @@ import {
   type LivePlatform,
   type WebLivePlatform,
 } from '../lib/liveTypes';
+import { useDanmakuPip } from '../lib/useDanmakuPip';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 const CHAT_USER_PALETTE = [
@@ -100,6 +103,8 @@ export function LiveWatchPage() {
   const playerRef = useRef<LivePlayerHandle | null>(null);
   const danmakuOverlayRef = useRef<LiveDanmakuOverlayHandle | null>(null);
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const liveMediaSlotRef = useRef<HTMLDivElement | null>(null);
+  const liveMediaHostRef = useRef<HTMLDivElement | null>(null);
   const chatListRef = useRef<HTMLDivElement | null>(null);
   const hudPopRootRef = useRef<HTMLDivElement | null>(null);
   const hudHideTimerRef = useRef<number | null>(null);
@@ -116,7 +121,6 @@ export function LiveWatchPage() {
 
   const [theaterMode, setTheaterMode] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [isPip, setIsPip] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
   const [activePopover, setActivePopover] = useState<'quality' | 'line' | null>(null);
   const [dmPopoverOpen, setDmPopoverOpen] = useState(false);
@@ -295,18 +299,12 @@ export function LiveWatchPage() {
     };
   }, [activePopover]);
 
-  // Track fullscreen & PiP state
+  // Track fullscreen state
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    const onEnterPip = () => setIsPip(true);
-    const onLeavePip = () => setIsPip(false);
     document.addEventListener('fullscreenchange', onFs);
-    document.addEventListener('enterpictureinpicture', onEnterPip);
-    document.addEventListener('leavepictureinpicture', onLeavePip);
     return () => {
       document.removeEventListener('fullscreenchange', onFs);
-      document.removeEventListener('enterpictureinpicture', onEnterPip);
-      document.removeEventListener('leavepictureinpicture', onLeavePip);
     };
   }, []);
 
@@ -387,19 +385,27 @@ export function LiveWatchPage() {
     video?.webkitEnterFullscreen?.();
   }, []);
 
-  const handleTogglePip = useCallback(async () => {
-    const video = playerRef.current?.getVideo();
-    if (!video || !('pictureInPictureEnabled' in document)) return;
-    try {
-      if (document.pictureInPictureElement) {
-        await document.exitPictureInPicture();
-      } else {
-        await video.requestPictureInPicture();
-      }
-    } catch {
-      showToast('当前浏览器不支持或视频尚未就绪');
-    }
-  }, [showToast]);
+  const {
+    isPip,
+    pipMode,
+    canPip,
+    pipWindow,
+    pipHudContainer,
+    togglePip: handleTogglePip,
+    exitPip,
+  } = useDanmakuPip({
+    mediaHostRef: liveMediaHostRef,
+    mediaSlotRef: liveMediaSlotRef,
+    getVideo: () => playerRef.current?.getVideo() ?? null,
+    getDanmakuCanvas: () => danmakuOverlayRef.current?.getCanvas() ?? null,
+    onCompositeTick: now => danmakuOverlayRef.current?.stepFrame(now),
+    onRemotePlay: () => setPaused(false),
+    onRemotePause: () => setPaused(true),
+    title: resolved?.anchorName
+      ? `${resolved.anchorName} · ${(PLATFORM_META[platform] || PLATFORM_META.direct).name}`
+      : undefined,
+    onNotice: msg => showToast(msg),
+  });
 
   const handleRefreshStream = useCallback(() => {
     setReloading(true);
@@ -440,11 +446,14 @@ export function LiveWatchPage() {
       } else if (key === 'd') {
         setShowStageDanmaku(v => !v);
         revealHud();
+      } else if (key === 'p' && canPip) {
+        e.preventDefault();
+        void handleTogglePip();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleFullscreen, revealHud]);
+  }, [canPip, handleFullscreen, handleTogglePip, revealHud]);
 
   const meta = PLATFORM_META[platform] || PLATFORM_META.direct;
   const currentRef = {
@@ -456,9 +465,6 @@ export function LiveWatchPage() {
   };
 
   const iosDevice = isIosDevice();
-  const canPip =
-    typeof document !== 'undefined' &&
-    Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled);
 
   const activeSource = resolved?.sources?.[sourceIdx] ?? resolved?.sources?.[0];
   const currentQualityValue = quality ?? resolved?.requestedQuality;
@@ -609,10 +615,39 @@ export function LiveWatchPage() {
               if (target.closest('[data-hud-interactive="true"]')) return;
               handleFullscreen();
             }}
-            className="safe-sticky-live group sticky z-20 aspect-video w-full overflow-hidden bg-[#050608] lg:static lg:aspect-auto lg:min-h-0 lg:flex-1"
+            className="group sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-20 aspect-video w-full overflow-hidden bg-[#050608] sm:top-[calc(3.75rem+env(safe-area-inset-top))] lg:relative lg:top-0 lg:aspect-auto lg:min-h-0 lg:flex-1"
           >
-            {error ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+            {/* 持久化媒体层容器（供 Document PiP 零断流搬移至置顶小窗，直播流与弹幕层不断连） */}
+            <div ref={liveMediaSlotRef} className="absolute inset-0">
+              <div ref={liveMediaHostRef} className="relative h-full w-full overflow-hidden">
+                {!error && !(resolved && !resolved.isLive) && (
+                  <LivePlayer
+                    ref={playerRef}
+                    sources={resolved?.sources ?? []}
+                    activeSourceIndex={sourceIdx}
+                    muted={muted}
+                    volume={volume / 100}
+                    paused={paused}
+                    label={resolved?.anchorName}
+                    onStateChange={state => setPlayerState(state)}
+                    onRequestRefreshSources={() => void refetch()}
+                  />
+                )}
+
+                {/* Canvas 高清防重叠画内弹幕层 */}
+                <LiveDanmakuOverlay
+                  ref={danmakuOverlayRef}
+                  enabled={showStageDanmaku}
+                  settings={danmakuSettings}
+                  topPadding={44}
+                  pipActive={isPip}
+                  pipWindow={pipWindow}
+                />
+              </div>
+            </div>
+
+            {error && (
+              <div className="absolute inset-0 z-10 flex h-full flex-col items-center justify-center gap-3 bg-[#050608] p-6 text-center">
                 <p className="text-sm text-red-400">
                   {error instanceof Error ? error.message : '直播间解析失败'}
                 </p>
@@ -625,34 +660,53 @@ export function LiveWatchPage() {
                   重试解析
                 </button>
               </div>
-            ) : resolved && !resolved.isLive ? (
-              <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
+            )}
+
+            {!error && resolved && !resolved.isLive && (
+              <div className="absolute inset-0 z-10 flex h-full flex-col items-center justify-center gap-2 bg-[#050608] p-6 text-center">
                 <p className="text-sm font-medium text-zinc-200">主播当前未开播</p>
                 <p className="text-xs text-zinc-500">
                   可先收藏该主播，开播后会在大厅「收藏主播」栏自动亮起绿点
                 </p>
               </div>
-            ) : (
-              <LivePlayer
-                ref={playerRef}
-                sources={resolved?.sources ?? []}
-                activeSourceIndex={sourceIdx}
-                muted={muted}
-                volume={volume / 100}
-                paused={paused}
-                label={resolved?.anchorName}
-                onStateChange={state => setPlayerState(state)}
-                onRequestRefreshSources={() => void refetch()}
+            )}
+
+            {/* Document PiP 开启时在主窗口展示置顶小窗占位引导 */}
+            {pipMode === 'document' && (
+              <PipStagePlaceholder
+                danmakuEnabled={showStageDanmaku}
+                onReturnToMain={() => void exitPip()}
               />
             )}
 
-            {/* Canvas 高清防重叠画内弹幕层 */}
-            <LiveDanmakuOverlay
-              ref={danmakuOverlayRef}
-              enabled={showStageDanmaku}
-              settings={danmakuSettings}
-              topPadding={44}
-            />
+            {/* Document PiP 置顶小窗内的精简直播播控 */}
+            {pipMode === 'document' &&
+              pipHudContainer &&
+              createPortal(
+                <PipMiniHud
+                  kind="live"
+                  title={resolved?.anchorName ? `${resolved.anchorName} · ${meta.name}` : meta.name}
+                  paused={paused}
+                  muted={muted}
+                  volume={volume / 100}
+                  danmakuEnabled={showStageDanmaku}
+                  pipWindow={pipWindow}
+                  isLive={Boolean(resolved?.isLive)}
+                  reloading={reloading}
+                  onTogglePlay={() => setPaused(p => !p)}
+                  onToggleMute={() => setMuted(m => !m)}
+                  onVolumeChange={v01 => {
+                    const pct = Math.round(v01 * 100);
+                    setVolume(pct);
+                    if (pct > 0 && muted) setMuted(false);
+                    if (pct === 0 && !muted) setMuted(true);
+                  }}
+                  onToggleDanmaku={() => setShowStageDanmaku(v => !v)}
+                  onRefreshStream={handleRefreshStream}
+                  onExitPip={() => void exitPip()}
+                />,
+                pipHudContainer,
+              )}
 
             {/* 顶部轻浮状态条（随 HUD 显隐，剧场模式提供一键展开弹幕栏） */}
             <div
@@ -988,14 +1042,14 @@ export function LiveWatchPage() {
                     </button>
                   )}
 
-                  {/* 浏览器画中画 */}
+                  {/* 浏览器画中画（支持带弹幕置顶） */}
                   {canPip && (
                     <button
                       type="button"
                       onClick={() => void handleTogglePip()}
-                      aria-label="画中画"
-                      title="画中画小窗播放"
-                      className={`hidden h-8 w-8 items-center justify-center rounded-lg transition-colors sm:inline-flex ${
+                      aria-label={isPip ? '退出画中画' : '画中画'}
+                      title={isPip ? '退出画中画 (P)' : '画中画小窗置顶（带弹幕）(P)'}
+                      className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
                         isPip
                           ? 'bg-amber-400/18 text-amber-300'
                           : 'text-zinc-200 hover:bg-white/10 hover:text-white'

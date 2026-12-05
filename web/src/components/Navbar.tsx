@@ -120,7 +120,7 @@ export function Navbar() {
                 type="search"
                 value={keyword}
                 onChange={e => setKeyword(e.target.value)}
-                placeholder="搜索影片、剧集"
+                placeholder="搜索影片、剧集、演员或导演"
                 className="h-9 w-full rounded-lg border border-white/10 bg-white/[0.04] pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 transition-colors focus:border-amber-400/50 focus:bg-white/[0.07] focus:outline-none"
               />
             </div>
@@ -197,7 +197,7 @@ export function Navbar() {
                 autoFocus
                 value={keyword}
                 onChange={e => setKeyword(e.target.value)}
-                placeholder="搜索影片、剧集"
+                placeholder="搜索影片、剧集、演员或导演"
                 className="h-10 w-full rounded-lg border border-white/12 bg-white/[0.06] pl-9 pr-3 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
               />
             </div>

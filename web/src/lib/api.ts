@@ -26,6 +26,8 @@ import type {
   TMDBEpisode,
   TMDBFilterParams,
   TMDBMediaType,
+  TMDBPersonDetail,
+  TMDBPersonSearchItem,
   TMDBSearchItem,
   TMDBSettingsResponse,
   VodInfo,
@@ -396,9 +398,14 @@ export const api = {
   clearRatingsCache: () =>
     request<{ ok: boolean; cachedCount: number }>('/api/ratings/cache', { method: 'DELETE' }),
   searchTmdb: (q: string) =>
-    request<{ items: TMDBSearchItem[]; parsedQuery: string; season: number | null }>(
-      `/api/tmdb/search?q=${encodeURIComponent(q)}`,
-    ),
+    request<{
+      items: TMDBSearchItem[];
+      people: TMDBPersonSearchItem[];
+      parsedQuery: string;
+      season: number | null;
+    }>(`/api/tmdb/search?q=${encodeURIComponent(q)}`),
+  tmdbPerson: (id: number) =>
+    request<{ person: TMDBPersonDetail }>(`/api/tmdb/person?id=${id}`),
   discoverTmdb: (category: TMDBDiscoverCategory, page = 1) =>
     request<{ items: TMDBSearchItem[]; page: number; totalPages: number; totalResults?: number }>(
       `/api/tmdb/discover?category=${encodeURIComponent(category)}&page=${page}`,

@@ -95,6 +95,9 @@ export interface LiveDanmakuOverlayHandle {
   push: (bullet: LiveDanmakuBulletInput) => void;
   pushBatch: (bullets: LiveDanmakuBulletInput[]) => void;
   clear: () => void;
+  getCanvas: () => HTMLCanvasElement | null;
+  /** 供 Composite PiP 在主标签页切后台时由 Worker 定时器手动推进帧 */
+  stepFrame: (now?: number) => void;
 }
 
 interface ActiveBullet {
@@ -157,27 +160,42 @@ export interface LiveDanmakuOverlayProps {
   settings: LiveDanmakuSettings;
   /** 顶部安全留白（px），避免遮挡双房顶部徽章等浮层 */
   topPadding?: number;
+  /** 是否正处于画中画模式（防止主标签页切后台时暂停/清空弹幕） */
+  pipActive?: boolean;
+  /** Document PiP 窗口引用（切换 rAF 时钟源到置顶小窗，保证后台 60fps） */
+  pipWindow?: Window | null;
   className?: string;
 }
 
 export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanmakuOverlayProps>(
-  function LiveDanmakuOverlay({ enabled, settings, topPadding = 12, className = '' }, ref) {
+  function LiveDanmakuOverlay(
+    { enabled, settings, topPadding = 12, pipActive = false, pipWindow = null, className = '' },
+    ref,
+  ) {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const enabledRef = useRef(enabled);
     const settingsRef = useRef(settings);
     const topPaddingRef = useRef(topPadding);
+    const pipActiveRef = useRef(pipActive);
+    const pipWindowRef = useRef<Window | null>(pipWindow);
     enabledRef.current = enabled;
     settingsRef.current = settings;
     topPaddingRef.current = topPadding;
+    pipActiveRef.current = pipActive;
+    pipWindowRef.current = pipWindow;
 
     const activeRef = useRef<ActiveBullet[]>([]);
     const queueRef = useRef<QueuedBullet[]>([]);
     const recentBurstRef = useRef<Map<string, { count: number; at: number }>>(new Map());
     const startLoopRef = useRef<() => void>(() => {});
     const clearCanvasRef = useRef<() => void>(() => {});
+    const resyncHostRef = useRef<() => void>(() => {});
+    const stepFrameRef = useRef<(now?: number) => void>(() => {});
 
     const enqueueBullets = useCallback((bullets: LiveDanmakuBulletInput[]) => {
-      if (!enabledRef.current || document.hidden || bullets.length === 0) return;
+      if (!enabledRef.current || (!pipActiveRef.current && document.hidden) || bullets.length === 0) {
+        return;
+      }
       const now = performance.now();
       const burstMap = recentBurstRef.current;
 
@@ -234,6 +252,10 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
           recentBurstRef.current.clear();
           clearCanvasRef.current();
         },
+        getCanvas: () => canvasRef.current,
+        stepFrame: (now?: number) => {
+          stepFrameRef.current(now);
+        },
       }),
       [enqueueBullets],
     );
@@ -245,14 +267,38 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
       if (!ctx) return;
 
       let rafId = 0;
+      let rafOwnerWin: Window = window;
       let running = false;
       let lastFrameAt = performance.now();
       let cachedWidth = 0;
       let cachedHeight = 0;
 
+      const getHostWindow = (): Window => {
+        const pipWin = pipWindowRef.current;
+        if (pipWin && !pipWin.closed) return pipWin;
+        return canvas.ownerDocument.defaultView || window;
+      };
+
+      const cancelPendingRaf = () => {
+        if (!rafId) return;
+        try {
+          rafOwnerWin.cancelAnimationFrame(rafId);
+        } catch {
+          // ignore if PiP window already closed
+        }
+        rafId = 0;
+      };
+
+      const scheduleRaf = (cb: FrameRequestCallback) => {
+        const hostWin = getHostWindow();
+        rafOwnerWin = hostWin;
+        rafId = hostWin.requestAnimationFrame(cb);
+      };
+
       const syncSize = () => {
         const rect = canvas.getBoundingClientRect();
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const hostWin = getHostWindow();
+        const dpr = Math.min(hostWin.devicePixelRatio || 1, 2);
         const w = Math.max(1, Math.floor(rect.width * dpr));
         const h = Math.max(1, Math.floor(rect.height * dpr));
         if (canvas.width !== w || canvas.height !== h) {
@@ -274,12 +320,23 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
       const getFontSpec = (width: number) => {
         const s = settingsRef.current;
         const scale =
-          width < 480 ? 0.68 : width < 720 ? 0.82 : width >= 1480 ? 1.12 : 1;
-        const fontSize = Math.max(13, Math.min(38, Math.round(s.fontSize * scale)));
+          width < 380
+            ? 0.56
+            : width < 560
+              ? 0.66
+              : width < 720
+                ? 0.82
+                : width >= 1480
+                  ? 1.12
+                  : 1;
+        const fontSize = Math.max(11, Math.min(38, Math.round(s.fontSize * scale)));
         const weight = s.bold ? 600 : 500;
         const font = `${weight} ${fontSize}px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif`;
         return { fontSize, font };
       };
+
+      const getEffectiveTopPad = (width: number) =>
+        width < 560 ? Math.min(10, Math.max(6, topPaddingRef.current)) : Math.max(8, topPaddingRef.current);
 
       const dispatchFromQueue = (now: number, width: number, height: number) => {
         if (queueRef.current.length === 0 || width <= 80 || height <= 60) return;
@@ -289,11 +346,12 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
         ctx.font = font;
 
         const lineHeight = Math.round(fontSize * 1.42);
-        const topPad = Math.max(8, topPaddingRef.current);
-        const usableHeight = Math.max(lineHeight, (height * s.area) / 100 - topPad);
+        const topPad = getEffectiveTopPad(width);
+        const effectiveArea = width < 560 ? Math.min(s.area, 65) : s.area;
+        const usableHeight = Math.max(lineHeight, (height * effectiveArea) / 100 - topPad);
         const maxTracks = Math.max(2, Math.floor(usableHeight / lineHeight));
         const baseCrossSec = Math.max(4.4, 13.5 - s.speed * 0.85);
-        const minGap = Math.max(28, Math.round(fontSize * 1.4));
+        const minGap = Math.max(width < 560 ? 20 : 28, Math.round(fontSize * 1.35));
 
         // 为每条轨道找到最右侧（最新进入）的在途弹幕
         const rightmostByTrack = new Array<ActiveBullet | null>(maxTracks).fill(null);
@@ -381,8 +439,8 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
         const s = settingsRef.current;
         const { fontSize, font } = getFontSpec(width);
         const lineHeight = Math.round(fontSize * 1.42);
-        const topPad = Math.max(8, topPaddingRef.current);
-        const strokeW = Math.max(2.6, Math.min(5, fontSize * 0.165));
+        const topPad = getEffectiveTopPad(width);
+        const strokeW = Math.max(2.2, Math.min(5, fontSize * 0.165));
 
         ctx.font = font;
         ctx.textBaseline = 'top';
@@ -446,13 +504,16 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
         ctx.globalAlpha = 1;
       };
 
-      const tick = (now: number) => {
+      const tick = () => {
         if (!running) return;
-        if (!enabledRef.current || document.hidden) {
+        const hiddenBlocked = !pipActiveRef.current && document.hidden;
+        if (!enabledRef.current || hiddenBlocked) {
           running = false;
           rafId = 0;
           return;
         }
+        // 统一使用主窗口 performance.now()，避免 Document PiP 窗口 timeOrigin 不同导致时间跳变
+        const now = performance.now();
         const dt = Math.min(0.05, Math.max(0, (now - lastFrameAt) / 1000));
         lastFrameAt = now;
         drawFrame(dt, now);
@@ -461,17 +522,44 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
           rafId = 0;
           return;
         }
-        rafId = requestAnimationFrame(tick);
+        scheduleRaf(tick);
       };
 
       const startLoop = () => {
-        if (running || !enabledRef.current || document.hidden) return;
+        const hiddenBlocked = !pipActiveRef.current && document.hidden;
+        if (running || !enabledRef.current || hiddenBlocked) return;
         if (activeRef.current.length === 0 && queueRef.current.length === 0) return;
         running = true;
         lastFrameAt = performance.now();
-        rafId = requestAnimationFrame(tick);
+        scheduleRaf(tick);
       };
       startLoopRef.current = startLoop;
+
+      stepFrameRef.current = (now = performance.now()) => {
+        if (!enabledRef.current) return;
+        if (cachedWidth <= 80 || cachedHeight <= 60) {
+          syncSize();
+        }
+        // 避免与前台 rAF 双倍步进：仅在主标签页隐藏或当前未在跑 rAF 时由外部驱动
+        if (running && !document.hidden) return;
+        const dt = Math.min(0.06, Math.max(0, (now - lastFrameAt) / 1000));
+        lastFrameAt = now;
+        drawFrame(dt, now);
+      };
+
+      resyncHostRef.current = () => {
+        syncSize();
+        if (running) {
+          cancelPendingRaf();
+          lastFrameAt = performance.now();
+          scheduleRaf(tick);
+        } else if (
+          enabledRef.current &&
+          (activeRef.current.length > 0 || queueRef.current.length > 0)
+        ) {
+          startLoop();
+        }
+      };
 
       const ro =
         typeof ResizeObserver !== 'undefined'
@@ -484,8 +572,13 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
 
       const onVisibility = () => {
         if (document.hidden) {
-          queueRef.current = [];
-        } else if (enabledRef.current && activeRef.current.length > 0) {
+          if (!pipActiveRef.current) {
+            queueRef.current = [];
+          }
+        } else if (
+          enabledRef.current &&
+          (activeRef.current.length > 0 || queueRef.current.length > 0)
+        ) {
           startLoop();
         }
       };
@@ -493,11 +586,28 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
 
       return () => {
         running = false;
-        if (rafId) cancelAnimationFrame(rafId);
+        cancelPendingRaf();
         ro?.disconnect();
         document.removeEventListener('visibilitychange', onVisibility);
       };
     }, []);
+
+    // 进入/退出画中画或切换宿主窗口时，同步画布尺寸并将 rAF 时钟切到置顶小窗
+    useEffect(() => {
+      resyncHostRef.current();
+      if (!pipWindow || pipWindow.closed) return;
+      const onPipResize = () => {
+        resyncHostRef.current();
+      };
+      pipWindow.addEventListener('resize', onPipResize);
+      return () => {
+        try {
+          pipWindow.removeEventListener('resize', onPipResize);
+        } catch {
+          // ignore
+        }
+      };
+    }, [pipActive, pipWindow]);
 
     // 关闭画内弹幕时立即清空并释放渲染循环
     useEffect(() => {

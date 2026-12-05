@@ -1635,13 +1635,32 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     const query = req.query as { q?: string };
     const q = (query.q || '').trim();
     if (!q) {
-      return { items: [], parsedQuery: '', season: null };
+      return { items: [], people: [], parsedQuery: '', season: null };
     }
     try {
       const parsed = parseTitle(q);
       const searchWord = parsed.query || q;
-      const items = await tmdbService.search(searchWord);
-      return { items, parsedQuery: searchWord, season: parsed.season };
+      const { items, people } = await tmdbService.searchWithPeople(searchWord);
+      return { items, people, parsedQuery: searchWord, season: parsed.season };
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/tmdb/person', async (req, reply) => {
+    const query = req.query as { id?: string };
+    const id = Number.parseInt(query.id || '', 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      reply.code(400).send({ error: '缺少有效的 TMDB 影人 id' });
+      return;
+    }
+    try {
+      const person = await tmdbService.loadPerson(id);
+      if (!person) {
+        reply.code(404).send({ error: '无法获取 TMDB 影人资料' });
+        return;
+      }
+      return { person };
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
     }

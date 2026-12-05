@@ -121,6 +121,8 @@ async function main(): Promise<void> {
     logger: { level: process.env.LOG_LEVEL || 'warn' },
     bodyLimit: 64 * 1024 * 1024,
     trustProxy: true,
+    // 高于 cloudflared / 常见反代默认的 90s 空闲连接超时，避免复用即将关闭的长连接导致 POST 偶发 Failed to fetch
+    keepAliveTimeout: 120_000,
   });
 
   await app.register(cookie);

@@ -7,10 +7,15 @@ import type {
   TMDBFilterParams,
   TMDBMediaType,
   TMDBPerson,
+  TMDBPersonCredit,
+  TMDBPersonDetail,
+  TMDBPersonKnownForItem,
+  TMDBPersonSearchItem,
   TMDBSearchItem,
   TMDBSeason,
   VodMetadata,
 } from '../types.js';
+import { searchDoubanPersonAliases } from './douban.js';
 import { store } from './store.js';
 
 const BUILT_IN_API_KEY = '18ecaade61d81dcfbcfd19966163bd7b';
@@ -215,6 +220,13 @@ class TMDBService {
       expiresAt: number;
     }
   >();
+  private personCache = new Map<
+    string,
+    {
+      detail: TMDBPersonDetail;
+      expiresAt: number;
+    }
+  >();
   private readonly cacheDir: string;
 
   constructor() {
@@ -298,6 +310,7 @@ class TMDBService {
   clearCache(): void {
     this.memoryCache.clear();
     this.discoverCache.clear();
+    this.personCache.clear();
     try {
       fs.rmSync(this.cacheDir, { recursive: true, force: true });
     } catch {
@@ -613,6 +626,265 @@ class TMDBService {
     return result;
   }
 
+  private mapKnownFor(
+    knownFor:
+      | Array<{
+          id?: number;
+          media_type?: string;
+          title?: string;
+          name?: string;
+          release_date?: string;
+          first_air_date?: string;
+          poster_path?: string | null;
+          vote_average?: number;
+        }>
+      | undefined,
+  ): TMDBPersonKnownForItem[] {
+    const out: TMDBPersonKnownForItem[] = [];
+    const seen = new Set<string>();
+    for (const k of knownFor ?? []) {
+      if (!k.id || (k.media_type !== 'movie' && k.media_type !== 'tv')) continue;
+      const title = k.title || k.name;
+      if (!title) continue;
+      const key = `${k.media_type}_${k.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const date = k.release_date || k.first_air_date || '';
+      out.push({
+        tmdbID: k.id,
+        mediaType: k.media_type,
+        title,
+        year: date.length >= 4 ? date.slice(0, 4) : undefined,
+        posterPath: k.poster_path || undefined,
+        rating: k.vote_average && k.vote_average > 0 ? Number(k.vote_average.toFixed(1)) : undefined,
+      });
+      if (out.length >= 4) break;
+    }
+    return out;
+  }
+
+  private mapPersonSearchItem(
+    item: {
+      id: number;
+      name?: string;
+      original_name?: string;
+      known_for_department?: string;
+      profile_path?: string | null;
+      popularity?: number;
+      known_for?: Array<{
+        id?: number;
+        media_type?: string;
+        title?: string;
+        name?: string;
+        release_date?: string;
+        first_air_date?: string;
+        poster_path?: string | null;
+        vote_average?: number;
+      }>;
+    },
+    imageBase: string,
+    matchedAlias?: string,
+  ): TMDBPersonSearchItem | null {
+    const name = item.name?.trim();
+    if (!item.id || !name) return null;
+    const orig = item.original_name?.trim();
+    return {
+      id: item.id,
+      name,
+      originalName: orig && orig !== name ? orig : undefined,
+      matchedAlias:
+        matchedAlias && normalizeText(matchedAlias) !== normalizeText(name)
+          ? matchedAlias
+          : undefined,
+      knownForDepartment: item.known_for_department || undefined,
+      profilePath: item.profile_path || undefined,
+      popularity: typeof item.popularity === 'number' ? item.popularity : undefined,
+      knownFor: this.mapKnownFor(item.known_for),
+      imageBase,
+    };
+  }
+
+  async searchWithPeople(
+    query: string,
+  ): Promise<{ items: TMDBSearchItem[]; people: TMDBPersonSearchItem[] }> {
+    const settings = this.getEffectiveSettings();
+    type RawMultiItem = {
+      id: number;
+      media_type?: string;
+      title?: string;
+      name?: string;
+      original_title?: string;
+      original_name?: string;
+      release_date?: string;
+      first_air_date?: string;
+      poster_path?: string | null;
+      backdrop_path?: string | null;
+      overview?: string;
+      vote_average?: number;
+      vote_count?: number;
+      genre_ids?: number[];
+      known_for_department?: string;
+      profile_path?: string | null;
+      popularity?: number;
+      known_for?: Array<{
+        id?: number;
+        media_type?: string;
+        title?: string;
+        name?: string;
+        release_date?: string;
+        first_air_date?: string;
+        poster_path?: string | null;
+        vote_average?: number;
+      }>;
+    };
+
+    const [multiRes, personRes] = await Promise.allSettled([
+      this.getJson<{ results?: RawMultiItem[] }>('/search/multi', { query }),
+      this.getJson<{ results?: RawMultiItem[] }>('/search/person', { query }),
+    ]);
+
+    if (multiRes.status === 'rejected' && personRes.status === 'rejected') {
+      throw multiRes.reason;
+    }
+
+    const items: TMDBSearchItem[] = [];
+    const peopleMap = new Map<number, TMDBPersonSearchItem>();
+
+    if (personRes.status === 'fulfilled') {
+      for (const raw of personRes.value.results ?? []) {
+        const mapped = this.mapPersonSearchItem(raw, settings.imageBase);
+        if (mapped && !peopleMap.has(mapped.id)) {
+          peopleMap.set(mapped.id, mapped);
+        }
+      }
+    }
+
+    if (multiRes.status === 'fulfilled') {
+      for (const item of multiRes.value.results ?? []) {
+        if (item.media_type === 'movie' || item.media_type === 'tv') {
+          const title = item.title || item.name;
+          if (!title) continue;
+          const date = item.release_date || item.first_air_date || '';
+          items.push({
+            tmdbID: item.id,
+            mediaType: item.media_type,
+            title,
+            originalTitle: item.original_title || item.original_name || undefined,
+            year: date.length >= 4 ? date.slice(0, 4) : undefined,
+            posterPath: item.poster_path || undefined,
+            backdropPath: item.backdrop_path || undefined,
+            overview: item.overview || undefined,
+            rating:
+              item.vote_average && item.vote_average > 0
+                ? Number(item.vote_average.toFixed(1))
+                : undefined,
+            voteCount:
+              typeof item.vote_count === 'number' && item.vote_count > 0
+                ? item.vote_count
+                : undefined,
+            genreIds:
+              Array.isArray(item.genre_ids) && item.genre_ids.length > 0
+                ? item.genre_ids
+                : undefined,
+            imageBase: settings.imageBase,
+          });
+        } else if (item.media_type === 'person') {
+          const mapped = this.mapPersonSearchItem(item, settings.imageBase);
+          if (mapped && !peopleMap.has(mapped.id)) {
+            peopleMap.set(mapped.id, mapped);
+          }
+        }
+      }
+    }
+
+    // 中文别名/译名/昵称补充（如「赵茹真」「寡姐」「卷福」「小李子」等 TMDB 未收录别名）
+    const trimmed = query.trim();
+    if (peopleMap.size < 3 && /[\u4e00-\u9fff]/.test(trimmed) && trimmed.length <= 20) {
+      const doubanCandidates = await searchDoubanPersonAliases(trimmed);
+      if (doubanCandidates.length > 0) {
+        const normQ = normalizeText(trimmed);
+        const queryChars = Array.from(new Set(normQ));
+        const relevantCandidates = doubanCandidates
+          .filter((cand, idx) => {
+            if (items.length === 0 && peopleMap.size === 0 && idx < 3) return true;
+            const pool = [cand.title, ...cand.chineseAliases, ...cand.foreignNames].map(normalizeText);
+            if (pool.some(p => p && (p.includes(normQ) || normQ.includes(p)))) return true;
+            if (queryChars.length >= 2) {
+              const threshold = Math.ceil(queryChars.length * 0.6);
+              return pool.some(p => {
+                if (!p) return false;
+                let hits = 0;
+                for (const ch of queryChars) {
+                  if (p.includes(ch)) hits++;
+                }
+                return hits >= threshold;
+              });
+            }
+            return false;
+          })
+          .slice(0, 3);
+
+        const resolvedList = await Promise.allSettled(
+          relevantCandidates.map(async cand => {
+            const pickAlias = (tmdbName?: string): string | undefined => {
+              const normName = normalizeText(tmdbName ?? '');
+              if (cand.title && normalizeText(cand.title) !== normName) return cand.title;
+              if (normQ !== normName) return trimmed;
+              return undefined;
+            };
+            if (cand.imdbId) {
+              const found = await this.getJson<{ person_results?: RawMultiItem[] }>(
+                `/find/${cand.imdbId}`,
+                { external_source: 'imdb_id' },
+              );
+              const first = found.person_results?.[0];
+              if (first) {
+                return this.mapPersonSearchItem(first, settings.imageBase, pickAlias(first.name));
+              }
+            }
+            const fallbackQuery =
+              cand.foreignNames[0] || (cand.title !== trimmed ? cand.title : '');
+            if (fallbackQuery) {
+              const found = await this.getJson<{ results?: RawMultiItem[] }>('/search/person', {
+                query: fallbackQuery,
+              });
+              const first = found.results?.[0];
+              if (first) {
+                return this.mapPersonSearchItem(first, settings.imageBase, pickAlias(first.name));
+              }
+            }
+            return null;
+          }),
+        );
+
+        for (const r of resolvedList) {
+          if (r.status === 'fulfilled' && r.value && !peopleMap.has(r.value.id)) {
+            peopleMap.set(r.value.id, r.value);
+          }
+        }
+      }
+    }
+
+    const normQ = normalizeText(trimmed);
+    const people = Array.from(peopleMap.values()).sort((a, b) => {
+      const aExact =
+        normalizeText(a.name) === normQ ||
+        (a.originalName ? normalizeText(a.originalName) === normQ : false) ||
+        (a.matchedAlias ? normalizeText(a.matchedAlias) === normQ : false);
+      const bExact =
+        normalizeText(b.name) === normQ ||
+        (b.originalName ? normalizeText(b.originalName) === normQ : false) ||
+        (b.matchedAlias ? normalizeText(b.matchedAlias) === normQ : false);
+      if (aExact !== bExact) return aExact ? -1 : 1;
+      const aHasPhoto = a.profilePath ? 1 : 0;
+      const bHasPhoto = b.profilePath ? 1 : 0;
+      if (aHasPhoto !== bHasPhoto) return bHasPhoto - aHasPhoto;
+      return (b.popularity ?? 0) - (a.popularity ?? 0);
+    });
+
+    return { items, people };
+  }
+
   async search(query: string): Promise<TMDBSearchItem[]> {
     const settings = this.getEffectiveSettings();
     const res = await this.getJson<{
@@ -648,6 +920,232 @@ class TMDBService {
       });
     }
     return out;
+  }
+
+  async loadPerson(id: number): Promise<TMDBPersonDetail | null> {
+    if (!this.isConfigured()) return null;
+    const settings = this.getEffectiveSettings();
+    const cacheKey = `${id}|${settings.language}`;
+    const hit = this.personCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return {
+        ...hit.detail,
+        imageBase: settings.imageBase,
+        castCredits: hit.detail.castCredits.map(c => ({ ...c, imageBase: settings.imageBase })),
+        crewCredits: hit.detail.crewCredits.map(c => ({ ...c, imageBase: settings.imageBase })),
+      };
+    }
+
+    type RawCredit = {
+      id?: number;
+      media_type?: string;
+      title?: string;
+      name?: string;
+      original_title?: string;
+      original_name?: string;
+      release_date?: string;
+      first_air_date?: string;
+      poster_path?: string | null;
+      backdrop_path?: string | null;
+      overview?: string;
+      vote_average?: number;
+      vote_count?: number;
+      popularity?: number;
+      genre_ids?: number[];
+      character?: string;
+      episode_count?: number;
+      job?: string;
+      department?: string;
+    };
+
+    const raw = await this.getJson<{
+      id: number;
+      name?: string;
+      also_known_as?: string[];
+      known_for_department?: string;
+      gender?: number;
+      birthday?: string | null;
+      deathday?: string | null;
+      place_of_birth?: string | null;
+      biography?: string | null;
+      profile_path?: string | null;
+      imdb_id?: string | null;
+      popularity?: number;
+      external_ids?: { imdb_id?: string | null };
+      combined_credits?: {
+        cast?: RawCredit[];
+        crew?: RawCredit[];
+      };
+    }>(`/person/${id}`, {
+      append_to_response: 'combined_credits,external_ids',
+    });
+
+    if (!raw?.id || !raw.name) return null;
+
+    let biography = raw.biography?.trim() || undefined;
+    if (!biography && settings.language !== 'en-US') {
+      try {
+        const enDetail = await this.getJson<{ biography?: string | null }>(
+          `/person/${id}`,
+          {},
+          'en-US',
+        );
+        biography = enDetail.biography?.trim() || undefined;
+      } catch {
+        // ignore fallback biography error
+      }
+    }
+
+    const JOB_PRIORITY: Record<string, number> = {
+      Director: 1,
+      'Series Director': 2,
+      Creator: 3,
+      'Co-Director': 4,
+      Writer: 5,
+      Screenplay: 6,
+      Story: 7,
+      Producer: 8,
+      'Executive Producer': 9,
+    };
+
+    const castMap = new Map<string, TMDBPersonCredit>();
+    for (const c of raw.combined_credits?.cast ?? []) {
+      if (!c.id || (c.media_type !== 'movie' && c.media_type !== 'tv')) continue;
+      const title = (c.title || c.name || '').trim();
+      if (!title) continue;
+      const key = `${c.media_type}_${c.id}`;
+      const date = c.release_date || c.first_air_date || '';
+      const charText = c.character?.trim() || undefined;
+      const existing = castMap.get(key);
+      if (existing) {
+        if (charText && existing.character && !existing.character.includes(charText)) {
+          existing.character = `${existing.character} / ${charText}`;
+        } else if (charText && !existing.character) {
+          existing.character = charText;
+        }
+        if (typeof c.episode_count === 'number') {
+          existing.episodeCount = Math.max(existing.episodeCount ?? 0, c.episode_count);
+        }
+        continue;
+      }
+      castMap.set(key, {
+        tmdbID: c.id,
+        mediaType: c.media_type,
+        title,
+        originalTitle: c.original_title || c.original_name || undefined,
+        year: date.length >= 4 ? date.slice(0, 4) : undefined,
+        releaseDate: date || undefined,
+        posterPath: c.poster_path || undefined,
+        backdropPath: c.backdrop_path || undefined,
+        overview: c.overview?.trim() || undefined,
+        rating:
+          c.vote_average && c.vote_average > 0 ? Number(c.vote_average.toFixed(1)) : undefined,
+        voteCount: typeof c.vote_count === 'number' && c.vote_count > 0 ? c.vote_count : undefined,
+        popularity: typeof c.popularity === 'number' ? c.popularity : undefined,
+        genreIds: Array.isArray(c.genre_ids) && c.genre_ids.length > 0 ? c.genre_ids : undefined,
+        character: charText,
+        episodeCount:
+          typeof c.episode_count === 'number' && c.episode_count > 0 ? c.episode_count : undefined,
+        imageBase: settings.imageBase,
+      });
+    }
+
+    const crewMap = new Map<string, TMDBPersonCredit>();
+    for (const c of raw.combined_credits?.crew ?? []) {
+      if (!c.id || (c.media_type !== 'movie' && c.media_type !== 'tv')) continue;
+      const title = (c.title || c.name || '').trim();
+      if (!title) continue;
+      const key = `${c.media_type}_${c.id}`;
+      const date = c.release_date || c.first_air_date || '';
+      const job = c.job?.trim();
+      const dept = c.department?.trim();
+      const existing = crewMap.get(key);
+      if (existing) {
+        if (job && !(existing.jobs ?? []).includes(job)) {
+          existing.jobs = [...(existing.jobs ?? []), job];
+        }
+        if (dept && !(existing.departments ?? []).includes(dept)) {
+          existing.departments = [...(existing.departments ?? []), dept];
+        }
+        continue;
+      }
+      crewMap.set(key, {
+        tmdbID: c.id,
+        mediaType: c.media_type,
+        title,
+        originalTitle: c.original_title || c.original_name || undefined,
+        year: date.length >= 4 ? date.slice(0, 4) : undefined,
+        releaseDate: date || undefined,
+        posterPath: c.poster_path || undefined,
+        backdropPath: c.backdrop_path || undefined,
+        overview: c.overview?.trim() || undefined,
+        rating:
+          c.vote_average && c.vote_average > 0 ? Number(c.vote_average.toFixed(1)) : undefined,
+        voteCount: typeof c.vote_count === 'number' && c.vote_count > 0 ? c.vote_count : undefined,
+        popularity: typeof c.popularity === 'number' ? c.popularity : undefined,
+        genreIds: Array.isArray(c.genre_ids) && c.genre_ids.length > 0 ? c.genre_ids : undefined,
+        jobs: job ? [job] : [],
+        departments: dept ? [dept] : [],
+        imageBase: settings.imageBase,
+      });
+    }
+
+    for (const credit of crewMap.values()) {
+      if (credit.jobs && credit.jobs.length > 1) {
+        credit.jobs.sort((a, b) => (JOB_PRIORITY[a] ?? 99) - (JOB_PRIORITY[b] ?? 99));
+      }
+    }
+
+    const creditScore = (c: TMDBPersonCredit): number => {
+      const votes = c.voteCount ?? 0;
+      const pop = c.popularity ?? 0;
+      const rating = c.rating ?? 0;
+      const isSelf =
+        Boolean(c.character) && /^(self|himself|herself|guest|host)\b/i.test(c.character!.trim());
+      const isDocOrTalk =
+        (c.genreIds ?? []).includes(99) ||
+        (c.genreIds ?? []).includes(10767) ||
+        (c.genreIds ?? []).includes(10763);
+      const posterBonus = c.posterPath ? 1 : 0.4;
+      const penalty = isSelf ? 0.12 : isDocOrTalk ? 0.45 : 1;
+      return (Math.log10(votes + 1) * 18 + Math.min(pop, 80) * 0.6 + rating * 1.5) * posterBonus * penalty;
+    };
+
+    const castCredits = Array.from(castMap.values()).sort((a, b) => creditScore(b) - creditScore(a));
+    const crewCredits = Array.from(crewMap.values()).sort((a, b) => creditScore(b) - creditScore(a));
+
+    const alsoKnownAs = Array.from(
+      new Set((raw.also_known_as ?? []).map(s => s.trim()).filter(Boolean)),
+    );
+
+    const detail: TMDBPersonDetail = {
+      id: raw.id,
+      name: raw.name.trim(),
+      alsoKnownAs,
+      knownForDepartment: raw.known_for_department || undefined,
+      gender: typeof raw.gender === 'number' ? raw.gender : undefined,
+      birthday: raw.birthday || undefined,
+      deathday: raw.deathday || undefined,
+      placeOfBirth: raw.place_of_birth || undefined,
+      biography,
+      profilePath: raw.profile_path || undefined,
+      imdbId: raw.external_ids?.imdb_id || raw.imdb_id || undefined,
+      popularity: typeof raw.popularity === 'number' ? raw.popularity : undefined,
+      imageBase: settings.imageBase,
+      castCredits,
+      crewCredits,
+    };
+
+    if (this.personCache.size >= 200) {
+      const oldestKey = this.personCache.keys().next().value;
+      if (oldestKey) this.personCache.delete(oldestKey);
+    }
+    this.personCache.set(cacheKey, {
+      detail,
+      expiresAt: Date.now() + 30 * 60 * 1000,
+    });
+
+    return detail;
   }
 
   private async matchAuto(
@@ -839,11 +1337,13 @@ class TMDBService {
       }>;
       aggregate_credits?: {
         cast?: Array<{
+          id?: number;
           name: string;
           profile_path?: string | null;
           roles?: Array<{ character?: string }>;
         }>;
         crew?: Array<{
+          id?: number;
           name: string;
           profile_path?: string | null;
           jobs?: Array<{ job?: string }>;
@@ -942,12 +1442,14 @@ class TMDBService {
       .filter(c => c.jobs?.some(j => j.job === 'Director' || j.job === 'Series Director'))
       .slice(0, 2)
       .map(c => ({
+        id: typeof c.id === 'number' ? c.id : undefined,
         name: c.name,
         profilePath: c.profile_path || undefined,
         isDirector: true,
       }));
 
     const actors: TMDBPerson[] = (detail.aggregate_credits?.cast ?? []).slice(0, 20).map(c => ({
+      id: typeof c.id === 'number' ? c.id : undefined,
       name: c.name,
       character: c.roles?.[0]?.character || undefined,
       profilePath: c.profile_path || undefined,
@@ -1033,8 +1535,8 @@ class TMDBService {
         imdb_id?: string | null;
       };
       credits?: {
-        cast?: Array<{ name: string; character?: string; profile_path?: string | null }>;
-        crew?: Array<{ name: string; job?: string; profile_path?: string | null }>;
+        cast?: Array<{ id?: number; name: string; character?: string; profile_path?: string | null }>;
+        crew?: Array<{ id?: number; name: string; job?: string; profile_path?: string | null }>;
       };
       release_dates?: {
         results?: Array<{
@@ -1054,12 +1556,14 @@ class TMDBService {
       .filter(c => c.job === 'Director')
       .slice(0, 2)
       .map(c => ({
+        id: typeof c.id === 'number' ? c.id : undefined,
         name: c.name,
         profilePath: c.profile_path || undefined,
         isDirector: true,
       }));
 
     const actors: TMDBPerson[] = (detail.credits?.cast ?? []).slice(0, 20).map(c => ({
+      id: typeof c.id === 'number' ? c.id : undefined,
       name: c.name,
       character: c.character || undefined,
       profilePath: c.profile_path || undefined,

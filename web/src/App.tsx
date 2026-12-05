@@ -14,6 +14,9 @@ const DetailPage = lazy(() => import('./pages/DetailPage').then(m => ({ default:
 const TMDBDetailPage = lazy(() =>
   import('./pages/TMDBDetailPage').then(m => ({ default: m.TMDBDetailPage })),
 );
+const PersonDetailPage = lazy(() =>
+  import('./pages/PersonDetailPage').then(m => ({ default: m.PersonDetailPage })),
+);
 const PlayPage = lazy(() => import('./pages/PlayPage').then(m => ({ default: m.PlayPage })));
 const HistoryPage = lazy(() => import('./pages/HistoryPage').then(m => ({ default: m.HistoryPage })));
 const FavoritesPage = lazy(() =>
@@ -76,6 +79,7 @@ function AppShell() {
             <Route path="/search" element={<SearchPage />} />
             <Route path="/detail/:siteKey/:vodId" element={<DetailPage />} />
             <Route path="/tmdb/:mediaType/:id" element={<TMDBDetailPage />} />
+            <Route path="/person/:id" element={<PersonDetailPage />} />
             <Route path="/play/:siteKey/:vodId" element={<PlayPage />} />
             <Route path="/live" element={<LiveLobbyPage />} />
             <Route path="/live/watch/:platform/:roomId" element={<LiveWatchPage />} />

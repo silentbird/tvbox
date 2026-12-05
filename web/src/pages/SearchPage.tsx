@@ -9,8 +9,10 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  User,
 } from 'lucide-react';
 import { api, subscribeSiteSearch, tmdbImageUrl } from '../lib/api';
+import { formatDepartment } from '../lib/personLabels';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { containsKeyword, matchSource, parseTitle } from '../lib/tmdbMatcher';
 import {
@@ -18,7 +20,14 @@ import {
   lookupWatchFavorite,
   WATCH_STATUS_META,
 } from '../lib/watchStatus';
-import type { MovieItem, TMDBMediaType, TMDBSearchItem } from '../lib/types';
+import type {
+  MovieItem,
+  TMDBMediaType,
+  TMDBPersonSearchItem,
+  TMDBSearchItem,
+} from '../lib/types';
+
+type SearchFilter = TMDBMediaType | 'person' | null;
 
 function tmdbItemId(item: TMDBSearchItem): string {
   return `${item.mediaType}_${item.tmdbID}`;
@@ -32,7 +41,7 @@ export function SearchPage() {
   const q = (params.get('q') || '').trim();
   useDocumentTitle(q ? `搜索：${q}` : '搜索');
   const [input, setInput] = useState(q);
-  const [mediaFilter, setMediaFilter] = useState<TMDBMediaType | null>(null);
+  const [mediaFilter, setMediaFilter] = useState<SearchFilter>(null);
   const [showOthers, setShowOthers] = useState(false);
   const [retryEpoch, setRetryEpoch] = useState(0);
 
@@ -61,6 +70,7 @@ export function SearchPage() {
   const cleanQuery = parsed.query || q;
 
   const [tmdbItems, setTmdbItems] = useState<TMDBSearchItem[]>([]);
+  const [tmdbPeople, setTmdbPeople] = useState<TMDBPersonSearchItem[]>([]);
   const [tmdbLoading, setTmdbLoading] = useState(false);
   const [tmdbError, setTmdbError] = useState<string | null>(null);
 
@@ -74,6 +84,7 @@ export function SearchPage() {
     let cancelled = false;
 
     setTmdbItems([]);
+    setTmdbPeople([]);
     setTmdbError(null);
     setTmdbLoading(true);
     setSiteItems([]);
@@ -83,12 +94,13 @@ export function SearchPage() {
     setMediaFilter(null);
     setShowOthers(false);
 
-    // 1. 立即搜索 TMDB
+    // 1. 立即搜索 TMDB（同时返回影片/剧集与演员/导演）
     void api
       .searchTmdb(cleanQuery)
       .then(res => {
         if (cancelled) return;
-        setTmdbItems(res.items);
+        setTmdbItems(res.items ?? []);
+        setTmdbPeople(res.people ?? []);
       })
       .catch(err => {
         if (cancelled) return;
@@ -166,6 +178,7 @@ export function SearchPage() {
   }, [siteItems, tmdbItems]);
 
   const filteredTmdbItems = useMemo(() => {
+    if (mediaFilter === 'person') return [];
     const list = tmdbItems.filter(item => !mediaFilter || item.mediaType === mediaFilter);
     // 有资源的排在前面，方便第一时间点开看
     return [...list].sort((a, b) => {
@@ -175,6 +188,16 @@ export function SearchPage() {
       return 0;
     });
   }, [tmdbItems, mediaFilter, sureSitesByTmdb]);
+
+  const displayedPeople = useMemo(() => {
+    if (mediaFilter === 'tv' || mediaFilter === 'movie') return [];
+    if (mediaFilter === 'person') return tmdbPeople;
+    // 在「全部」视图下：若没有影片结果则展示全部影人；若有影片结果则先展示最相关的前 6 位
+    return filteredTmdbItems.length === 0 ? tmdbPeople : tmdbPeople.slice(0, 6);
+  }, [tmdbPeople, mediaFilter, filteredTmdbItems.length]);
+
+  const totalTmdbHits = tmdbItems.length + tmdbPeople.length;
+  const hasVisibleTmdbResults = filteredTmdbItems.length > 0 || displayedPeople.length > 0;
 
   const itemsWithSourcesCount = useMemo(
     () => Object.values(sureSitesByTmdb).filter(s => s.size > 0).length,
@@ -203,6 +226,12 @@ export function SearchPage() {
     });
   };
 
+  const openPersonDetail = (person: TMDBPersonSearchItem) => {
+    navigate(`/person/${person.id}`, {
+      state: { personPreview: person },
+    });
+  };
+
   return (
     <div className="mx-auto max-w-[1440px] px-4 pb-10 pt-3 sm:px-6 sm:pb-16 sm:pt-6">
       <div className="safe-sticky-live sticky z-20 -mx-4 mb-4 border-b border-white/6 bg-[#0b0c10]/94 px-4 py-2.5 backdrop-blur-md sm:static sm:mx-0 sm:mb-5 sm:border-b-0 sm:bg-transparent sm:p-0 sm:backdrop-blur-none">
@@ -217,7 +246,7 @@ export function SearchPage() {
               enterKeyHint="search"
               value={input}
               onChange={e => setInput(e.target.value)}
-              placeholder="搜索影片、剧集"
+              placeholder="搜索影片、剧集、演员或导演"
               className="h-11 w-full rounded-xl border border-white/10 bg-[#12141a] pl-10 pr-4 text-base text-white placeholder:text-zinc-500 transition-colors focus:border-amber-400/50 focus:outline-none sm:text-sm"
             />
           </div>
@@ -238,7 +267,8 @@ export function SearchPage() {
                   { label: '全部', value: null },
                   { label: '剧集', value: 'tv' },
                   { label: '电影', value: 'movie' },
-                ] as const
+                  { label: '影人', value: 'person', count: tmdbPeople.length },
+                ] as ReadonlyArray<{ label: string; value: SearchFilter; count?: number }>
               ).map(chip => {
                 const selected = mediaFilter === chip.value;
                 return (
@@ -246,13 +276,22 @@ export function SearchPage() {
                     key={chip.label}
                     type="button"
                     onClick={() => setMediaFilter(chip.value)}
-                    className={`h-9 rounded-lg px-3.5 text-xs font-medium transition-colors sm:h-8 ${
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors sm:h-8 ${
                       selected
                         ? 'bg-amber-400 text-zinc-950'
                         : 'border border-white/10 bg-[#12141a] text-zinc-300 hover:bg-white/10 hover:text-white'
                     }`}
                   >
-                    {chip.label}
+                    <span>{chip.label}</span>
+                    {chip.count !== undefined && chip.count > 0 && (
+                      <span
+                        className={`rounded px-1 text-[10px] tabular-nums ${
+                          selected ? 'bg-black/15 text-zinc-950' : 'bg-white/10 text-zinc-300'
+                        }`}
+                      >
+                        {chip.count}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -334,14 +373,20 @@ export function SearchPage() {
                     重试搜索
                   </button>
                 </div>
-              ) : filteredTmdbItems.length === 0 ? (
+              ) : !hasVisibleTmdbResults ? (
                 <div className="flex flex-col items-center gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-10 text-center text-sm text-zinc-400">
                   <p>
-                    {mediaFilter && tmdbItems.length > 0
-                      ? `当前「${mediaFilter === 'tv' ? '剧集' : '电影'}」筛选下暂无结果（共 ${tmdbItems.length} 条其他类型结果）`
+                    {mediaFilter && totalTmdbHits > 0
+                      ? `当前「${
+                          mediaFilter === 'tv'
+                            ? '剧集'
+                            : mediaFilter === 'movie'
+                              ? '电影'
+                              : '影人'
+                        }」筛选下暂无结果（共 ${totalTmdbHits} 条其他类型结果）`
                       : `TMDB 没有找到「${cleanQuery}」${others.length > 0 ? '，可查看下方站点搜到的结果' : ''}`}
                   </p>
-                  {mediaFilter && tmdbItems.length > 0 && (
+                  {mediaFilter && totalTmdbHits > 0 && (
                     <button
                       type="button"
                       onClick={() => setMediaFilter(null)}
@@ -352,7 +397,101 @@ export function SearchPage() {
                   )}
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                <div className="space-y-6 sm:space-y-8">
+                  {/* 相关演员 / 导演 */}
+                  {displayedPeople.length > 0 && (
+                    <section>
+                      <div className="mb-3 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <h2 className="text-sm font-medium text-zinc-200">
+                            {mediaFilter === 'person' ? '演员 / 导演' : '相关影人'}
+                          </h2>
+                          <span className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-400 tabular-nums">
+                            {tmdbPeople.length}
+                          </span>
+                        </div>
+                        {mediaFilter === null && tmdbPeople.length > displayedPeople.length && (
+                          <button
+                            type="button"
+                            onClick={() => setMediaFilter('person')}
+                            className="inline-flex items-center gap-0.5 text-xs font-medium text-amber-300 transition-colors hover:text-amber-200"
+                          >
+                            <span>查看全部 {tmdbPeople.length} 位</span>
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                        {displayedPeople.map(person => {
+                          const avatar = tmdbImageUrl(person.imageBase, person.profilePath, 'w185');
+                          const deptLabel = formatDepartment(person.knownForDepartment);
+                          const knownForText = person.knownFor.map(k => k.title).join(' · ');
+                          const subName = [
+                            person.matchedAlias ? `又名 ${person.matchedAlias}` : null,
+                            person.originalName,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ');
+                          return (
+                            <button
+                              key={person.id}
+                              type="button"
+                              onClick={() => openPersonDetail(person)}
+                              className="group flex items-center gap-3.5 rounded-2xl border border-white/8 bg-[#12141a] p-3 text-left transition-colors hover:border-amber-400/40 hover:bg-[#171a22] active:scale-[0.99] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
+                            >
+                              <div className="h-16 w-16 shrink-0 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10 transition-colors group-hover:ring-amber-400/50">
+                                {avatar ? (
+                                  <img
+                                    src={avatar}
+                                    alt={person.name}
+                                    loading="lazy"
+                                    className="h-full w-full object-cover"
+                                  />
+                                ) : (
+                                  <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                                    <User className="h-7 w-7" strokeWidth={1.5} />
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <h3 className="truncate text-sm font-semibold text-white transition-colors group-hover:text-amber-300">
+                                    {person.name}
+                                  </h3>
+                                  <span className="shrink-0 rounded-md border border-amber-400/25 bg-amber-400/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200">
+                                    {deptLabel}
+                                  </span>
+                                </div>
+                                {subName && (
+                                  <p className="mt-0.5 truncate text-xs text-zinc-400">{subName}</p>
+                                )}
+                                <p className="mt-1 line-clamp-1 text-xs text-zinc-500">
+                                  {knownForText ? `代表作：${knownForText}` : '点击查看参演与执导作品'}
+                                </p>
+                              </div>
+
+                              <ChevronRight className="h-4 w-4 shrink-0 text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-amber-300" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+
+                  {/* 影片与剧集网格 */}
+                  {filteredTmdbItems.length > 0 && (
+                    <section>
+                      {displayedPeople.length > 0 && (
+                        <div className="mb-3 flex items-center gap-2">
+                          <h2 className="text-sm font-medium text-zinc-200">相关影片与剧集</h2>
+                          <span className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-400 tabular-nums">
+                            {filteredTmdbItems.length}
+                          </span>
+                        </div>
+                      )}
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
                   {filteredTmdbItems.map(item => {
                     const id = tmdbItemId(item);
                     const count = sureSitesByTmdb[id]?.size ?? 0;
@@ -429,6 +568,9 @@ export function SearchPage() {
                       </button>
                     );
                   })}
+                      </div>
+                    </section>
+                  )}
                 </div>
               )}
 
@@ -441,7 +583,7 @@ export function SearchPage() {
                     className="flex w-full items-center justify-between px-4 py-3.5 text-left sm:px-5 sm:py-4"
                   >
                     <div className="flex items-center gap-2">
-                      {showOthers || filteredTmdbItems.length === 0 ? (
+                      {showOthers || !hasVisibleTmdbResults ? (
                         <ChevronDown className="h-4 w-4 text-zinc-400" />
                       ) : (
                         <ChevronRight className="h-4 w-4 text-zinc-400" />
@@ -453,7 +595,7 @@ export function SearchPage() {
                     </span>
                   </button>
 
-                  {(showOthers || filteredTmdbItems.length === 0) && (
+                  {(showOthers || !hasVisibleTmdbResults) && (
                     <div className="divide-y divide-white/6 border-t border-white/8 px-4 pb-2 sm:px-5">
                       {others.slice(0, 80).map((movie, idx) => (
                         <button

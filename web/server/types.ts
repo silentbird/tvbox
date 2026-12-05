@@ -258,10 +258,72 @@ export interface TMDBEpisodeBrief {
 }
 
 export interface TMDBPerson {
+  id?: number;
   name: string;
   character?: string;
   profilePath?: string;
   isDirector: boolean;
+}
+
+export interface TMDBPersonKnownForItem {
+  tmdbID: number;
+  mediaType: TMDBMediaType;
+  title: string;
+  year?: string;
+  posterPath?: string;
+  rating?: number;
+}
+
+export interface TMDBPersonSearchItem {
+  id: number;
+  name: string;
+  originalName?: string;
+  matchedAlias?: string;
+  knownForDepartment?: string;
+  profilePath?: string;
+  popularity?: number;
+  knownFor: TMDBPersonKnownForItem[];
+  imageBase: string;
+}
+
+export interface TMDBPersonCredit {
+  tmdbID: number;
+  mediaType: TMDBMediaType;
+  title: string;
+  originalTitle?: string;
+  year?: string;
+  releaseDate?: string;
+  posterPath?: string;
+  backdropPath?: string;
+  overview?: string;
+  rating?: number;
+  voteCount?: number;
+  popularity?: number;
+  genreIds?: number[];
+  character?: string;
+  episodeCount?: number;
+  jobs?: string[];
+  departments?: string[];
+  imageBase: string;
+}
+
+export interface TMDBPersonDetail {
+  id: number;
+  name: string;
+  originalName?: string;
+  alsoKnownAs: string[];
+  knownForDepartment?: string;
+  gender?: number;
+  birthday?: string;
+  deathday?: string;
+  placeOfBirth?: string;
+  biography?: string;
+  profilePath?: string;
+  imdbId?: string;
+  popularity?: number;
+  imageBase: string;
+  castCredits: TMDBPersonCredit[];
+  crewCredits: TMDBPersonCredit[];
 }
 
 export interface VodMetadata {

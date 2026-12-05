@@ -1333,11 +1333,19 @@ export function TMDBDetailPage() {
               {meta.cast.map((person, idx) => {
                 const avatar = tmdbImageUrl(meta.imageBase, person.profilePath, 'w185');
                 return (
-                  <div
-                    key={`${person.name}_${idx}`}
-                    className="w-28 shrink-0 rounded-2xl border border-white/6 bg-white/[0.025] p-2.5 text-center"
+                  <button
+                    key={`${person.id ?? person.name}_${idx}`}
+                    type="button"
+                    onClick={() => {
+                      if (person.id) {
+                        navigate(`/person/${person.id}`);
+                      } else {
+                        navigate(`/search?q=${encodeURIComponent(person.name)}`);
+                      }
+                    }}
+                    className="group w-28 shrink-0 rounded-2xl border border-white/6 bg-white/[0.025] p-2.5 text-center transition-colors hover:border-amber-400/35 hover:bg-white/[0.05] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
                   >
-                    <div className="mx-auto h-20 w-20 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10">
+                    <div className="mx-auto h-20 w-20 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10 transition-colors group-hover:ring-amber-400/50">
                       {avatar ? (
                         <img
                           src={avatar}
@@ -1351,13 +1359,13 @@ export function TMDBDetailPage() {
                         </div>
                       )}
                     </div>
-                    <p className="mt-2.5 line-clamp-1 text-xs font-medium text-zinc-100">
+                    <p className="mt-2.5 line-clamp-1 text-xs font-medium text-zinc-100 transition-colors group-hover:text-amber-300">
                       {person.name}
                     </p>
                     <p className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500">
                       {person.isDirector ? '导演' : person.character || '演员'}
                     </p>
-                  </div>
+                  </button>
                 );
               })}
             </div>

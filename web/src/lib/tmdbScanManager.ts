@@ -840,6 +840,31 @@ class TmdbScanManager {
     this.scheduleEvictIfIdle(session);
   }
 
+  private isNetworkFetchError(err: unknown): boolean {
+    if (!(err instanceof Error)) return false;
+    const msg = err.message.toLowerCase();
+    return (
+      err.name === 'TypeError' &&
+      (msg.includes('failed to fetch') ||
+        msg.includes('load failed') ||
+        msg.includes('networkerror') ||
+        msg.includes('network request failed'))
+    );
+  }
+
+  private async startScanWithRetry(
+    params: Parameters<typeof api.startTmdbScan>[0],
+  ): Promise<{ job: TmdbScanJobSummary }> {
+    try {
+      return await api.startTmdbScan(params);
+    } catch (err) {
+      if (!this.isNetworkFetchError(err)) throw err;
+      // 经过 Cloudflare Tunnel / HTTP2 长连接复用偶发断连时自动退避重试一次（服务端 startJob 幂等）
+      await new Promise(resolve => setTimeout(resolve, 400));
+      return api.startTmdbScan(params);
+    }
+  }
+
   /**
    * 启动全站流式检索（服务端后台托管，切页/返回/刷新均不中断）
    */
@@ -896,16 +921,15 @@ class TmdbScanManager {
     this.emit(session);
 
     const token = ++session.streamToken;
-    void api
-      .startTmdbScan({
-        type: params.mediaType,
-        id: params.tmdbId,
-        season: params.season,
-        title: session.title,
-        keyword,
-        mode: 'full',
-        force: Boolean(params.reset),
-      })
+    void this.startScanWithRetry({
+      type: params.mediaType,
+      id: params.tmdbId,
+      season: params.season,
+      title: session.title,
+      keyword,
+      mode: 'full',
+      force: Boolean(params.reset),
+    })
       .then(({ job }) => {
         if (session.streamToken !== token) return;
         this.attachServerJob(session, job);
@@ -958,7 +982,7 @@ class TmdbScanManager {
 
     const token = ++session.streamToken;
     try {
-      const { job } = await api.startTmdbScan({
+      const { job } = await this.startScanWithRetry({
         type: params.mediaType,
         id: params.tmdbId,
         season: params.season,
@@ -972,9 +996,12 @@ class TmdbScanManager {
     } catch (err) {
       if (session.streamToken !== token) return;
       session.jarPhase = 'idle';
+      const rawMsg = err instanceof Error ? err.message : '';
       session.jarMsg = {
         type: 'err',
-        text: err instanceof Error ? err.message : '启动 JAR 补搜失败',
+        text: this.isNetworkFetchError(err)
+          ? `无法连接到服务端（${rawMsg || '网络中断'}），请检查网络或 Tunnel 连接后重试`
+          : rawMsg || '启动 JAR 补搜失败',
       };
       this.emit(session);
       this.scheduleEvictIfIdle(session);

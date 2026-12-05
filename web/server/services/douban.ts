@@ -386,3 +386,101 @@ export async function fetchDoubanFilter(
     hasMore,
   };
 }
+
+export interface DoubanPersonAlias {
+  title: string;
+  imdbId?: string;
+  chineseAliases: string[];
+  foreignNames: string[];
+}
+
+const personAliasCache = new Map<string, { items: DoubanPersonAlias[]; expiresAt: number }>();
+
+function splitDoubanAliasList(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split('/')
+    .map(part => part.replace(/[（(][^）)]*[）)]/g, '').trim())
+    .filter(Boolean);
+}
+
+/**
+ * 通过豆瓣影人检索解析中文译名/昵称（如「赵茹真」「寡姐」「卷福」）对应的 IMDb ID 与标准名，
+ * 用于补充 TMDB 在中文别名/错译检索上的盲区。失败时静默返回空数组。
+ */
+export async function searchDoubanPersonAliases(query: string): Promise<DoubanPersonAlias[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const cacheKey = trimmed.toLowerCase();
+  const hit = personAliasCache.get(cacheKey);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.items;
+  }
+
+  try {
+    const url = new URL('https://m.douban.com/rexxar/api/v2/search/subjects');
+    url.searchParams.set('q', trimmed);
+    url.searchParams.set('type', 'person');
+    url.searchParams.set('count', '5');
+
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': DOUBAN_UA,
+        Referer: 'https://m.douban.com/search/',
+      },
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (!res.ok) return [];
+
+    const text = await res.text();
+    if (!text.trim().startsWith('{')) return [];
+
+    const json = JSON.parse(text) as {
+      subjects?: {
+        items?: Array<{
+          layout?: string;
+          target?: {
+            title?: string;
+            extra?: {
+              info?: Array<[string, string]>;
+            };
+          };
+        }>;
+      };
+    };
+
+    const items: DoubanPersonAlias[] = [];
+    for (const entry of json.subjects?.items ?? []) {
+      if (entry.layout !== 'person') continue;
+      const target = entry.target;
+      const title = target?.title?.trim();
+      if (!title) continue;
+
+      const infoMap = new Map<string, string>();
+      for (const pair of target?.extra?.info ?? []) {
+        if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
+          infoMap.set(pair[0].trim(), pair[1].trim());
+        }
+      }
+
+      const imdbMatch = infoMap.get('IMDb编号')?.match(/nm\d+/i);
+      items.push({
+        title,
+        imdbId: imdbMatch ? imdbMatch[0].toLowerCase() : undefined,
+        chineseAliases: splitDoubanAliasList(infoMap.get('更多中文名')),
+        foreignNames: splitDoubanAliasList(infoMap.get('更多外文名')),
+      });
+      if (items.length >= 4) break;
+    }
+
+    if (personAliasCache.size >= 200) {
+      const oldestKey = personAliasCache.keys().next().value;
+      if (oldestKey) personAliasCache.delete(oldestKey);
+    }
+    personAliasCache.set(cacheKey, { items, expiresAt: Date.now() + 30 * 60 * 1000 });
+    return items;
+  } catch {
+    return [];
+  }
+}
