@@ -1,3 +1,4 @@
+pub mod cookie_login;
 pub mod local_bridge;
 pub mod mini_window;
 pub mod mpv_engine;
@@ -5,6 +6,7 @@ pub mod server_config;
 pub mod updater;
 pub mod window_overlay;
 
+use crate::cookie_login::{close_login_window, open_login_window, read_login_cookies, CookieReadResult};
 use crate::local_bridge::{LocalBridge, RegisterRuleRequest, RegisterRuleResponse};
 use crate::mini_window::{parse_resize_direction, MiniModeOpts, MiniWindowController};
 use crate::mpv_engine::{MpvEngine, MpvEngineStatus, MpvLoadOpts};
@@ -45,6 +47,21 @@ pub struct DesktopDiagnostics {
 // =========================================================================
 // Shared JS Bridge Commands (called by window.__CINEBOX_DESKTOP__)
 // =========================================================================
+
+#[tauri::command]
+fn live_cookie_open(app: AppHandle, platform: String) -> Result<(), String> {
+    open_login_window(&app, &platform)
+}
+
+#[tauri::command]
+fn live_cookie_read(app: AppHandle, platform: String) -> Result<CookieReadResult, String> {
+    read_login_cookies(&app, &platform)
+}
+
+#[tauri::command]
+fn live_cookie_close(app: AppHandle) -> Result<bool, String> {
+    close_login_window(&app)
+}
 
 #[tauri::command]
 fn bridge_register_rule(
@@ -514,6 +531,9 @@ pub fn run() {
             updater_cancel_download,
             updater_install_and_restart,
             updater_open_external_url,
+            live_cookie_open,
+            live_cookie_read,
+            live_cookie_close,
             get_app_config,
             save_app_config,
             probe_servers,
@@ -555,6 +575,9 @@ mod acl_tests {
         "updater_cancel_download",
         "updater_install_and_restart",
         "updater_open_external_url",
+        "live_cookie_open",
+        "live_cookie_read",
+        "live_cookie_close",
     ];
 
     const LOCAL_ONLY_LAUNCHER_COMMANDS: &[&str] = &[

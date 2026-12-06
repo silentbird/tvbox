@@ -100,6 +100,19 @@ export interface DesktopMiniWindowApi {
   startResizeDragging(direction: DesktopResizeDirection): Promise<void>;
 }
 
+export interface DesktopLiveCookieReadResult {
+  windowOpen: boolean;
+  authenticated: boolean;
+  cookie: string;
+  cookieCount: number;
+}
+
+export interface DesktopLiveAuthApi {
+  openLogin(platform: 'bilibili' | 'douyin'): Promise<boolean>;
+  readCookies(platform: 'bilibili' | 'douyin'): Promise<DesktopLiveCookieReadResult>;
+  closeLogin(): Promise<boolean>;
+}
+
 export interface CineBoxDesktopBridge {
   version: string;
   platform: 'windows';
@@ -112,6 +125,7 @@ export interface CineBoxDesktopBridge {
   mpv: DesktopMpvApi;
   miniWindow?: DesktopMiniWindowApi;
   updater?: ShellUpdaterApi;
+  liveAuth?: DesktopLiveAuthApi;
   openExternalUrl?(url: string): Promise<boolean> | void;
   openServerSettings(): Promise<void>;
 }
@@ -284,6 +298,14 @@ export function getDesktopMiniWindow(): DesktopMiniWindowApi | null {
     return null;
   }
   return desktop.miniWindow;
+}
+
+export function getDesktopLiveAuth(): DesktopLiveAuthApi | null {
+  const desktop = getDesktopShell();
+  if (!desktop?.liveAuth || typeof desktop.liveAuth.openLogin !== 'function') {
+    return null;
+  }
+  return desktop.liveAuth;
 }
 
 export function getAndroidShell(): CineBoxAndroidBridge | null {

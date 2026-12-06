@@ -1,4 +1,9 @@
 import type { FastifyInstance } from 'fastify';
+import {
+  extractCookieHeader,
+  generateBilibiliQrLogin,
+  pollBilibiliQrLogin,
+} from '../services/live/auth.js';
 import { liveDanmakuHub } from '../services/live/danmakuHub.js';
 import { fetchProxiedEmojiImage, normalizeAllowedEmojiUrl } from '../services/live/emoji.js';
 import {
@@ -324,10 +329,14 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     const body = (req.body ?? {}) as Partial<LiveSettings>;
     const patch: Partial<LiveSettings> = {};
     if (typeof body.bilibiliCookie === 'string') {
-      patch.bilibiliCookie = body.bilibiliCookie;
+      patch.bilibiliCookie = body.bilibiliCookie.trim()
+        ? extractCookieHeader(body.bilibiliCookie)
+        : '';
     }
     if (typeof body.douyinCookie === 'string') {
-      patch.douyinCookie = body.douyinCookie;
+      patch.douyinCookie = body.douyinCookie.trim()
+        ? extractCookieHeader(body.douyinCookie)
+        : '';
     }
     if (body.defaultBaseBuffer === 3 || body.defaultBaseBuffer === 5 || body.defaultBaseBuffer === 8) {
       patch.defaultBaseBuffer = body.defaultBaseBuffer;
@@ -345,4 +354,41 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
       defaultBaseBuffer: updated.defaultBaseBuffer,
     };
   });
+
+  // B 站官方 App 扫码登录（本地生成二维码，登录成功后自动保存 Cookie）
+  app.get('/api/live/auth/bilibili/qr', async (_req, reply) => {
+    try {
+      return await generateBilibiliQrLogin();
+    } catch (err) {
+      reply.code(502).send({ error: err instanceof Error ? err.message : '生成二维码失败' });
+    }
+  });
+
+  app.get<{ Querystring: { qrcodeKey?: string } }>(
+    '/api/live/auth/bilibili/qr/poll',
+    async (req, reply) => {
+      const qrcodeKey = (req.query.qrcodeKey || '').trim();
+      if (!qrcodeKey) {
+        reply.code(400).send({ error: '缺少 qrcodeKey' });
+        return;
+      }
+      try {
+        const result = await pollBilibiliQrLogin(qrcodeKey);
+        if (result.status === 'confirmed' && result.cookie) {
+          const updated = store.updateLiveSettings({ bilibiliCookie: result.cookie });
+          return {
+            status: result.status,
+            message: result.message,
+            hasBilibiliCookie: Boolean(updated.bilibiliCookie),
+            bilibiliCookieMasked: updated.bilibiliCookie
+              ? `${updated.bilibiliCookie.slice(0, 12)}…（已配置）`
+              : '',
+          };
+        }
+        return { status: result.status, message: result.message };
+      } catch (err) {
+        reply.code(502).send({ error: err instanceof Error ? err.message : '查询扫码状态失败' });
+      }
+    },
+  );
 }

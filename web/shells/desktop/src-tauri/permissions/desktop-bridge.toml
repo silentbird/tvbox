@@ -25,6 +25,9 @@ commands.allow = [
   "updater_cancel_download",
   "updater_install_and_restart",
   "updater_open_external_url",
+  "live_cookie_open",
+  "live_cookie_read",
+  "live_cookie_close",
 ]
 
 [[permission]]

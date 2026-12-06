@@ -319,6 +319,24 @@
     },
   };
 
+  var liveAuthApi = {
+    openLogin: function (platform) {
+      return tauriInvoke('live_cookie_open', {
+        platform: String(platform || ''),
+      }).then(function () {
+        return true;
+      });
+    },
+    readCookies: function (platform) {
+      return tauriInvoke('live_cookie_read', {
+        platform: String(platform || ''),
+      });
+    },
+    closeLogin: function () {
+      return tauriInvoke('live_cookie_close', {});
+    },
+  };
+
   // Global desktop shortcut: Ctrl+Shift+, or F9 opens built-in server/decoder settings
   window.addEventListener(
     'keydown',
@@ -356,6 +374,7 @@
       mpv: Object.freeze(mpvApi),
       miniWindow: Object.freeze(miniWindowApi),
       updater: Object.freeze(updaterApi),
+      liveAuth: Object.freeze(liveAuthApi),
       openExternalUrl: openExternalUrl,
       openServerSettings: openServerSettings,
     }),

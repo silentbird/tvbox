@@ -145,6 +145,19 @@ export const liveApi = {
       method: 'POST',
       body: JSON.stringify(patch),
     }),
+
+  generateBilibiliQr: () =>
+    liveRequest<{ qrcodeKey: string; url: string; qrImageDataUrl: string }>(
+      '/api/live/auth/bilibili/qr',
+    ),
+
+  pollBilibiliQr: (qrcodeKey: string) =>
+    liveRequest<{
+      status: 'waiting' | 'scanned' | 'expired' | 'confirmed';
+      message: string;
+      hasBilibiliCookie?: boolean;
+      bilibiliCookieMasked?: string;
+    }>(`/api/live/auth/bilibili/qr/poll?qrcodeKey=${encodeURIComponent(qrcodeKey)}`),
 };
 
 /** 订阅后端聚合的实时弹幕 SSE 流 */
