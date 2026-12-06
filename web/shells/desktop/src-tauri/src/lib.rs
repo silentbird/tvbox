@@ -115,6 +115,15 @@ fn mpv_select_sub(state: State<'_, AppState>, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn mpv_add_sub(
+    state: State<'_, AppState>,
+    url: String,
+    title: Option<String>,
+) -> Result<(), String> {
+    state.mpv.add_sub(&url, title.as_deref())
+}
+
+#[tauri::command]
 fn mpv_set_bounds(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -377,17 +386,17 @@ pub fn run() {
             let mpv_for_events = Arc::clone(&mpv);
             win.on_window_event(move |event| match event {
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
-                    overlay_for_events.sync_to_parent();
+                    overlay_for_events.sync_to_parent(false);
                 }
                 tauri::WindowEvent::Resized(size) => {
                     if size.width == 0 || size.height == 0 {
                         overlay_for_events.suspend();
                     } else {
-                        overlay_for_events.sync_to_parent();
+                        overlay_for_events.sync_to_parent(false);
                     }
                 }
                 tauri::WindowEvent::Focused(true) => {
-                    overlay_for_events.sync_to_parent();
+                    overlay_for_events.sync_to_parent(true);
                 }
                 tauri::WindowEvent::CloseRequested { .. } => {
                     overlay_for_events.hide();
@@ -437,6 +446,7 @@ pub fn run() {
             mpv_set_fit_mode,
             mpv_select_audio,
             mpv_select_sub,
+            mpv_add_sub,
             mpv_set_bounds,
             open_server_settings,
             updater_start_download,
@@ -473,6 +483,7 @@ mod acl_tests {
         "mpv_set_fit_mode",
         "mpv_select_audio",
         "mpv_select_sub",
+        "mpv_add_sub",
         "mpv_set_bounds",
         "open_server_settings",
         "updater_start_download",

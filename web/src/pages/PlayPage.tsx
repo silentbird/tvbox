@@ -22,6 +22,7 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Subtitles,
   Tv,
   X,
 } from 'lucide-react';
@@ -71,6 +72,7 @@ import {
   type SourceRankMeta,
 } from '../lib/sourceRanking';
 import { DanmakuModal } from '../components/DanmakuModal';
+import { SubtitleSearchModal } from '../components/SubtitleSearchModal';
 import { DlnaCastModal, DlnaRemoteBar } from '../components/DlnaCastModal';
 import { ExtensionGuideModal } from '../components/ExtensionGuideModal';
 import { PanConfigModal } from '../components/PanConfigModal';
@@ -79,6 +81,7 @@ import {
   UnifiedPlayerView,
   type PlayerEngineKind,
   type PlayerMediaInfo,
+  type PlayerSubtitleTrackInfo,
   type PlayerTelemetrySnapshot,
 } from '../components/UnifiedPlayerView';
 import { formatBufferSec, formatSpeedBps } from '../lib/playerTelemetry';
@@ -458,6 +461,14 @@ export function PlayPage() {
   const [danmakuUsedBinding, setDanmakuUsedBinding] = useState(false);
   const [danmakuLoading, setDanmakuLoading] = useState(false);
   const [showDanmakuModal, setShowDanmakuModal] = useState(false);
+  const [showSubtitleModal, setShowSubtitleModal] = useState(false);
+  const [mountedSubs, setMountedSubs] = useState<SubtitleTrack[]>([]);
+  const [activeMountedSubUrl, setActiveMountedSubUrl] = useState<string | null>(null);
+  const [playerSubTracks, setPlayerSubTracks] = useState<PlayerSubtitleTrackInfo[]>([]);
+  const [selectedSubTrackId, setSelectedSubTrackId] = useState<number>(-1);
+  const [subSelectRequest, setSubSelectRequest] = useState<{ id: number; nonce: number } | null>(
+    null,
+  );
   const [selectedParseName, setSelectedParseName] = useState<string>('');
   const danmakuEnabledRef = useRef<boolean>(true);
   danmakuEnabledRef.current = danmakuSettings.enabled;
@@ -1952,6 +1963,11 @@ export function PlayPage() {
 
   useEffect(() => {
     setTelemetry(null);
+    setMountedSubs([]);
+    setActiveMountedSubUrl(null);
+    setPlayerSubTracks([]);
+    setSelectedSubTrackId(-1);
+    setSubSelectRequest(null);
   }, [activeUrl, playerReloadKey]);
 
   const parsedFileFormat = useMemo(
@@ -2207,7 +2223,7 @@ export function PlayPage() {
   const showKeyboardHints = !isTouchPrimaryDevice();
 
   return (
-    <div className="safe-top mx-auto max-w-[1440px] px-4 pb-10 pt-2 sm:px-6 sm:pb-16 sm:pt-4">
+    <div className="safe-top mx-auto max-w-[1440px] px-4 pb-10 pt-2 sm:px-6 sm:pb-12 sm:pt-4 xl:max-w-[min(96vw,2360px)]">
       {/* 顶部标题条与快捷操作（手机端紧凑单行，不挤占首屏视频区） */}
       <div className="mb-2 flex flex-col gap-2 sm:mb-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
@@ -2387,7 +2403,7 @@ export function PlayPage() {
       </div>
 
       {/* 主布局：左侧播放器 + 控制工具条，右侧选集面板 */}
-      <div className="grid grid-cols-1 gap-3 sm:gap-6 lg:grid-cols-[1fr_340px]">
+      <div className="grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_340px] 2xl:grid-cols-[minmax(0,1fr)_380px] min-[2000px]:grid-cols-[minmax(0,1fr)_420px]">
         <div className="space-y-3 sm:space-y-4">
           {/* 手机端满宽贴边 + 吸顶播放器，向下选集时视频常驻顶部 */}
           <div className="cinebox-player-sticky-wrap sticky top-0 z-30 -mx-4 bg-[#0b0c10] sm:relative sm:mx-0">
@@ -2523,6 +2539,14 @@ export function PlayPage() {
                 initialTime={Math.floor(currentProgressRef.current || initialTime)}
                 introSkipSec={skipConfig.introSec}
                 subs={resolved?.subs ?? EMPTY_SUBS}
+                extraSubs={mountedSubs}
+                preferredExtraSubUrl={activeMountedSubUrl}
+                subSelectRequest={subSelectRequest}
+                onSubtitleTracksChange={(tracks, selId) => {
+                  setPlayerSubTracks(tracks);
+                  setSelectedSubTrackId(selId);
+                }}
+                onOpenSubtitleSearch={() => setShowSubtitleModal(true)}
                 danmaku={danmakuItems}
                 danmakuSettings={danmakuSettings}
                 onToggleDanmaku={() =>
@@ -2887,6 +2911,24 @@ export function PlayPage() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setShowSubtitleModal(true)}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                    selectedSubTrackId >= 0 || mountedSubs.length > 0
+                      ? 'border-amber-400/30 bg-amber-400/8 text-amber-200 hover:bg-amber-400/15'
+                      : 'border-white/8 bg-[#1b1e25] text-zinc-300 hover:bg-white/10 hover:text-white'
+                  }`}
+                  title="切换影片自带内封字幕，或在线搜索/挂载外部中文字幕"
+                >
+                  <Subtitles className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>字幕</span>
+                  {playerSubTracks.length > 0 && (
+                    <span className="tabular-nums text-[11px] opacity-80">
+                      {playerSubTracks.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowSkipModal(true)}
                   className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                     skipConfig.introSec > 0 || skipConfig.outroSec > 0
@@ -3032,7 +3074,7 @@ export function PlayPage() {
         </div>
 
         {/* 右侧 / 下方选集 & 线路面板（手机端自然流式滚动避免嵌套滚动陷阱，桌面端固定高度独立滚） */}
-        <aside className="flex min-w-0 flex-col rounded-2xl border border-white/8 bg-[#12141a] p-4 lg:max-h-[680px]">
+        <aside className="flex min-w-0 flex-col rounded-2xl border border-white/8 bg-[#12141a] p-4 lg:max-h-[calc(100dvh-10rem)]">
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <h2 className="text-sm font-medium text-white">选集与线路</h2>
             <div className="flex items-center gap-2">
@@ -3632,6 +3674,39 @@ export function PlayPage() {
           setDanmakuItems([]);
           setDanmakuSourceLabel(null);
           setActiveDanmakuCandidateId(null);
+        }}
+      />
+      <SubtitleSearchModal
+        open={showSubtitleModal}
+        title={tmdbMeta?.title || info.vod_name}
+        originalTitle={tmdbMeta?.originalTitle}
+        fileName={currentEpisodeName}
+        season={tmdbType === 'tv' ? tmdbSeason : undefined}
+        episode={currentMatchedTmdbEp?.number}
+        tmdbId={tmdbId ?? undefined}
+        mediaType={tmdbType ?? undefined}
+        imdbId={tmdbMeta?.imdbId}
+        activeEngine={activeEngine}
+        playerSubTracks={playerSubTracks}
+        selectedSubTrackId={selectedSubTrackId}
+        mountedSubs={mountedSubs}
+        activeMountedUrl={activeMountedSubUrl}
+        onClose={() => setShowSubtitleModal(false)}
+        onSelectTrack={trackId => {
+          setSubSelectRequest(prev => ({ id: trackId, nonce: (prev?.nonce ?? 0) + 1 }));
+          if (trackId < 0) {
+            setActiveMountedSubUrl(null);
+          } else {
+            const matched = playerSubTracks.find(t => t.id === trackId);
+            setActiveMountedSubUrl(matched?.externalUrl ?? null);
+          }
+        }}
+        onMountSubtitle={sub => {
+          const targetUrl = sub.proxyUrl || sub.url;
+          setMountedSubs(prev =>
+            prev.some(s => (s.proxyUrl || s.url) === targetUrl) ? prev : [...prev, sub],
+          );
+          setActiveMountedSubUrl(targetUrl);
         }}
       />
       <ExtensionGuideModal

@@ -165,6 +165,40 @@ export interface SubtitleTrack {
   format?: string;
 }
 
+export type SubtitleProviderId = 'all' | 'xunlei' | 'opensubtitles';
+export type SubtitleLangFilter = 'all' | 'zh-Hans' | 'zh-Hant' | 'bilingual' | 'en';
+export type SubtitleLangCode = 'zh-Hans' | 'zh-Hant' | 'bilingual' | 'en' | 'other';
+
+export interface OnlineSubtitleItem {
+  id: string;
+  provider: 'xunlei' | 'opensubtitles';
+  providerName: string;
+  title: string;
+  fileName: string;
+  format: 'srt' | 'ass' | 'ssa' | 'vtt';
+  language: string;
+  langCode: SubtitleLangCode;
+  downloadUrl: string;
+  proxyUrl: string;
+  downloads?: number;
+  rating?: number;
+  durationMs?: number;
+  releaseInfo?: string;
+  score: number;
+}
+
+export interface OnlineSubtitleSearchResponse {
+  items: OnlineSubtitleItem[];
+  providers: Array<{
+    id: 'xunlei' | 'opensubtitles';
+    name: string;
+    count: number;
+    ok: boolean;
+    error?: string;
+  }>;
+  resolvedImdbId?: string;
+}
+
 export interface MediaProbeInfo {
   available: boolean;
   container?: string;

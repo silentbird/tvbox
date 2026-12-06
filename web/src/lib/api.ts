@@ -26,6 +26,9 @@ import type {
   TMDBEpisode,
   TMDBFilterParams,
   TMDBMediaType,
+  OnlineSubtitleSearchResponse,
+  SubtitleLangFilter,
+  SubtitleProviderId,
   TMDBPersonDetail,
   TMDBPersonSearchItem,
   TMDBSearchItem,
@@ -671,6 +674,35 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ workKey }),
     }),
+
+  // 在线字幕搜索
+  searchSubtitles: (params: {
+    keyword?: string;
+    title?: string;
+    originalTitle?: string;
+    fileName?: string;
+    season?: number;
+    episode?: number;
+    tmdbId?: number;
+    mediaType?: TMDBMediaType;
+    imdbId?: string;
+    provider?: SubtitleProviderId;
+    lang?: SubtitleLangFilter;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.keyword) sp.set('keyword', params.keyword);
+    if (params.title) sp.set('title', params.title);
+    if (params.originalTitle) sp.set('originalTitle', params.originalTitle);
+    if (params.fileName) sp.set('fileName', params.fileName);
+    if (params.season) sp.set('season', String(params.season));
+    if (params.episode) sp.set('episode', String(params.episode));
+    if (params.tmdbId) sp.set('tmdbId', String(params.tmdbId));
+    if (params.mediaType) sp.set('mediaType', params.mediaType);
+    if (params.imdbId) sp.set('imdbId', params.imdbId);
+    if (params.provider) sp.set('provider', params.provider);
+    if (params.lang) sp.set('lang', params.lang);
+    return request<OnlineSubtitleSearchResponse>(`/api/subtitles/search?${sp.toString()}`);
+  },
 };
 
 export type SiteSearchStreamEvent =

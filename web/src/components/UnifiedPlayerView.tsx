@@ -53,6 +53,7 @@ function isEmbeddedNativeEngine(engine: PlayerEngineKind): boolean {
 }
 
 const IOS_EXTERNAL_SUB_ID_BASE = 10000;
+const ONLINE_SUB_ID_BASE = 200000;
 
 export interface PlayerMediaInfo {
   width: number;
@@ -63,6 +64,15 @@ export interface PlayerMediaInfo {
   audioCodec?: string;
   audioChannels?: string;
   fps?: number;
+}
+
+export interface PlayerSubtitleTrackInfo {
+  id: number;
+  label: string;
+  lang?: string;
+  external?: boolean;
+  externalUrl?: string;
+  isAss?: boolean;
 }
 
 export interface UnifiedPlayerViewProps {
@@ -91,6 +101,16 @@ export interface UnifiedPlayerViewProps {
   initialTime?: number;
   introSkipSec?: number;
   subs?: SubtitleTrack[];
+  /** 运行时动态挂载的在线/本地外挂字幕（变更不会触发播放器重启） */
+  extraSubs?: SubtitleTrack[];
+  /** 请求立即选中某条已挂载的在线外挂字幕（按 proxyUrl || url 匹配） */
+  preferredExtraSubUrl?: string | null;
+  /** 外部请求直接切换指定字幕轨道（id <= -1 表示关闭字幕） */
+  subSelectRequest?: { id: number; nonce: number } | null;
+  /** 当播放器可用字幕轨道列表或当前选中轨道变化时通知父页面 */
+  onSubtitleTracksChange?: (tracks: PlayerSubtitleTrackInfo[], selectedId: number) => void;
+  /** 打开在线字幕搜索与挂载弹窗回调 */
+  onOpenSubtitleSearch?: () => void;
   danmaku?: DanmakuItem[];
   danmakuSettings?: DanmakuSettings;
   /** 播放器内部弹幕开关切换（移动端/全屏下无需退出即可开关弹幕） */
@@ -116,6 +136,8 @@ interface InternalAudioTrack {
 interface InternalSubTrack {
   id: number;
   label: string;
+  lang?: string;
+  external?: boolean;
   externalUrl?: string;
   isAss?: boolean;
 }
@@ -406,6 +428,7 @@ interface RawMpvTrackItem {
   title?: string;
   lang?: string;
   codec?: string;
+  external?: boolean;
   selected?: boolean;
 }
 
@@ -435,7 +458,12 @@ function parseMpvTracksPayload(payload: unknown): {
         audio.push({ id: entry.id, label: formatMpvTrackLabel(entry, '音轨', audio.length) });
         if (entry.selected) selectedAudioId = entry.id;
       } else if (entry.type === 'sub' || entry.type === 'subtitle') {
-        sub.push({ id: entry.id, label: formatMpvTrackLabel(entry, '字幕', sub.length) });
+        sub.push({
+          id: entry.id,
+          label: formatMpvTrackLabel(entry, '字幕', sub.length),
+          lang: entry.lang,
+          external: Boolean(entry.external),
+        });
         if (entry.selected) selectedSubId = entry.id;
       }
     }
@@ -462,7 +490,12 @@ function parseMpvTracksPayload(payload: unknown): {
     if (Array.isArray(rawSub)) {
       rawSub.forEach((entry, idx) => {
         if (!entry || typeof entry.id !== 'number') return;
-        sub.push({ id: entry.id, label: formatMpvTrackLabel(entry, '字幕', idx) });
+        sub.push({
+          id: entry.id,
+          label: formatMpvTrackLabel(entry, '字幕', idx),
+          lang: entry.lang,
+          external: Boolean(entry.external),
+        });
         if (entry.selected) selectedSubId = entry.id;
       });
     }
@@ -530,6 +563,11 @@ export function UnifiedPlayerView({
   initialTime = 0,
   introSkipSec = 0,
   subs = EMPTY_SUBS,
+  extraSubs = EMPTY_SUBS,
+  preferredExtraSubUrl = null,
+  subSelectRequest = null,
+  onSubtitleTracksChange,
+  onOpenSubtitleSearch,
   danmaku = EMPTY_DANMAKU,
   danmakuSettings,
   onToggleDanmaku,
@@ -557,6 +595,8 @@ export function UnifiedPlayerView({
   const danmakuStepRef = useRef<(() => void) | null>(null);
   const danmakuResyncRef = useRef<(() => void) | null>(null);
   const activeCueTextRef = useRef('');
+  const mountedOnlineSubUrlsRef = useRef<Set<string>>(new Set());
+  const onlineSubSeqRef = useRef(0);
 
   const [engine, setEngine] = useState<PlayerEngineKind>(() => {
     const embedded = getEmbeddedNativePlayer();
@@ -649,6 +689,8 @@ export function UnifiedPlayerView({
     droppedFrames?: number;
     bufferAheadSec?: number;
     videoBitrateBps?: number;
+    audioBitrateBps?: number;
+    cacheIdle?: boolean;
     engineLabel?: string;
     hardwareDecode?: boolean;
   } | null>(null);
@@ -699,6 +741,7 @@ export function UnifiedPlayerView({
     onToggleStatsPanel,
     onEngineChange,
     onMediaInfo,
+    onSubtitleTracksChange,
     onTelemetry,
     onReady,
     onTimeTick,
@@ -712,6 +755,7 @@ export function UnifiedPlayerView({
     onToggleStatsPanel,
     onEngineChange,
     onMediaInfo,
+    onSubtitleTracksChange,
     onTelemetry,
     onReady,
     onTimeTick,
@@ -932,6 +976,8 @@ export function UnifiedPlayerView({
     const extSubList: InternalSubTrack[] = subs.map((s, idx) => ({
       id: idx,
       label: s.name || `字幕 ${idx + 1}`,
+      lang: s.lang,
+      external: true,
       externalUrl: s.proxyUrl || s.url,
       isAss: isAssSubtitle(s),
     }));
@@ -1608,22 +1654,30 @@ export function UnifiedPlayerView({
             setSelectedAudioId(parsed.selectedAudioId);
           }
           if (isIosEmbedded) {
-            const mergedSubs = [...parsed.sub, ...externalSubList];
-            setSubTracks(mergedSubs);
+            setSubTracks(prev => {
+              const onlineTracks = prev.filter(t => t.id >= ONLINE_SUB_ID_BASE);
+              return [...parsed.sub, ...externalSubList, ...onlineTracks];
+            });
             setSelectedSubId(prev => {
               // 若用户已选中外挂字幕，保持不变
+              if (prev >= ONLINE_SUB_ID_BASE) return prev;
               if (prev >= IOS_EXTERNAL_SUB_ID_BASE && externalSubList.some(s => s.id === prev)) {
                 return prev;
               }
               if (parsed.selectedSubId !== undefined) return parsed.selectedSubId;
-              if (prev >= 0 && mergedSubs.some(s => s.id === prev)) return prev;
+              if (prev >= 0 && parsed.sub.some(s => s.id === prev)) return prev;
               return externalSubList.length > 0 ? externalSubList[0].id : -1;
             });
           } else {
-            setSubTracks(parsed.sub);
-            if (parsed.selectedSubId !== undefined) {
-              setSelectedSubId(parsed.selectedSubId);
-            }
+            setSubTracks(prev => {
+              const onlineFallbackTracks = prev.filter(t => t.id >= ONLINE_SUB_ID_BASE);
+              return [...parsed.sub, ...onlineFallbackTracks];
+            });
+            setSelectedSubId(prev => {
+              if (prev >= ONLINE_SUB_ID_BASE) return prev;
+              if (parsed.selectedSubId !== undefined) return parsed.selectedSubId;
+              return prev;
+            });
           }
           break;
         }
@@ -1641,6 +1695,8 @@ export function UnifiedPlayerView({
               droppedFrames: extractMpvNumber(rec, ['droppedFrames']) ?? undefined,
               bufferAheadSec: extractMpvNumber(rec, ['bufferAheadSec']) ?? undefined,
               videoBitrateBps: extractMpvNumber(rec, ['videoBitrateBps']) ?? undefined,
+              audioBitrateBps: extractMpvNumber(rec, ['audioBitrateBps']) ?? undefined,
+              cacheIdle: extractMpvBoolean(rec, ['cacheIdle']) ?? undefined,
               engineLabel: extractMpvString(rec, ['engineLabel']) ?? undefined,
               hardwareDecode: extractMpvBoolean(rec, ['hardwareDecode']) ?? undefined,
             };
@@ -1707,12 +1763,17 @@ export function UnifiedPlayerView({
     };
   }, [engine, url, rawUrl, headers, title, subs, introSkipSec, reportTime, showToast]);
 
-  // iOS 内嵌引擎的外挂字幕（SRT/VTT/ASS）加载与解析，与内封字幕统一在网页层呈现
+  // 非 native 引擎（iOS 内嵌、WASM、以及桌面端 libmpv 网页层兜底/本地 blob 字幕）的外挂字幕加载与解析
   useEffect(() => {
-    if (engine !== 'ios-native') return;
+    if (engine === 'native') return;
     let cancelled = false;
     const activeSub = subTracks.find(s => s.id === selectedSubId);
-    if (!activeSub?.externalUrl) {
+    const shouldLoadWebOverlay =
+      Boolean(activeSub?.externalUrl) &&
+      (engine === 'ios-native' ||
+        (engine === 'wasm' && selectedSubId >= ONLINE_SUB_ID_BASE) ||
+        (engine === 'mpv' && selectedSubId >= ONLINE_SUB_ID_BASE));
+    if (!shouldLoadWebOverlay || !activeSub?.externalUrl) {
       setParsedCues([]);
       return;
     }
@@ -1730,6 +1791,144 @@ export function UnifiedPlayerView({
       cancelled = true;
     };
   }, [engine, selectedSubId, subTracks]);
+
+  // 切源/切引擎时重置动态挂载记录
+  useEffect(() => {
+    mountedOnlineSubUrlsRef.current.clear();
+  }, [engine, url]);
+
+  // 运行时动态挂载在线/本地搜索到的外挂字幕（零断流、不重启播放器）
+  useEffect(() => {
+    if (!extraSubs.length) return;
+    const mounted = mountedOnlineSubUrlsRef.current;
+
+    const mountOne = (sub: SubtitleTrack) => {
+      const subUrl = (sub.proxyUrl || sub.url || '').trim();
+      if (!subUrl || mounted.has(subUrl)) return;
+      mounted.add(subUrl);
+
+      const label = sub.name || '在线字幕';
+      const assFlag = isAssSubtitle(sub);
+
+      if (engine === 'mpv') {
+        const embedded = getEmbeddedNativePlayer();
+        const isBlob = /^blob:/i.test(subUrl);
+        if (embedded && typeof embedded.api.addSub === 'function' && !isBlob) {
+          const absUrl = new URL(subUrl, window.location.origin).toString();
+          setParsedCues([]);
+          void embedded.api
+            .addSub(absUrl, label)
+            .then(() => {
+              showToast(`已挂载字幕：${label}`, 2400);
+            })
+            .catch(() => {
+              // 若旧版桌面壳尚未支持 mpv_add_sub，静默回退到透明 WebView 网页字幕层渲染
+              const fallbackId = ONLINE_SUB_ID_BASE + ++onlineSubSeqRef.current;
+              setSubTracks(prev =>
+                prev.some(t => t.externalUrl === subUrl)
+                  ? prev
+                  : [...prev, { id: fallbackId, label, lang: sub.lang, external: true, externalUrl: subUrl, isAss: assFlag }],
+              );
+              setSelectedSubId(fallbackId);
+              void embedded.api.selectSub(-1).catch(() => {});
+              showToast(`已挂载字幕：${label}`, 2400);
+            });
+          return;
+        }
+        // 本地 blob 文件或旧版桌面端：走透明 WebView2 顶层字幕叠加，关闭 libmpv 内封字幕避免重影
+        const fallbackId = ONLINE_SUB_ID_BASE + ++onlineSubSeqRef.current;
+        setSubTracks(prev =>
+          prev.some(t => t.externalUrl === subUrl)
+            ? prev
+            : [...prev, { id: fallbackId, label, lang: sub.lang, external: true, externalUrl: subUrl, isAss: assFlag }],
+        );
+        setSelectedSubId(fallbackId);
+        void embedded?.api.selectSub(-1).catch(() => {});
+        showToast(`已挂载字幕：${label}`, 2400);
+        return;
+      }
+
+      const nextId = ONLINE_SUB_ID_BASE + ++onlineSubSeqRef.current;
+      setSubTracks(prev =>
+        prev.some(t => t.externalUrl === subUrl)
+          ? prev
+          : [...prev, { id: nextId, label, lang: sub.lang, external: true, externalUrl: subUrl, isAss: assFlag }],
+      );
+      setSelectedSubId(nextId);
+      if (engine === 'ios-native') {
+        setNativeSubText('');
+        void getEmbeddedNativePlayer()?.api.selectSub(-1).catch(() => {});
+      } else if (engine === 'wasm') {
+        avPlayerRef.current?.setSubtitleEnable(false);
+      }
+      showToast(`已挂载字幕：${label}`, 2400);
+    };
+
+    for (const sub of extraSubs) {
+      mountOne(sub);
+    }
+  }, [extraSubs, engine, url, showToast]);
+
+  // 将当前可用字幕轨道（含影片内封轨道与外挂轨道）实时同步给父页面（PlayPage / 字幕弹窗）
+  useEffect(() => {
+    callbacksRef.current.onSubtitleTracksChange?.(subTracks, selectedSubId);
+  }, [subTracks, selectedSubId]);
+
+  const applySubTrackSelection = useCallback(
+    (trackId: number) => {
+      if (trackId < 0) {
+        setSelectedSubId(-1);
+        setParsedCues([]);
+        if (isEmbeddedNativeEngine(engine)) {
+          setNativeSubText('');
+          void getEmbeddedNativePlayer()?.api.selectSub(-1).catch(() => {});
+        } else if (engine === 'wasm') {
+          avPlayerRef.current?.setSubtitleEnable(false);
+        }
+        return;
+      }
+      setSelectedSubId(trackId);
+      if (engine === 'ios-native') {
+        if (trackId >= IOS_EXTERNAL_SUB_ID_BASE) {
+          setNativeSubText('');
+          void getEmbeddedNativePlayer()?.api.selectSub(-1).catch(() => {});
+        } else {
+          void getEmbeddedNativePlayer()?.api.selectSub(trackId).catch(() => {});
+        }
+      } else if (engine === 'mpv') {
+        if (trackId >= ONLINE_SUB_ID_BASE) {
+          void getEmbeddedNativePlayer()?.api.selectSub(-1).catch(() => {});
+        } else {
+          setParsedCues([]);
+          void getEmbeddedNativePlayer()?.api.selectSub(trackId).catch(() => {});
+        }
+      } else if (engine === 'wasm') {
+        if (trackId >= ONLINE_SUB_ID_BASE) {
+          avPlayerRef.current?.setSubtitleEnable(false);
+        } else {
+          setParsedCues([]);
+          avPlayerRef.current?.setSubtitleEnable(true);
+          void avPlayerRef.current?.selectSubtitle(trackId).catch(() => {});
+        }
+      }
+    },
+    [engine],
+  );
+
+  // 响应父页面（如字幕管理弹窗）直接切换内封/外挂轨道请求
+  useEffect(() => {
+    if (!subSelectRequest) return;
+    applySubTrackSelection(subSelectRequest.id);
+  }, [subSelectRequest, applySubTrackSelection]);
+
+  // 当用户在字幕弹窗中切换已挂载的在线字幕时同步选中
+  useEffect(() => {
+    if (!preferredExtraSubUrl) return;
+    const hit = subTracks.find(t => t.externalUrl === preferredExtraSubUrl);
+    if (hit && hit.id !== selectedSubId) {
+      applySubTrackSelection(hit.id);
+    }
+  }, [preferredExtraSubUrl, subTracks, selectedSubId, applySubTrackSelection]);
 
   // 实时播放状态采样器（每秒采集拉流速度、前方缓冲、帧率与丢帧，并生成瓶颈诊断）
   useEffect(() => {
@@ -1783,10 +1982,15 @@ export function UnifiedPlayerView({
       const fSize = fileSizeBytesRef.current;
       const srcFps = sourceFpsRef.current && sourceFpsRef.current > 0 ? sourceFpsRef.current : null;
 
+      const rawFileBitrateBps =
+        fSize && fSize > 0 && durSec > 10 ? fSize / durSec : null;
+      // 防御 MKV/分片流在 duration 尚未完整探测时（如 2.4GB 文件暂时读出 44s 时长）把均码率算爆到几十 MB/s
+      const saneFileBitrateBps =
+        rawFileBitrateBps !== null && rawFileBitrateBps <= 40 * 1024 * 1024
+          ? rawFileBitrateBps
+          : null;
       let avgBitrateBps: number | null =
-        fSize && fSize > 0 && durSec > 10
-          ? fSize / durSec
-          : hlsBitrateBpsRef.current || inferredAvgBitrateBps;
+        saneFileBitrateBps ?? (hlsBitrateBpsRef.current || inferredAvgBitrateBps);
 
       let rawSpeedBps: number | null = null;
       let speedSource: TelemetrySpeedSource = 'none';
@@ -1973,21 +2177,45 @@ export function UnifiedPlayerView({
       if (engine === 'mpv') {
         const curTime = currentTimeRef.current;
         const bufEnd = bufferedEndRef.current;
-        bufferAheadSec = Math.max(0, bufEnd - curTime);
-        networkStateLabel = isLoading ? 'libmpv 缓冲中' : bufferAheadSec >= 12 ? '缓冲充足' : 'libmpv 直连中';
-        const seekJumped = prevCurTime !== null && Math.abs(curTime - prevCurTime) > 3.5;
-        if (!seekJumped && prevBufEnd !== null && avgBitrateBps && avgBitrateBps > 0) {
-          const dBufEnd = bufEnd - prevBufEnd;
-          if (dBufEnd > 0.02 && dBufEnd < 180) {
-            rawSpeedBps = (dBufEnd / dt) * avgBitrateBps;
-            speedSource = 'mpv';
-            speedEstimated = true;
-          } else if (dBufEnd <= 0.02 && isLoading) {
-            rawSpeedBps = 0;
-            speedSource = 'mpv';
-            speedEstimated = true;
+        const st = iosNativeStatsRef.current;
+        bufferAheadSec =
+          st?.bufferAheadSec !== undefined ? Math.max(0, st.bufferAheadSec) : Math.max(0, bufEnd - curTime);
+        if (st?.displayFps !== undefined && st.displayFps >= 1) {
+          currentFps = st.displayFps;
+        }
+        if (st?.droppedFrames !== undefined && st.droppedFrames >= 0) {
+          droppedFrames = st.droppedFrames;
+        }
+        if (!avgBitrateBps && st && ((st.videoBitrateBps ?? 0) > 0 || (st.audioBitrateBps ?? 0) > 0)) {
+          avgBitrateBps = (st.videoBitrateBps ?? 0) + (st.audioBitrateBps ?? 0);
+        }
+        if (st?.speedBps !== undefined && st.speedBps >= 0) {
+          rawSpeedBps = st.speedBps;
+          speedSource = 'mpv';
+          speedEstimated = false;
+          if ((st.cacheIdle || st.speedBps === 0) && !isLoading && bufferAheadSec >= 12) {
+            bufferIdleFull = true;
+          }
+        } else {
+          const seekJumped = prevCurTime !== null && Math.abs(curTime - prevCurTime) > 3.5;
+          if (!seekJumped && prevBufEnd !== null && avgBitrateBps && avgBitrateBps > 0) {
+            const dBufEnd = bufEnd - prevBufEnd;
+            if (dBufEnd > 0.02 && dBufEnd < 180) {
+              rawSpeedBps = (dBufEnd / dt) * avgBitrateBps;
+              speedSource = 'mpv';
+              speedEstimated = true;
+            } else if (dBufEnd <= 0.02 && isLoading) {
+              rawSpeedBps = 0;
+              speedSource = 'mpv';
+              speedEstimated = true;
+            }
           }
         }
+        networkStateLabel = isLoading
+          ? 'libmpv 缓冲中'
+          : bufferIdleFull || bufferAheadSec >= 12
+            ? '缓冲充足'
+            : 'libmpv 直连中';
         prevBufEnd = bufEnd;
         prevCurTime = curTime;
       } else if (engine === 'ios-native') {
@@ -3190,6 +3418,13 @@ export function UnifiedPlayerView({
       }
       return '';
     }
+    if (engine === 'mpv' || engine === 'wasm') {
+      if (selectedSubId >= ONLINE_SUB_ID_BASE && parsedCues.length > 0) {
+        const hit = parsedCues.find(c => currentTime >= c.start && currentTime <= c.end);
+        return hit?.text ?? '';
+      }
+      return '';
+    }
     if (engine !== 'native' || parsedCues.length === 0) return '';
     const hit = parsedCues.find(c => currentTime >= c.start && currentTime <= c.end);
     return hit?.text ?? '';
@@ -3248,6 +3483,7 @@ export function UnifiedPlayerView({
       )}
       <div
         ref={stageRef}
+        data-cinebox-player-stage="true"
         style={isWebFullscreen && !isFullscreen ? webFs.stageStyle : undefined}
         onMouseMove={e => {
           const ptrType = (e.nativeEvent as PointerEvent).pointerType;
@@ -3269,7 +3505,7 @@ export function UnifiedPlayerView({
         className={
           isWebFullscreen && !isFullscreen
             ? `overflow-hidden ${isEmbeddedNative ? 'bg-transparent' : 'bg-[#07080a]'} select-none`
-            : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${isEmbeddedNative ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[78dvh] sm:rounded-xl sm:border sm:border-white/8`
+            : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${isEmbeddedNative ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[calc(100dvh-14.5rem)] sm:rounded-xl sm:border sm:border-white/8`
         }
       >
       {/* 持久化媒体层容器（供 Document PiP 零断流物理搬移至置顶小窗，包含视频与弹幕 Canvas） */}
@@ -3780,14 +4016,23 @@ export function UnifiedPlayerView({
               <span className="text-[11px] text-amber-300">{audioTracks.length} 轨 ›</span>
             </button>
           )}
-          {subTracks.length > 0 && (
+          {(subTracks.length > 0 || Boolean(onOpenSubtitleSearch)) && (
             <button
               type="button"
-              onClick={() => setOpenMenu('sub')}
+              onClick={() => {
+                if (subTracks.length > 0) {
+                  setOpenMenu('sub');
+                } else {
+                  setOpenMenu('none');
+                  onOpenSubtitleSearch?.();
+                }
+              }}
               className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/8"
             >
-              <span>字幕轨道</span>
-              <span className="text-[11px] text-amber-300">{selectedSubId >= 0 ? '已开' : '关闭'} ›</span>
+              <span>{subTracks.length > 0 ? '字幕轨道' : '在线字幕搜索'}</span>
+              <span className="text-[11px] text-amber-300">
+                {subTracks.length > 0 ? (selectedSubId >= 0 ? '已开 ›' : '关闭 ›') : '搜索 ›'}
+              </span>
             </button>
           )}
           {effectiveCanPip && (
@@ -3862,53 +4107,36 @@ export function UnifiedPlayerView({
         </div>
       )}
 
-      {openMenu === 'sub' && subTracks.length > 0 && (
+      {openMenu === 'sub' && (subTracks.length > 0 || Boolean(onOpenSubtitleSearch)) && (
         <div
-          className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-56 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md"
+          className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-60 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md"
           onClick={e => e.stopPropagation()}
         >
           <div className="px-2 py-1 text-[11px] text-zinc-500">字幕轨道</div>
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedSubId(-1);
-              setOpenMenu('none');
-              if (isEmbeddedNative) {
-                setNativeSubText('');
-                void getEmbeddedNativePlayer()?.api.selectSub(-1).catch(() => {});
-              } else if (engine === 'wasm') {
-                avPlayerRef.current?.setSubtitleEnable(false);
-              }
-            }}
-            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors sm:py-1.5 ${
-              selectedSubId < 0
-                ? 'bg-amber-400/15 text-amber-200'
-                : 'text-zinc-300 hover:bg-white/8 hover:text-white'
-            }`}
-          >
-            <span>关闭字幕</span>
-            {selectedSubId < 0 && <span className="text-[11px]">✓</span>}
-          </button>
+          {subTracks.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                applySubTrackSelection(-1);
+                setOpenMenu('none');
+              }}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors sm:py-1.5 ${
+                selectedSubId < 0
+                  ? 'bg-amber-400/15 text-amber-200'
+                  : 'text-zinc-300 hover:bg-white/8 hover:text-white'
+              }`}
+            >
+              <span>关闭字幕</span>
+              {selectedSubId < 0 && <span className="text-[11px]">✓</span>}
+            </button>
+          )}
           {subTracks.map(track => (
             <button
               key={track.id}
               type="button"
               onClick={() => {
-                setSelectedSubId(track.id);
+                applySubTrackSelection(track.id);
                 setOpenMenu('none');
-                if (engine === 'ios-native') {
-                  if (track.id >= IOS_EXTERNAL_SUB_ID_BASE) {
-                    setNativeSubText('');
-                    void getEmbeddedNativePlayer()?.api.selectSub(-1).catch(() => {});
-                  } else {
-                    void getEmbeddedNativePlayer()?.api.selectSub(track.id).catch(() => {});
-                  }
-                } else if (engine === 'mpv') {
-                  void getEmbeddedNativePlayer()?.api.selectSub(track.id).catch(() => {});
-                } else if (engine === 'wasm') {
-                  avPlayerRef.current?.setSubtitleEnable(true);
-                  void avPlayerRef.current?.selectSubtitle(track.id).catch(() => {});
-                }
               }}
               className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition-colors sm:py-1.5 ${
                 selectedSubId === track.id
@@ -3920,6 +4148,19 @@ export function UnifiedPlayerView({
               {selectedSubId === track.id && <span className="text-[11px]">✓</span>}
             </button>
           ))}
+          {onOpenSubtitleSearch && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpenMenu('none');
+                onOpenSubtitleSearch();
+              }}
+              className="mt-1 flex w-full items-center justify-between border-t border-white/8 px-2.5 pb-1.5 pt-2 text-left text-xs font-medium text-amber-300 transition-colors hover:text-amber-200"
+            >
+              <span>在线搜索 / 挂载字幕…</span>
+              <span className="text-[11px]">›</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -4145,10 +4386,16 @@ export function UnifiedPlayerView({
               </button>
             )}
 
-            {subTracks.length > 0 && (
+            {(subTracks.length > 0 || Boolean(onOpenSubtitleSearch)) && (
               <button
                 type="button"
-                onClick={() => setOpenMenu(m => (m === 'sub' ? 'none' : 'sub'))}
+                onClick={() => {
+                  if (subTracks.length > 0) {
+                    setOpenMenu(m => (m === 'sub' ? 'none' : 'sub'));
+                  } else {
+                    onOpenSubtitleSearch?.();
+                  }
+                }}
                 className={`hidden h-7 shrink-0 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors sm:inline-flex sm:items-center ${
                   openMenu === 'sub'
                     ? 'bg-white/12 text-amber-300'

@@ -346,7 +346,12 @@ export function AppUpdateManager() {
             setPhase('error');
             setProgress(prev => ({
               ...prev,
-              message: err instanceof Error ? err.message : '无法启动下载',
+              message:
+                err instanceof Error
+                  ? err.message
+                  : typeof err === 'string' && err.trim()
+                    ? err.trim()
+                    : '无法启动下载',
             }));
           });
       } else {

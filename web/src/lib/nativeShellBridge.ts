@@ -48,6 +48,7 @@ export interface DesktopMpvApi {
   setFitMode(mode: 'contain' | 'cover' | 'fill'): Promise<void>;
   selectAudio(id: number): Promise<void>;
   selectSub(id: number): Promise<void>;
+  addSub?(url: string, title?: string): Promise<void>;
   setBounds(rect: DesktopMpvBounds): Promise<void>;
   togglePiP?(): Promise<boolean>;
   onEvent(cb: (ev: DesktopMpvEvent) => void): () => void;

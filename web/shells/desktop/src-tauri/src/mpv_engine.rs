@@ -512,6 +512,62 @@ fn get_prop_i64(ffi: &MpvFfi, handle: *mut c_void, key: &str) -> Option<i64> {
     }
 }
 
+fn get_prop_flag(ffi: &MpvFfi, handle: *mut c_void, key: &str) -> Option<bool> {
+    let c_key = CString::new(key).ok()?;
+    let mut out: c_int = 0;
+    let rc = unsafe {
+        (ffi.get_property)(
+            handle,
+            c_key.as_ptr(),
+            MPV_FORMAT_FLAG,
+            (&mut out as *mut c_int).cast::<c_void>(),
+        )
+    };
+    if rc >= 0 {
+        Some(out != 0)
+    } else {
+        None
+    }
+}
+
+fn collect_runtime_stats(ffi: &MpvFfi, handle: *mut c_void) -> Option<Value> {
+    if get_prop_flag(ffi, handle, "idle-active").unwrap_or(false) {
+        return None;
+    }
+
+    let speed_bps = get_prop_i64(ffi, handle, "cache-speed")
+        .filter(|&v| v >= 0)
+        .map(|v| v as f64)
+        .or_else(|| get_prop_f64(ffi, handle, "cache-speed").filter(|&v| v >= 0.0));
+    let buffer_ahead_sec =
+        get_prop_f64(ffi, handle, "demuxer-cache-duration").filter(|&v| v >= 0.0);
+    let cache_idle = get_prop_flag(ffi, handle, "demuxer-cache-idle");
+    let display_fps = get_prop_f64(ffi, handle, "estimated-vf-fps")
+        .filter(|&v| v > 0.0 && v <= 240.0)
+        .map(|v| (v * 100.0).round() / 100.0);
+    let vo_drops = get_prop_i64(ffi, handle, "frame-drop-count").unwrap_or(0).max(0);
+    let dec_drops = get_prop_i64(ffi, handle, "decoder-frame-drop-count")
+        .unwrap_or(0)
+        .max(0);
+    let dropped_frames = vo_drops + dec_drops;
+    let video_bitrate_bps = get_prop_f64(ffi, handle, "video-bitrate")
+        .filter(|&v| v > 0.0)
+        .map(|v| v / 8.0);
+    let audio_bitrate_bps = get_prop_f64(ffi, handle, "audio-bitrate")
+        .filter(|&v| v > 0.0)
+        .map(|v| v / 8.0);
+
+    Some(json!({
+        "speedBps": speed_bps,
+        "bufferAheadSec": buffer_ahead_sec,
+        "cacheIdle": cache_idle,
+        "displayFps": display_fps,
+        "droppedFrames": dropped_frames,
+        "videoBitrateBps": video_bitrate_bps,
+        "audioBitrateBps": audio_bitrate_bps,
+    }))
+}
+
 pub fn normalize_video_codec(raw: &str) -> String {
     let low = raw.to_ascii_lowercase();
     if low.contains("hevc") || low.contains("h265") || low.contains("265") {
@@ -626,40 +682,114 @@ fn collect_media_info(ffi: &MpvFfi, handle: *mut c_void) -> Option<Value> {
     }))
 }
 
+fn format_track_lang_label(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "chs" | "zh-cn" | "zh-hans" | "zh_cn" | "sc" | "gb" => "简体中文".to_string(),
+        "cht" | "zh-tw" | "zh-hk" | "zh-hant" | "zh_tw" | "tc" | "big5" => "繁体中文".to_string(),
+        "chi" | "zho" | "zh" | "cmn" => "中文".to_string(),
+        "eng" | "en" | "en-us" | "en-gb" => "英文".to_string(),
+        "jpn" | "ja" => "日语".to_string(),
+        "kor" | "ko" => "韩语".to_string(),
+        "fre" | "fra" | "fr" => "法语".to_string(),
+        "ger" | "deu" | "de" => "德语".to_string(),
+        "spa" | "es" => "西班牙语".to_string(),
+        "rus" | "ru" => "俄语".to_string(),
+        "ita" | "it" => "意大利语".to_string(),
+        "por" | "pt" => "葡萄牙语".to_string(),
+        "tha" | "th" => "泰语".to_string(),
+        "vie" | "vi" => "越南语".to_string(),
+        "ind" | "id" => "印尼语".to_string(),
+        "ara" | "ar" => "阿拉伯语".to_string(),
+        "und" | "" => String::new(),
+        _ => raw.trim().to_string(),
+    }
+}
+
+fn format_sub_codec_short(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "subrip" | "srt" => "SRT".to_string(),
+        "ass" | "ssa" => "ASS".to_string(),
+        "webvtt" | "vtt" => "VTT".to_string(),
+        "hdmv_pgs_subtitle" | "pgs" => "PGS".to_string(),
+        "dvd_subtitle" | "vobsub" => "VobSub".to_string(),
+        "mov_text" => "TX3G".to_string(),
+        "" => String::new(),
+        _ => raw.trim().to_ascii_uppercase(),
+    }
+}
+
 fn collect_tracks(ffi: &MpvFfi, handle: *mut c_void) -> Option<Value> {
-    let raw = get_prop_string(ffi, handle, "track-list")?;
-    let parsed: Vec<Value> = serde_json::from_str(&raw).ok()?;
+    let count = get_prop_i64(ffi, handle, "track-list/count").unwrap_or(0);
     let mut audio = Vec::new();
     let mut subtitle = Vec::new();
 
-    for t in parsed {
-        let kind = t.get("type").and_then(Value::as_str).unwrap_or("");
-        let id = t.get("id").and_then(Value::as_i64).unwrap_or(0);
+    for i in 0..count {
+        let prefix = format!("track-list/{}", i);
+        let kind = get_prop_string(ffi, handle, &format!("{}/type", prefix)).unwrap_or_default();
+        if kind != "audio" && kind != "sub" {
+            continue;
+        }
+        let id = get_prop_i64(ffi, handle, &format!("{}/id", prefix)).unwrap_or(0);
         if id <= 0 {
             continue;
         }
-        let title = t.get("title").and_then(Value::as_str).unwrap_or("").trim();
-        let lang = t.get("lang").and_then(Value::as_str).unwrap_or("").trim();
-        let codec = t.get("codec").and_then(Value::as_str).unwrap_or("").trim();
-        let selected = t.get("selected").and_then(Value::as_bool).unwrap_or(false);
+        let title = get_prop_string(ffi, handle, &format!("{}/title", prefix))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let lang = get_prop_string(ffi, handle, &format!("{}/lang", prefix))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let codec = get_prop_string(ffi, handle, &format!("{}/codec", prefix))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let selected = get_prop_flag(ffi, handle, &format!("{}/selected", prefix)).unwrap_or(false);
+        let external = get_prop_flag(ffi, handle, &format!("{}/external", prefix)).unwrap_or(false);
 
-        let label = match (title.is_empty(), lang.is_empty(), codec.is_empty()) {
-            (false, false, _) => format!("{} ({})", title, lang),
-            (false, true, _) => title.to_string(),
-            (true, false, false) => format!("{} [{}]", lang, codec.to_ascii_uppercase()),
-            (true, false, true) => lang.to_string(),
-            (true, true, false) => format!("#{} {}", id, codec.to_ascii_uppercase()),
-            (true, true, true) => format!("Track #{}", id),
+        let lang_label = format_track_lang_label(&lang);
+        let codec_short = if kind == "sub" {
+            format_sub_codec_short(&codec)
+        } else {
+            normalize_audio_codec(&codec)
+        };
+
+        let label = match (title.is_empty(), lang_label.is_empty(), codec_short.is_empty()) {
+            (false, false, false) => {
+                if title.contains(&lang_label) {
+                    format!("{} [{}]", title, codec_short)
+                } else {
+                    format!("{} · {} [{}]", lang_label, title, codec_short)
+                }
+            }
+            (false, false, true) => {
+                if title.contains(&lang_label) {
+                    title.clone()
+                } else {
+                    format!("{} · {}", lang_label, title)
+                }
+            }
+            (false, true, false) => format!("{} [{}]", title, codec_short),
+            (false, true, true) => title.clone(),
+            (true, false, false) => format!("{} [{}]", lang_label, codec_short),
+            (true, false, true) => lang_label.clone(),
+            (true, true, false) => format!("轨道 #{} [{}]", id, codec_short),
+            (true, true, true) => format!("轨道 #{}", id),
         };
 
         let item = json!({
             "id": id,
             "label": label,
-            "lang": if lang.is_empty() { Value::Null } else { Value::String(lang.to_string()) },
+            "lang": if lang.is_empty() { Value::Null } else { Value::String(lang) },
+            "codec": if codec_short.is_empty() { Value::Null } else { Value::String(codec_short) },
+            "external": external,
             "selected": selected,
         });
 
-        match kind {
+        match kind.as_str() {
             "audio" => audio.push(item),
             "sub" => subtitle.push(item),
             _ => {}
@@ -847,15 +977,18 @@ impl MpvEngine {
                 },
             ),
             ("cache", "yes"),
-            ("cache-secs", "60"),
+            ("cache-secs", "120"),
             ("demuxer-max-bytes", cache_str.as_str()),
             ("demuxer-max-back-bytes", "64MiB"),
-            ("demuxer-readahead-secs", "60"),
+            ("demuxer-readahead-secs", "120"),
+            ("stream-buffer-size", "4MiB"),
+            ("network-timeout", "30"),
             (
                 "stream-lavf-o",
                 "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
             ),
             ("tls-verify", "no"),
+            ("slang", "chs,zh-cn,zh-hans,chi,zho,zh,cht,zh-tw,zh-hant,eng,en"),
             ("sub-auto", "fuzzy"),
             ("blend-subtitles", "no"),
             ("keepaspect", "yes"),
@@ -886,6 +1019,8 @@ impl MpvEngine {
             ("pause", OBS_PAUSE, MPV_FORMAT_FLAG),
             ("paused-for-cache", OBS_PAUSED_FOR_CACHE, MPV_FORMAT_FLAG),
             ("track-list", OBS_TRACK_LIST, MPV_FORMAT_NONE),
+            ("sid", OBS_TRACK_LIST, MPV_FORMAT_NONE),
+            ("aid", OBS_TRACK_LIST, MPV_FORMAT_NONE),
             ("video-params/w", OBS_VIDEO_W, MPV_FORMAT_INT64),
             ("video-codec", OBS_VIDEO_CODEC, MPV_FORMAT_STRING),
             ("audio-codec-name", OBS_AUDIO_CODEC, MPV_FORMAT_STRING),
@@ -922,8 +1057,15 @@ impl MpvEngine {
 
                 let mut last_time_emit = Instant::now() - Duration::from_secs(1);
                 let mut last_time_val: f64 = -10.0;
+                let mut last_stats_emit = Instant::now() - Duration::from_secs(1);
 
                 while !t_shutdown.load(Ordering::Relaxed) {
+                    if last_stats_emit.elapsed() >= Duration::from_millis(500) {
+                        last_stats_emit = Instant::now();
+                        if let Some(stats) = collect_runtime_stats(&t_ffi, t_handle.0) {
+                            emit("stats", stats);
+                        }
+                    }
                     let ev_ptr = unsafe { (t_ffi.wait_event)(t_handle.0, 0.25) };
                     if ev_ptr.is_null() {
                         continue;
@@ -1234,6 +1376,26 @@ impl MpvEngine {
             }
         }
         Ok(())
+    }
+
+    pub fn add_sub(&self, url: &str, title: Option<&str>) -> Result<(), String> {
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
+            return Err("字幕地址为空".to_string());
+        }
+        let guard = self
+            .instance
+            .lock()
+            .map_err(|_| "mpv engine mutex poisoned".to_string())?;
+        let Some(ref inst) = *guard else {
+            return Err("mpv 实例尚未初始化".to_string());
+        };
+        let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(t) = clean_title {
+            inst.command(&["sub-add", clean_url, "select", t])
+        } else {
+            inst.command(&["sub-add", clean_url, "select"])
+        }
     }
 }
 

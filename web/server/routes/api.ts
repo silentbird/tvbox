@@ -19,6 +19,11 @@ import { configService, isSiteExecutable } from '../services/config.js';
 import { jarBridgeService } from '../services/jarBridge.js';
 import { danmakuService } from '../services/danmaku.js';
 import {
+  subtitleService,
+  type SubtitleLangFilter,
+  type SubtitleProviderId,
+} from '../services/subtitles.js';
+import {
   fetchDoubanCategory,
   fetchDoubanFilter,
   getDoubanCategories,
@@ -281,6 +286,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       urlPath.startsWith('/api/proxy/stream/') ||
       urlPath.startsWith('/api/proxy/live/') ||
       urlPath.startsWith('/api/proxy/subtitle/') ||
+      urlPath === '/api/subtitles/download' ||
       urlPath === '/api/proxy/image' ||
       urlPath === '/api/fonts/cjk' ||
       isTranscodeAsset
@@ -1974,6 +1980,92 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         candidates: [],
         notice: '自动匹配弹幕出错，可手动搜索或切换弹幕库',
       };
+    }
+  });
+
+  // 在线字幕搜索与代理转码（UTF-8）下载
+  app.get('/api/subtitles/search', async (req, reply) => {
+    const q = req.query as {
+      keyword?: string;
+      title?: string;
+      originalTitle?: string;
+      fileName?: string;
+      season?: string;
+      episode?: string;
+      tmdbId?: string;
+      mediaType?: string;
+      imdbId?: string;
+      provider?: string;
+      lang?: string;
+    };
+
+    const parsedSeason = Number.parseInt(q.season || '', 10);
+    const parsedEpisode = Number.parseInt(q.episode || '', 10);
+    const parsedTmdbId = Number.parseInt(q.tmdbId || '', 10);
+    const mediaType: TMDBMediaType | undefined =
+      q.mediaType === 'movie' || q.mediaType === 'tv' ? q.mediaType : undefined;
+    const provider: SubtitleProviderId =
+      q.provider === 'xunlei' || q.provider === 'opensubtitles' ? q.provider : 'all';
+    const lang: SubtitleLangFilter =
+      q.lang === 'zh-Hans' || q.lang === 'zh-Hant' || q.lang === 'bilingual' || q.lang === 'en'
+        ? q.lang
+        : 'all';
+
+    if (!q.keyword?.trim() && !q.title?.trim() && !q.fileName?.trim() && !q.imdbId?.trim()) {
+      return reply.code(400).send({ error: '请提供搜索关键词、片名或文件名' });
+    }
+
+    try {
+      return await subtitleService.search({
+        keyword: q.keyword,
+        title: q.title,
+        originalTitle: q.originalTitle,
+        fileName: q.fileName,
+        season: Number.isFinite(parsedSeason) ? parsedSeason : undefined,
+        episode: Number.isFinite(parsedEpisode) ? parsedEpisode : undefined,
+        tmdbId: Number.isFinite(parsedTmdbId) ? parsedTmdbId : undefined,
+        mediaType,
+        imdbId: q.imdbId,
+        provider,
+        lang,
+      });
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : '在线字幕搜索失败',
+      });
+    }
+  });
+
+  app.get('/api/subtitles/download', async (req, reply) => {
+    const q = req.query as {
+      url?: string;
+      format?: string;
+      name?: string;
+      lang?: string;
+    };
+    const rawUrl = (q.url || '').trim();
+    if (!rawUrl) {
+      return reply.code(400).send({ error: '缺少字幕地址参数 url' });
+    }
+    try {
+      const payload = await subtitleService.download({
+        url: rawUrl,
+        format: q.format,
+        fileName: q.name,
+        lang: q.lang,
+      });
+      reply.header('Content-Type', payload.contentType);
+      reply.header('Cache-Control', 'public, max-age=1800');
+      reply.header('Access-Control-Allow-Origin', '*');
+      reply.header(
+        'Content-Disposition',
+        `inline; filename*=UTF-8''${encodeURIComponent(payload.fileName)}`,
+      );
+      return reply.send(payload.text);
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : '字幕下载失败',
+      });
     }
   });
 

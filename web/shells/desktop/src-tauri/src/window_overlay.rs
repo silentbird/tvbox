@@ -14,6 +14,9 @@ pub struct OverlayRect {
 
 /// Convert logical CSS viewport bounds into physical client-area pixels clamped to
 /// `[0, client_w] x [0, client_h]` so the underlay HWND never overflows the host window.
+/// Expands by a 2px safety bleed on all sides (within client bounds) so sub-pixel HiDPI
+/// rounding between Chromium's CSS `clip-path` and Win32 physical coordinates can never
+/// expose a 1-2px transparent slit to desktop windows behind CineBox Desktop.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn compute_clamped_physical_rect(
     rect: &OverlayRect,
@@ -28,15 +31,20 @@ pub(crate) fn compute_clamped_physical_rect(
     } else {
         1.0
     };
-    let raw_left = (rect.x * dpr).round() as i32;
-    let raw_top = (rect.y * dpr).round() as i32;
-    let raw_right = ((rect.x + rect.width) * dpr).round() as i32;
-    let raw_bottom = ((rect.y + rect.height) * dpr).round() as i32;
+    const BLEED_PX: i32 = 2;
+    let raw_left = (rect.x * dpr).floor() as i32;
+    let raw_top = (rect.y * dpr).floor() as i32;
+    let raw_right = ((rect.x + rect.width) * dpr).ceil() as i32;
+    let raw_bottom = ((rect.y + rect.height) * dpr).ceil() as i32;
 
-    let left = raw_left.clamp(0, client_w);
-    let top = raw_top.clamp(0, client_h);
-    let right = raw_right.clamp(0, client_w);
-    let bottom = raw_bottom.clamp(0, client_h);
+    if raw_right <= 0 || raw_bottom <= 0 || raw_left >= client_w || raw_top >= client_h {
+        return None;
+    }
+
+    let left = (raw_left - BLEED_PX).clamp(0, client_w);
+    let top = (raw_top - BLEED_PX).clamp(0, client_h);
+    let right = (raw_right + BLEED_PX).clamp(0, client_w);
+    let bottom = (raw_bottom + BLEED_PX).clamp(0, client_h);
     let width = right - left;
     let height = bottom - top;
     if width <= 0 || height <= 0 {
@@ -45,9 +53,65 @@ pub(crate) fn compute_clamped_physical_rect(
     Some((left, top, width, height))
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AppliedOverlayState {
+    pub shown: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowPosPlan {
+    pub move_pos: bool,
+    pub resize: bool,
+    pub set_zorder: bool,
+    pub show_window: bool,
+    pub no_redraw: bool,
+}
+
+/// Decide the minimal Win32 `SetWindowPos` operations required so pure window drags never trigger
+/// redundant resize, Z-order churn, `ShowWindow`, or GDI redraw flashes on libmpv's DXGI surface.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn plan_window_pos_update(
+    prev: AppliedOverlayState,
+    next_x: i32,
+    next_y: i32,
+    next_w: i32,
+    next_h: i32,
+    force_zorder: bool,
+) -> Option<WindowPosPlan> {
+    let move_pos = !prev.shown || prev.x != next_x || prev.y != next_y;
+    let resize = !prev.shown || prev.width != next_w || prev.height != next_h;
+    let show_window = !prev.shown;
+    let set_zorder = !prev.shown || force_zorder;
+
+    if !move_pos && !resize && !show_window && !set_zorder {
+        return None;
+    }
+
+    // When already visible and size did not change (e.g. window drag or focus Z-order refresh),
+    // ask Windows not to invalidate/redraw the HWND client area so libmpv's DXGI swapchain keeps
+    // presenting seamlessly without any GDI flash.
+    let no_redraw = prev.shown && !resize;
+
+    Some(WindowPosPlan {
+        move_pos,
+        resize,
+        set_zorder,
+        show_window,
+        no_redraw,
+    })
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{compute_clamped_physical_rect, OverlayRect};
+    use super::{
+        compute_clamped_physical_rect, plan_window_pos_update, AppliedOverlayState, OverlayRect,
+    };
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicIsize, Ordering};
@@ -57,9 +121,10 @@ mod imp {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, IsWindowVisible,
-        RegisterClassW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT,
-        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WM_NCHITTEST,
-        WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        RegisterClassW, SetWindowPos, ShowWindow, HTTRANSPARENT, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+        SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     const CLASS_NAME: &str = "CineBoxMpvOverlayHost";
@@ -78,6 +143,9 @@ mod imp {
         match msg {
             // Never intercept mouse input; transparent WebView2 above handles all interactions
             WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+            // libmpv owns DXGI presentation; suppress GDI background erases to avoid black flashes
+            // while dragging or resizing the host window
+            WM_ERASEBKGND => 1,
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -87,7 +155,8 @@ mod imp {
             let hinstance = GetModuleHandleW(std::ptr::null());
             let class_name = to_wide(CLASS_NAME);
             let wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
+                // Omit CS_HREDRAW | CS_VREDRAW so moving/resizing does not force full GDI repaints
+                style: 0,
                 lpfnWndProc: Some(mpv_wnd_proc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
@@ -106,6 +175,7 @@ mod imp {
         parent_hwnd: AtomicIsize,
         mpv_hwnd: AtomicIsize,
         last_rect: Mutex<Option<OverlayRect>>,
+        applied: Mutex<AppliedOverlayState>,
     }
 
     impl WindowOverlay {
@@ -114,6 +184,7 @@ mod imp {
                 parent_hwnd: AtomicIsize::new(0),
                 mpv_hwnd: AtomicIsize::new(0),
                 last_rect: Mutex::new(None),
+                applied: Mutex::new(AppliedOverlayState::default()),
             }
         }
 
@@ -180,7 +251,22 @@ mod imp {
             }
         }
 
-        fn apply_bounds(&self, rect: &OverlayRect) {
+        fn hide_native(&self) {
+            let h = self.mpv_hwnd.load(Ordering::SeqCst);
+            if let Ok(mut applied) = self.applied.lock() {
+                if !applied.shown {
+                    return;
+                }
+                applied.shown = false;
+            }
+            if h != 0 {
+                unsafe {
+                    ShowWindow(h as HWND, SW_HIDE);
+                }
+            }
+        }
+
+        fn apply_bounds(&self, rect: &OverlayRect, force_zorder: bool) {
             let parent = self.parent_hwnd.load(Ordering::SeqCst);
             let h = self.mpv_hwnd.load(Ordering::SeqCst);
             if parent == 0 || h == 0 {
@@ -194,7 +280,7 @@ mod imp {
                     || IsWindowVisible(parent_hwnd) == 0
                     || IsIconic(parent_hwnd) != 0
                 {
-                    ShowWindow(mpv_hwnd, SW_HIDE);
+                    self.hide_native();
                     return;
                 }
 
@@ -205,7 +291,7 @@ mod imp {
                     bottom: 0,
                 };
                 if GetClientRect(parent_hwnd, &mut client_rect) == 0 {
-                    ShowWindow(mpv_hwnd, SW_HIDE);
+                    self.hide_native();
                     return;
                 }
 
@@ -214,7 +300,7 @@ mod imp {
                 let Some((left, top, width, height)) =
                     compute_clamped_physical_rect(rect, client_w, client_h)
                 else {
-                    ShowWindow(mpv_hwnd, SW_HIDE);
+                    self.hide_native();
                     return;
                 };
 
@@ -223,17 +309,57 @@ mod imp {
                     return;
                 }
 
-                // Place mpv_hwnd immediately behind parent_hwnd in Z-order at the exact screen rect
+                let prev = self.applied.lock().map(|g| *g).unwrap_or_default();
+                let Some(plan) =
+                    plan_window_pos_update(prev, origin.x, origin.y, width, height, force_zorder)
+                else {
+                    return;
+                };
+
+                let mut flags = SWP_NOACTIVATE;
+                if !plan.move_pos {
+                    flags |= SWP_NOMOVE;
+                }
+                if !plan.resize {
+                    flags |= SWP_NOSIZE;
+                } else {
+                    flags |= SWP_NOCOPYBITS;
+                }
+                if !plan.set_zorder {
+                    flags |= SWP_NOZORDER;
+                }
+                if plan.show_window {
+                    flags |= SWP_SHOWWINDOW;
+                }
+                if plan.no_redraw {
+                    flags |= SWP_NOREDRAW;
+                }
+
+                let insert_after = if plan.set_zorder {
+                    parent_hwnd
+                } else {
+                    std::ptr::null_mut()
+                };
+
                 SetWindowPos(
                     mpv_hwnd,
-                    parent_hwnd,
+                    insert_after,
                     origin.x,
                     origin.y,
                     width,
                     height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    flags,
                 );
-                ShowWindow(mpv_hwnd, SW_SHOWNA);
+
+                if let Ok(mut applied) = self.applied.lock() {
+                    *applied = AppliedOverlayState {
+                        shown: true,
+                        x: origin.x,
+                        y: origin.y,
+                        width,
+                        height,
+                    };
+                }
             }
         }
 
@@ -241,25 +367,20 @@ mod imp {
             if let Ok(mut guard) = self.last_rect.lock() {
                 *guard = Some(rect.clone());
             }
-            self.apply_bounds(rect);
+            self.apply_bounds(rect, false);
         }
 
-        pub fn sync_to_parent(&self) {
+        pub fn sync_to_parent(&self, force_zorder: bool) {
             let snapshot = self.last_rect.lock().ok().and_then(|g| g.clone());
             if let Some(rect) = snapshot {
-                self.apply_bounds(&rect);
+                self.apply_bounds(&rect, force_zorder);
             }
         }
 
         /// Temporarily hide the underlay (e.g. while host window is minimized) without clearing
         /// `last_rect`, so restoring the window snaps the video surface straight back.
         pub fn suspend(&self) {
-            let h = self.mpv_hwnd.load(Ordering::SeqCst);
-            if h != 0 {
-                unsafe {
-                    ShowWindow(h as HWND, SW_HIDE);
-                }
-            }
+            self.hide_native();
         }
 
         pub fn hide(&self) {
@@ -268,17 +389,15 @@ mod imp {
                     r.visible = false;
                 }
             }
-            let h = self.mpv_hwnd.load(Ordering::SeqCst);
-            if h != 0 {
-                unsafe {
-                    ShowWindow(h as HWND, SW_HIDE);
-                }
-            }
+            self.hide_native();
         }
 
         pub fn destroy(&self) {
             if let Ok(mut guard) = self.last_rect.lock() {
                 *guard = None;
+            }
+            if let Ok(mut applied) = self.applied.lock() {
+                *applied = AppliedOverlayState::default();
             }
             let h = self.mpv_hwnd.swap(0, Ordering::SeqCst);
             if h != 0 {
@@ -335,7 +454,7 @@ mod imp {
             }
         }
 
-        pub fn sync_to_parent(&self) {}
+        pub fn sync_to_parent(&self, _force_zorder: bool) {}
 
         pub fn suspend(&self) {}
 
@@ -366,7 +485,10 @@ impl Default for WindowOverlay {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_clamped_physical_rect, OverlayRect};
+    use super::{
+        compute_clamped_physical_rect, plan_window_pos_update, AppliedOverlayState, OverlayRect,
+        WindowPosPlan,
+    };
 
     #[test]
     fn clamps_hidpi_rect_within_client_bounds() {
@@ -380,7 +502,7 @@ mod tests {
         };
         assert_eq!(
             compute_clamped_physical_rect(&rect, 1920, 1080),
-            Some((36, 180, 1200, 675))
+            Some((34, 178, 1204, 679))
         );
     }
 
@@ -421,5 +543,42 @@ mod tests {
             visible: true,
         };
         assert_eq!(compute_clamped_physical_rect(&offscreen, 1280, 720), None);
+    }
+
+    #[test]
+    fn pure_drag_move_skips_resize_zorder_and_redraw() {
+        let prev = AppliedOverlayState {
+            shown: true,
+            x: 100,
+            y: 200,
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(
+            plan_window_pos_update(prev, 115, 210, 1280, 720, false),
+            Some(WindowPosPlan {
+                move_pos: true,
+                resize: false,
+                set_zorder: false,
+                show_window: false,
+                no_redraw: true,
+            })
+        );
+        // Identical geometry without focus change is a complete no-op
+        assert_eq!(
+            plan_window_pos_update(prev, 100, 200, 1280, 720, false),
+            None
+        );
+        // Focus gain refreshes Z-order without moving, resizing, or redrawing
+        assert_eq!(
+            plan_window_pos_update(prev, 100, 200, 1280, 720, true),
+            Some(WindowPosPlan {
+                move_pos: false,
+                resize: false,
+                set_zorder: true,
+                show_window: false,
+                no_redraw: true,
+            })
+        );
     }
 }

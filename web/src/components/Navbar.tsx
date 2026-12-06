@@ -24,6 +24,7 @@ export function Navbar() {
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const isSearchPage = pathname === '/search';
+  const isWideCinemaPage = pathname.startsWith('/play') || pathname.startsWith('/live/watch');
 
   useEffect(() => {
     setMobileSearchOpen(false);
@@ -65,7 +66,11 @@ export function Navbar() {
 
   return (
     <header className="safe-top sticky top-0 z-40 border-b border-white/8 bg-[#0b0c10]/88 backdrop-blur-xl">
-      <div className="mx-auto flex h-14 max-w-[1440px] items-center gap-3 px-4 sm:h-15 sm:px-6">
+      <div
+        className={`mx-auto flex h-14 items-center gap-3 px-4 sm:h-15 sm:px-6 ${
+          isWideCinemaPage ? 'max-w-[1440px] xl:max-w-[min(96vw,2360px)]' : 'max-w-[1440px]'
+        }`}
+      >
         <Link to="/" className="flex min-w-0 items-center gap-2.5 text-white">
           <BrandLogo className="h-8 w-8 shrink-0" />
           <span className="max-w-[160px] truncate text-base font-semibold tracking-tight">

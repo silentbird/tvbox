@@ -35,7 +35,8 @@
       'html.cinebox-mpv-active, html.cinebox-mpv-active body, html[data-cinebox-mpv-active="true"], html[data-cinebox-mpv-active="true"] body { background: transparent !important; background-color: transparent !important; }\n' +
       '#cinebox-desktop-opaque-backdrop { position: fixed; inset: 0; z-index: -1; pointer-events: none; background-color: #0b0c10; display: none; }\n' +
       'html.cinebox-mpv-active #cinebox-desktop-opaque-backdrop, html[data-cinebox-mpv-active="true"] #cinebox-desktop-opaque-backdrop { display: block; }\n' +
-      'html.cinebox-mpv-active header, html[data-cinebox-mpv-active="true"] header { background-color: #0b0c10 !important; }';
+      'html.cinebox-mpv-active header, html[data-cinebox-mpv-active="true"] header { background-color: #0b0c10 !important; }\n' +
+      'html.cinebox-mpv-active :fullscreen, html.cinebox-mpv-active :fullscreen::backdrop, html[data-cinebox-mpv-active="true"] :fullscreen, html[data-cinebox-mpv-active="true"] :fullscreen::backdrop { background: transparent !important; background-color: transparent !important; }';
     (document.head || document.documentElement).appendChild(style);
   }
 
@@ -190,6 +191,12 @@
     selectSub: function (id) {
       return tauriInvoke('mpv_select_sub', { id: Number(id) || 0 });
     },
+    addSub: function (url, title) {
+      return tauriInvoke('mpv_add_sub', {
+        url: String(url || ''),
+        title: typeof title === 'string' && title.trim() ? title.trim() : null,
+      });
+    },
     setBounds: function (rect) {
       var r = {
         x: Number((rect && rect.x) || 0),
@@ -201,10 +208,16 @@
       };
       var vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
       var vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
-      var x1 = Math.max(0, Math.min(vw, Math.round(r.x)));
-      var y1 = Math.max(0, Math.min(vh, Math.round(r.y)));
-      var x2 = Math.max(0, Math.min(vw, Math.round(r.x + r.width)));
-      var y2 = Math.max(0, Math.min(vh, Math.round(r.y + r.height)));
+      // Inset non-edge sides by 1px inside the stage border so the cutout sits strictly inside
+      // the underlying mpv_hwnd (which bleeds +2px outward), eliminating HiDPI sub-pixel slits.
+      var rawX1 = Math.ceil(r.x);
+      var rawY1 = Math.ceil(r.y);
+      var rawX2 = Math.floor(r.x + r.width);
+      var rawY2 = Math.floor(r.y + r.height);
+      var x1 = Math.max(0, Math.min(vw, rawX1 > 0 ? rawX1 + 1 : rawX1));
+      var y1 = Math.max(0, Math.min(vh, rawY1 > 0 ? rawY1 + 1 : rawY1));
+      var x2 = Math.max(0, Math.min(vw, rawX2 < vw ? rawX2 - 1 : rawX2));
+      var y2 = Math.max(0, Math.min(vh, rawY2 < vh ? rawY2 - 1 : rawY2));
       var hasHole = r.visible && x2 > x1 && y2 > y1;
       setMpvStageActive(hasHole, hasHole ? { x1: x1, y1: y1, x2: x2, y2: y2 } : null);
       return tauriInvoke('mpv_set_bounds', { rect: r });
