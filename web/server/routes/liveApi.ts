@@ -23,8 +23,8 @@ function isWebPlatform(v: string): v is WebLivePlatform {
   return v === 'bilibili' || v === 'huya' || v === 'douyu' || v === 'douyin';
 }
 
-function isDanmakuPlatform(v: string): v is 'bilibili' | 'huya' | 'douyu' {
-  return v === 'bilibili' || v === 'huya' || v === 'douyu';
+function isDanmakuPlatform(v: string): v is WebLivePlatform {
+  return v === 'bilibili' || v === 'huya' || v === 'douyu' || v === 'douyin';
 }
 
 function isLivePlatform(v: string): v is LivePlatform {
@@ -121,14 +121,14 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  // 实时弹幕 SSE 流（后端共享连接，支持 B 站 / 虎牙 / 斗鱼）
+  // 实时弹幕 SSE 流（后端共享连接，支持 B 站 / 虎牙 / 斗鱼 / 抖音）
   app.get<{
     Querystring: { platform?: string; roomId?: string };
   }>('/api/live/danmaku/stream', async (req, reply) => {
     const platform = (req.query.platform || '').toLowerCase();
     const roomId = (req.query.roomId || '').trim();
     if (!isDanmakuPlatform(platform) || !roomId) {
-      reply.code(400).send({ error: '暂仅支持 bilibili / huya / douyu 实时弹幕' });
+      reply.code(400).send({ error: '暂仅支持 bilibili / huya / douyu / douyin 实时弹幕' });
       return;
     }
 
@@ -149,7 +149,10 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     const unsubscribe = liveDanmakuHub.subscribe(
       platform,
       roomId,
-      () => store.getLiveSettings().bilibiliCookie,
+      () =>
+        platform === 'douyin'
+          ? store.getLiveSettings().douyinCookie
+          : store.getLiveSettings().bilibiliCookie,
       ev => writeEvent(ev),
     );
 

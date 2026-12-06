@@ -26,6 +26,7 @@ import { PipMiniHud, PipStagePlaceholder } from './PipMiniHud';
 import { loadAVPlayer } from '../lib/loadAvPlayer';
 import { isMobileDevice } from '../lib/mobile';
 import {
+  getDesktopMiniWindow,
   getEmbeddedNativePlayer,
   type EmbeddedNativePlayerBounds,
 } from '../lib/nativeShellBridge';
@@ -815,7 +816,10 @@ export function UnifiedPlayerView({
       }
     },
     title,
-    disabled: isEmbeddedNativeEngine(engine),
+    transparentBackdrop: engine === 'mpv',
+    disabled:
+      isEmbeddedNativeEngine(engine) &&
+      !(engine === 'mpv' && Boolean(getDesktopMiniWindow())),
     onNotice: msg => showToast(msg, 3000),
   });
 
@@ -1591,7 +1595,12 @@ export function UnifiedPlayerView({
       switch (ev.type) {
         case 'time': {
           const sec = extractMpvNumber(ev.payload, ['currentTime', 'time', 'sec', 'value']);
-          const dur = extractMpvNumber(ev.payload, ['duration']) ?? durationRef.current;
+          const payloadDur =
+            ev.payload && typeof ev.payload === 'object'
+              ? extractMpvNumber(ev.payload, ['duration'])
+              : null;
+          const dur =
+            payloadDur !== null && payloadDur > 0 ? payloadDur : durationRef.current;
           if (sec !== null) {
             reportTime(sec, dur);
             if (!pausedRef.current && !hasStartedPlaybackRef.current && sec > 0.1) {
@@ -1621,6 +1630,11 @@ export function UnifiedPlayerView({
           break;
         }
         case 'ready': {
+          const readyDur =
+            ev.payload && typeof ev.payload === 'object'
+              ? extractMpvNumber(ev.payload, ['duration'])
+              : null;
+          if (readyDur !== null && readyDur > 0) setDuration(readyDur);
           setLoading(false);
           setHasStartedPlayback(true);
           callbacksRef.current.onReady?.();
@@ -2281,12 +2295,13 @@ export function UnifiedPlayerView({
     return () => window.clearInterval(timer);
   }, [engine, url]);
 
-  // 内嵌原生引擎（Windows libmpv / iOS 双内核）窗口几何位置与可见性同步（ResizeObserver + 滚动/全屏/旋转）
+  // 内嵌原生引擎（Windows libmpv / iOS 双内核）窗口几何位置与可见性同步（ResizeObserver + 滚动/全屏/旋转/桌面小窗）
   useEffect(() => {
     if (!isEmbeddedNativeEngine(engine)) return;
     const embedded = getEmbeddedNativePlayer();
-    const stage = stageRef.current;
-    if (!embedded || !stage) return;
+    const targetEl =
+      pipMode === 'desktop-mini' ? (mediaHostRef.current ?? stageRef.current) : stageRef.current;
+    if (!embedded || !targetEl) return;
 
     let rafId = 0;
     let settleTimer: number | null = null;
@@ -2294,10 +2309,10 @@ export function UnifiedPlayerView({
 
     const pushBounds = (forceHide = false) => {
       const dpr = window.devicePixelRatio || 1;
-      const rect = stage.getBoundingClientRect();
+      const rect = targetEl.getBoundingClientRect();
       const visible = !forceHide && !document.hidden && rect.width > 0 && rect.height > 0;
-      const isFixed = isWebFullscreen && !isFullscreen;
-      const rotationDeg = isFixed ? webFs.rotationDeg : 0;
+      const isFixed = (isWebFullscreen && !isFullscreen) || pipMode === 'desktop-mini';
+      const rotationDeg = isWebFullscreen && !isFullscreen ? webFs.rotationDeg : 0;
       const next: EmbeddedNativePlayerBounds = visible
         ? {
             x: Math.round(rect.left),
@@ -2346,7 +2361,7 @@ export function UnifiedPlayerView({
     };
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
-    ro?.observe(stage);
+    ro?.observe(targetEl);
     window.addEventListener('resize', scheduleSync, { passive: true });
     window.addEventListener('orientationchange', scheduleSync, { passive: true });
     window.visualViewport?.addEventListener('resize', scheduleSync, { passive: true });
@@ -2355,7 +2370,7 @@ export function UnifiedPlayerView({
     document.addEventListener('visibilitychange', onVisibility);
 
     pushBounds(false);
-    // 全屏/旋转过渡动画结束后补一次精准对齐
+    // 全屏/旋转/桌面小窗过渡动画结束后补一次精准对齐
     settleTimer = window.setTimeout(() => pushBounds(false), 260);
 
     return () => {
@@ -2369,7 +2384,16 @@ export function UnifiedPlayerView({
       document.removeEventListener('visibilitychange', onVisibility);
       pushBounds(true);
     };
-  }, [engine, isWebFullscreen, isFullscreen, webFs.rotationDeg, webFs.entered, webFs.viewport.width, webFs.viewport.height]);
+  }, [
+    engine,
+    pipMode,
+    isWebFullscreen,
+    isFullscreen,
+    webFs.rotationDeg,
+    webFs.entered,
+    webFs.viewport.width,
+    webFs.viewport.height,
+  ]);
 
   // 统一弹幕 Canvas 渲染层（在 Native <video> 与 WASM <canvas> 上 100% 一致）
   const sortedDanmaku = useMemo(
@@ -2763,6 +2787,10 @@ export function UnifiedPlayerView({
   const toggleWebFullscreen = useCallback(() => {
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => {});
+      if (!webFs.active) {
+        webFs.enter();
+      }
+      return;
     }
     webFs.toggle();
   }, [webFs]);
@@ -2786,21 +2814,27 @@ export function UnifiedPlayerView({
       return;
     }
 
-    if (webFs.active) {
-      webFs.exit();
-      return;
-    }
-
     // 移动端统一走网页模拟横屏全屏（带动画、弹幕、外挂字幕与水平重力感应旋转），绝不调起丑陋的系统原生播放器
     if (isMobileDevice()) {
-      webFs.enter();
+      if (webFs.active) {
+        webFs.exit();
+      } else {
+        webFs.enter();
+      }
       return;
     }
 
     if (typeof el.requestFullscreen === 'function') {
+      if (webFs.active) {
+        webFs.exit();
+      }
       void el.requestFullscreen().catch(() => {
         webFs.enter();
       });
+      return;
+    }
+    if (webFs.active) {
+      webFs.exit();
       return;
     }
     webFs.enter();
@@ -2815,6 +2849,11 @@ export function UnifiedPlayerView({
     const onFs = () => {
       const active = Boolean(document.fullscreenElement);
       setIsFullscreen(active);
+      if (active) {
+        document.documentElement.dataset.cineboxNativeFullscreen = 'true';
+      } else {
+        delete document.documentElement.dataset.cineboxNativeFullscreen;
+      }
       if (!active) {
         try {
           orientation?.unlock?.();
@@ -2826,6 +2865,7 @@ export function UnifiedPlayerView({
     document.addEventListener('fullscreenchange', onFs);
     return () => {
       document.removeEventListener('fullscreenchange', onFs);
+      delete document.documentElement.dataset.cineboxNativeFullscreen;
     };
   }, []);
 
@@ -3173,9 +3213,13 @@ export function UnifiedPlayerView({
   const handleMouseStageDoubleClick = useCallback(
     (e: React.MouseEvent<HTMLElement>) => {
       if (isTouchSynthesizedMouseEvent(e)) return;
+      if (isWebFullscreen && !isFullscreen) {
+        webFs.exit();
+        return;
+      }
       toggleFullscreen();
     },
-    [toggleFullscreen, isTouchSynthesizedMouseEvent],
+    [isFullscreen, isWebFullscreen, isTouchSynthesizedMouseEvent, toggleFullscreen, webFs],
   );
 
   const computeScrubFromClientPoint = useCallback((clientX: number, clientY: number) => {
@@ -3562,8 +3606,8 @@ export function UnifiedPlayerView({
         />
       )}
 
-      {/* Document PiP 置顶小窗内的迷你播控与字幕（通过 Portal 挂载，React 事件完整可用） */}
-      {pipMode === 'document' &&
+      {/* Document PiP / CineBox Desktop 原生置顶小窗内的迷你播控与字幕（通过 Portal 挂载，React 事件完整可用） */}
+      {(pipMode === 'document' || pipMode === 'desktop-mini') &&
         pipHudContainer &&
         createPortal(
           <PipMiniHud
@@ -3576,6 +3620,7 @@ export function UnifiedPlayerView({
             danmakuEnabled={danmakuEnabled}
             hasDanmaku={sortedDanmaku.length > 0}
             pipWindow={pipWindow}
+            desktopMini={pipMode === 'desktop-mini'}
             onTogglePlay={togglePlay}
             onToggleMute={toggleMute}
             onVolumeChange={v => {
@@ -3593,7 +3638,7 @@ export function UnifiedPlayerView({
         )}
 
       {/* 原生外挂文本字幕层 */}
-      {activeCueText && pipMode !== 'document' && (
+      {activeCueText && pipMode !== 'document' && pipMode !== 'desktop-mini' && (
         <div
           className={`pointer-events-none absolute inset-x-4 z-10 flex justify-center text-center transition-[bottom] duration-200 sm:inset-x-6 ${
             controlsVisible || paused ? 'bottom-16 sm:bottom-16' : 'bottom-4 sm:bottom-8'
@@ -3938,9 +3983,13 @@ export function UnifiedPlayerView({
                 }}
                 onClick={e => {
                   e.stopPropagation();
-                  toggleFullscreen();
+                  if (isWebFullscreen && !isFullscreen) {
+                    webFs.exit();
+                  } else {
+                    toggleFullscreen();
+                  }
                 }}
-                aria-label="退出全屏"
+                aria-label={isWebFullscreen && !isFullscreen ? '退出窗口内全屏' : '退出全屏'}
                 className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/35 text-zinc-100 backdrop-blur-xs transition-colors hover:bg-white/15 ${
                   controlsVisible || paused ? 'pointer-events-auto' : 'pointer-events-none'
                 }`}
@@ -4480,8 +4529,8 @@ export function UnifiedPlayerView({
             <button
               type="button"
               onClick={toggleWebFullscreen}
-              title={isWebFullscreen ? '退出网页全屏 (W)' : '网页全屏 (W)'}
-              aria-label="网页全屏"
+              title={isWebFullscreen ? '退出窗口内全屏 (W / Esc)' : '窗口内全屏 (W)'}
+              aria-label={isWebFullscreen ? '退出窗口内全屏' : '窗口内全屏'}
               className={`hidden h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors sm:inline-flex ${
                 isWebFullscreen
                   ? 'bg-white/12 text-amber-300'
@@ -4494,11 +4543,11 @@ export function UnifiedPlayerView({
             <button
               type="button"
               onClick={toggleFullscreen}
-              title="全屏 (F)"
+              title={isFullscreen || (isMobileDevice() && isWebFullscreen) ? '退出全屏 (F)' : '全屏 (F)'}
               aria-label="全屏"
               className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-zinc-200 transition-colors hover:bg-white/10 hover:text-white sm:h-7 sm:w-7"
             >
-              {isFullscreen || isWebFullscreen ? (
+              {isFullscreen || (isMobileDevice() && isWebFullscreen) ? (
                 <Minimize className="h-4 w-4" strokeWidth={1.5} />
               ) : (
                 <Maximize className="h-4 w-4" strokeWidth={1.5} />

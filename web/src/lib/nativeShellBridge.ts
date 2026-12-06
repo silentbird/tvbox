@@ -82,6 +82,24 @@ export interface ShellUpdaterApi {
   onEvent(cb: (ev: ShellUpdaterEvent) => void): () => void;
 }
 
+export type DesktopResizeDirection =
+  | 'North'
+  | 'South'
+  | 'East'
+  | 'West'
+  | 'NorthEast'
+  | 'NorthWest'
+  | 'SouthEast'
+  | 'SouthWest';
+
+export interface DesktopMiniWindowApi {
+  enter(opts?: { width?: number; height?: number }): Promise<boolean>;
+  exit(): Promise<boolean>;
+  setAlwaysOnTop(alwaysOnTop: boolean): Promise<boolean>;
+  startDragging(): Promise<void>;
+  startResizeDragging(direction: DesktopResizeDirection): Promise<void>;
+}
+
 export interface CineBoxDesktopBridge {
   version: string;
   platform: 'windows';
@@ -92,6 +110,7 @@ export interface CineBoxDesktopBridge {
     slot?: number;
   }): Promise<{ ok: boolean; proxyUrl?: string }>;
   mpv: DesktopMpvApi;
+  miniWindow?: DesktopMiniWindowApi;
   updater?: ShellUpdaterApi;
   openExternalUrl?(url: string): Promise<boolean> | void;
   openServerSettings(): Promise<void>;
@@ -257,6 +276,14 @@ export function getDesktopShell(): CineBoxDesktopBridge | null {
   const bridge = window.__CINEBOX_DESKTOP__;
   if (!bridge || bridge.platform !== 'windows') return null;
   return bridge;
+}
+
+export function getDesktopMiniWindow(): DesktopMiniWindowApi | null {
+  const desktop = getDesktopShell();
+  if (!desktop?.miniWindow || typeof desktop.miniWindow.enter !== 'function') {
+    return null;
+  }
+  return desktop.miniWindow;
 }
 
 export function getAndroidShell(): CineBoxAndroidBridge | null {

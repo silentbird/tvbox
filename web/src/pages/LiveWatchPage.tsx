@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -9,6 +9,7 @@ import {
   Bookmark,
   Check,
   ChevronUp,
+  ChevronsLeft,
   ChevronsRight,
   Clock,
   Copy,
@@ -17,6 +18,7 @@ import {
   MessageSquare,
   MessageSquareOff,
   Minimize2,
+  Monitor,
   PanelRightClose,
   PanelRightOpen,
   Pause,
@@ -122,6 +124,7 @@ export function LiveWatchPage() {
   const [reloading, setReloading] = useState(false);
 
   const [theaterMode, setTheaterMode] = useState(false);
+  const [webFsChatOpen, setWebFsChatOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
   const [activePopover, setActivePopover] = useState<'quality' | 'line' | null>(null);
@@ -206,8 +209,13 @@ export function LiveWatchPage() {
 
   // Subscribe live danmaku via SSE
   useEffect(() => {
-    if (platform !== 'bilibili' && platform !== 'huya' && platform !== 'douyu') {
-      setDanmakuStatus(platform === 'douyin' ? '抖音暂不支持弹幕' : '该来源无弹幕');
+    if (
+      platform !== 'bilibili' &&
+      platform !== 'huya' &&
+      platform !== 'douyu' &&
+      platform !== 'douyin'
+    ) {
+      setDanmakuStatus('该来源无弹幕');
       return;
     }
     const targetRoomId = resolved?.roomId || roomId;
@@ -357,7 +365,35 @@ export function LiveWatchPage() {
     onEnter: () => revealHud(3600),
     onExit: () => revealHud(2600),
   });
+  const isWebFullscreen = webFs.active && !isFullscreen;
   const isAnyFullscreen = isFullscreen || webFs.active;
+  const showWebFsChat = isWebFullscreen && !webFs.isRotated && webFsChatOpen;
+  const effectiveStageStyle = useMemo<CSSProperties | undefined>(() => {
+    if (!isWebFullscreen) return undefined;
+    if (webFs.isRotated) return webFs.stageStyle;
+    return {
+      ...webFs.stageStyle,
+      ...(showWebFsChat
+        ? {
+            right: '344px',
+            width: 'calc(100vw - 344px)',
+          }
+        : {}),
+      transition:
+        'width 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out',
+    };
+  }, [isWebFullscreen, showWebFsChat, webFs.isRotated, webFs.stageStyle]);
+
+  const handleWebFullscreen = useCallback(() => {
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+      if (!webFs.active) {
+        webFs.enter();
+      }
+      return;
+    }
+    webFs.toggle();
+  }, [webFs]);
 
   const handleFullscreen = useCallback(() => {
     const el = stageContainerRef.current;
@@ -376,19 +412,26 @@ export function LiveWatchPage() {
       }
       return;
     }
-    if (webFs.active) {
-      webFs.exit();
-      return;
-    }
     // 移动端统一使用带弹幕与水平重力感应旋转的网页模拟横屏全屏，不调起原生播放器
     if (isMobileDevice()) {
-      webFs.enter();
+      if (webFs.active) {
+        webFs.exit();
+      } else {
+        webFs.enter();
+      }
       return;
     }
     if (typeof el.requestFullscreen === 'function') {
+      if (webFs.active) {
+        webFs.exit();
+      }
       void el.requestFullscreen().catch(() => {
         webFs.enter();
       });
+      return;
+    }
+    if (webFs.active) {
+      webFs.exit();
       return;
     }
     webFs.enter();
@@ -450,8 +493,14 @@ export function LiveWatchPage() {
         revealHud();
       } else if (key === 'f') {
         handleFullscreen();
+      } else if (key === 'w') {
+        if (!isPip) handleWebFullscreen();
       } else if (key === 't') {
-        setTheaterMode(v => !v);
+        if (isWebFullscreen && !webFs.isRotated) {
+          setWebFsChatOpen(v => !v);
+        } else {
+          setTheaterMode(v => !v);
+        }
       } else if (key === 'd') {
         setShowStageDanmaku(v => !v);
         revealHud();
@@ -462,7 +511,16 @@ export function LiveWatchPage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [canPip, handleFullscreen, handleTogglePip, revealHud]);
+  }, [
+    canPip,
+    handleFullscreen,
+    handleTogglePip,
+    handleWebFullscreen,
+    isPip,
+    isWebFullscreen,
+    revealHud,
+    webFs.isRotated,
+  ]);
 
   const meta = PLATFORM_META[platform] || PLATFORM_META.direct;
   const currentRef = {
@@ -539,16 +597,19 @@ export function LiveWatchPage() {
   return (
     <LiveShell
       fullBleed
+      leftSlot={
+        <button
+          type="button"
+          onClick={() => navigate('/live')}
+          title="返回直播大厅"
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#171a24] px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/15 hover:bg-[#202433] hover:text-white"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
+          <span>返回</span>
+        </button>
+      }
       rightSlot={
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => navigate('/live')}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#171a24] px-2.5 text-xs text-zinc-200 transition-colors hover:border-white/15 hover:bg-[#202433]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.6} />
-            <span>大厅</span>
-          </button>
           <button
             type="button"
             onClick={() => {
@@ -615,7 +676,7 @@ export function LiveWatchPage() {
           {/* 直播画布舞台：桌面端 flex-1 铺满视口剩余高度不裁底栏，手机端 16:9 吸顶；全屏态丝滑旋转铺满 */}
           <div
             ref={stageContainerRef}
-            style={webFs.active && !isFullscreen ? webFs.stageStyle : undefined}
+            style={effectiveStageStyle}
             onMouseMove={() => revealHud(2800)}
             onMouseLeave={() => {
               if (!pinnedHud) setHudVisible(false);
@@ -633,6 +694,10 @@ export function LiveWatchPage() {
             onDoubleClick={e => {
               const target = e.target as HTMLElement;
               if (target.closest('[data-hud-interactive="true"]')) return;
+              if (isWebFullscreen) {
+                webFs.exit();
+                return;
+              }
               handleFullscreen();
             }}
             className={
@@ -703,8 +768,8 @@ export function LiveWatchPage() {
               />
             )}
 
-            {/* Document PiP 置顶小窗内的精简直播播控 */}
-            {pipMode === 'document' &&
+            {/* Document PiP / CineBox Desktop 原生置顶小窗内的精简直播播控 */}
+            {(pipMode === 'document' || pipMode === 'desktop-mini') &&
               pipHudContainer &&
               createPortal(
                 <PipMiniHud
@@ -715,6 +780,7 @@ export function LiveWatchPage() {
                   volume={volume / 100}
                   danmakuEnabled={showStageDanmaku}
                   pipWindow={pipWindow}
+                  desktopMini={pipMode === 'desktop-mini'}
                   isLive={Boolean(resolved?.isLive)}
                   reloading={reloading}
                   onTogglePlay={() => setPaused(p => !p)}
@@ -744,8 +810,14 @@ export function LiveWatchPage() {
                   <button
                     type="button"
                     data-hud-interactive="true"
-                    onClick={handleFullscreen}
-                    aria-label="退出全屏"
+                    onClick={() => {
+                      if (isWebFullscreen) {
+                        webFs.exit();
+                      } else {
+                        handleFullscreen();
+                      }
+                    }}
+                    aria-label={isWebFullscreen ? '退出窗口内全屏' : '退出全屏'}
                     className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/12 bg-[#0a0c10]/65 text-zinc-100 backdrop-blur-md transition-colors hover:bg-white/15 ${
                       effectiveHudVisible ? 'pointer-events-auto' : 'pointer-events-none'
                     }`}
@@ -818,6 +890,30 @@ export function LiveWatchPage() {
                 )}
               </div>
             </div>
+
+            {/* 窗口内全屏态：右侧边缘可展开/收起实时弹幕区拉手 */}
+            {isWebFullscreen && !webFs.isRotated && (
+              <button
+                type="button"
+                data-hud-interactive="true"
+                onClick={e => {
+                  e.stopPropagation();
+                  setWebFsChatOpen(v => !v);
+                }}
+                onDoubleClick={e => e.stopPropagation()}
+                aria-label={webFsChatOpen ? '收起右侧弹幕区' : '展开右侧弹幕区'}
+                title={webFsChatOpen ? '收起右侧弹幕区 (T)' : '展开右侧弹幕区 (T)'}
+                className={`group/tab absolute right-0 top-1/2 z-30 hidden h-20 w-5 -translate-y-1/2 items-center justify-center rounded-l-xl border border-r-0 border-white/14 bg-[#10121a]/75 text-zinc-300 shadow-lg backdrop-blur-md transition-all duration-200 hover:w-6 hover:border-amber-400/45 hover:bg-[#171a24]/95 hover:text-amber-300 md:flex ${
+                  effectiveHudVisible || webFsChatOpen ? 'opacity-100' : 'opacity-30 hover:opacity-100'
+                }`}
+              >
+                {webFsChatOpen ? (
+                  <ChevronsRight className="h-3.5 w-3.5" strokeWidth={2} />
+                ) : (
+                  <ChevronsLeft className="h-3.5 w-3.5" strokeWidth={2} />
+                )}
+              </button>
+            )}
 
             {/* 底部悬浮磨砂播控 HUD（全屏态同样内嵌可用） */}
             <div
@@ -1085,20 +1181,42 @@ export function LiveWatchPage() {
 
                   <div className="mx-0.5 hidden h-4 w-px bg-white/12 sm:block" />
 
-                  {/* 剧场模式（桌面端一键收起/展开右侧弹幕栏） */}
-                  {!isAnyFullscreen && (
+                  {/* 剧场模式 / 窗口内全屏右侧弹幕区展开收起 */}
+                  {(!isAnyFullscreen || (isWebFullscreen && !webFs.isRotated)) && (
                     <button
                       type="button"
-                      onClick={() => setTheaterMode(v => !v)}
-                      aria-label={theaterMode ? '展开右侧弹幕栏' : '剧场模式（收起弹幕栏）'}
-                      title={theaterMode ? '展开右侧弹幕栏 (T)' : '剧场模式：收起右侧弹幕栏 (T)'}
-                      className={`hidden h-8 w-8 items-center justify-center rounded-lg transition-colors lg:inline-flex ${
-                        theaterMode
+                      onClick={() => {
+                        if (isWebFullscreen && !webFs.isRotated) {
+                          setWebFsChatOpen(v => !v);
+                        } else {
+                          setTheaterMode(v => !v);
+                        }
+                      }}
+                      aria-label={
+                        isWebFullscreen
+                          ? webFsChatOpen
+                            ? '收起右侧弹幕区'
+                            : '展开右侧弹幕区'
+                          : theaterMode
+                            ? '展开右侧弹幕栏'
+                            : '剧场模式（收起弹幕栏）'
+                      }
+                      title={
+                        isWebFullscreen
+                          ? webFsChatOpen
+                            ? '收起右侧弹幕区 (T)'
+                            : '展开右侧弹幕区 (T)'
+                          : theaterMode
+                            ? '展开右侧弹幕栏 (T)'
+                            : '剧场模式：收起右侧弹幕栏 (T)'
+                      }
+                      className={`hidden h-8 w-8 items-center justify-center rounded-lg transition-colors md:inline-flex ${
+                        (isWebFullscreen ? webFsChatOpen : theaterMode)
                           ? 'bg-amber-400/18 text-amber-300'
                           : 'text-zinc-200 hover:bg-white/10 hover:text-white'
                       }`}
                     >
-                      {theaterMode ? (
+                      {(isWebFullscreen ? !webFsChatOpen : theaterMode) ? (
                         <PanelRightOpen className="h-4 w-4" strokeWidth={1.75} />
                       ) : (
                         <PanelRightClose className="h-4 w-4" strokeWidth={1.75} />
@@ -1123,15 +1241,34 @@ export function LiveWatchPage() {
                     </button>
                   )}
 
+                  {/* 窗口内全屏（铺满当前窗口，不占满整个显示器） */}
+                  <button
+                    type="button"
+                    onClick={handleWebFullscreen}
+                    aria-label={isWebFullscreen ? '退出窗口内全屏' : '窗口内全屏'}
+                    title={isWebFullscreen ? '退出窗口内全屏 (W / Esc)' : '窗口内全屏 (W)'}
+                    className={`hidden h-8 w-8 items-center justify-center rounded-lg transition-colors sm:inline-flex ${
+                      isWebFullscreen
+                        ? 'bg-amber-400/18 text-amber-300'
+                        : 'text-zinc-200 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    <Monitor className="h-4 w-4" strokeWidth={1.75} />
+                  </button>
+
                   {/* 全屏 */}
                   <button
                     type="button"
                     onClick={handleFullscreen}
-                    aria-label={isAnyFullscreen ? '退出全屏' : '全屏'}
-                    title={isAnyFullscreen ? '退出全屏 (F)' : '全屏播放 (F)'}
+                    aria-label={isFullscreen || (isMobileDevice() && isWebFullscreen) ? '退出全屏' : '全屏'}
+                    title={
+                      isFullscreen || (isMobileDevice() && isWebFullscreen)
+                        ? '退出全屏 (F)'
+                        : '全屏播放 (F)'
+                    }
                     className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-100 transition-colors hover:bg-white/10"
                   >
-                    {isAnyFullscreen ? (
+                    {isFullscreen || (isMobileDevice() && isWebFullscreen) ? (
                       <Minimize2 className="h-4 w-4" strokeWidth={1.8} />
                     ) : (
                       <Maximize2 className="h-4 w-4" strokeWidth={1.8} />
@@ -1252,9 +1389,15 @@ export function LiveWatchPage() {
           </div>
         </section>
 
-        {/* 右侧：重构后的导播级实时弹幕面板 */}
-        {!theaterMode && (
-          <aside className="flex h-[calc(100dvh-390px)] min-h-[280px] flex-col overflow-hidden bg-[#0f1117] lg:h-full lg:min-h-0">
+        {/* 右侧：重构后的导播级实时弹幕面板（支持窗口内全屏态右侧展开停靠） */}
+        {(!theaterMode || showWebFsChat) && (
+          <aside
+            className={
+              showWebFsChat
+                ? 'fixed inset-y-0 right-0 z-[61] hidden w-[344px] flex-col overflow-hidden border-l border-white/[0.08] bg-[#0f1117] shadow-2xl shadow-black/70 md:flex'
+                : 'flex h-[calc(100dvh-390px)] min-h-[280px] flex-col overflow-hidden bg-[#0f1117] lg:h-full lg:min-h-0'
+            }
+          >
             {/* 弹幕顶栏：连接状态 + 弹幕速率 + 外观/收起 */}
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] px-3 py-2.5">
               <div className="flex min-w-0 items-center gap-2">
@@ -1305,10 +1448,18 @@ export function LiveWatchPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTheaterMode(true)}
-                  title="收起弹幕栏（进入剧场模式 T）"
+                  onClick={() => {
+                    if (showWebFsChat) {
+                      setWebFsChatOpen(false);
+                    } else {
+                      setTheaterMode(true);
+                    }
+                  }}
+                  title={showWebFsChat ? '收起右侧弹幕区 (T)' : '收起弹幕栏（进入剧场模式 T）'}
                   aria-label="收起弹幕栏"
-                  className="hidden h-7 w-7 items-center justify-center rounded-md border border-transparent text-zinc-400 transition-colors hover:bg-white/[0.07] hover:text-zinc-100 lg:inline-flex"
+                  className={`h-7 w-7 items-center justify-center rounded-md border border-transparent text-zinc-400 transition-colors hover:bg-white/[0.07] hover:text-zinc-100 ${
+                    showWebFsChat ? 'inline-flex' : 'hidden lg:inline-flex'
+                  }`}
                 >
                   <ChevronsRight className="h-3.5 w-3.5" strokeWidth={1.8} />
                 </button>
@@ -1592,7 +1743,7 @@ export function LiveWatchPage() {
       </div>
 
       {toast && (
-        <div className="safe-toast-play fixed left-1/2 z-50 -translate-x-1/2 rounded-lg border border-amber-400/30 bg-[#14161f]/95 px-3.5 py-2 text-xs text-zinc-100 shadow-xl backdrop-blur-md">
+        <div className="safe-toast-play fixed left-1/2 z-[70] -translate-x-1/2 rounded-lg border border-amber-400/30 bg-[#14161f]/95 px-3.5 py-2 text-xs text-zinc-100 shadow-xl backdrop-blur-md">
           {toast}
         </div>
       )}

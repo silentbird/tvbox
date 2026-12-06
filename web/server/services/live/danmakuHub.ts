@@ -1,5 +1,6 @@
 import zlib from 'node:zlib';
 import { getBilibiliDanmuConfig } from './bilibili.js';
+import { getDouyinDanmuConfig } from './douyin.js';
 import { getDouyuDanmuConfig } from './douyu.js';
 import { getHuyaDanmuConfig } from './huya.js';
 import type { LiveDanmakuEvent, WebLivePlatform } from './types.js';
@@ -177,6 +178,207 @@ class DouyuDecoder {
 }
 
 const DOUYU_COLORS = ['#ff0000', '#1e87f0', '#7ac84b', '#ff7f00', '#9b39f4', '#ff69b4'];
+
+// ==================== Douyin Protobuf Protocol ====================
+function pbEncodeVarint(value: bigint): Uint8Array {
+  let n = value < 0n ? 0n : value;
+  const out: number[] = [];
+  while (n >= 0x80n) {
+    out.push(Number((n & 0x7fn) | 0x80n));
+    n >>= 7n;
+  }
+  out.push(Number(n));
+  return Uint8Array.from(out);
+}
+
+function pbEncodeFieldVarint(field: number, value: bigint): Uint8Array {
+  const tag = pbEncodeVarint(BigInt((field << 3) | 0));
+  return concatBytes([tag, pbEncodeVarint(value)]);
+}
+
+function pbEncodeFieldBytes(field: number, bytes: Uint8Array): Uint8Array {
+  const tag = pbEncodeVarint(BigInt((field << 3) | 2));
+  const len = pbEncodeVarint(BigInt(bytes.length));
+  return concatBytes([tag, len, bytes]);
+}
+
+function pbEncodeDouyinPushFrame(opts: {
+  logId?: bigint;
+  payloadType: string;
+  payload?: Uint8Array;
+}): Uint8Array {
+  const parts: Uint8Array[] = [];
+  if (opts.logId !== undefined && opts.logId > 0n) {
+    parts.push(pbEncodeFieldVarint(2, opts.logId));
+  }
+  if (opts.payloadType) {
+    parts.push(pbEncodeFieldBytes(7, encoder.encode(opts.payloadType)));
+  }
+  if (opts.payload && opts.payload.length > 0) {
+    parts.push(pbEncodeFieldBytes(8, opts.payload));
+  }
+  return concatBytes(parts);
+}
+
+interface PbField {
+  field: number;
+  wireType: number;
+  varint?: bigint;
+  bytes?: Uint8Array;
+}
+
+function pbDecodeFields(buf: Uint8Array): PbField[] {
+  if (buf.length > MAX_PACKET_BYTES) return [];
+  const fields: PbField[] = [];
+  let i = 0;
+
+  const readVarint = (): bigint | null => {
+    let result = 0n;
+    let shift = 0n;
+    while (i < buf.length && shift <= 63n) {
+      const byte = buf[i++];
+      result |= BigInt(byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) return result;
+      shift += 7n;
+    }
+    return null;
+  };
+
+  while (i < buf.length) {
+    const tag = readVarint();
+    if (tag === null || tag <= 0n) break;
+    const field = Number(tag >> 3n);
+    const wireType = Number(tag & 7n);
+    if (wireType === 0) {
+      const val = readVarint();
+      if (val === null) break;
+      fields.push({ field, wireType, varint: val });
+    } else if (wireType === 1) {
+      if (i + 8 > buf.length) break;
+      i += 8;
+    } else if (wireType === 2) {
+      const lenBig = readVarint();
+      if (lenBig === null || lenBig < 0n) break;
+      const len = Number(lenBig);
+      if (!Number.isSafeInteger(len) || i + len > buf.length) break;
+      fields.push({ field, wireType, bytes: buf.subarray(i, i + len) });
+      i += len;
+    } else if (wireType === 5) {
+      if (i + 4 > buf.length) break;
+      i += 4;
+    } else {
+      break;
+    }
+  }
+  return fields;
+}
+
+function decodeDouyinPushFrame(buf: Uint8Array): {
+  logId: bigint;
+  payloadType: string;
+  payload: Uint8Array;
+  gzipped: boolean;
+} {
+  let logId = 0n;
+  let payloadType = '';
+  let payload: Uint8Array = new Uint8Array();
+  let gzipped = false;
+
+  for (const f of pbDecodeFields(buf)) {
+    if (f.field === 2 && f.varint !== undefined) {
+      logId = f.varint;
+    } else if (f.field === 5 && f.bytes) {
+      let key = '';
+      let val = '';
+      for (const hf of pbDecodeFields(f.bytes)) {
+        if (hf.field === 1 && hf.bytes) key = decoder.decode(hf.bytes);
+        else if (hf.field === 2 && hf.bytes) val = decoder.decode(hf.bytes);
+      }
+      if (key === 'compress_type' && val === 'gzip') {
+        gzipped = true;
+      }
+    } else if (f.field === 7 && f.bytes) {
+      payloadType = decoder.decode(f.bytes);
+    } else if (f.field === 8 && f.bytes) {
+      payload = f.bytes;
+    }
+  }
+
+  if (!gzipped && payload.length >= 2 && payload[0] === 0x1f && payload[1] === 0x8b) {
+    gzipped = true;
+  }
+
+  return { logId, payloadType, payload, gzipped };
+}
+
+function decodeDouyinResponse(buf: Uint8Array): {
+  messages: Array<{ method: string; payload: Uint8Array; msgId: string }>;
+  internalExt: string;
+  needAck: boolean;
+} {
+  const messages: Array<{ method: string; payload: Uint8Array; msgId: string }> = [];
+  let internalExt = '';
+  let needAck = false;
+
+  for (const f of pbDecodeFields(buf)) {
+    if (f.field === 1 && f.bytes) {
+      let method = '';
+      let payload: Uint8Array = new Uint8Array();
+      let msgId = '';
+      for (const mf of pbDecodeFields(f.bytes)) {
+        if (mf.field === 1 && mf.bytes) method = decoder.decode(mf.bytes);
+        else if (mf.field === 2 && mf.bytes) payload = mf.bytes;
+        else if (mf.field === 3 && mf.varint !== undefined) msgId = mf.varint.toString();
+      }
+      if (method && payload.length > 0) {
+        messages.push({ method, payload, msgId });
+      }
+    } else if (f.field === 5 && f.bytes) {
+      internalExt = decoder.decode(f.bytes);
+    } else if (f.field === 9 && f.varint !== undefined) {
+      needAck = f.varint !== 0n;
+    }
+  }
+
+  return { messages, internalExt, needAck };
+}
+
+function decodeDouyinChatMessage(buf: Uint8Array): {
+  user: string;
+  uid: string;
+  text: string;
+  color?: string;
+} | null {
+  let user = '观众';
+  let uid = '';
+  let text = '';
+  let color: string | undefined;
+
+  for (const f of pbDecodeFields(buf)) {
+    if (f.field === 2 && f.bytes) {
+      for (const uf of pbDecodeFields(f.bytes)) {
+        if (uf.field === 1 && uf.varint !== undefined) {
+          uid = uf.varint.toString();
+        } else if (uf.field === 3 && uf.bytes) {
+          const nick = decoder.decode(uf.bytes).trim();
+          if (nick) user = nick.slice(0, 64);
+        }
+      }
+    } else if (f.field === 3 && f.bytes) {
+      text = decoder.decode(f.bytes).trim().slice(0, 500);
+    } else if (f.field === 6 && f.bytes) {
+      color = normalizeColor(decoder.decode(f.bytes).trim());
+    }
+  }
+
+  if (!text) return null;
+  return { user, uid, text, color };
+}
+
+type NodeWebSocketCtor = new (
+  url: string,
+  init?: { headers?: Record<string, string> },
+) => WebSocket;
 
 // ==================== Huya Tars Protocol ====================
 class TarsWriter {
@@ -479,6 +681,8 @@ class SharedRoomChannel {
         await this.connectHuya();
       } else if (this.platform === 'douyu') {
         await this.connectDouyu();
+      } else if (this.platform === 'douyin') {
+        await this.connectDouyin();
       } else {
         this.emitStatus('该平台暂不支持实时弹幕');
         return;
@@ -663,6 +867,106 @@ class SharedRoomChannel {
     ws.addEventListener('error', () => {
       if (this.ws !== ws) return;
       this.scheduleReconnect('斗鱼弹幕线路异常');
+    });
+    ws.addEventListener('close', () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.scheduleReconnect('弹幕连接中断');
+    });
+  }
+
+  private async connectDouyin(): Promise<void> {
+    const cfg = await getDouyinDanmuConfig(this.roomId, this.getBiliCookie());
+    if (this.closed || this.listeners.size === 0) return;
+
+    const url = cfg.urls[this.attempt % cfg.urls.length];
+    const WsCtor = WebSocket as unknown as NodeWebSocketCtor;
+    const headers: Record<string, string> = {
+      'User-Agent': cfg.userAgent,
+      Origin: 'https://live.douyin.com',
+    };
+    if (cfg.cookie) {
+      headers.Cookie = cfg.cookie;
+    }
+
+    const ws = new WsCtor(url, { headers });
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+
+    const hbFrame = pbEncodeDouyinPushFrame({ payloadType: 'hb' });
+
+    ws.addEventListener('open', () => {
+      if (this.ws !== ws) return;
+      this.attempt = 0;
+      this.emitStatus('弹幕已连接');
+      try {
+        ws.send(hbFrame);
+      } catch {
+        // ignore
+      }
+      this.heartbeatTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(hbFrame);
+          } catch {
+            // ignore
+          }
+        }
+      }, 10_000);
+    });
+
+    ws.addEventListener('message', event => {
+      if (this.ws !== ws) return;
+      const raw = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : null;
+      if (!raw || raw.length === 0) return;
+      try {
+        const frame = decodeDouyinPushFrame(raw);
+        if (frame.payload.length === 0) return;
+        const payloadBytes = frame.gzipped
+          ? (() => {
+              const unzipped = zlib.gunzipSync(frame.payload);
+              return new Uint8Array(unzipped.buffer, unzipped.byteOffset, unzipped.byteLength);
+            })()
+          : frame.payload;
+        const resp = decodeDouyinResponse(payloadBytes);
+        if (resp.needAck && ws.readyState === WebSocket.OPEN) {
+          const ack = pbEncodeDouyinPushFrame({
+            logId: frame.logId,
+            payloadType: 'ack',
+            payload: resp.internalExt ? encoder.encode(resp.internalExt) : undefined,
+          });
+          try {
+            ws.send(ack);
+          } catch {
+            // ignore
+          }
+        }
+        const now = Date.now();
+        for (const msg of resp.messages) {
+          if (msg.method === 'WebcastChatMessage') {
+            const chat = decodeDouyinChatMessage(msg.payload);
+            if (!chat) continue;
+            this.emit({
+              type: 'message',
+              platform: 'douyin',
+              roomId: this.roomId,
+              id: msg.msgId,
+              user: chat.user,
+              uid: chat.uid,
+              text: chat.text,
+              color: chat.color,
+              receivedAt: now,
+            });
+          }
+        }
+      } catch {
+        // ignore malformed douyin frame
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      if (this.ws !== ws) return;
+      this.scheduleReconnect('抖音弹幕线路异常');
     });
     ws.addEventListener('close', () => {
       if (this.ws !== ws) return;

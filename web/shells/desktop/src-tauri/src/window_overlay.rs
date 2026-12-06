@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +57,7 @@ pub(crate) fn compute_clamped_physical_rect(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct AppliedOverlayState {
     pub shown: bool,
+    pub topmost: bool,
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -69,6 +70,7 @@ pub(crate) struct WindowPosPlan {
     pub move_pos: bool,
     pub resize: bool,
     pub set_zorder: bool,
+    pub sync_topmost: bool,
     pub show_window: bool,
     pub no_redraw: bool,
 }
@@ -82,12 +84,14 @@ pub(crate) fn plan_window_pos_update(
     next_y: i32,
     next_w: i32,
     next_h: i32,
+    next_topmost: bool,
     force_zorder: bool,
 ) -> Option<WindowPosPlan> {
     let move_pos = !prev.shown || prev.x != next_x || prev.y != next_y;
     let resize = !prev.shown || prev.width != next_w || prev.height != next_h;
     let show_window = !prev.shown;
-    let set_zorder = !prev.shown || force_zorder;
+    let sync_topmost = prev.topmost != next_topmost || (!prev.shown && next_topmost);
+    let set_zorder = !prev.shown || force_zorder || sync_topmost;
 
     if !move_pos && !resize && !show_window && !set_zorder {
         return None;
@@ -102,6 +106,7 @@ pub(crate) fn plan_window_pos_update(
         move_pos,
         resize,
         set_zorder,
+        sync_topmost,
         show_window,
         no_redraw,
     })
@@ -114,17 +119,17 @@ mod imp {
     };
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Mutex, Once};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetStockObject, BLACK_BRUSH};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, IsWindowVisible,
-        RegisterClassW, SetWindowPos, ShowWindow, HTTRANSPARENT, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-        SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        RegisterClassW, SetWindowPos, ShowWindow, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST,
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSW,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     const CLASS_NAME: &str = "CineBoxMpvOverlayHost";
@@ -174,6 +179,7 @@ mod imp {
     pub struct WindowOverlay {
         parent_hwnd: AtomicIsize,
         mpv_hwnd: AtomicIsize,
+        topmost: AtomicBool,
         last_rect: Mutex<Option<OverlayRect>>,
         applied: Mutex<AppliedOverlayState>,
     }
@@ -183,6 +189,7 @@ mod imp {
             Self {
                 parent_hwnd: AtomicIsize::new(0),
                 mpv_hwnd: AtomicIsize::new(0),
+                topmost: AtomicBool::new(false),
                 last_rect: Mutex::new(None),
                 applied: Mutex::new(AppliedOverlayState::default()),
             }
@@ -310,11 +317,34 @@ mod imp {
                 }
 
                 let prev = self.applied.lock().map(|g| *g).unwrap_or_default();
-                let Some(plan) =
-                    plan_window_pos_update(prev, origin.x, origin.y, width, height, force_zorder)
-                else {
+                let next_topmost = self.topmost.load(Ordering::SeqCst);
+                let Some(plan) = plan_window_pos_update(
+                    prev,
+                    origin.x,
+                    origin.y,
+                    width,
+                    height,
+                    next_topmost,
+                    force_zorder,
+                ) else {
                     return;
                 };
+
+                if plan.sync_topmost {
+                    SetWindowPos(
+                        mpv_hwnd,
+                        if next_topmost {
+                            HWND_TOPMOST
+                        } else {
+                            HWND_NOTOPMOST
+                        },
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                    );
+                }
 
                 let mut flags = SWP_NOACTIVATE;
                 if !plan.move_pos {
@@ -354,11 +384,33 @@ mod imp {
                 if let Ok(mut applied) = self.applied.lock() {
                     *applied = AppliedOverlayState {
                         shown: true,
+                        topmost: next_topmost,
                         x: origin.x,
                         y: origin.y,
                         width,
                         height,
                     };
+                }
+            }
+        }
+
+        pub fn set_topmost(&self, topmost: bool) {
+            self.topmost.store(topmost, Ordering::SeqCst);
+            let h = self.mpv_hwnd.load(Ordering::SeqCst);
+            if h != 0 && !topmost {
+                unsafe {
+                    SetWindowPos(
+                        h as HWND,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                    );
+                }
+                if let Ok(mut applied) = self.applied.lock() {
+                    applied.topmost = false;
                 }
             }
         }
@@ -418,11 +470,12 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::{AtomicIsize, Ordering, OverlayRect};
+    use super::{AtomicBool, AtomicIsize, Ordering, OverlayRect};
     use std::sync::Mutex;
 
     pub struct WindowOverlay {
         wid_val: AtomicIsize,
+        topmost: AtomicBool,
         last_rect: Mutex<Option<OverlayRect>>,
     }
 
@@ -430,6 +483,7 @@ mod imp {
         pub fn new() -> Self {
             Self {
                 wid_val: AtomicIsize::new(0),
+                topmost: AtomicBool::new(false),
                 last_rect: Mutex::new(None),
             }
         }
@@ -446,6 +500,10 @@ mod imp {
             } else {
                 None
             }
+        }
+
+        pub fn set_topmost(&self, topmost: bool) {
+            self.topmost.store(topmost, Ordering::SeqCst);
         }
 
         pub fn set_bounds(&self, rect: &OverlayRect) {
@@ -549,33 +607,48 @@ mod tests {
     fn pure_drag_move_skips_resize_zorder_and_redraw() {
         let prev = AppliedOverlayState {
             shown: true,
+            topmost: false,
             x: 100,
             y: 200,
             width: 1280,
             height: 720,
         };
         assert_eq!(
-            plan_window_pos_update(prev, 115, 210, 1280, 720, false),
+            plan_window_pos_update(prev, 115, 210, 1280, 720, false, false),
             Some(WindowPosPlan {
                 move_pos: true,
                 resize: false,
                 set_zorder: false,
+                sync_topmost: false,
                 show_window: false,
                 no_redraw: true,
             })
         );
         // Identical geometry without focus change is a complete no-op
         assert_eq!(
-            plan_window_pos_update(prev, 100, 200, 1280, 720, false),
+            plan_window_pos_update(prev, 100, 200, 1280, 720, false, false),
             None
         );
         // Focus gain refreshes Z-order without moving, resizing, or redrawing
         assert_eq!(
-            plan_window_pos_update(prev, 100, 200, 1280, 720, true),
+            plan_window_pos_update(prev, 100, 200, 1280, 720, false, true),
             Some(WindowPosPlan {
                 move_pos: false,
                 resize: false,
                 set_zorder: true,
+                sync_topmost: false,
+                show_window: false,
+                no_redraw: true,
+            })
+        );
+        // Switching to topmost (mini-window) promotes band and refreshes Z-order
+        assert_eq!(
+            plan_window_pos_update(prev, 100, 200, 1280, 720, true, false),
+            Some(WindowPosPlan {
+                move_pos: false,
+                resize: false,
+                set_zorder: true,
+                sync_topmost: true,
                 show_window: false,
                 no_redraw: true,
             })

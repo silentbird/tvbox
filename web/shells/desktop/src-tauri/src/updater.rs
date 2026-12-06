@@ -101,7 +101,7 @@ impl DesktopUpdater {
                             percent: 100,
                             speed_bps: 0,
                             file_path: Some(final_path.display().to_string()),
-                            message: Some("安装程序下载完成，准备重启安装".to_string()),
+                            message: Some("新版已下载完成，点击「立即重启更新」即可静默升级".to_string()),
                         },
                     );
                 }
@@ -166,30 +166,55 @@ impl DesktopUpdater {
                 percent: 100,
                 speed_bps: 0,
                 file_path: Some(path.display().to_string()),
-                message: Some("正在启动安装程序并重启客户端…".to_string()),
+                message: Some("正在静默更新并自动重启客户端…".to_string()),
             },
         );
 
         #[cfg(target_os = "windows")]
         {
-            Command::new(&path)
+            use std::os::windows::process::CommandExt;
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let pid = std::process::id();
+            let current_exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let script = build_windows_silent_update_script(
+                pid,
+                &path.display().to_string(),
+                &current_exe,
+            );
+            let encoded = encode_powershell_utf16le_base64(&script);
+
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    &encoded,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
-                .map_err(|e| format!("启动安装程序失败: {}", e))?;
+                .map_err(|e| format!("启动静默更新进程失败: {}", e))?;
+
+            let app_handle = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(220));
+                app_handle.exit(0);
+            });
+
+            Ok(())
         }
 
         #[cfg(not(target_os = "windows"))]
         {
             let _ = &path;
-            return Err("自动运行 .exe 安装程序仅支持 Windows 平台".to_string());
+            Err("自动运行 .exe 安装程序仅支持 Windows 平台".to_string())
         }
-
-        let app_handle = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(350));
-            app_handle.exit(0);
-        });
-
-        Ok(())
     }
 }
 
@@ -369,9 +394,115 @@ pub fn sanitize_installer_name(raw: Option<&str>) -> String {
     }
 }
 
+fn escape_ps_single_quoted(raw: &str) -> String {
+    raw.replace('\'', "''")
+}
+
+/// Build a detached Windows PowerShell script that waits for the current app PID to exit,
+/// runs the NSIS installer silently (`/S`) with zero interactive wizard clicks, cleans up
+/// the temp installer, and automatically relaunches the updated CineBox Desktop executable.
+pub fn build_windows_silent_update_script(
+    pid: u32,
+    installer_path: &str,
+    current_exe_path: &str,
+) -> String {
+    let installer = escape_ps_single_quoted(installer_path);
+    let current_exe = escape_ps_single_quoted(current_exe_path);
+    format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$waitPid = {pid}
+$installer = '{installer}'
+$currentExe = '{current_exe}'
+$beforeWrite = if ($currentExe -and (Test-Path -LiteralPath $currentExe)) {{ (Get-Item -LiteralPath $currentExe).LastWriteTimeUtc }} else {{ [DateTime]::MinValue }}
+
+try {{ Wait-Process -Id $waitPid -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}
+Start-Sleep -Milliseconds 400
+
+$proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+$exitCode = if ($proc) {{ $proc.ExitCode }} else {{ 1 }}
+
+if ($exitCode -ne 0) {{
+  Start-Process -FilePath $installer
+  exit $exitCode
+}}
+
+Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+
+$targetExe = $null
+if ($currentExe -and (Test-Path -LiteralPath $currentExe) -and ((Get-Item -LiteralPath $currentExe).LastWriteTimeUtc -gt $beforeWrite)) {{
+  $targetExe = $currentExe
+}}
+
+if (-not $targetExe) {{
+  $regPaths = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\CineBox Desktop',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\CineBox Desktop'
+  )
+  foreach ($rp in $regPaths) {{
+    $item = Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue
+    if ($item -and $item.InstallLocation) {{
+      foreach ($name in @('cinebox-desktop.exe', 'CineBox Desktop.exe')) {{
+        $cand = Join-Path $item.InstallLocation $name
+        if (Test-Path -LiteralPath $cand) {{ $targetExe = $cand; break }}
+      }}
+      if ($targetExe) {{ break }}
+    }}
+  }}
+}}
+
+if (-not $targetExe) {{
+  foreach ($fb in @(
+    (Join-Path $env:LOCALAPPDATA 'CineBox Desktop\cinebox-desktop.exe'),
+    (Join-Path $env:LOCALAPPDATA 'CineBox Desktop\CineBox Desktop.exe'),
+    $currentExe
+  )) {{
+    if ($fb -and (Test-Path -LiteralPath $fb)) {{ $targetExe = $fb; break }}
+  }}
+}}
+
+if ($targetExe) {{
+  Start-Sleep -Milliseconds 250
+  Start-Process -FilePath $targetExe
+}}
+"#
+    )
+}
+
+/// Encode a UTF-8 script string as UTF-16LE standard Base64 for PowerShell `-EncodedCommand`.
+pub fn encode_powershell_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sanitize_installer_name;
+    use super::{
+        build_windows_silent_update_script, encode_powershell_utf16le_base64,
+        sanitize_installer_name,
+    };
 
     #[test]
     fn sanitize_file_name_works() {
@@ -387,5 +518,26 @@ mod tests {
             sanitize_installer_name(None),
             "CineBox-Desktop-Setup.exe"
         );
+    }
+
+    #[test]
+    fn encodes_utf16le_base64_for_powershell_encoded_command() {
+        // "hi" -> [0x68, 0x00, 0x69, 0x00] -> "aABpAA=="
+        assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
+        assert_eq!(encode_powershell_utf16le_base64("A"), "QQA=");
+        assert_eq!(encode_powershell_utf16le_base64("ABC"), "QQBCAEMA");
+    }
+
+    #[test]
+    fn silent_update_script_escapes_quotes_and_uses_nsis_silent_flag() {
+        let script = build_windows_silent_update_script(
+            4242,
+            r"C:\Users\O'Brien\AppData\Local\Temp\CineBox-Setup.exe",
+            r"C:\Users\飞\AppData\Local\CineBox Desktop\cinebox-desktop.exe",
+        );
+        assert!(script.contains("$waitPid = 4242"));
+        assert!(script.contains("C:\\Users\\O''Brien\\AppData\\Local\\Temp\\CineBox-Setup.exe"));
+        assert!(script.contains("-ArgumentList '/S' -Wait -PassThru"));
+        assert!(script.contains("Start-Process -FilePath $targetExe"));
     }
 }

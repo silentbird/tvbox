@@ -1,10 +1,12 @@
 pub mod local_bridge;
+pub mod mini_window;
 pub mod mpv_engine;
 pub mod server_config;
 pub mod updater;
 pub mod window_overlay;
 
 use crate::local_bridge::{LocalBridge, RegisterRuleRequest, RegisterRuleResponse};
+use crate::mini_window::{parse_resize_direction, MiniModeOpts, MiniWindowController};
 use crate::mpv_engine::{MpvEngine, MpvEngineStatus, MpvLoadOpts};
 use crate::server_config::{
     default_config_path, load_config, normalize_endpoint_url, probe_all_endpoints, probe_endpoint,
@@ -27,6 +29,7 @@ pub struct AppState {
     pub bridge: LocalBridge,
     pub mpv: Arc<MpvEngine>,
     pub overlay: Arc<WindowOverlay>,
+    pub mini_window: Arc<MiniWindowController>,
     pub updater: Arc<DesktopUpdater>,
     pub launcher_url: Url,
 }
@@ -137,12 +140,61 @@ fn mpv_set_bounds(
 }
 
 #[tauri::command]
+fn window_set_mini_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    opts: MiniModeOpts,
+) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Err("主窗口不存在".to_string());
+    };
+    state
+        .mini_window
+        .set_mini_mode(&app, &win, &state.overlay, &opts)
+}
+
+#[tauri::command]
+fn window_set_always_on_top(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    always_on_top: bool,
+) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Err("主窗口不存在".to_string());
+    };
+    state
+        .mini_window
+        .set_always_on_top(&app, &win, &state.overlay, always_on_top)
+}
+
+#[tauri::command]
+fn window_start_dragging(app: AppHandle) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Err("主窗口不存在".to_string());
+    };
+    win.start_dragging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_start_resize_dragging(app: AppHandle, direction: String) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Err("主窗口不存在".to_string());
+    };
+    let dir = parse_resize_direction(&direction)?;
+    win.as_ref()
+        .window()
+        .start_resize_dragging(dir)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn open_server_settings(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     hide_overlay_on_ui_thread(&app, &state.overlay);
     let _ = state.mpv.stop();
     let Some(win) = app.get_webview_window("main") else {
         return Err("主窗口不存在".to_string());
     };
+    state.mini_window.exit_if_active(&app, &win, &state.overlay);
     let mut target = state.launcher_url.clone();
     target.set_fragment(Some("settings"));
     win.navigate(target).map_err(|e| e.to_string())
@@ -168,6 +220,9 @@ fn updater_cancel_download(app: AppHandle, state: State<'_, AppState>) -> Result
 fn updater_install_and_restart(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     hide_overlay_on_ui_thread(&app, &state.overlay);
     let _ = state.mpv.stop();
+    if let Some(win) = app.get_webview_window("main") {
+        state.mini_window.exit_if_active(&app, &win, &state.overlay);
+    }
     state.updater.install_and_restart(&app)
 }
 
@@ -351,6 +406,7 @@ pub fn run() {
             let search_dirs = collect_libmpv_search_dirs(app.handle());
             let mpv = Arc::new(MpvEngine::new(search_dirs, config.mpv.clone()));
             let overlay = Arc::new(WindowOverlay::new());
+            let mini_window = Arc::new(MiniWindowController::new());
             let updater = Arc::new(DesktopUpdater::new());
 
             let init_script = BRIDGE_INIT_SCRIPT_TEMPLATE
@@ -427,6 +483,7 @@ pub fn run() {
                 bridge,
                 mpv,
                 overlay,
+                mini_window,
                 updater,
                 launcher_url,
             });
@@ -448,6 +505,10 @@ pub fn run() {
             mpv_select_sub,
             mpv_add_sub,
             mpv_set_bounds,
+            window_set_mini_mode,
+            window_set_always_on_top,
+            window_start_dragging,
+            window_start_resize_dragging,
             open_server_settings,
             updater_start_download,
             updater_cancel_download,
@@ -485,6 +546,10 @@ mod acl_tests {
         "mpv_select_sub",
         "mpv_add_sub",
         "mpv_set_bounds",
+        "window_set_mini_mode",
+        "window_set_always_on_top",
+        "window_start_dragging",
+        "window_start_resize_dragging",
         "open_server_settings",
         "updater_start_download",
         "updater_cancel_download",

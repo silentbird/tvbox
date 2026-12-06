@@ -41,19 +41,40 @@
     z-index: 60 !important;
   }
   html[data-cinebox-web-fullscreen="true"] header,
+  html[data-cinebox-web-fullscreen="true"] .safe-sticky-live,
+  html[data-cinebox-web-fullscreen="true"] .cinebox-live-subbar,
   html[data-cinebox-web-fullscreen="true"] nav[aria-label="底部导航"] {
     opacity: 0 !important;
     pointer-events: none !important;
   }
-  /* 内嵌原生硬解引擎（Windows libmpv / iOS 双内核）网页全屏时，不能用不透明黑幕盖住底层视频，
-     改为隐藏非播放器页面元素，仅保留全屏舞台及其 OSD / 弹幕 */
+  /* 内嵌原生硬解引擎（Windows libmpv / iOS 双内核）在网页全屏 / 系统全屏 / 桌面原生小窗时，
+     因为必须保持舞台与 ::backdrop 透明以透出底层视频，需隐藏非播放器页面元素，仅保留当前视频舞台及其 OSD / 弹幕 */
   html[data-cinebox-web-fullscreen="true"][data-cinebox-embedded-native="true"]
+    body
+    :not([data-cinebox-player-stage="true"]):not([data-cinebox-player-stage="true"] *),
+  html[data-cinebox-native-fullscreen="true"][data-cinebox-embedded-native="true"]
+    body
+    :not([data-cinebox-player-stage="true"]):not([data-cinebox-player-stage="true"] *),
+  html[data-cinebox-embedded-native="true"]:has([data-cinebox-player-stage="true"]:fullscreen)
     body
     :not([data-cinebox-player-stage="true"]):not([data-cinebox-player-stage="true"] *) {
     visibility: hidden !important;
   }
   html[data-cinebox-web-fullscreen="true"][data-cinebox-embedded-native="true"]
+    [data-cinebox-player-stage="true"],
+  html[data-cinebox-native-fullscreen="true"][data-cinebox-embedded-native="true"]
+    [data-cinebox-player-stage="true"],
+  html[data-cinebox-embedded-native="true"]:has([data-cinebox-player-stage="true"]:fullscreen)
     [data-cinebox-player-stage="true"] {
+    visibility: visible !important;
+  }
+  html[data-cinebox-desktop-mini="true"][data-cinebox-embedded-native="true"]
+    body
+    :not(#cinebox-desktop-mini-root):not(#cinebox-desktop-mini-root *) {
+    visibility: hidden !important;
+  }
+  html[data-cinebox-desktop-mini="true"][data-cinebox-embedded-native="true"]
+    #cinebox-desktop-mini-root {
     visibility: visible !important;
   }
   /* Windows libmpv 进入浏览器原生 Fullscreen（F 键）时，清除 Chromium 默认纯黑 ::backdrop 避免遮住底层视频 */

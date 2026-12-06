@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import type {
   LiveQualityOption,
   LiveResolvedRoom,
@@ -864,4 +868,242 @@ export async function searchDouyinRooms(
     }
   }
   return matched.slice(0, 20);
+}
+
+// ==================== Douyin Live Danmaku Config & Signature ====================
+
+const DOUYIN_DANMU_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const DOUYIN_DANMU_SDK_VERSION = '1.3.0';
+
+type DouyinSignFn = (msStub: string, userAgent: string) => string;
+let cachedDouyinSignFn: DouyinSignFn | null = null;
+
+function loadDouyinSignFn(): DouyinSignFn {
+  if (cachedDouyinSignFn) return cachedDouyinSignFn;
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(dir, '../../js-lib/douyin-webmssdk.js'),
+    path.resolve(dir, '../../../server/js-lib/douyin-webmssdk.js'),
+    path.resolve(process.cwd(), 'server/js-lib/douyin-webmssdk.js'),
+  ];
+  const scriptPath = candidates.find(p => fs.existsSync(p));
+  if (!scriptPath) {
+    throw new Error('缺少抖音弹幕签名脚本 server/js-lib/douyin-webmssdk.js');
+  }
+  const code = fs.readFileSync(scriptPath, 'utf8');
+  const ctx: Record<string, unknown> = {
+    console,
+    Date,
+    Math,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    TypeError,
+    Uint8Array,
+    Int8Array,
+    Uint16Array,
+    Uint32Array,
+    Int32Array,
+    Float32Array,
+    Float64Array,
+    ArrayBuffer,
+    DataView,
+    JSON,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    encodeURIComponent,
+    decodeURIComponent,
+    escape,
+    unescape,
+    atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+    btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInNewContext(code, ctx, { timeout: 5000 });
+  const fn = ctx.getMSSDKSignature;
+  if (typeof fn !== 'function') {
+    throw new Error('抖音弹幕签名脚本初始化失败');
+  }
+  cachedDouyinSignFn = fn as DouyinSignFn;
+  return cachedDouyinSignFn;
+}
+
+function generateDouyinWsSignature(roomId: string, userUniqueId: string): string {
+  const stubStr = [
+    'live_id=1',
+    'aid=6383',
+    'version_code=180800',
+    `webcast_sdk_version=${DOUYIN_DANMU_SDK_VERSION}`,
+    `room_id=${roomId}`,
+    'sub_room_id=',
+    'sub_channel_id=',
+    'did_rule=3',
+    `user_unique_id=${userUniqueId}`,
+    'device_platform=web',
+    'device_type=',
+    'ac=',
+    'identity=audience',
+  ].join(',');
+  const msStub = crypto.createHash('md5').update(stubStr).digest('hex');
+  const signFn = loadDouyinSignFn();
+  let sig = '';
+  for (let i = 0; i < 12; i++) {
+    sig = String(signFn(msStub, DOUYIN_DANMU_UA) || '');
+    if (sig && !/[-=+/]/.test(sig)) {
+      return sig;
+    }
+  }
+  if (!sig) {
+    throw new Error('生成抖音弹幕签名失败');
+  }
+  return encodeURIComponent(sig);
+}
+
+function randomDouyinUserUniqueId(): string {
+  const suffix = String(crypto.randomInt(100_000_000_000, 999_999_999_999)).padStart(12, '0');
+  const tail = String(crypto.randomInt(10_000, 99_999));
+  return `73${suffix}${tail}`;
+}
+
+export interface DouyinDanmuConfig {
+  webRid: string;
+  roomId: string;
+  userUniqueId: string;
+  cookie: string;
+  userAgent: string;
+  urls: string[];
+}
+
+export async function getDouyinDanmuConfig(
+  webRidInput: string,
+  userCookie = '',
+): Promise<DouyinDanmuConfig> {
+  const webRid = normalizeDouyinRoomId(webRidInput);
+  const baseCookie = await buildDouyinCookie(userCookie, false);
+
+  let realRoomId = '';
+  let userUniqueId = '';
+  let finalTtwid = extractCookieValue(baseCookie, 'ttwid');
+
+  // 1. 拉取直播间页面，获取与当前会话一致的 ttwid、真实 roomId 与 user_unique_id
+  try {
+    const pageRes = await fetch(`${DOUYIN_ORIGIN}/${webRid}`, {
+      headers: {
+        'User-Agent': DOUYIN_DANMU_UA,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        Cookie: baseCookie,
+      },
+      signal: AbortSignal.timeout(12_000),
+    });
+    const setCookies =
+      typeof pageRes.headers.getSetCookie === 'function'
+        ? pageRes.headers.getSetCookie()
+        : [pageRes.headers.get('set-cookie') || ''];
+    const ttwidFromPage = setCookies.join('; ').match(/ttwid=([^;]+)/)?.[1]?.trim();
+    if (ttwidFromPage) {
+      finalTtwid = ttwidFromPage;
+      cachedTtwid = { value: ttwidFromPage, at: Date.now() };
+    }
+    const html = await pageRes.text();
+    const roomMatch =
+      html.match(/roomId[\\"]*:[\\"]*(\d{15,22})/) ||
+      html.match(/"id_str"[\\"]*:[\\"]*(\d{15,22})/);
+    if (roomMatch?.[1]) {
+      realRoomId = roomMatch[1];
+    }
+    const uidMatch = html.match(/user_unique_id[\\"]*:[\\"]*(\d{15,22})/);
+    if (uidMatch?.[1]) {
+      userUniqueId = uidMatch[1];
+    }
+  } catch {
+    // fall back to enter API below
+  }
+
+  // 2. 兜底通过 webcast/room/web/enter/ 获取真实 roomId
+  if (!realRoomId) {
+    const enter = await fetchDouyinEnter(webRid, userCookie);
+    const room = enter?.data?.data?.[0];
+    if (room?.id_str && /^\d+$/.test(room.id_str)) {
+      realRoomId = room.id_str;
+    }
+  }
+
+  if (!realRoomId) {
+    throw new Error('未能获取抖音直播间真实房间号（主播可能未开播）');
+  }
+
+  if (!finalTtwid) {
+    finalTtwid = await getTtwid(true).catch(() => '');
+  }
+  if (!userUniqueId) {
+    userUniqueId = randomDouyinUserUniqueId();
+  }
+
+  const trimmedUserCookie = userCookie.trim();
+  const wsCookie = trimmedUserCookie
+    ? extractCookieValue(trimmedUserCookie, 'ttwid')
+      ? trimmedUserCookie
+      : finalTtwid
+        ? `${trimmedUserCookie}; ttwid=${finalTtwid}`
+        : trimmedUserCookie
+    : finalTtwid
+      ? `ttwid=${finalTtwid}`
+      : '';
+
+  const sig = generateDouyinWsSignature(realRoomId, userUniqueId);
+  const ts = Date.now();
+  const qs =
+    new URLSearchParams({
+      app_name: 'douyin_web',
+      version_code: '180800',
+      webcast_sdk_version: DOUYIN_DANMU_SDK_VERSION,
+      update_version_code: DOUYIN_DANMU_SDK_VERSION,
+      compress: 'gzip',
+      cursor: `h-1_t-${ts}_r-1_d-1_u-1`,
+      host: DOUYIN_ORIGIN,
+      aid: '6383',
+      live_id: '1',
+      did_rule: '3',
+      debug: 'false',
+      maxCacheMessageNumber: '20',
+      endpoint: 'live_pc',
+      support_wrds: '1',
+      im_path: '/webcast/im/fetch/',
+      user_unique_id: userUniqueId,
+      device_platform: 'web',
+      cookie_enabled: 'true',
+      screen_width: '1920',
+      screen_height: '1080',
+      browser_language: 'zh-CN',
+      browser_platform: 'Win32',
+      browser_name: 'Mozilla',
+      browser_version: DOUYIN_DANMU_UA.replace('Mozilla/', ''),
+      browser_online: 'true',
+      tz_name: 'Asia/Shanghai',
+      identity: 'audience',
+      room_id: realRoomId,
+      heartbeatDuration: '0',
+    }).toString() + `&signature=${sig}`;
+
+  return {
+    webRid,
+    roomId: realRoomId,
+    userUniqueId,
+    cookie: wsCookie,
+    userAgent: DOUYIN_DANMU_UA,
+    urls: [
+      `wss://webcast5-ws-web-lf.douyin.com/webcast/im/push/v2/?${qs}`,
+      `wss://webcast3-ws-web-lq.douyin.com/webcast/im/push/v2/?${qs}`,
+      `wss://webcast5-ws-web-hl.douyin.com/webcast/im/push/v2/?${qs}`,
+    ],
+  };
 }

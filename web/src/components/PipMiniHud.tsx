@@ -5,6 +5,8 @@ import {
   MessageSquareOff,
   Pause,
   PictureInPicture2,
+  Pin,
+  PinOff,
   Play,
   RefreshCw,
   SkipBack,
@@ -12,7 +14,25 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import {
+  getDesktopMiniWindow,
+  type DesktopResizeDirection,
+} from '../lib/nativeShellBridge';
 import { formatDuration } from '../lib/player';
+
+const DESKTOP_RESIZE_HANDLES: Array<{
+  dir: DesktopResizeDirection;
+  className: string;
+}> = [
+  { dir: 'North', className: 'inset-x-3 top-0 h-[5px] cursor-n-resize' },
+  { dir: 'South', className: 'inset-x-3 bottom-0 h-[5px] cursor-s-resize' },
+  { dir: 'West', className: 'inset-y-3 left-0 w-[5px] cursor-w-resize' },
+  { dir: 'East', className: 'inset-y-3 right-0 w-[5px] cursor-e-resize' },
+  { dir: 'NorthWest', className: 'left-0 top-0 h-3 w-3 cursor-nw-resize' },
+  { dir: 'NorthEast', className: 'right-0 top-0 h-3 w-3 cursor-ne-resize' },
+  { dir: 'SouthWest', className: 'bottom-0 left-0 h-3 w-3 cursor-sw-resize' },
+  { dir: 'SouthEast', className: 'bottom-0 right-0 h-3 w-3 cursor-se-resize' },
+];
 
 export interface PipMiniHudProps {
   kind: 'vod' | 'live';
@@ -25,6 +45,8 @@ export interface PipMiniHudProps {
   danmakuEnabled: boolean;
   hasDanmaku?: boolean;
   pipWindow: Window | null;
+  /** 是否运行于 CineBox Windows Desktop 原生无边框小窗模式（启用拖拽/8 向缩放/置顶切换） */
+  desktopMini?: boolean;
   onTogglePlay: () => void;
   onToggleMute: () => void;
   onVolumeChange: (v01: number) => void;
@@ -52,6 +74,7 @@ export function PipMiniHud({
   danmakuEnabled,
   hasDanmaku = true,
   pipWindow,
+  desktopMini = false,
   onTogglePlay,
   onToggleMute,
   onVolumeChange,
@@ -67,7 +90,9 @@ export function PipMiniHud({
   onRefreshStream,
 }: PipMiniHudProps) {
   const [hovered, setHovered] = useState(false);
+  const [pinnedOnTop, setPinnedOnTop] = useState(true);
   const hideTimerRef = useRef<number | null>(null);
+  const suppressClickUntilRef = useRef(0);
   const actionsRef = useRef({
     onTogglePlay,
     onToggleMute,
@@ -77,6 +102,7 @@ export function PipMiniHud({
     currentTime,
     duration,
     kind,
+    desktopMini,
   });
   actionsRef.current = {
     onTogglePlay,
@@ -87,6 +113,54 @@ export function PipMiniHud({
     currentTime,
     duration,
     kind,
+    desktopMini,
+  };
+
+  useEffect(() => {
+    if (desktopMini) {
+      setPinnedOnTop(true);
+    }
+  }, [desktopMini]);
+
+  const handleDesktopDragStart = (e: MouseEvent<HTMLDivElement>, thresholdPx = 5) => {
+    if (!desktopMini || e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, a, [data-no-drag="true"]')) return;
+    const miniApi = getDesktopMiniWindow();
+    if (!miniApi) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragged = false;
+
+    const onMove = (mv: globalThis.MouseEvent) => {
+      if (dragged) return;
+      if (Math.hypot(mv.clientX - startX, mv.clientY - startY) >= thresholdPx) {
+        dragged = true;
+        suppressClickUntilRef.current = performance.now() + 260;
+        cleanup();
+        void miniApi.startDragging().catch(() => {});
+      }
+    };
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', cleanup, true);
+      window.removeEventListener('blur', cleanup);
+    };
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', cleanup, true);
+    window.addEventListener('blur', cleanup);
+  };
+
+  const handleToggleAlwaysOnTop = () => {
+    const miniApi = getDesktopMiniWindow();
+    if (!miniApi) return;
+    const next = !pinnedOnTop;
+    setPinnedOnTop(next);
+    void miniApi
+      .setAlwaysOnTop(next)
+      .then(actual => setPinnedOnTop(Boolean(actual)))
+      .catch(() => setPinnedOnTop(!next));
   };
 
   const bumpHud = () => {
@@ -111,7 +185,7 @@ export function PipMiniHud({
     };
   }, []);
 
-  // 置顶小窗内的快捷按键支持
+  // 置顶小窗内的快捷按键支持（桌面小窗走 capture 阶段并阻止冒泡，避免与主页面快捷键重复触发）
   useEffect(() => {
     if (!pipWindow || pipWindow.closed) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -120,30 +194,37 @@ export function PipMiniHud({
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const a = actionsRef.current;
       const key = e.key.toLowerCase();
+      let handled = false;
       if (e.code === 'Space') {
-        e.preventDefault();
+        handled = true;
         a.onTogglePlay();
       } else if (key === 'm') {
-        e.preventDefault();
+        handled = true;
         a.onToggleMute();
       } else if (key === 'd' && a.onToggleDanmaku) {
-        e.preventDefault();
+        handled = true;
         a.onToggleDanmaku();
-      } else if (key === 'escape') {
-        e.preventDefault();
+      } else if (key === 'escape' || (a.desktopMini && key === 'p')) {
+        handled = true;
         a.onExitPip();
       } else if (a.kind === 'vod' && a.onSeek && e.code === 'ArrowLeft') {
-        e.preventDefault();
+        handled = true;
         a.onSeek(Math.max(0, a.currentTime - 5));
       } else if (a.kind === 'vod' && a.onSeek && e.code === 'ArrowRight') {
-        e.preventDefault();
+        handled = true;
         a.onSeek(Math.min(a.duration || a.currentTime + 5, a.currentTime + 5));
       }
+      if (handled) {
+        e.preventDefault();
+        if (a.desktopMini) {
+          e.stopImmediatePropagation();
+        }
+      }
     };
-    pipWindow.addEventListener('keydown', onKeyDown);
+    pipWindow.addEventListener('keydown', onKeyDown, true);
     return () => {
       try {
-        pipWindow.removeEventListener('keydown', onKeyDown);
+        pipWindow.removeEventListener('keydown', onKeyDown, true);
       } catch {
         // ignore
       }
@@ -164,7 +245,10 @@ export function PipMiniHud({
 
   return (
     <div
-      className="pointer-events-auto relative h-full w-full select-none"
+      className={`pointer-events-auto relative h-full w-full select-none ${
+        desktopMini ? 'ring-1 ring-inset ring-white/15' : ''
+      }`}
+      onMouseDown={e => handleDesktopDragStart(e, 5)}
       onMouseMove={bumpHud}
       onMouseEnter={bumpHud}
       onMouseLeave={() => {
@@ -175,6 +259,7 @@ export function PipMiniHud({
         setHovered(false);
       }}
       onClick={() => {
+        if (performance.now() < suppressClickUntilRef.current) return;
         onTogglePlay();
         bumpHud();
       }}
@@ -183,6 +268,23 @@ export function PipMiniHud({
         onExitPip();
       }}
     >
+      {/* 桌面原生无边框小窗 8 向原生缩放热区 */}
+      {desktopMini &&
+        DESKTOP_RESIZE_HANDLES.map(handle => (
+          <div
+            key={handle.dir}
+            data-no-drag="true"
+            onMouseDown={e => {
+              if (e.button !== 0) return;
+              e.stopPropagation();
+              e.preventDefault();
+              void getDesktopMiniWindow()?.startResizeDragging(handle.dir).catch(() => {});
+            }}
+            onClick={e => e.stopPropagation()}
+            onDoubleClick={e => e.stopPropagation()}
+            className={`absolute z-40 ${handle.className}`}
+          />
+        ))}
       {/* 外挂文本字幕（点播模式下同步保留在置顶小窗内） */}
       {subtitleText && (
         <div
@@ -198,10 +300,11 @@ export function PipMiniHud({
 
       {/* 顶部轻浮标题与返回按钮 */}
       <div
+        onMouseDown={e => handleDesktopDragStart(e, 3)}
         onClick={e => e.stopPropagation()}
         className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/82 via-black/38 to-transparent px-2.5 pb-5 pt-2 transition-opacity duration-200 ${
-          showChrome ? 'opacity-100' : 'pointer-events-none opacity-0'
-        }`}
+          desktopMini ? 'cursor-grab active:cursor-grabbing' : ''
+        } ${showChrome ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
       >
         <div className="flex min-w-0 items-center gap-1.5 rounded-full border border-white/12 bg-black/55 px-2 py-0.5 text-[11px] text-zinc-100 backdrop-blur-sm">
           {kind === 'live' && (
@@ -216,15 +319,37 @@ export function PipMiniHud({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={onExitPip}
-          title="返回主窗口 (Esc)"
-          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/14 bg-black/60 px-2 py-1 text-[11px] font-medium text-zinc-100 backdrop-blur-sm transition-colors hover:border-amber-400/40 hover:bg-black/80 hover:text-amber-200"
-        >
-          <ArrowUpLeft className="h-3 w-3" strokeWidth={2} />
-          <span>返回主窗</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          {desktopMini && (
+            <button
+              type="button"
+              onClick={handleToggleAlwaysOnTop}
+              title={pinnedOnTop ? '取消窗口置顶' : '恢复窗口置顶'}
+              aria-label={pinnedOnTop ? '取消置顶' : '窗口置顶'}
+              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border backdrop-blur-sm transition-colors ${
+                pinnedOnTop
+                  ? 'border-amber-400/40 bg-amber-400/20 text-amber-200 hover:bg-amber-400/30'
+                  : 'border-white/14 bg-black/60 text-zinc-300 hover:bg-black/80 hover:text-white'
+              }`}
+            >
+              {pinnedOnTop ? (
+                <Pin className="h-3 w-3" strokeWidth={2} />
+              ) : (
+                <PinOff className="h-3 w-3" strokeWidth={2} />
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onExitPip}
+            title="返回主窗口 (Esc)"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/14 bg-black/60 px-2 py-1 text-[11px] font-medium text-zinc-100 backdrop-blur-sm transition-colors hover:border-amber-400/40 hover:bg-black/80 hover:text-amber-200"
+          >
+            <ArrowUpLeft className="h-3 w-3" strokeWidth={2} />
+            <span>返回主窗</span>
+          </button>
+        </div>
       </div>
 
       {/* 暂停态居中大播放按钮 */}

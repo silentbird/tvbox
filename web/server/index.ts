@@ -174,7 +174,13 @@ async function main(): Promise<void> {
     });
 
     app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith('/api/') || req.url.startsWith('/website') || req.url.startsWith('/catnode/')) {
+      if (
+        req.url.startsWith('/api/') ||
+        req.url.startsWith('/assets/') ||
+        req.url.startsWith('/website') ||
+        req.url.startsWith('/catnode/')
+      ) {
+        reply.header('Cache-Control', 'no-store');
         reply.code(404).send({ error: 'Not Found' });
         return;
       }

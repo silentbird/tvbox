@@ -4,12 +4,18 @@ import { LayoutGrid, PictureInPicture2, Radio, Tv } from 'lucide-react';
 import { loadMultiSlots } from '../../lib/liveTypes';
 
 interface LiveShellProps {
+  leftSlot?: ReactNode;
   rightSlot?: ReactNode;
   children: ReactNode;
   fullBleed?: boolean;
 }
 
-export function LiveShell({ rightSlot, children, fullBleed = false }: LiveShellProps) {
+export function LiveShell({
+  leftSlot,
+  rightSlot,
+  children,
+  fullBleed = false,
+}: LiveShellProps) {
   const multiCount = loadMultiSlots().length;
 
   const tabClass = ({ isActive }: { isActive: boolean }) =>
@@ -21,13 +27,22 @@ export function LiveShell({ rightSlot, children, fullBleed = false }: LiveShellP
 
   return (
     <div className="min-h-[calc(100dvh-56px)] bg-[#0b0c10] text-zinc-100">
-      {/* 统一直播二级导播栏：手机端自动分两行且可横向滑，杜绝 rightSlot 挤扁导航 Tab */}
-      <div className="safe-sticky-live sticky z-30 border-b border-white/[0.08] bg-[#0b0c10]/95 backdrop-blur-md">
+      {/* 统一直播二级导播栏：随页面自然滚动，手机端自动分两行且可横向滑，杜绝 rightSlot 挤扁导航 Tab */}
+      <div className="cinebox-live-subbar relative z-20 border-b border-white/[0.08] bg-[#0b0c10]/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-[1480px] flex-col md:h-12 md:flex-row md:items-center md:justify-between md:gap-4 md:px-6">
-          <nav
-            aria-label="直播模式导航"
-            className="scroll-fade-r no-scrollbar flex h-11 items-center gap-1 overflow-x-auto px-3 pr-6 sm:px-4 md:h-full md:px-0 md:pr-0"
-          >
+          <div className="flex min-w-0 items-center">
+            {leftSlot && (
+              <div className="flex shrink-0 items-center pl-3 sm:pl-4 md:pl-0">
+                {leftSlot}
+                <div className="ml-2.5 h-4 w-px bg-white/[0.1]" />
+              </div>
+            )}
+            <nav
+              aria-label="直播模式导航"
+              className={`scroll-fade-r no-scrollbar flex h-11 min-w-0 flex-1 items-center gap-1 overflow-x-auto pr-6 md:h-full md:px-0 md:pr-0 ${
+                leftSlot ? 'pl-2 sm:pl-2.5' : 'px-3 sm:px-4'
+              }`}
+            >
             <NavLink to="/live" end className={tabClass}>
               <Radio className="h-4 w-4 shrink-0" strokeWidth={1.5} />
               <span>网络直播</span>
@@ -53,7 +68,8 @@ export function LiveShell({ rightSlot, children, fullBleed = false }: LiveShellP
               <span>电视 IPTV</span>
               <span className="hidden font-mono text-[11px] text-zinc-500 md:inline">预留</span>
             </NavLink>
-          </nav>
+            </nav>
+          </div>
 
           {rightSlot && (
             <div className="no-scrollbar flex shrink-0 items-center gap-2 overflow-x-auto border-t border-white/[0.06] px-3 py-2 sm:px-4 md:border-t-0 md:px-0 md:py-0">

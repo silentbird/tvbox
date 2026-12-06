@@ -26,6 +26,7 @@
 
   var lastHoleRect = null;
   var mpvStageActive = false;
+  var miniModeActive = false;
 
   function ensureTransparentStyle() {
     if (document.getElementById('cinebox-desktop-mpv-style')) return;
@@ -276,6 +277,48 @@
     },
   };
 
+  var miniWindowApi = {
+    enter: function (opts) {
+      var o = opts || {};
+      return tauriInvoke('window_set_mini_mode', {
+        opts: {
+          enabled: true,
+          width: typeof o.width === 'number' && isFinite(o.width) ? o.width : null,
+          height: typeof o.height === 'number' && isFinite(o.height) ? o.height : null,
+        },
+      }).then(function (active) {
+        miniModeActive = Boolean(active);
+        return miniModeActive;
+      });
+    },
+    exit: function () {
+      miniModeActive = false;
+      return tauriInvoke('window_set_mini_mode', {
+        opts: {
+          enabled: false,
+          width: null,
+          height: null,
+        },
+      }).then(function (active) {
+        miniModeActive = Boolean(active);
+        return miniModeActive;
+      });
+    },
+    setAlwaysOnTop: function (alwaysOnTop) {
+      return tauriInvoke('window_set_always_on_top', {
+        alwaysOnTop: Boolean(alwaysOnTop),
+      });
+    },
+    startDragging: function () {
+      return tauriInvoke('window_start_dragging', {});
+    },
+    startResizeDragging: function (direction) {
+      return tauriInvoke('window_start_resize_dragging', {
+        direction: String(direction || 'SouthEast'),
+      });
+    },
+  };
+
   // Global desktop shortcut: Ctrl+Shift+, or F9 opens built-in server/decoder settings
   window.addEventListener(
     'keydown',
@@ -288,9 +331,17 @@
     true
   );
 
-  // Clean up mpv overlay when navigating away from a remote page
+  // Clean up mpv overlay & mini-window state when navigating away from a remote page
   window.addEventListener('beforeunload', function () {
     setMpvStageActive(false);
+    if (miniModeActive) {
+      miniModeActive = false;
+      try {
+        tauriInvoke('window_set_mini_mode', {
+          opts: { enabled: false, width: null, height: null },
+        }).catch(function () {});
+      } catch (_) {}
+    }
     try {
       tauriInvoke('mpv_stop', {}).catch(function () {});
     } catch (_) {}
@@ -303,6 +354,7 @@
       localProxyBaseUrl: LOCAL_PROXY_BASE_URL,
       registerRule: registerRule,
       mpv: Object.freeze(mpvApi),
+      miniWindow: Object.freeze(miniWindowApi),
       updater: Object.freeze(updaterApi),
       openExternalUrl: openExternalUrl,
       openServerSettings: openServerSettings,

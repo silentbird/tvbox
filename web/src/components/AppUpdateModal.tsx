@@ -259,7 +259,12 @@ export function AppUpdateManager() {
         });
         setMinimized(false);
         setModalOpen(true);
-        setAutoInstallCountdown(3);
+        // Windows 桌面端下载完成后等待用户点击「立即重启更新」（一键静默覆盖并重启），避免打断正在观看的内容；Android 保留 3 秒自动调起
+        if (shellInfo?.kind !== 'windows') {
+          setAutoInstallCountdown(3);
+        } else {
+          setAutoInstallCountdown(null);
+        }
       } else if (ev.status === 'installing') {
         setPhase('installing');
         setAutoInstallCountdown(null);
@@ -285,7 +290,7 @@ export function AppUpdateManager() {
         }));
       }
     });
-  }, [updaterApi, showInlineToast]);
+  }, [updaterApi, showInlineToast, shellInfo]);
 
   const handleInstallNow = useCallback(() => {
     if (!updaterApi) return;
@@ -473,7 +478,7 @@ export function AppUpdateManager() {
           ) : (
             <>
               <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
-              <span>v{asset.version} 已就绪 · 点击安装</span>
+              <span>v{asset.version} 已就绪 · {isWindows ? '点击重启更新' : '点击安装'}</span>
             </>
           )}
         </button>
@@ -512,10 +517,12 @@ export function AppUpdateManager() {
                   <h3 id="cinebox-update-modal-title" className="text-[15px] font-bold text-white">
                     {phase === 'downloaded'
                       ? isWindows
-                        ? '安装程序已就绪'
+                        ? '新版已就绪'
                         : 'APK 已下载完成'
                       : phase === 'installing'
-                        ? '正在启动安装…'
+                        ? isWindows
+                          ? '正在静默更新并重启…'
+                          : '正在启动安装…'
                         : phase === 'error'
                           ? '下载中断或超时'
                           : '发现新版本'}
@@ -668,11 +675,13 @@ export function AppUpdateManager() {
                         : phase === 'downloaded'
                           ? autoInstallCountdown !== null
                             ? isWindows
-                              ? `${autoInstallCountdown} 秒后自动退出并启动安装…`
+                              ? `${autoInstallCountdown} 秒后自动静默更新并重启…`
                               : `${autoInstallCountdown} 秒后自动调起系统安装器…`
-                            : '安装包已就绪，点击下方按钮立即安装'
+                            : isWindows
+                              ? '新版已就绪，点击下方按钮一键重启完成更新'
+                              : '安装包已就绪，点击下方按钮立即安装'
                           : phase === 'installing'
-                            ? progress.message || '正在启动安装程序…'
+                            ? progress.message || (isWindows ? '正在静默更新并重启…' : '正在启动安装程序…')
                             : phase === 'permission_required'
                               ? progress.message || '请在系统设置允许安装未知应用，返回后自动继续'
                               : progress.message || '下载中断或超时'}
@@ -713,7 +722,7 @@ export function AppUpdateManager() {
                   {phase === 'downloaded' && (
                     <p className="pt-0.5 text-[11px] leading-relaxed text-zinc-300">
                       {isWindows
-                        ? '将启动 NSIS 安装程序并自动退出当前 CineBox 以释放文件占用，安装完成后自动启动新版。'
+                        ? '点击「立即重启更新」将自动退出当前客户端、后台静默覆盖升级并重新打开新版，无需再走安装向导。'
                         : '将调起 Android 系统安装器覆盖升级；若首次未开启「允许安装未知应用」，授权返回后会自动继续安装。'}
                     </p>
                   )}
@@ -804,7 +813,7 @@ export function AppUpdateManager() {
                   >
                     <RotateCcw className="h-3.5 w-3.5" strokeWidth={2} />
                     {isWindows
-                      ? '立即重启并安装'
+                      ? '立即重启更新'
                       : phase === 'permission_required'
                         ? '已开启权限 · 继续安装'
                         : '立即安装并重启'}
@@ -820,7 +829,7 @@ export function AppUpdateManager() {
               ) : phase === 'installing' ? (
                 <div className="flex items-center justify-center gap-2 py-2 text-xs text-emerald-300">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>{isWindows ? '正在启动安装程序并重启客户端…' : '正在调起系统安装器…'}</span>
+                  <span>{isWindows ? '正在后台静默覆盖升级并自动重启客户端…' : '正在调起系统安装器…'}</span>
                 </div>
               ) : (
                 <div className="flex gap-2">

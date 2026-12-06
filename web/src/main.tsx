@@ -3,7 +3,13 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { reloadOnceForStaleChunk } from './lib/chunkReload';
 import './index.css';
+
+window.addEventListener('vite:preloadError', event => {
+  event.preventDefault();
+  reloadOnceForStaleChunk();
+});
 
 const queryClient = new QueryClient({
   defaultOptions: {

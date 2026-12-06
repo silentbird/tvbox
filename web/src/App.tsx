@@ -1,8 +1,9 @@
-import { lazy, Suspense } from 'react';
+import { Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, RefreshCw, WifiOff } from 'lucide-react';
 import { api } from './lib/api';
+import { lazyWithRetry } from './lib/chunkReload';
 import { useOnlineStatus } from './lib/mobile';
 import { AppUpdateManager } from './components/AppUpdateModal';
 import { AuthGate } from './components/AuthGate';
@@ -10,35 +11,35 @@ import { BackgroundScanDock } from './components/BackgroundScanDock';
 import { MobileBottomNav, Navbar } from './components/Navbar';
 import { HomePage } from './pages/HomePage';
 
-const SearchPage = lazy(() => import('./pages/SearchPage').then(m => ({ default: m.SearchPage })));
-const DetailPage = lazy(() => import('./pages/DetailPage').then(m => ({ default: m.DetailPage })));
-const TMDBDetailPage = lazy(() =>
+const SearchPage = lazyWithRetry(() => import('./pages/SearchPage').then(m => ({ default: m.SearchPage })));
+const DetailPage = lazyWithRetry(() => import('./pages/DetailPage').then(m => ({ default: m.DetailPage })));
+const TMDBDetailPage = lazyWithRetry(() =>
   import('./pages/TMDBDetailPage').then(m => ({ default: m.TMDBDetailPage })),
 );
-const PersonDetailPage = lazy(() =>
+const PersonDetailPage = lazyWithRetry(() =>
   import('./pages/PersonDetailPage').then(m => ({ default: m.PersonDetailPage })),
 );
-const PlayPage = lazy(() => import('./pages/PlayPage').then(m => ({ default: m.PlayPage })));
-const HistoryPage = lazy(() => import('./pages/HistoryPage').then(m => ({ default: m.HistoryPage })));
-const FavoritesPage = lazy(() =>
+const PlayPage = lazyWithRetry(() => import('./pages/PlayPage').then(m => ({ default: m.PlayPage })));
+const HistoryPage = lazyWithRetry(() => import('./pages/HistoryPage').then(m => ({ default: m.HistoryPage })));
+const FavoritesPage = lazyWithRetry(() =>
   import('./pages/FavoritesPage').then(m => ({ default: m.FavoritesPage })),
 );
-const SettingsPage = lazy(() =>
+const SettingsPage = lazyWithRetry(() =>
   import('./pages/SettingsPage').then(m => ({ default: m.SettingsPage })),
 );
-const LiveLobbyPage = lazy(() =>
+const LiveLobbyPage = lazyWithRetry(() =>
   import('./pages/LiveLobbyPage').then(m => ({ default: m.LiveLobbyPage })),
 );
-const LiveWatchPage = lazy(() =>
+const LiveWatchPage = lazyWithRetry(() =>
   import('./pages/LiveWatchPage').then(m => ({ default: m.LiveWatchPage })),
 );
-const LiveDualStudioPage = lazy(() =>
+const LiveDualStudioPage = lazyWithRetry(() =>
   import('./pages/LiveDualStudioPage').then(m => ({ default: m.LiveDualStudioPage })),
 );
-const LiveMultiPage = lazy(() =>
+const LiveMultiPage = lazyWithRetry(() =>
   import('./pages/LiveMultiPage').then(m => ({ default: m.LiveMultiPage })),
 );
-const LiveIptvPlaceholderPage = lazy(() =>
+const LiveIptvPlaceholderPage = lazyWithRetry(() =>
   import('./pages/LiveIptvPlaceholderPage').then(m => ({ default: m.LiveIptvPlaceholderPage })),
 );
 

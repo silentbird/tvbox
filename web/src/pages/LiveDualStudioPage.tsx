@@ -19,6 +19,7 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
+  Monitor,
   Pause,
   Play,
   RotateCcw,
@@ -451,9 +452,10 @@ export function LiveDualStudioPage() {
     if (
       resolvedA.platform !== 'bilibili' &&
       resolvedA.platform !== 'huya' &&
-      resolvedA.platform !== 'douyu'
+      resolvedA.platform !== 'douyu' &&
+      resolvedA.platform !== 'douyin'
     ) {
-      setChatStatusA(resolvedA.platform === 'douyin' ? '抖音无弹幕' : '无弹幕');
+      setChatStatusA('无弹幕');
       return;
     }
     return subscribeLiveDanmaku(resolvedA.platform as WebLivePlatform, resolvedA.roomId, ev => {
@@ -478,9 +480,10 @@ export function LiveDualStudioPage() {
     if (
       resolvedB.platform !== 'bilibili' &&
       resolvedB.platform !== 'huya' &&
-      resolvedB.platform !== 'douyu'
+      resolvedB.platform !== 'douyu' &&
+      resolvedB.platform !== 'douyin'
     ) {
-      setChatStatusB(resolvedB.platform === 'douyin' ? '抖音无弹幕' : '无弹幕');
+      setChatStatusB('无弹幕');
       return;
     }
     return subscribeLiveDanmaku(resolvedB.platform as WebLivePlatform, resolvedB.roomId, ev => {
@@ -722,13 +725,45 @@ export function LiveDualStudioPage() {
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const webFs = useMobileLandscapeFullscreen();
-  const isAnyFullscreen = isFullscreen || webFs.active;
+  const isWebFullscreen = webFs.active && !isFullscreen;
 
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFs);
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
+
+  const handleWebFullscreen = useCallback(() => {
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+      if (!webFs.active) {
+        webFs.enter();
+      }
+      return;
+    }
+    webFs.toggle();
+  }, [webFs]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key.toLowerCase() === 'w') {
+        handleWebFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleWebFullscreen]);
 
   const handleFullscreen = () => {
     const el = stageRef.current;
@@ -747,19 +782,26 @@ export function LiveDualStudioPage() {
       }
       return;
     }
-    if (webFs.active) {
-      webFs.exit();
-      return;
-    }
     // 移动端统一使用带双路画中画与合并弹幕的网页模拟横屏全屏，不调起原生播放器
     if (isMobileDevice()) {
-      webFs.enter();
+      if (webFs.active) {
+        webFs.exit();
+      } else {
+        webFs.enter();
+      }
       return;
     }
     if (typeof el.requestFullscreen === 'function') {
+      if (webFs.active) {
+        webFs.exit();
+      }
       void el.requestFullscreen().catch(() => {
         webFs.enter();
       });
+      return;
+    }
+    if (webFs.active) {
+      webFs.exit();
       return;
     }
     webFs.enter();
@@ -1045,11 +1087,33 @@ export function LiveDualStudioPage() {
                     )}
                     <button
                       type="button"
+                      onClick={handleWebFullscreen}
+                      aria-label={isWebFullscreen ? '退出窗口内全屏' : '窗口内全屏'}
+                      title={isWebFullscreen ? '退出窗口内全屏 (W / Esc)' : '窗口内全屏 (W)'}
+                      className={`hidden h-8 w-8 items-center justify-center rounded-md border transition-colors sm:inline-flex ${
+                        isWebFullscreen
+                          ? 'border-amber-400/45 bg-amber-400/20 text-amber-300'
+                          : 'border-white/12 bg-[#08090d]/80 text-zinc-200 hover:bg-[#191c24]'
+                      }`}
+                    >
+                      <Monitor className="h-3.5 w-3.5" strokeWidth={1.6} />
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleFullscreen}
-                      aria-label={isAnyFullscreen ? '退出全屏' : '全屏舞台'}
+                      aria-label={
+                        isFullscreen || (isMobileDevice() && isWebFullscreen)
+                          ? '退出全屏'
+                          : '全屏舞台'
+                      }
+                      title={
+                        isFullscreen || (isMobileDevice() && isWebFullscreen)
+                          ? '退出全屏'
+                          : '全屏舞台'
+                      }
                       className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-white/12 bg-[#08090d]/80 text-zinc-200 hover:bg-[#191c24] sm:h-8 sm:w-8"
                     >
-                      {isAnyFullscreen ? (
+                      {isFullscreen || (isMobileDevice() && isWebFullscreen) ? (
                         <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                       ) : (
                         <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />

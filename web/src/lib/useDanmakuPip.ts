@@ -6,8 +6,9 @@ import {
   useState,
   type RefObject,
 } from 'react';
+import { getDesktopMiniWindow, getDesktopShell } from './nativeShellBridge';
 
-export type PipMode = 'none' | 'document' | 'composite' | 'video';
+export type PipMode = 'none' | 'document' | 'desktop-mini' | 'composite' | 'video';
 
 interface DocumentPictureInPictureApi {
   requestWindow(options?: {
@@ -48,9 +49,13 @@ export interface UseDanmakuPipOptions {
   /** 用户点击系统 PiP 窗口自带的播放/暂停按钮时同步回真实播放器 */
   onRemotePlay?: () => void;
   onRemotePause?: () => void;
+  /** 获取当前视频画面宽高比（供无 <video> 元素的桌面原生引擎如 libmpv 计算小窗比例） */
+  getAspectRatio?: () => number | null;
+  /** 桌面原生小窗是否使用透明底色（供 libmpv 底层窗口穿透显示） */
+  transparentBackdrop?: boolean;
   /** Document PiP 窗口标题 */
   title?: string;
-  /** 当前引擎是否支持 Web PiP（如桌面端 libmpv 暂不走 Web PiP） */
+  /** 当前引擎是否支持 Web/Desktop PiP */
   disabled?: boolean;
   /** 降级/错误轻提示回调 */
   onNotice?: (message: string) => void;
@@ -137,14 +142,18 @@ function copyStylesToPipWindow(pipWin: Window): void {
 function computePipDimensions(
   video: HTMLVideoElement | null,
   videoCanvas?: HTMLCanvasElement | null,
+  aspectRatio?: number | null,
 ): { width: number; height: number } {
   let vw = video?.videoWidth || videoCanvas?.width || 0;
   let vh = video?.videoHeight || videoCanvas?.height || 0;
-  if (!vw || !vh) {
-    vw = 16;
-    vh = 9;
+  let rawRatio = vw > 0 && vh > 0 ? vw / vh : 0;
+  if (!rawRatio && aspectRatio && Number.isFinite(aspectRatio) && aspectRatio > 0) {
+    rawRatio = aspectRatio;
   }
-  const ratio = Math.max(0.55, Math.min(2.35, vw / vh));
+  if (!rawRatio) {
+    rawRatio = 16 / 9;
+  }
+  const ratio = Math.max(0.55, Math.min(2.35, rawRatio));
   if (ratio >= 1) {
     const width = 520;
     const height = Math.max(240, Math.min(420, Math.round(width / ratio)));
@@ -153,6 +162,34 @@ function computePipDimensions(
   const height = 460;
   const width = Math.max(260, Math.min(420, Math.round(height * ratio)));
   return { width, height };
+}
+
+function moveNodePreservingMedia(
+  targetParent: Node,
+  node: Node,
+  getVideo: () => HTMLVideoElement | null,
+): void {
+  if (node.parentNode === targetParent) return;
+  const video = getVideo();
+  const wasPlaying = Boolean(video && !video.paused && !video.ended);
+  const parentWithMove = targetParent as Node & {
+    moveBefore?: (movedNode: Node, referenceNode: Node | null) => void;
+  };
+  if (
+    typeof parentWithMove.moveBefore === 'function' &&
+    targetParent.ownerDocument === node.ownerDocument
+  ) {
+    try {
+      parentWithMove.moveBefore(node, null);
+    } catch {
+      targetParent.appendChild(node);
+    }
+  } else {
+    targetParent.appendChild(node);
+  }
+  if (wasPlaying && video && video.paused) {
+    void video.play().catch(() => {});
+  }
 }
 
 function createWorkerTicker(intervalMs: number, onTick: () => void): () => void {
@@ -251,26 +288,57 @@ export function useDanmakuPip(options: UseDanmakuPipOptions): UseDanmakuPipResul
   pipModeRef.current = pipMode;
 
   const pipWindowRef = useRef<Window | null>(null);
+  const desktopMiniRootRef = useRef<HTMLDivElement | null>(null);
+  const savedOverflowRef = useRef<{ html: string; body: string } | null>(null);
   const compositeCleanupRef = useRef<(() => void) | null>(null);
   const nativeVideoCleanupRef = useRef<(() => void) | null>(null);
 
+  const hasDesktopMini = Boolean(getDesktopMiniWindow());
   const supportsDocumentPip = Boolean(getDocumentPipApi());
-  const canPip = !options.disabled && (supportsDocumentPip || canUseNativeVideoPip());
+  const canPip =
+    !options.disabled &&
+    (hasDesktopMini || supportsDocumentPip || canUseNativeVideoPip());
 
   // 同步 Document PiP 窗口标题
   useEffect(() => {
-    if (pipWindow && !pipWindow.closed && options.title) {
+    if (pipMode === 'document' && pipWindow && !pipWindow.closed && options.title) {
       pipWindow.document.title = `${options.title} · 画中画`;
     }
-  }, [pipWindow, options.title]);
+  }, [pipMode, pipWindow, options.title]);
+
+  // 同步桌面小窗透明底色（供 libmpv 底层窗口穿透显示）
+  useEffect(() => {
+    if (pipMode === 'desktop-mini' && desktopMiniRootRef.current) {
+      desktopMiniRootRef.current.style.background = options.transparentBackdrop
+        ? 'transparent'
+        : '#050608';
+    }
+  }, [pipMode, options.transparentBackdrop]);
 
   const restoreMediaHostToMain = useCallback(() => {
     const mediaHost = optRef.current.mediaHostRef.current;
     const mediaSlot = optRef.current.mediaSlotRef.current;
     if (mediaHost && mediaSlot && mediaHost.parentNode !== mediaSlot) {
-      mediaSlot.appendChild(mediaHost);
+      moveNodePreservingMedia(mediaSlot, mediaHost, optRef.current.getVideo);
     }
   }, []);
+
+  const teardownDesktopMiniDom = useCallback(() => {
+    restoreMediaHostToMain();
+    const root = desktopMiniRootRef.current;
+    desktopMiniRootRef.current = null;
+    if (root && root.parentNode) {
+      root.parentNode.removeChild(root);
+    }
+    if (typeof document !== 'undefined') {
+      delete document.documentElement.dataset.cineboxDesktopMini;
+    }
+    if (savedOverflowRef.current && typeof document !== 'undefined') {
+      document.documentElement.style.overflow = savedOverflowRef.current.html;
+      document.body.style.overflow = savedOverflowRef.current.body;
+      savedOverflowRef.current = null;
+    }
+  }, [restoreMediaHostToMain]);
 
   const cleanupComposite = useCallback(() => {
     const fn = compositeCleanupRef.current;
@@ -286,6 +354,24 @@ export function useDanmakuPip(options: UseDanmakuPipOptions): UseDanmakuPipResul
 
   const exitPip = useCallback(async () => {
     const mode = pipModeRef.current;
+
+    // 0. CineBox Desktop 原生置顶小窗还原
+    if (mode === 'desktop-mini' || desktopMiniRootRef.current) {
+      teardownDesktopMiniDom();
+      pipWindowRef.current = null;
+      setPipHudContainer(null);
+      setPipWindow(null);
+      setPipMode('none');
+      const desktopMini = getDesktopMiniWindow();
+      if (desktopMini) {
+        try {
+          await desktopMini.exit();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
 
     // 1. Document PiP 还原
     if (pipWindowRef.current) {
@@ -340,16 +426,31 @@ export function useDanmakuPip(options: UseDanmakuPipOptions): UseDanmakuPipResul
       }
       setPipMode('none');
     }
-  }, [cleanupComposite, cleanupNativeVideoListeners, restoreMediaHostToMain]);
+  }, [
+    cleanupComposite,
+    cleanupNativeVideoListeners,
+    restoreMediaHostToMain,
+    teardownDesktopMiniDom,
+  ]);
 
   // 关键：在 useLayoutEffect cleanup 中同步把 mediaHostRef 搬回原位，
   // 防止路由跳转/卸载时 React 对已搬移节点调用 removeChild 报错。
   useLayoutEffect(() => {
     return () => {
-      restoreMediaHostToMain();
+      const hadDesktopMini =
+        pipModeRef.current === 'desktop-mini' || Boolean(desktopMiniRootRef.current);
+      if (hadDesktopMini) {
+        teardownDesktopMiniDom();
+        const desktopMini = getDesktopMiniWindow();
+        if (desktopMini) {
+          void desktopMini.exit().catch(() => {});
+        }
+      } else {
+        restoreMediaHostToMain();
+      }
       const win = pipWindowRef.current;
       pipWindowRef.current = null;
-      if (win && !win.closed) {
+      if (win && win !== window && !win.closed) {
         try {
           win.close();
         } catch {
@@ -359,7 +460,73 @@ export function useDanmakuPip(options: UseDanmakuPipOptions): UseDanmakuPipResul
       cleanupComposite();
       cleanupNativeVideoListeners();
     };
-  }, [cleanupComposite, cleanupNativeVideoListeners, restoreMediaHostToMain]);
+  }, [
+    cleanupComposite,
+    cleanupNativeVideoListeners,
+    restoreMediaHostToMain,
+    teardownDesktopMiniDom,
+  ]);
+
+  const enterDesktopMini = useCallback(async (): Promise<boolean> => {
+    const desktopMini = getDesktopMiniWindow();
+    const mediaHost = optRef.current.mediaHostRef.current;
+    if (!desktopMini || !mediaHost || typeof document === 'undefined') return false;
+
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+    }
+
+    const { width, height } = computePipDimensions(
+      optRef.current.getVideo(),
+      optRef.current.getVideoCanvas?.() ?? null,
+      optRef.current.getAspectRatio?.() ?? null,
+    );
+
+    const entered = await desktopMini.enter({ width, height });
+    if (!entered) return false;
+
+    savedOverflowRef.current = {
+      html: document.documentElement.style.overflow,
+      body: document.body.style.overflow,
+    };
+    document.documentElement.dataset.cineboxDesktopMini = 'true';
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+
+    const root = document.createElement('div');
+    root.id = 'cinebox-desktop-mini-root';
+    root.style.position = 'fixed';
+    root.style.inset = '0';
+    root.style.zIndex = '2147483000';
+    root.style.overflow = 'hidden';
+    root.style.background = optRef.current.transparentBackdrop ? 'transparent' : '#050608';
+    root.style.userSelect = 'none';
+
+    const mediaSlot = document.createElement('div');
+    mediaSlot.style.position = 'relative';
+    mediaSlot.style.width = '100%';
+    mediaSlot.style.height = '100%';
+
+    const hudSlot = document.createElement('div');
+    hudSlot.style.position = 'absolute';
+    hudSlot.style.inset = '0';
+    hudSlot.style.zIndex = '20';
+    hudSlot.style.pointerEvents = 'none';
+
+    root.appendChild(mediaSlot);
+    root.appendChild(hudSlot);
+    document.body.appendChild(root);
+
+    // 零断流物理搬移至全屏小窗容器（保持 MSE 流、libmpv 舞台与弹幕 WebSocket 不断连）
+    moveNodePreservingMedia(mediaSlot, mediaHost, optRef.current.getVideo);
+
+    desktopMiniRootRef.current = root;
+    pipWindowRef.current = window;
+    setPipWindow(window);
+    setPipHudContainer(hudSlot);
+    setPipMode('desktop-mini');
+    return true;
+  }, []);
 
   const enterDocumentPip = useCallback(async (): Promise<boolean> => {
     const api = getDocumentPipApi();
@@ -369,6 +536,7 @@ export function useDanmakuPip(options: UseDanmakuPipOptions): UseDanmakuPipResul
     const { width, height } = computePipDimensions(
       optRef.current.getVideo(),
       optRef.current.getVideoCanvas?.() ?? null,
+      optRef.current.getAspectRatio?.() ?? null,
     );
 
     const pipWin = await api.requestWindow({ width, height });
@@ -401,7 +569,7 @@ export function useDanmakuPip(options: UseDanmakuPipOptions): UseDanmakuPipResul
     pipWin.document.body.appendChild(root);
 
     // 物理搬移媒体节点（0 断流、0 重载、WebSocket/SSE 不断连）
-    mediaSlot.appendChild(mediaHost);
+    moveNodePreservingMedia(mediaSlot, mediaHost, optRef.current.getVideo);
 
     // 若主窗口正处于全屏，顺便退出全屏避免界面错位
     if (document.fullscreenElement) {
@@ -490,6 +658,13 @@ export function useDanmakuPip(options: UseDanmakuPipOptions): UseDanmakuPipResul
         }
       } catch {
         // fall through
+      }
+
+      if (getDesktopShell() && !getDesktopMiniWindow()) {
+        optRef.current.onNotice?.(
+          '当前 CineBox Desktop 版本暂不支持桌面小窗，请升级至最新版本客户端',
+        );
+        return false;
       }
 
       optRef.current.onNotice?.('当前浏览器暂不支持画中画或视频尚未就绪');
@@ -697,6 +872,16 @@ export function useDanmakuPip(options: UseDanmakuPipOptions): UseDanmakuPipResul
       return;
     }
 
+    // 0. 优先使用 CineBox Windows Desktop 原生置顶小窗（突破 WebView2 不支持浏览器 PiP 限制，0 断流 + 无损弹幕）
+    if (getDesktopMiniWindow() && optRef.current.mediaHostRef.current) {
+      try {
+        const ok = await enterDesktopMini();
+        if (ok) return;
+      } catch {
+        // 若调用失败则继续降级尝试其他模式
+      }
+    }
+
     // 1. 优先尝试 Document PiP（桌面 Chrome / Edge HTTPS，画质零损 + 原生弹幕 + 自定义控制条）
     if (getDocumentPipApi() && optRef.current.mediaHostRef.current) {
       try {
@@ -716,7 +901,7 @@ export function useDanmakuPip(options: UseDanmakuPipOptions): UseDanmakuPipResul
       ? '当前直连流限制跨域画布，已切换为纯净画中画（无弹幕）'
       : '当前浏览器暂不支持画中画弹幕，已切换为纯净画中画';
     await enterNativeVideoPip(reason);
-  }, [enterCompositePip, enterDocumentPip, enterNativeVideoPip, exitPip]);
+  }, [enterCompositePip, enterDesktopMini, enterDocumentPip, enterNativeVideoPip, exitPip]);
 
   return {
     isPip: pipMode !== 'none',
