@@ -33,6 +33,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { LiveDanmakuContent } from '../components/live/LiveDanmakuContent';
 import {
   LiveDanmakuOverlay,
   LiveDanmakuSettingsPopover,
@@ -246,6 +247,7 @@ export function LiveWatchPage() {
       }
       danmakuOverlayRef.current?.push({
         text: ev.text,
+        segments: ev.segments,
         color: ev.color,
         isSuperchat: ev.type === 'superchat',
         price: ev.price,
@@ -1498,7 +1500,9 @@ export function LiveWatchPage() {
                       <span className="truncate">★ {expandedSc.user || '观众'}</span>
                       <span className="font-mono tabular-nums">¥{expandedSc.price ?? 0}</span>
                     </div>
-                    <p className="break-words leading-relaxed">{expandedSc.text}</p>
+                    <p className="break-words leading-relaxed">
+                      <LiveDanmakuContent text={expandedSc.text} segments={expandedSc.segments} />
+                    </p>
                   </div>
                 )}
               </div>
@@ -1545,7 +1549,7 @@ export function LiveWatchPage() {
                             </span>
                           </div>
                           <div className="break-words px-2.5 py-1.5 text-xs leading-relaxed text-amber-50">
-                            {m.text}
+                            <LiveDanmakuContent text={m.text} segments={m.segments} />
                           </div>
                         </div>
                       );
@@ -1583,7 +1587,13 @@ export function LiveWatchPage() {
                             <span className="mr-1.5 text-zinc-600">:</span>
                           </>
                         )}
-                        <span style={{ color: normalizeChatTextColor(m.color) }}>{m.text}</span>
+                        <span style={{ color: normalizeChatTextColor(m.color) }}>
+                          <LiveDanmakuContent
+                            text={m.text}
+                            segments={m.segments}
+                            compact={compactChat}
+                          />
+                        </span>
 
                         {m.user && (
                           <span className="absolute right-1 top-0.5 hidden items-center gap-0.5 rounded-md border border-white/12 bg-[#10121a]/95 px-1 py-0.5 shadow-md group-hover/msg:inline-flex">

@@ -66,6 +66,17 @@ export interface LiveRoomStatus {
   online: number;
 }
 
+export type LiveDanmakuSegment =
+  | { type: 'text'; text: string }
+  | {
+      type: 'emoji';
+      alt: string;
+      url: string;
+      width?: number;
+      height?: number;
+      isBig?: boolean;
+    };
+
 export interface LiveDanmakuEvent {
   type: 'message' | 'superchat' | 'status';
   platform: WebLivePlatform;
@@ -74,6 +85,7 @@ export interface LiveDanmakuEvent {
   user?: string;
   uid?: string;
   text: string;
+  segments?: LiveDanmakuSegment[];
   color?: string;
   price?: number;
   duration?: number;

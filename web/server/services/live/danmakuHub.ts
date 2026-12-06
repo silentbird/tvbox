@@ -2,8 +2,18 @@ import zlib from 'node:zlib';
 import { getBilibiliDanmuConfig } from './bilibili.js';
 import { getDouyinDanmuConfig } from './douyin.js';
 import { getDouyuDanmuConfig } from './douyu.js';
+import {
+  buildSingleEmojiSegment,
+  normalizeDouyinRtfSegments,
+  parseBilibiliDanmakuSegments,
+  parseDouyinTextSegments,
+  parseDouyuSegments,
+  parseHuyaSegments,
+  warmupDouyinEmojis,
+  warmupDouyuEmojis,
+} from './emoji.js';
 import { getHuyaDanmuConfig } from './huya.js';
-import type { LiveDanmakuEvent, WebLivePlatform } from './types.js';
+import type { LiveDanmakuEvent, LiveDanmakuSegment, WebLivePlatform } from './types.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -93,6 +103,7 @@ function normalizeBiliMessage(body: Record<string, unknown>, roomId: string): Li
     if (!text) return null;
     const meta0 = Array.isArray(info[0]) ? info[0] : [];
     const meta2 = Array.isArray(info[2]) ? info[2] : [];
+    const segments = parseBilibiliDanmakuSegments(text, meta0);
     return {
       type: 'message',
       platform: 'bilibili',
@@ -100,6 +111,7 @@ function normalizeBiliMessage(body: Record<string, unknown>, roomId: string): Li
       user: String(meta2[1] || '观众').slice(0, 64),
       uid: String(meta2[0] || ''),
       text,
+      ...(segments ? { segments } : {}),
       color: normalizeColor(meta0[3]),
       receivedAt: now,
     };
@@ -343,36 +355,182 @@ function decodeDouyinResponse(buf: Uint8Array): {
   return { messages, internalExt, needAck };
 }
 
+function decodeDouyinImage(buf: Uint8Array): {
+  url: string;
+  width?: number;
+  height?: number;
+} | null {
+  let url = '';
+  let height: number | undefined;
+  let width: number | undefined;
+  for (const f of pbDecodeFields(buf)) {
+    if (f.field === 1 && f.bytes && !url) {
+      const candidate = decoder.decode(f.bytes).trim();
+      if (candidate.startsWith('http://') || candidate.startsWith('https://')) {
+        url = candidate;
+      }
+    } else if (f.field === 3 && f.varint !== undefined) {
+      height = Number(f.varint) || undefined;
+    } else if (f.field === 4 && f.varint !== undefined) {
+      width = Number(f.varint) || undefined;
+    }
+  }
+  return url ? { url, width, height } : null;
+}
+
+function decodeDouyinTextPieces(
+  buf: Uint8Array,
+  isBig = false,
+): Array<
+  | { type: 'text'; text: string }
+  | { type: 'image'; alt: string; url: string; width?: number; height?: number; isBig?: boolean }
+> {
+  const pieces: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; alt: string; url: string; width?: number; height?: number; isBig?: boolean }
+  > = [];
+
+  for (const tf of pbDecodeFields(buf)) {
+    if (tf.field !== 4 || !tf.bytes) continue;
+    let pieceText = '';
+    let pieceImg: { url: string; width?: number; height?: number } | null = null;
+    for (const pf of pbDecodeFields(tf.bytes)) {
+      if ((pf.field === 3 || pf.field === 11) && pf.bytes && !pieceText) {
+        pieceText = decoder.decode(pf.bytes);
+      } else if (pf.field === 8 && pf.bytes) {
+        for (const imf of pbDecodeFields(pf.bytes)) {
+          if (imf.field === 1 && imf.bytes) {
+            pieceImg = decodeDouyinImage(imf.bytes);
+            break;
+          }
+        }
+      }
+    }
+    if (pieceImg) {
+      pieces.push({
+        type: 'image',
+        alt: pieceText || '[表情]',
+        url: pieceImg.url,
+        width: pieceImg.width,
+        height: pieceImg.height,
+        isBig,
+      });
+    } else if (pieceText) {
+      pieces.push({ type: 'text', text: pieceText });
+    }
+  }
+
+  return pieces;
+}
+
+function decodeDouyinUser(buf: Uint8Array): { user: string; uid: string } {
+  let user = '观众';
+  let uid = '';
+  for (const uf of pbDecodeFields(buf)) {
+    if (uf.field === 1 && uf.varint !== undefined) {
+      uid = uf.varint.toString();
+    } else if (uf.field === 3 && uf.bytes) {
+      const nick = decoder.decode(uf.bytes).trim();
+      if (nick) user = nick.slice(0, 64);
+    }
+  }
+  return { user, uid };
+}
+
 function decodeDouyinChatMessage(buf: Uint8Array): {
   user: string;
   uid: string;
   text: string;
+  segments?: LiveDanmakuSegment[];
   color?: string;
 } | null {
   let user = '观众';
   let uid = '';
   let text = '';
   let color: string | undefined;
+  let rtfBytes: Uint8Array | null = null;
 
   for (const f of pbDecodeFields(buf)) {
     if (f.field === 2 && f.bytes) {
-      for (const uf of pbDecodeFields(f.bytes)) {
-        if (uf.field === 1 && uf.varint !== undefined) {
-          uid = uf.varint.toString();
-        } else if (uf.field === 3 && uf.bytes) {
-          const nick = decoder.decode(uf.bytes).trim();
-          if (nick) user = nick.slice(0, 64);
-        }
-      }
+      const u = decodeDouyinUser(f.bytes);
+      user = u.user;
+      uid = u.uid;
     } else if (f.field === 3 && f.bytes) {
       text = decoder.decode(f.bytes).trim().slice(0, 500);
     } else if (f.field === 6 && f.bytes) {
       color = normalizeColor(decoder.decode(f.bytes).trim());
+    } else if (f.field === 22 && f.bytes) {
+      rtfBytes = f.bytes;
+    }
+  }
+
+  let segments: LiveDanmakuSegment[] | undefined;
+  if (rtfBytes) {
+    const pieces = decodeDouyinTextPieces(rtfBytes, false);
+    const hasImg = pieces.some(p => p.type === 'image');
+    if (hasImg) {
+      segments = normalizeDouyinRtfSegments(pieces);
+      if (!text) {
+        text = pieces
+          .map(p => (p.type === 'text' ? p.text : p.alt))
+          .join('')
+          .trim()
+          .slice(0, 500);
+      }
     }
   }
 
   if (!text) return null;
-  return { user, uid, text, color };
+  if (!segments) {
+    segments = parseDouyinTextSegments(text);
+  }
+  return { user, uid, text, segments, color };
+}
+
+function decodeDouyinEmojiChatMessage(buf: Uint8Array): {
+  user: string;
+  uid: string;
+  text: string;
+  segments?: LiveDanmakuSegment[];
+} | null {
+  let user = '观众';
+  let uid = '';
+  let defaultContent = '';
+  let emojiTextBytes: Uint8Array | null = null;
+
+  for (const f of pbDecodeFields(buf)) {
+    if (f.field === 2 && f.bytes) {
+      const u = decodeDouyinUser(f.bytes);
+      user = u.user;
+      uid = u.uid;
+    } else if (f.field === 4 && f.bytes) {
+      emojiTextBytes = f.bytes;
+    } else if (f.field === 5 && f.bytes) {
+      defaultContent = decoder.decode(f.bytes).trim().slice(0, 120);
+    }
+  }
+
+  let segments: LiveDanmakuSegment[] | undefined;
+  if (emojiTextBytes) {
+    const pieces = decodeDouyinTextPieces(emojiTextBytes, true);
+    const firstImg = pieces.find(p => p.type === 'image');
+    if (firstImg && firstImg.type === 'image') {
+      const alt = defaultContent || firstImg.alt || '[表情]';
+      segments = buildSingleEmojiSegment(alt, firstImg.url, {
+        width: firstImg.width,
+        height: firstImg.height,
+        isBig: true,
+      });
+      if (!defaultContent) defaultContent = alt;
+    }
+  }
+
+  const text = defaultContent || (segments ? '[表情]' : '');
+  if (!text) return null;
+  if (!segments) {
+    segments = parseDouyinTextSegments(text);
+  }
+  return { user, uid, text, segments };
 }
 
 type NodeWebSocketCtor = new (
@@ -788,6 +946,7 @@ class SharedRoomChannel {
             const text = String(chat[3] || '').trim().slice(0, 500);
             if (!text) return;
             const colorObj = (chat[6] as Record<number, unknown>) || (chat[5] as Record<number, unknown>) || {};
+            const segments = parseHuyaSegments(text);
             this.emit({
               type: 'message',
               platform: 'huya',
@@ -795,6 +954,7 @@ class SharedRoomChannel {
               user: String(userObj[2] || '观众').slice(0, 64),
               uid: String(userObj[0] || ''),
               text,
+              ...(segments ? { segments } : {}),
               color: normalizeColor(colorObj[0]),
               receivedAt: Date.now(),
             });
@@ -819,6 +979,7 @@ class SharedRoomChannel {
   private async connectDouyu(): Promise<void> {
     const cfg = await getDouyuDanmuConfig(this.roomId);
     if (this.closed || this.listeners.size === 0) return;
+    warmupDouyuEmojis(cfg.roomId);
     const url = cfg.urls[this.attempt % cfg.urls.length];
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
@@ -849,6 +1010,8 @@ class SharedRoomChannel {
           const text = String(item.txt || '').trim().slice(0, 500);
           if (!text) continue;
           const colIdx = Number(item.col);
+          const gag = Number(item.gag) || 0;
+          const segments = parseDouyuSegments(cfg.roomId, text, gag);
           this.emit({
             type: 'message',
             platform: 'douyu',
@@ -857,6 +1020,7 @@ class SharedRoomChannel {
             user: String(item.nn || '观众').slice(0, 64),
             uid: String(item.uid || ''),
             text,
+            ...(segments ? { segments } : {}),
             color: colIdx >= 1 && colIdx <= 6 ? DOUYU_COLORS[colIdx - 1] : undefined,
             receivedAt: Date.now(),
           });
@@ -878,6 +1042,7 @@ class SharedRoomChannel {
   private async connectDouyin(): Promise<void> {
     const cfg = await getDouyinDanmuConfig(this.roomId, this.getBiliCookie());
     if (this.closed || this.listeners.size === 0) return;
+    warmupDouyinEmojis();
 
     const url = cfg.urls[this.attempt % cfg.urls.length];
     const WsCtor = WebSocket as unknown as NodeWebSocketCtor;
@@ -954,7 +1119,22 @@ class SharedRoomChannel {
               user: chat.user,
               uid: chat.uid,
               text: chat.text,
+              ...(chat.segments ? { segments: chat.segments } : {}),
               color: chat.color,
+              receivedAt: now,
+            });
+          } else if (msg.method === 'WebcastEmojiChatMessage') {
+            const emojiChat = decodeDouyinEmojiChatMessage(msg.payload);
+            if (!emojiChat) continue;
+            this.emit({
+              type: 'message',
+              platform: 'douyin',
+              roomId: this.roomId,
+              id: msg.msgId,
+              user: emojiChat.user,
+              uid: emojiChat.uid,
+              text: emojiChat.text,
+              ...(emojiChat.segments ? { segments: emojiChat.segments } : {}),
               receivedAt: now,
             });
           }

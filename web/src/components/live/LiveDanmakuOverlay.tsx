@@ -7,6 +7,8 @@ import {
   useState,
 } from 'react';
 import { RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { getEmojiImage, preloadEmojiImage } from '../../lib/liveEmojiCache';
+import type { LiveDanmakuSegment } from '../../lib/liveTypes';
 
 export interface LiveDanmakuSettings {
   fontSize: number; // 16..32 (desktop px)
@@ -86,6 +88,7 @@ export function useLiveDanmakuSettings() {
 
 export interface LiveDanmakuBulletInput {
   text: string;
+  segments?: LiveDanmakuSegment[];
   color?: string;
   isSuperchat?: boolean;
   price?: number;
@@ -102,6 +105,7 @@ export interface LiveDanmakuOverlayHandle {
 
 interface ActiveBullet {
   text: string;
+  segments?: LiveDanmakuSegment[];
   color: string;
   isSuperchat: boolean;
   priceLabel: string;
@@ -113,10 +117,166 @@ interface ActiveBullet {
 
 interface QueuedBullet {
   text: string;
+  segments?: LiveDanmakuSegment[];
   color: string;
   isSuperchat: boolean;
   priceLabel: string;
   enqueuedAt: number;
+}
+
+const EMOJI_GAP_PX = 2;
+
+function clipBulletSegments(
+  segments: LiveDanmakuSegment[] | undefined,
+  maxChars = 72,
+  maxEmojis = 8,
+): LiveDanmakuSegment[] | undefined {
+  if (!segments || segments.length === 0) return undefined;
+  const out: LiveDanmakuSegment[] = [];
+  let charCount = 0;
+  let emojiCount = 0;
+  let hasEmoji = false;
+
+  for (const seg of segments) {
+    if (seg.type === 'text') {
+      const normalized = seg.text.replace(/\s+/g, ' ');
+      if (!normalized) continue;
+      const remain = maxChars - charCount;
+      if (remain <= 0) break;
+      if (normalized.length > remain) {
+        out.push({ type: 'text', text: `${normalized.slice(0, Math.max(1, remain - 1))}…` });
+        charCount = maxChars;
+        break;
+      }
+      out.push({ type: 'text', text: normalized });
+      charCount += normalized.length;
+    } else {
+      if (emojiCount >= maxEmojis) break;
+      preloadEmojiImage(seg.url);
+      out.push(seg);
+      emojiCount += 1;
+      charCount += 2;
+      hasEmoji = true;
+    }
+  }
+
+  return hasEmoji && out.length > 0 ? out : undefined;
+}
+
+function getCanvasEmojiSize(
+  seg: Extract<LiveDanmakuSegment, { type: 'emoji' }>,
+  fontSize: number,
+  loadedW: number,
+  loadedH: number,
+): { drawW: number; drawH: number } {
+  const drawH = Math.round(fontSize * (seg.isBig ? 1.46 : 1.24));
+  const srcW = loadedW > 0 ? loadedW : seg.width || 0;
+  const srcH = loadedH > 0 ? loadedH : seg.height || 0;
+  const rawRatio = srcW > 0 && srcH > 0 ? srcW / srcH : 1;
+  const clampedRatio = Math.max(0.45, Math.min(seg.isBig ? 4.2 : 2.6, rawRatio));
+  return { drawW: Math.round(drawH * clampedRatio), drawH };
+}
+
+function measureBulletSegments(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  segments: LiveDanmakuSegment[] | undefined,
+  fontSize: number,
+): number {
+  if (!segments || segments.length === 0) {
+    return ctx.measureText(text).width;
+  }
+  let total = 0;
+  for (const seg of segments) {
+    if (seg.type === 'text') {
+      total += ctx.measureText(seg.text).width;
+    } else {
+      const cached = getEmojiImage(seg.url);
+      const { drawW } = getCanvasEmojiSize(seg, fontSize, cached.width, cached.height);
+      if (cached.status === 'loaded') {
+        total += drawW + EMOJI_GAP_PX * 2;
+      } else {
+        total += Math.max(drawW + EMOJI_GAP_PX * 2, ctx.measureText(seg.alt).width);
+      }
+    }
+  }
+  return total;
+}
+
+function drawStyledTextChunk(
+  ctx: CanvasRenderingContext2D,
+  str: string,
+  x: number,
+  y: number,
+  color: string,
+  strokeW: number,
+  isSuperchat: boolean,
+): number {
+  if (!str) return 0;
+  if (isSuperchat) {
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  } else {
+    // 第一遍：清晰深色描边 + 轻投影，确保亮/暗画面都锐利易读
+    ctx.lineWidth = strokeW;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+    ctx.shadowBlur = 2.5;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 1.2;
+    ctx.strokeText(str, x, y);
+
+    // 第二遍：关闭投影填充高亮正文，边缘干净无重影
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+  return ctx.measureText(str).width;
+}
+
+function drawBulletSegments(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  segments: LiveDanmakuSegment[] | undefined,
+  startX: number,
+  y: number,
+  fontSize: number,
+  color: string,
+  strokeW: number,
+  isSuperchat: boolean,
+): void {
+  if (!segments || segments.length === 0) {
+    drawStyledTextChunk(ctx, text, startX, y, color, strokeW, isSuperchat);
+    return;
+  }
+
+  let cursorX = startX;
+  for (const seg of segments) {
+    if (seg.type === 'text') {
+      cursorX += drawStyledTextChunk(ctx, seg.text, cursorX, y, color, strokeW, isSuperchat);
+      continue;
+    }
+
+    const cached = getEmojiImage(seg.url);
+    if (cached.status === 'loaded' && cached.img) {
+      const { drawW, drawH } = getCanvasEmojiSize(seg, fontSize, cached.width, cached.height);
+      const drawY = Math.round(y + (fontSize - drawH) / 2);
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      try {
+        ctx.drawImage(cached.img, cursorX + EMOJI_GAP_PX, drawY, drawW, drawH);
+      } catch {
+        cursorX += drawStyledTextChunk(ctx, seg.alt, cursorX, y, color, strokeW, isSuperchat);
+        continue;
+      }
+      cursorX += drawW + EMOJI_GAP_PX * 2;
+    } else {
+      cursorX += drawStyledTextChunk(ctx, seg.alt, cursorX, y, color, strokeW, isSuperchat);
+    }
+  }
 }
 
 /** 过滤过暗或无效颜色，确保弹幕在深色/高亮视频画面上都清晰可读 */
@@ -223,9 +383,11 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
 
         const priceLabel =
           b.isSuperchat && typeof b.price === 'number' && b.price > 0 ? `¥${b.price}` : '';
+        const clippedSegments = clipBulletSegments(b.segments);
 
         queueRef.current.push({
           text: text.length > 72 ? `${text.slice(0, 71)}…` : text,
+          segments: clippedSegments,
           color: normalizeBulletColor(b.color),
           isSuperchat: Boolean(b.isSuperchat),
           priceLabel,
@@ -382,7 +544,8 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
           const pillExtra = item.isSuperchat
             ? (item.priceLabel ? ctx.measureText(item.priceLabel).width + 12 : 0) + 22
             : 0;
-          const textW = Math.ceil(ctx.measureText(item.text).width + pillExtra);
+          const contentW = measureBulletSegments(ctx, item.text, item.segments, fontSize);
+          const textW = Math.ceil(contentW + pillExtra);
           const speedPx = (width + textW * 0.65) / baseCrossSec;
 
           let chosenTrack = -1;
@@ -414,6 +577,7 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
 
           const created: ActiveBullet = {
             text: item.text,
+            segments: item.segments,
             color: item.color,
             isSuperchat: item.isSuperchat,
             priceLabel: item.priceLabel,
@@ -479,25 +643,10 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
               ctx.fillText(d.priceLabel, textX, ry + 1);
               textX += ctx.measureText(d.priceLabel).width + 8;
             }
-            ctx.fillStyle = '#fffbeb';
-            ctx.fillText(d.text, textX, ry + 1);
+            drawBulletSegments(ctx, d.text, d.segments, textX, ry + 1, fontSize, '#fffbeb', strokeW, true);
             ctx.restore();
           } else {
-            // 第一遍：清晰深色描边 + 轻投影，确保亮/暗画面都锐利易读
-            ctx.lineWidth = strokeW;
-            ctx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
-            ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-            ctx.shadowBlur = 2.5;
-            ctx.shadowOffsetX = 0;
-            ctx.shadowOffsetY = 1.2;
-            ctx.strokeText(d.text, rx, ry);
-
-            // 第二遍：关闭投影填充高亮正文，边缘干净无重影
-            ctx.shadowColor = 'transparent';
-            ctx.shadowBlur = 0;
-            ctx.shadowOffsetY = 0;
-            ctx.fillStyle = d.color;
-            ctx.fillText(d.text, rx, ry);
+            drawBulletSegments(ctx, d.text, d.segments, rx, ry, fontSize, d.color, strokeW, false);
           }
 
           remaining.push(d);

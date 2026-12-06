@@ -415,14 +415,30 @@ export function LiveLobbyPage() {
           )}
         </div>
 
-        {/* 部分平台报错提示（非阻塞） */}
+        {/* 部分平台报错/受限提示（非阻塞） */}
         {platformErrors.length > 0 && (
           <div className="flex flex-wrap items-center gap-3 rounded-lg border border-white/[0.08] bg-[#12141a] px-3 py-2 text-xs text-zinc-400">
-            {platformErrors.map(([p, msg]) => (
-              <span key={p}>
-                {PLATFORM_META[p as WebLivePlatform]?.short || p} 加载异常：{msg}
-              </span>
-            ))}
+            {platformErrors.map(([p, msg]) => {
+              const isNotice = msg.includes('Cookie') || msg.includes('登录态');
+              return (
+                <span key={p} className="inline-flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {PLATFORM_META[p as WebLivePlatform]?.short || p}
+                    {isNotice ? '：' : ' 加载异常：'}
+                    {msg}
+                  </span>
+                  {isNotice && (
+                    <button
+                      type="button"
+                      onClick={() => navigate('/settings')}
+                      className="rounded border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-400/20"
+                    >
+                      去设置 Cookie
+                    </button>
+                  )}
+                </span>
+              );
+            })}
             <button
               type="button"
               onClick={() => void refetchFeed()}

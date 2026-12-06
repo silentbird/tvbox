@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { liveDanmakuHub } from '../services/live/danmakuHub.js';
+import { fetchProxiedEmojiImage, normalizeAllowedEmojiUrl } from '../services/live/emoji.js';
 import {
   checkFavoritesStatus,
   getLiveRecommend,
@@ -175,6 +176,28 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
 
     req.raw.on('close', cleanup);
     req.raw.on('error', cleanup);
+  });
+
+  // 直播弹幕表情图轻量白名单代理（解决防盗链 & Canvas 跨域污染，带强缓存）
+  app.get<{ Querystring: { u?: string } }>('/api/live/emoji', async (req, reply) => {
+    const rawUrl = (req.query.u || '').trim();
+    if (!rawUrl || !normalizeAllowedEmojiUrl(rawUrl)) {
+      reply.code(400).send({ error: '无效或不在白名单内的表情地址' });
+      return;
+    }
+    try {
+      const { data, contentType } = await fetchProxiedEmojiImage(rawUrl);
+      reply
+        .header('Content-Type', contentType)
+        .header('Cache-Control', 'public, max-age=86400, immutable')
+        .header('Access-Control-Allow-Origin', '*')
+        .send(data);
+    } catch (err) {
+      reply
+        .code(502)
+        .header('Cache-Control', 'no-store')
+        .send({ error: err instanceof Error ? err.message : '加载表情图片失败' });
+    }
   });
 
   // 收藏主播管理

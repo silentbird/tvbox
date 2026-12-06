@@ -262,7 +262,13 @@ export async function searchLiveRooms(
       try {
         if (p === 'bilibili') return await searchBilibiliRooms(kw, page, getBiliCookie());
         if (p === 'huya') return await searchHuyaRooms(kw, page);
-        if (p === 'douyin') return await searchDouyinRooms(kw, page, getDouyinCookie());
+        if (p === 'douyin') {
+          const res = await searchDouyinRooms(kw, page, getDouyinCookie());
+          if (res.notice) {
+            errors.douyin = res.notice;
+          }
+          return res.items;
+        }
         return await searchDouyuRooms(kw, page);
       } catch (err) {
         errors[p] = err instanceof Error ? err.message : String(err);

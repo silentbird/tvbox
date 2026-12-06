@@ -31,6 +31,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { LiveDanmakuContent } from '../components/live/LiveDanmakuContent';
 import {
   LiveDanmakuOverlay,
   LiveDanmakuSettingsPopover,
@@ -58,6 +59,7 @@ import {
   saveDualDraft,
   type LiveCropRect,
   type LiveDanmakuEvent,
+  type LiveDanmakuSegment,
   type LiveDualMixState,
   type LiveDualPreset,
   type LiveResolvedRoom,
@@ -71,6 +73,7 @@ interface MergedChatRow {
   source: 'a' | 'b';
   user: string;
   text: string;
+  segments?: LiveDanmakuSegment[];
   color?: string;
   type: 'message' | 'superchat';
   price?: number;
@@ -417,6 +420,7 @@ export function LiveDualStudioPage() {
               source,
               user: ev.user || '观众',
               text: ev.text,
+              segments: ev.segments,
               color:
                 source === 'a' ? mixRef.current.danmakuColorA : mixRef.current.danmakuColorB,
               type: ev.type === 'superchat' ? 'superchat' : 'message',
@@ -433,6 +437,7 @@ export function LiveDualStudioPage() {
         danmakuOverlayRef.current?.pushBatch(
           filtered.slice(-8).map(({ source, ev }) => ({
             text: ev.text,
+            segments: ev.segments,
             color: source === 'a' ? mixRef.current.danmakuColorA : mixRef.current.danmakuColorB,
             isSuperchat: ev.type === 'superchat',
             price: ev.price,
@@ -1659,7 +1664,9 @@ export function LiveDualStudioPage() {
                     </span>
                     <div className="min-w-0 flex-1">
                       <span className="mr-1.5 font-medium text-zinc-400">{row.user}</span>
-                      <span style={{ color: row.color || '#eef0f5' }}>{row.text}</span>
+                      <span style={{ color: row.color || '#eef0f5' }}>
+                        <LiveDanmakuContent text={row.text} segments={row.segments} compact />
+                      </span>
                       {row.count > 1 && (
                         <span className="ml-1.5 rounded border border-white/15 bg-[#191c24] px-1 font-mono text-[10px] text-zinc-300">
                           ×{row.count}

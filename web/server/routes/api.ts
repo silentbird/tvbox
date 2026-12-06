@@ -288,6 +288,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       urlPath.startsWith('/api/proxy/subtitle/') ||
       urlPath === '/api/subtitles/download' ||
       urlPath === '/api/proxy/image' ||
+      urlPath === '/api/live/emoji' ||
       urlPath === '/api/fonts/cjk' ||
       isTranscodeAsset
     ) {
