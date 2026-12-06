@@ -170,29 +170,72 @@ export function resolveEpisodeByRef(
   return null;
 }
 
+const EXTRA_KEYWORD_RE =
+  /还有加更|加更|彩蛋|先导|花絮|纯享|特辑|特别篇|超前|未播|衍生|陪看|抢先|抢鲜|番外|回顾|直播|母带|送机|首映|加码|沉浸|尝鲜|vlog/i;
+const SUB_PART_RE =
+  /(?:^|[\s._·\-:：]|第\s*[0-9一二三四五六七八九十]+\s*[期集话話])([上中下])(?=$|[\s._·\-:：])/;
+const STRICT_EXTRA_TAGS = [
+  '纯享',
+  '还有加更',
+  '加更',
+  '先导',
+  '回顾',
+  '直播',
+  '番外',
+  '陪看',
+  '送机',
+  '首映',
+  '沉浸',
+  '尝鲜',
+  '加码',
+  '抢先',
+  '超前营业',
+] as const;
+
 export function cleanEpisodeName(name: string): string {
   return name
-    .replace(/[\[【(（][^\]】)）]*[\]】)）]/g, ' ')
+    // 仅剥离方括号/粗方括号里的体积、画质、季标等标签（如 [516.57MB]、【第1季】），
+    // 保留圆括号内的分集与纯享/加更副标题（如 20261017(第2期上·二指追击战纯享)）
+    .replace(/[\[【][^\]】]*[\]】]/g, ' ')
+    .replace(/[()（）]/g, ' ')
     .replace(/\.(mkv|mp4|avi|ts|flv|rmvb|mov|m4v|webm|iso)\s*$/i, '')
-    .replace(/\b(4k|2160p|1080p|720p|hdr|sdr|dv|hevc|h265|h264|x265|x264|web-dl|remux|60fps|aac|dts)\b/gi, ' ')
+    .replace(/_\d{8,14}$/, '')
+    .replace(/(?<![a-z0-9])\d+(?:\.\d+)?\s*(?:TB|GB|MB)(?![a-z0-9])/gi, ' ')
+    .replace(/(?:60帧|120帧|高码率|高码|极清|超清|高清|蓝光|标清|臻彩|原画|杜比视界|杜比)版?/g, ' ')
+    .replace(
+      /(?<![a-z0-9])(?:4k|2160p?|1080[pi]?|720p?|hdr10\+?|hdr|sdr|dv|hevc|h\.?265|h\.?264|x265|x264|web-?dl|remux|60fps|120fps|aac|dts|ddp|atmos)(?![a-z0-9])版?/gi,
+      ' ',
+    )
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-export function varietyKey(name: string): { airDate: string | null; title: string; isPart: boolean } {
+export function varietyKey(name: string): {
+  airDate: string | null;
+  title: string;
+  isPart: boolean;
+  isExtra: boolean;
+} {
   let title = cleanEpisodeName(name);
   let airDate: string | null = null;
-  const dateMatch = title.match(/(20\d{2})[._-]?(0[1-9]|1[0-2])[._-]?(0[1-9]|[12]\d|3[01])(?!\d)/);
+  const dateMatch =
+    title.match(/(?<![0-9])(20\d{2})[._/-](0?[1-9]|1[0-2])[._/-](0?[1-9]|[12]\d|3[01])(?!\d)/) ??
+    title.match(/(?<![0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)/);
   if (dateMatch) {
-    airDate = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}`;
-    title = title.replace(dateMatch[0], ' ').replace(/^[\s._-]+|[\s._-]+$/g, '').replace(/\s+/g, ' ').trim();
+    airDate = `${dateMatch[1]}-${dateMatch[2].padStart(2, '0')}-${dateMatch[3].padStart(2, '0')}`;
+    title = title
+      .replace(dateMatch[0], ' ')
+      .replace(/^[\s._·-]+|[\s._·-]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
   title = title
-    .replace(/(?:^|\s)(?:正片|完整版|未删减版?|高清版?|超清版?|蓝光版?|标清版?)(?=\s|$)/g, ' ')
+    .replace(/(?:^|\s)(?:正片|完整版|未删减版?)(?=\s|$)/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const isPart = /([上中下])(\s|$)|加更|彩蛋|先导|花絮|纯享|特辑|特别篇|超前|未播|衍生|陪看|抢先|vlog/i.test(title);
-  return { airDate, title, isPart };
+  const isExtra = EXTRA_KEYWORD_RE.test(title);
+  const isPart = isExtra || SUB_PART_RE.test(title);
+  return { airDate, title, isPart, isExtra };
 }
 
 export function extractEpisodeNumber(name: string): number | null {
@@ -216,9 +259,196 @@ export function extractEpisodeNumber(name: string): number | null {
 
 function normalizeVariety(text: string): string {
   return text
+    .replace(/^第\s*[0-9一二三四五六七八九十]+\s*季\s*/g, '')
+    .replace(/^20\d{2}\s+/, '')
+    .replace(/第\s*([一二三四五六七八九十]+)\s*([期集话話])/g, (m, cn: string, unit: string) => {
+      const n = chineseNumber(cn);
+      return n !== null ? `第${n}${unit}` : m;
+    })
     .toLowerCase()
     .replaceAll('期', '集')
     .replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+interface VarietySignature {
+  norm: string;
+  periodNum: number | null;
+  subPart: string | null;
+  extraTags: Set<string>;
+  core: string;
+}
+
+function extractExtraTags(norm: string): Set<string> {
+  const tags = new Set<string>();
+  if (norm.includes('还有加更')) tags.add('还有加更');
+  else if (norm.includes('加更')) tags.add('加更');
+  if (norm.includes('纯享')) tags.add('纯享');
+  if (norm.includes('先导')) tags.add('先导');
+  if (norm.includes('超前营业')) tags.add('超前营业');
+  else if (norm.includes('超前')) tags.add('超前');
+  if (norm.includes('彩蛋')) tags.add('彩蛋');
+  if (norm.includes('花絮')) tags.add('花絮');
+  if (norm.includes('特辑')) tags.add('特辑');
+  if (norm.includes('特别篇')) tags.add('特别篇');
+  if (norm.includes('回顾')) tags.add('回顾');
+  if (norm.includes('直播')) tags.add('直播');
+  if (norm.includes('陪看')) tags.add('陪看');
+  if (norm.includes('番外')) tags.add('番外');
+  if (norm.includes('未播')) tags.add('未播');
+  if (norm.includes('衍生')) tags.add('衍生');
+  if (norm.includes('抢先') || norm.includes('抢鲜')) tags.add('抢先');
+  if (norm.includes('送机')) tags.add('送机');
+  if (norm.includes('首映')) tags.add('首映');
+  if (norm.includes('加码')) tags.add('加码');
+  if (norm.includes('沉浸')) tags.add('沉浸');
+  if (norm.includes('尝鲜')) tags.add('尝鲜');
+  if (norm.includes('母带')) tags.add('母带');
+  if (norm.includes('vlog')) tags.add('vlog');
+  return tags;
+}
+
+function parseVarietySignature(text: string): VarietySignature {
+  const norm = normalizeVariety(text);
+  const periodMatch = norm.match(/第0*(\d+)集([上中下])?/);
+  const periodNum = periodMatch ? Number.parseInt(periodMatch[1], 10) : null;
+  let subPart = periodMatch?.[2] ?? null;
+  if (!subPart) {
+    if (norm === '上' || norm === '中' || norm === '下') {
+      subPart = norm;
+    } else {
+      const sp = norm.match(/(?:先导片?|正片|回顾|特辑)([上中下])$/);
+      if (sp) subPart = sp[1];
+    }
+  }
+  const extraTags = extractExtraTags(norm);
+  let core = norm
+    .replace(/第0*\d+集[上中下]?/g, '')
+    .replace(
+      /还有加更|加更版?|纯享版?|先导片?|超前营业|超前|彩蛋|花絮|特辑|特别篇|回顾|直播回放|直播|陪看记?|番外篇?|未播|衍生|抢先版?|抢鲜版?|送机篇?|首映篇?|正片加码|加码|沉浸版?|尝鲜篇?|母带大放送|母带|vlog/g,
+      '',
+    );
+  if (subPart && core.endsWith(subPart)) {
+    core = core.slice(0, -1);
+  }
+  return { norm, periodNum, subPart, extraTags, core };
+}
+
+function dateDiffDays(a: string | null | undefined, b: string | null | undefined): number | null {
+  if (!a || !b) return null;
+  const ta = Date.parse(`${a}T00:00:00Z`);
+  const tb = Date.parse(`${b}T00:00:00Z`);
+  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return null;
+  return Math.round(Math.abs(ta - tb) / 86_400_000);
+}
+
+function areExtraTagsCompatible(fileTags: Set<string>, epTags: Set<string>): boolean {
+  let shared = 0;
+  for (const t of fileTags) {
+    if (epTags.has(t)) shared += 1;
+  }
+  if (shared === 0) return false;
+  for (const t of STRICT_EXTRA_TAGS) {
+    if (fileTags.has(t) !== epTags.has(t)) return false;
+  }
+  return true;
+}
+
+function scoreVarietyCandidate(
+  fileSig: VarietySignature,
+  fileDate: string | null,
+  cand: { ref: EpisodeRefString; ep: TMDBEpisode; isSpecial: boolean },
+): { ref: EpisodeRefString; score: number; confidence: number; specificity: number } | null {
+  const epSig = parseVarietySignature(cand.ep.name ?? '');
+  const fileIsExtra = fileSig.extraTags.size > 0;
+  const epHasExtraTag = epSig.extraTags.size > 0;
+
+  // 正片与纯享/加更/花絮等衍生内容严格隔离，防止纯享混入正片或正片误入纯享
+  if (fileIsExtra) {
+    if (!cand.isSpecial && !epHasExtraTag) return null;
+    if (!areExtraTagsCompatible(fileSig.extraTags, epSig.extraTags)) return null;
+  } else if (fileSig.norm.length > 0) {
+    if (epHasExtraTag) return null;
+  }
+
+  // 允许 ±3 天日期容差（常见网盘上传者把周日下集/次日加更写成前一天日期）
+  const diff = fileDate ? dateDiffDays(fileDate, cand.ep.airDate) : null;
+  if (fileDate && (diff === null || diff > 3)) {
+    return null;
+  }
+
+  // 期号与上/中/下分部校验
+  if (fileSig.periodNum !== null && epSig.periodNum !== null) {
+    if (fileSig.periodNum !== epSig.periodNum) return null;
+  } else if (fileSig.periodNum !== null && epSig.periodNum === null) {
+    if (
+      !fileSig.core ||
+      !epSig.core ||
+      (!epSig.core.includes(fileSig.core) && !fileSig.core.includes(epSig.core))
+    ) {
+      return null;
+    }
+  }
+
+  if (fileSig.subPart !== null && epSig.subPart !== null) {
+    if (fileSig.subPart !== epSig.subPart) return null;
+  } else if (fileSig.subPart !== null && epSig.subPart === null) {
+    return null;
+  }
+
+  // 核心副标题校验（无视「纯享」前后词序，精确区分同一天多条纯享）
+  let coreScore = 0;
+  if (fileSig.core && epSig.core) {
+    if (fileSig.core === epSig.core) {
+      coreScore = 40;
+    } else if (epSig.core.includes(fileSig.core) && fileSig.core.length >= 2) {
+      coreScore = 30 + Math.min(fileSig.core.length, 10);
+    } else if (fileSig.core.includes(epSig.core) && epSig.core.length >= 2) {
+      coreScore = 25 + Math.min(epSig.core.length, 10);
+    } else {
+      return null;
+    }
+  } else if (fileSig.core && !epSig.core) {
+    return null;
+  }
+
+  const hasPeriodMatch = fileSig.periodNum !== null && fileSig.periodNum === epSig.periodNum;
+  const hasSubPartDateMatch =
+    fileSig.subPart !== null && fileSig.subPart === epSig.subPart && diff === 0;
+  const hasDirectSubstr =
+    fileSig.norm.length > 0 &&
+    epSig.norm.length > 0 &&
+    (epSig.norm.includes(fileSig.norm) || (fileSig.norm.includes(epSig.norm) && /\d/.test(epSig.norm)));
+  const hasTagOnlyMatch =
+    fileIsExtra &&
+    areExtraTagsCompatible(fileSig.extraTags, epSig.extraTags) &&
+    (diff === 0 || (hasPeriodMatch && (!fileSig.subPart || fileSig.subPart === epSig.subPart)));
+
+  if (!coreScore && !hasPeriodMatch && !hasDirectSubstr && !hasTagOnlyMatch && !hasSubPartDateMatch) {
+    return null;
+  }
+
+  let score = 0;
+  if (diff === 0) score += 30;
+  else if (diff === 1) score += 15;
+  else if (diff !== null && diff <= 3) score += 8;
+
+  score += coreScore;
+  if (hasPeriodMatch) score += 20;
+  if (fileSig.subPart && fileSig.subPart === epSig.subPart) score += 10;
+  if (hasDirectSubstr) score += 10;
+  if (fileIsExtra && cand.isSpecial) score += 5;
+  if (!fileIsExtra && !cand.isSpecial) score += 5;
+
+  const isSpecific =
+    coreScore > 0 ||
+    (hasPeriodMatch && (!fileIsExtra || !epSig.core)) ||
+    (hasDirectSubstr && (!fileIsExtra || !epSig.core));
+  return {
+    ref: cand.ref,
+    score,
+    confidence: isSpecific ? 3 : 2,
+    specificity: score,
+  };
 }
 
 export interface EpisodeRuleMatch {
@@ -244,42 +474,42 @@ export function matchEpisodeRefDetailed(
       ...metadata.episodes.map(ep => ({ ref: `E${ep.number}`, ep, isSpecial: false })),
       ...metadata.specials.map(ep => ({ ref: `S0E${ep.number}`, ep, isSpecial: true })),
     ];
-    const candidates = variety.airDate ? all.filter(x => x.ep.airDate === variety.airDate) : all;
-    const key = normalizeVariety(variety.title);
+    const fileSig = parseVarietySignature(variety.title);
 
-    if (key) {
-      const hit = candidates.find(({ ep }) => {
-        const epKey = normalizeVariety(ep.name ?? '');
-        return epKey.length > 0 && (epKey.includes(key) || (key.includes(epKey) && /\d/.test(epKey)));
-      });
-      if (hit) {
-        const isSpecific = key.length >= 2 || /\d/.test(key);
+    if (fileSig.norm.length > 0) {
+      let best: { ref: EpisodeRefString; score: number; confidence: number; specificity: number } | null =
+        null;
+      for (const cand of all) {
+        const scored = scoreVarietyCandidate(fileSig, variety.airDate, cand);
+        if (scored && (!best || scored.score > best.score)) {
+          best = scored;
+        }
+      }
+      if (best) {
         return {
-          ref: hit.ref,
-          confidence: isSpecific ? 3 : 2,
-          specificity: key.length + (variety.airDate ? 10 : 0),
+          ref: best.ref,
+          confidence: best.confidence,
+          specificity: best.specificity,
         };
       }
     }
 
-    if (variety.airDate && candidates.length > 0) {
-      // 当天只播了一集直接命中
-      if (candidates.length === 1) {
-        return { ref: candidates[0].ref, confidence: 2, specificity: 3 };
+    // 仅当文件名完全没有标题文字（如纯日期 20230813.mp4）时，才按当天唯一条目/唯一正片兜底
+    if (variety.airDate && fileSig.norm.length === 0 && !variety.isExtra) {
+      const exact = all.filter(x => x.ep.airDate === variety.airDate);
+      if (exact.length === 1) {
+        return { ref: exact[0].ref, confidence: 2, specificity: 3 };
       }
-      // 如果文件带「加更/纯享/花絮/先导/彩蛋」等词，优先找当天对应的特别篇；否则如果当天只有 1 条正片，直接命正片
-      const regular = candidates.filter(c => !c.isSpecial);
-      const special = candidates.filter(c => c.isSpecial);
-      if (!variety.isPart && regular.length === 1) {
+      const regular = exact.filter(c => !c.isSpecial);
+      if (regular.length === 1) {
         return { ref: regular[0].ref, confidence: 2, specificity: 2 };
-      }
-      if (variety.isPart && special.length === 1) {
-        return { ref: special[0].ref, confidence: 2, specificity: 1 };
       }
     }
   }
 
-  const num = (variety.isPart ? null : parsedNumber) ?? (numberByOrder ? index + 1 : null);
+  const num = variety.isExtra
+    ? null
+    : (variety.isPart ? null : parsedNumber) ?? (numberByOrder ? index + 1 : null);
   if (num !== null && metadata.episodes.some(ep => ep.number === num)) {
     return {
       ref: `E${num}`,
