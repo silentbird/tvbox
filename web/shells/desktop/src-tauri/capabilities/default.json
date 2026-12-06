@@ -4,7 +4,7 @@
   "description": "Allow CineBox built-in launcher and remote CineBox Web servers to invoke native desktop bridge commands",
   "windows": ["main"],
   "remote": {
-    "urls": ["https://*", "http://*"]
+    "urls": ["https://*", "https://*:*", "http://*", "http://*:*"]
   },
   "permissions": [
     "core:default",
@@ -14,6 +14,7 @@
     "core:window:allow-set-title",
     "core:event:default",
     "core:event:allow-listen",
-    "core:event:allow-unlisten"
+    "core:event:allow-unlisten",
+    "allow-desktop-bridge"
   ]
 }

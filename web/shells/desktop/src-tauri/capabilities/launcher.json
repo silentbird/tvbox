@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "launcher",
+  "description": "Allow CineBox built-in local launcher and server settings UI to manage server endpoints and diagnostics",
+  "windows": ["main"],
+  "local": true,
+  "permissions": [
+    "allow-launcher-ui"
+  ]
+}

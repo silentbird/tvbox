@@ -303,6 +303,10 @@ fn attach_overlay_handle(win: &tauri::WebviewWindow, overlay: &WindowOverlay) ->
     }
 }
 
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -404,6 +408,99 @@ pub fn run() {
             navigate_to_server,
             get_diagnostics,
         ])
-        .run(tauri::generate_context!())
+        .run(app_context())
         .expect("error while running CineBox Desktop");
+}
+
+#[cfg(test)]
+mod acl_tests {
+    use tauri::ipc::Origin;
+    use url::Url;
+
+    const REMOTE_BRIDGE_COMMANDS: &[&str] = &[
+        "bridge_register_rule",
+        "mpv_load",
+        "mpv_stop",
+        "mpv_play",
+        "mpv_pause",
+        "mpv_seek",
+        "mpv_set_volume",
+        "mpv_set_muted",
+        "mpv_set_rate",
+        "mpv_set_fit_mode",
+        "mpv_select_audio",
+        "mpv_select_sub",
+        "mpv_set_bounds",
+        "open_server_settings",
+        "updater_start_download",
+        "updater_cancel_download",
+        "updater_install_and_restart",
+        "updater_open_external_url",
+    ];
+
+    const LOCAL_ONLY_LAUNCHER_COMMANDS: &[&str] = &[
+        "get_app_config",
+        "save_app_config",
+        "probe_servers",
+        "probe_single_server",
+        "connect_best_server",
+        "navigate_to_server",
+        "get_diagnostics",
+    ];
+
+    #[test]
+    fn acl_allows_remote_bridge_commands_and_restricts_launcher_commands_to_local() {
+        let mut ctx = super::app_context();
+        let authority = ctx.runtime_authority_mut();
+
+        assert!(
+            authority
+                .resolve_access("nonexistent_command", "main", "main", &Origin::Local)
+                .is_none(),
+            "unregistered commands must not be allowed by ACL"
+        );
+
+        let remote_urls = [
+            "https://cinebox.example.com/play/123?ep=1#top",
+            "https://cinebox.example.com:8443/play/123",
+            "http://192.168.1.100:3000/play/123",
+            "http://100.64.0.10/play/123",
+            "http://[::1]:3000/play/123",
+            "https://[2001:db8::1]:8443/",
+        ];
+
+        for raw_url in remote_urls {
+            let origin = Origin::Remote {
+                url: Url::parse(raw_url).unwrap(),
+            };
+            for cmd in REMOTE_BRIDGE_COMMANDS {
+                assert!(
+                    authority
+                        .resolve_access(cmd, "main", "main", &origin)
+                        .is_some(),
+                    "remote origin {raw_url} must be allowed to invoke {cmd}"
+                );
+            }
+            for cmd in LOCAL_ONLY_LAUNCHER_COMMANDS {
+                assert!(
+                    authority
+                        .resolve_access(cmd, "main", "main", &origin)
+                        .is_none(),
+                    "remote origin {raw_url} must NOT be allowed to invoke local-only command {cmd}"
+                );
+            }
+        }
+
+        for cmd in REMOTE_BRIDGE_COMMANDS
+            .iter()
+            .chain(LOCAL_ONLY_LAUNCHER_COMMANDS.iter())
+        {
+            assert!(
+                authority
+                    .resolve_access(cmd, "main", "main", &Origin::Local)
+                    .is_some(),
+                "local launcher origin must be allowed to invoke {cmd}"
+            );
+        }
+    }
 }

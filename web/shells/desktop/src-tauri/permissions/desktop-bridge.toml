@@ -1,0 +1,36 @@
+[[permission]]
+identifier = "allow-desktop-bridge"
+description = "Allows CineBox Web pages (local or remote) to invoke native desktop bridge commands (libmpv playback, local stream proxy registration, updater, and server settings shortcut)."
+commands.allow = [
+  "bridge_register_rule",
+  "mpv_load",
+  "mpv_stop",
+  "mpv_play",
+  "mpv_pause",
+  "mpv_seek",
+  "mpv_set_volume",
+  "mpv_set_muted",
+  "mpv_set_rate",
+  "mpv_set_fit_mode",
+  "mpv_select_audio",
+  "mpv_select_sub",
+  "mpv_set_bounds",
+  "open_server_settings",
+  "updater_start_download",
+  "updater_cancel_download",
+  "updater_install_and_restart",
+  "updater_open_external_url",
+]
+
+[[permission]]
+identifier = "allow-launcher-ui"
+description = "Allows the built-in local launcher and server settings UI to read/save desktop configuration, probe server health, navigate, and inspect diagnostics."
+commands.allow = [
+  "get_app_config",
+  "save_app_config",
+  "probe_servers",
+  "probe_single_server",
+  "connect_best_server",
+  "navigate_to_server",
+  "get_diagnostics",
+]
