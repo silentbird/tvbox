@@ -101,11 +101,12 @@ export function useMobileLandscapeFullscreen(
     active && isMobileDevice() && isPortraitViewport ? preferredSide : 0;
   const isRotated = rotationDeg !== 0;
 
-  // 实时跟踪视口尺寸变化（系统旋转、地址栏收放、iOS 壳切横屏）
+  // 实时跟踪视口尺寸变化（仅移动端旋转模拟横屏需要像素尺寸，桌面端直接走 100vw/100dvh，避免拖拽窗口时触发整棵播放器高频重渲染）
   useEffect(() => {
-    if (!active || typeof window === 'undefined') return;
+    if (!active || !isMobileDevice() || typeof window === 'undefined') return;
     const syncViewport = () => {
-      setViewport(readViewportSize());
+      const next = readViewportSize();
+      setViewport(prev => (prev.width === next.width && prev.height === next.height ? prev : next));
     };
     syncViewport();
     window.addEventListener('resize', syncViewport, { passive: true });
@@ -414,18 +415,34 @@ export function useMobileLandscapeFullscreen(
     };
   }, [active, rotationDeg]);
 
-  return {
-    active,
-    entered,
-    leaving,
-    rotationDeg,
-    isRotated,
-    viewport,
-    enter,
-    exit,
-    toggle,
-    flipOrientation,
-    stageStyle,
-    safePaddingStyle,
-  };
+  return useMemo(
+    () => ({
+      active,
+      entered,
+      leaving,
+      rotationDeg,
+      isRotated,
+      viewport,
+      enter,
+      exit,
+      toggle,
+      flipOrientation,
+      stageStyle,
+      safePaddingStyle,
+    }),
+    [
+      active,
+      entered,
+      leaving,
+      rotationDeg,
+      isRotated,
+      viewport,
+      enter,
+      exit,
+      toggle,
+      flipOrientation,
+      stageStyle,
+      safePaddingStyle,
+    ],
+  );
 }

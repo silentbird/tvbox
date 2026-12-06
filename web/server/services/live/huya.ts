@@ -340,12 +340,30 @@ export async function searchHuyaRooms(keyword: string, page = 1): Promise<LiveRo
   if (!res.ok) throw new Error(`虎牙搜索失败 (HTTP ${res.status})`);
   const json = (await res.json()) as {
     response?: {
+      '1'?: {
+        docs?: Array<{
+          room_id?: number | string;
+          game_liveLink?: string;
+          gameLiveOn?: boolean;
+          live_intro?: string;
+          recommended_text?: string;
+          game_nick?: string;
+          game_avatarUrl180?: string;
+          game_avatarUrl52?: string;
+          game_imgUrl?: string;
+          game_screenshot?: string;
+          game_name?: string;
+          rec_game_name?: string;
+          game_total_count?: number;
+        }>;
+      };
       '3'?: {
         docs?: Array<{
           room_id?: number | string;
           game_introduction?: string;
           game_roomName?: string;
           game_nick?: string;
+          game_imgUrl?: string;
           game_avatarUrl180?: string;
           game_screenshot?: string;
           gameName?: string;
@@ -355,20 +373,56 @@ export async function searchHuyaRooms(keyword: string, page = 1): Promise<LiveRo
     };
   };
 
-  const docs = json.response?.['3']?.docs || [];
-  return docs
-    .filter(d => d.room_id)
-    .map(d => ({
-      platform: 'huya' as const,
-      roomId: String(d.room_id),
+  const out: LiveRoomCard[] = [];
+  const seenRoomIds = new Set<string>();
+
+  // 1) response['3']: 当前正在开播的直播间（带实时封面与人气）
+  const liveDocs = json.response?.['3']?.docs || [];
+  for (const d of liveDocs) {
+    const roomId = d.room_id ? String(d.room_id) : '';
+    if (!roomId || seenRoomIds.has(roomId)) continue;
+    seenRoomIds.add(roomId);
+    out.push({
+      platform: 'huya',
+      roomId,
       title: decodeHtmlEntities(d.game_introduction || d.game_roomName || ''),
       anchorName: decodeHtmlEntities(d.game_nick || ''),
-      avatar: normalizeHttpsUrl(d.game_avatarUrl180),
-      cover: normalizeHttpsUrl(d.game_screenshot),
+      avatar: normalizeHttpsUrl(d.game_imgUrl || d.game_avatarUrl180),
+      cover: normalizeHttpsUrl(d.game_screenshot || d.game_imgUrl || d.game_avatarUrl180),
       category: d.gameName || '虎牙',
       online: Number(d.game_total_count || 0),
       isLive: true,
-    }));
+    });
+  }
+
+  // 2) response['1']: 匹配到的主播列表（含未开播/离线主播，避免主播下播时完全搜不到）
+  const anchorDocs = json.response?.['1']?.docs || [];
+  for (const d of anchorDocs) {
+    let roomId = d.room_id && String(d.room_id) !== '0' ? String(d.room_id) : '';
+    if (!roomId && d.game_liveLink) {
+      roomId = normalizeHuyaRoomId(d.game_liveLink);
+    }
+    if (!roomId || seenRoomIds.has(roomId)) continue;
+    seenRoomIds.add(roomId);
+    const nick = decodeHtmlEntities(d.game_nick || '');
+    const avatar = normalizeHttpsUrl(d.game_avatarUrl180 || d.game_avatarUrl52 || d.game_imgUrl);
+    const isLive = Boolean(d.gameLiveOn);
+    out.push({
+      platform: 'huya',
+      roomId,
+      title: decodeHtmlEntities(
+        d.live_intro || d.recommended_text || (nick ? `${nick} 的直播间` : `虎牙 ${roomId}`),
+      ),
+      anchorName: nick || `虎牙 ${roomId}`,
+      avatar,
+      cover: normalizeHttpsUrl(d.game_screenshot) || avatar,
+      category: d.game_name || d.rec_game_name || '虎牙',
+      online: isLive ? Number(d.game_total_count || 0) : 0,
+      isLive,
+    });
+  }
+
+  return out;
 }
 
 export interface HuyaDanmuConfig {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import {
   ArrowUpLeft,
+  GripHorizontal,
   MessageSquare,
   MessageSquareOff,
   Pause,
@@ -117,9 +118,17 @@ export function PipMiniHud({
   };
 
   useEffect(() => {
-    if (desktopMini) {
-      setPinnedOnTop(true);
+    if (!desktopMini) return;
+    setPinnedOnTop(true);
+    // 刚进入桌面小窗时主动展示 3 秒控制条（露出拖拽区、置顶与「返回主窗」按钮），避免误以为无操作入口
+    setHovered(true);
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
     }
+    hideTimerRef.current = window.setTimeout(() => {
+      setHovered(false);
+      hideTimerRef.current = null;
+    }, 3000);
   }, [desktopMini]);
 
   const handleDesktopDragStart = (e: MouseEvent<HTMLDivElement>, thresholdPx = 5) => {
@@ -137,7 +146,7 @@ export function PipMiniHud({
       if (dragged) return;
       if (Math.hypot(mv.clientX - startX, mv.clientY - startY) >= thresholdPx) {
         dragged = true;
-        suppressClickUntilRef.current = performance.now() + 260;
+        suppressClickUntilRef.current = performance.now() + 600;
         cleanup();
         void miniApi.startDragging().catch(() => {});
       }
@@ -300,13 +309,26 @@ export function PipMiniHud({
 
       {/* 顶部轻浮标题与返回按钮 */}
       <div
-        onMouseDown={e => handleDesktopDragStart(e, 3)}
+        onMouseDown={e => {
+          e.stopPropagation();
+          handleDesktopDragStart(e, 3);
+        }}
         onClick={e => e.stopPropagation()}
+        onDoubleClick={e => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button, input, a')) return;
+          e.stopPropagation();
+          onExitPip();
+        }}
+        title={desktopMini ? '按住拖动小窗位置 · 双击返回主窗口' : undefined}
         className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/82 via-black/38 to-transparent px-2.5 pb-5 pt-2 transition-opacity duration-200 ${
           desktopMini ? 'cursor-grab active:cursor-grabbing' : ''
         } ${showChrome ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
       >
         <div className="flex min-w-0 items-center gap-1.5 rounded-full border border-white/12 bg-black/55 px-2 py-0.5 text-[11px] text-zinc-100 backdrop-blur-sm">
+          {desktopMini && (
+            <GripHorizontal className="h-3 w-3 shrink-0 text-zinc-400" strokeWidth={1.8} />
+          )}
           {kind === 'live' && (
             <span
               className={`h-1.5 w-1.5 shrink-0 rounded-full ${

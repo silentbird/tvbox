@@ -2295,24 +2295,65 @@ export function UnifiedPlayerView({
     return () => window.clearInterval(timer);
   }, [engine, url]);
 
-  // 内嵌原生引擎（Windows libmpv / iOS 双内核）窗口几何位置与可见性同步（ResizeObserver + 滚动/全屏/旋转/桌面小窗）
+  // 内嵌原生引擎（Windows libmpv / iOS 双内核）窗口几何位置与可见性同步
+  // 将「离开引擎/卸载时隐藏底层窗口」与「布局模式/尺寸变化时同步坐标」拆开，
+  // 避免窗口内全屏拖动窗口宽高或切换全屏/小窗时触发 cleanup -> visible:false 造成剧烈闪屏。
+  const embeddedNativeActive = isEmbeddedNativeEngine(engine);
+  const embeddedBoundsMetaRef = useRef({
+    isWebFullscreen,
+    isFullscreen,
+    pipMode,
+    rotationDeg: webFs.rotationDeg,
+  });
+  embeddedBoundsMetaRef.current = {
+    isWebFullscreen,
+    isFullscreen,
+    pipMode,
+    rotationDeg: webFs.rotationDeg,
+  };
+  const embeddedLastBoundsRef = useRef<EmbeddedNativePlayerBounds | null>(null);
+  const embeddedPushBoundsRef = useRef<((forceHide?: boolean) => void) | null>(null);
+
+  // 仅当离开内嵌原生引擎或组件卸载时隐藏底层原生视频窗口
   useEffect(() => {
-    if (!isEmbeddedNativeEngine(engine)) return;
+    if (!embeddedNativeActive) return;
+    return () => {
+      embeddedLastBoundsRef.current = null;
+      const embedded = getEmbeddedNativePlayer();
+      if (!embedded) return;
+      void embedded.api
+        .setBounds({
+          x: 0,
+          y: 0,
+          width: 0,
+          height: 0,
+          dpr: window.devicePixelRatio || 1,
+          visible: false,
+          isFixed: false,
+          rotationDeg: 0,
+        })
+        .catch(() => {});
+    };
+  }, [embeddedNativeActive]);
+
+  // 常驻 ResizeObserver / resize / scroll / visibility 监听，不随窗口尺寸状态重建
+  useEffect(() => {
+    if (!embeddedNativeActive) return;
     const embedded = getEmbeddedNativePlayer();
     const targetEl =
       pipMode === 'desktop-mini' ? (mediaHostRef.current ?? stageRef.current) : stageRef.current;
     if (!embedded || !targetEl) return;
 
     let rafId = 0;
-    let settleTimer: number | null = null;
-    let lastBounds: EmbeddedNativePlayerBounds | null = null;
 
     const pushBounds = (forceHide = false) => {
       const dpr = window.devicePixelRatio || 1;
       const rect = targetEl.getBoundingClientRect();
       const visible = !forceHide && !document.hidden && rect.width > 0 && rect.height > 0;
-      const isFixed = (isWebFullscreen && !isFullscreen) || pipMode === 'desktop-mini';
-      const rotationDeg = isWebFullscreen && !isFullscreen ? webFs.rotationDeg : 0;
+      const meta = embeddedBoundsMetaRef.current;
+      const isFixed =
+        (meta.isWebFullscreen && !meta.isFullscreen) || meta.pipMode === 'desktop-mini';
+      const rotationDeg = meta.isWebFullscreen && !meta.isFullscreen ? meta.rotationDeg : 0;
       const next: EmbeddedNativePlayerBounds = visible
         ? {
             x: Math.round(rect.left),
@@ -2335,22 +2376,25 @@ export function UnifiedPlayerView({
             rotationDeg: 0,
           };
 
+      const prev = embeddedLastBoundsRef.current;
       if (
-        lastBounds &&
-        lastBounds.x === next.x &&
-        lastBounds.y === next.y &&
-        lastBounds.width === next.width &&
-        lastBounds.height === next.height &&
-        lastBounds.dpr === next.dpr &&
-        lastBounds.visible === next.visible &&
-        lastBounds.isFixed === next.isFixed &&
-        lastBounds.rotationDeg === next.rotationDeg
+        prev &&
+        prev.x === next.x &&
+        prev.y === next.y &&
+        prev.width === next.width &&
+        prev.height === next.height &&
+        prev.dpr === next.dpr &&
+        prev.visible === next.visible &&
+        prev.isFixed === next.isFixed &&
+        prev.rotationDeg === next.rotationDeg
       ) {
         return;
       }
-      lastBounds = next;
+      embeddedLastBoundsRef.current = next;
       void embedded.api.setBounds(next).catch(() => {});
     };
+
+    embeddedPushBoundsRef.current = pushBounds;
 
     const scheduleSync = () => {
       if (rafId) return;
@@ -2370,29 +2414,38 @@ export function UnifiedPlayerView({
     document.addEventListener('visibilitychange', onVisibility);
 
     pushBounds(false);
-    // 全屏/旋转/桌面小窗过渡动画结束后补一次精准对齐
-    settleTimer = window.setTimeout(() => pushBounds(false), 260);
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
-      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      if (embeddedPushBoundsRef.current === pushBounds) {
+        embeddedPushBoundsRef.current = null;
+      }
       ro?.disconnect();
       window.removeEventListener('resize', scheduleSync);
       window.removeEventListener('orientationchange', scheduleSync);
       window.visualViewport?.removeEventListener('resize', scheduleSync);
       window.removeEventListener('scroll', scheduleSync, true);
       document.removeEventListener('visibilitychange', onVisibility);
-      pushBounds(true);
+    };
+  }, [embeddedNativeActive, pipMode]);
+
+  // 全屏/旋转/桌面小窗模式切换时立即对齐并在过渡动画结束后补一次精准对齐（不触发隐藏闪烁）
+  useEffect(() => {
+    if (!embeddedNativeActive) return;
+    embeddedPushBoundsRef.current?.(false);
+    const settleTimer = window.setTimeout(() => {
+      embeddedPushBoundsRef.current?.(false);
+    }, 260);
+    return () => {
+      window.clearTimeout(settleTimer);
     };
   }, [
-    engine,
+    embeddedNativeActive,
     pipMode,
     isWebFullscreen,
     isFullscreen,
     webFs.rotationDeg,
     webFs.entered,
-    webFs.viewport.width,
-    webFs.viewport.height,
   ]);
 
   // 统一弹幕 Canvas 渲染层（在 Native <video> 与 WASM <canvas> 上 100% 一致）
@@ -2760,6 +2813,7 @@ export function UnifiedPlayerView({
 
   const applyRate = useCallback((rate: number) => {
     const r = Math.max(0.5, Math.min(3, rate));
+    playbackRateRef.current = r;
     setPlaybackRate(r);
     if (isEmbeddedNativeEngine(engineRef.current)) {
       void getEmbeddedNativePlayer()?.api.setRate(r).catch(() => {});
@@ -3362,6 +3416,18 @@ export function UnifiedPlayerView({
     let rightHolding = false;
     let savedRate = 1;
 
+    const releaseRightHold = () => {
+      if (rightHoldTimer !== null) {
+        window.clearTimeout(rightHoldTimer);
+        rightHoldTimer = null;
+      }
+      if (rightHolding) {
+        rightHolding = false;
+        applyRate(savedRate);
+        setLongPress2x(false);
+      }
+    };
+
     const isEditable = (target: EventTarget | null): boolean => {
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName;
@@ -3373,26 +3439,27 @@ export function UnifiedPlayerView({
       if (e.code === 'Space') {
         e.preventDefault();
         togglePlay();
-      } else if (e.code === 'ArrowUp') {
+      } else if (e.code === 'ArrowUp' || e.key === 'ArrowUp') {
         e.preventDefault();
         const base = mutedRef.current ? 0 : volumeRef.current;
         const next = applyVolume(base + 0.05);
         showToast(`音量 ${Math.round(next * 100)}%`, 1200);
         bumpControls();
-      } else if (e.code === 'ArrowDown') {
+      } else if (e.code === 'ArrowDown' || e.key === 'ArrowDown') {
         e.preventDefault();
         const base = mutedRef.current ? 0 : volumeRef.current;
         const next = applyVolume(base - 0.05);
         showToast(next === 0 ? '已静音' : `音量 ${Math.round(next * 100)}%`, 1200);
         bumpControls();
-      } else if (e.code === 'ArrowLeft') {
+      } else if (e.code === 'ArrowLeft' || e.key === 'ArrowLeft') {
         e.preventDefault();
         seekTo(currentTimeRef.current - 5);
         bumpControls();
-      } else if (e.code === 'ArrowRight') {
+      } else if (e.code === 'ArrowRight' || e.key === 'ArrowRight') {
         e.preventDefault();
-        if (e.repeat) return;
+        if (e.repeat || rightHoldTimer !== null || rightHolding) return;
         rightHoldTimer = window.setTimeout(() => {
+          rightHoldTimer = null;
           rightHolding = true;
           savedRate = playbackRateRef.current;
           applyRate(2);
@@ -3427,7 +3494,7 @@ export function UnifiedPlayerView({
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code !== 'ArrowRight') return;
+      if (e.code !== 'ArrowRight' && e.key !== 'ArrowRight') return;
       if (rightHoldTimer !== null) {
         window.clearTimeout(rightHoldTimer);
         rightHoldTimer = null;
@@ -3444,12 +3511,27 @@ export function UnifiedPlayerView({
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', releaseRightHold);
     return () => {
-      if (rightHoldTimer !== null) window.clearTimeout(rightHoldTimer);
+      releaseRightHold();
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', releaseRightHold);
     };
-  }, [togglePlay, seekTo, applyVolume, applyRate, toggleFullscreen, toggleWebFullscreen, isWebFullscreen, webFs, toggleMute, toggleStatsPanel, bumpControls, showToast]);
+  }, [
+    togglePlay,
+    seekTo,
+    applyVolume,
+    applyRate,
+    toggleFullscreen,
+    toggleWebFullscreen,
+    isWebFullscreen,
+    webFs.exit,
+    toggleMute,
+    toggleStatsPanel,
+    bumpControls,
+    showToast,
+  ]);
 
   const activeCueText = useMemo(() => {
     if (engine === 'ios-native') {
@@ -3484,8 +3566,11 @@ export function UnifiedPlayerView({
       void getEmbeddedNativePlayer()?.api.togglePiP?.().catch(() => {});
       return;
     }
+    if (!isPip && webFs.active) {
+      webFs.exit();
+    }
     void togglePip();
-  }, [canIosNativePip, togglePip]);
+  }, [canIosNativePip, isPip, togglePip, webFs]);
 
   const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
   const bufferedPct = duration > 0 ? Math.min(100, Math.max(0, (bufferedEnd / duration) * 100)) : 0;

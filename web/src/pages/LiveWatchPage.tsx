@@ -445,7 +445,7 @@ export function LiveWatchPage() {
     canPip,
     pipWindow,
     pipHudContainer,
-    togglePip: handleTogglePip,
+    togglePip: rawTogglePip,
     exitPip,
   } = useDanmakuPip({
     mediaHostRef: liveMediaHostRef,
@@ -460,6 +460,13 @@ export function LiveWatchPage() {
       : undefined,
     onNotice: msg => showToast(msg),
   });
+
+  const handleTogglePip = useCallback(() => {
+    if (!isPip && webFs.active) {
+      webFs.exit();
+    }
+    void rawTogglePip();
+  }, [isPip, rawTogglePip, webFs]);
 
   const handleRefreshStream = useCallback(() => {
     setReloading(true);

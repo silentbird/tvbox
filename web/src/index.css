@@ -48,25 +48,30 @@
     pointer-events: none !important;
   }
   /* 内嵌原生硬解引擎（Windows libmpv / iOS 双内核）在网页全屏 / 系统全屏 / 桌面原生小窗时，
-     因为必须保持舞台与 ::backdrop 透明以透出底层视频，需隐藏非播放器页面元素，仅保留当前视频舞台及其 OSD / 弹幕 */
-  html[data-cinebox-web-fullscreen="true"][data-cinebox-embedded-native="true"]
+     因为必须保持舞台与 ::backdrop 透明以透出底层视频，需隐藏非播放器页面元素，仅保留当前视频舞台及其 OSD / 弹幕。
+     注意：处于桌面原生小窗（data-cinebox-desktop-mini="true"）时排除全屏隐藏规则，避免把挂载在 body 下的 #cinebox-desktop-mini-root 及其 PipMiniHud 误隐藏。 */
+  html[data-cinebox-web-fullscreen="true"][data-cinebox-embedded-native="true"]:not([data-cinebox-desktop-mini="true"])
     body
     :not([data-cinebox-player-stage="true"]):not([data-cinebox-player-stage="true"] *),
-  html[data-cinebox-native-fullscreen="true"][data-cinebox-embedded-native="true"]
+  html[data-cinebox-native-fullscreen="true"][data-cinebox-embedded-native="true"]:not([data-cinebox-desktop-mini="true"])
     body
     :not([data-cinebox-player-stage="true"]):not([data-cinebox-player-stage="true"] *),
-  html[data-cinebox-embedded-native="true"]:has([data-cinebox-player-stage="true"]:fullscreen)
+  html[data-cinebox-embedded-native="true"]:not([data-cinebox-desktop-mini="true"]):has([data-cinebox-player-stage="true"]:fullscreen)
     body
     :not([data-cinebox-player-stage="true"]):not([data-cinebox-player-stage="true"] *) {
     visibility: hidden !important;
   }
-  html[data-cinebox-web-fullscreen="true"][data-cinebox-embedded-native="true"]
+  html[data-cinebox-web-fullscreen="true"][data-cinebox-embedded-native="true"]:not([data-cinebox-desktop-mini="true"])
     [data-cinebox-player-stage="true"],
-  html[data-cinebox-native-fullscreen="true"][data-cinebox-embedded-native="true"]
+  html[data-cinebox-native-fullscreen="true"][data-cinebox-embedded-native="true"]:not([data-cinebox-desktop-mini="true"])
     [data-cinebox-player-stage="true"],
-  html[data-cinebox-embedded-native="true"]:has([data-cinebox-player-stage="true"]:fullscreen)
+  html[data-cinebox-embedded-native="true"]:not([data-cinebox-desktop-mini="true"]):has([data-cinebox-player-stage="true"]:fullscreen)
     [data-cinebox-player-stage="true"] {
     visibility: visible !important;
+  }
+  html[data-cinebox-desktop-mini="true"],
+  html[data-cinebox-desktop-mini="true"] body {
+    overflow: hidden !important;
   }
   html[data-cinebox-desktop-mini="true"][data-cinebox-embedded-native="true"]
     body
