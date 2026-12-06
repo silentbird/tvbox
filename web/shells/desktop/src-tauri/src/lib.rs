@@ -56,9 +56,16 @@ fn mpv_load(state: State<'_, AppState>, opts: MpvLoadOpts) -> Result<(), String>
     state.mpv.load(opts)
 }
 
+fn hide_overlay_on_ui_thread(app: &AppHandle, overlay: &Arc<WindowOverlay>) {
+    let overlay = Arc::clone(overlay);
+    let _ = app.run_on_main_thread(move || {
+        overlay.hide();
+    });
+}
+
 #[tauri::command]
-fn mpv_stop(state: State<'_, AppState>) -> Result<(), String> {
-    state.overlay.hide();
+fn mpv_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    hide_overlay_on_ui_thread(&app, &state.overlay);
     state.mpv.stop()
 }
 
@@ -108,14 +115,21 @@ fn mpv_select_sub(state: State<'_, AppState>, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn mpv_set_bounds(state: State<'_, AppState>, rect: OverlayRect) -> Result<(), String> {
-    state.overlay.set_bounds(&rect);
-    Ok(())
+fn mpv_set_bounds(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rect: OverlayRect,
+) -> Result<(), String> {
+    let overlay = Arc::clone(&state.overlay);
+    app.run_on_main_thread(move || {
+        overlay.set_bounds(&rect);
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn open_server_settings(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.overlay.hide();
+    hide_overlay_on_ui_thread(&app, &state.overlay);
     let _ = state.mpv.stop();
     let Some(win) = app.get_webview_window("main") else {
         return Err("主窗口不存在".to_string());
@@ -143,7 +157,7 @@ fn updater_cancel_download(app: AppHandle, state: State<'_, AppState>) -> Result
 
 #[tauri::command]
 fn updater_install_and_restart(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.overlay.hide();
+    hide_overlay_on_ui_thread(&app, &state.overlay);
     let _ = state.mpv.stop();
     state.updater.install_and_restart(&app)
 }
@@ -255,7 +269,7 @@ fn navigate_to_server_url(
     let Some(win) = app.get_webview_window("main") else {
         return Err("主窗口不存在".to_string());
     };
-    state.overlay.hide();
+    hide_overlay_on_ui_thread(app, &state.overlay);
     win.navigate(parsed).map_err(|e| format!("页面跳转失败: {}", e))
 }
 
@@ -355,6 +369,35 @@ pub fn run() {
 
             let wid = attach_overlay_handle(&win, &overlay);
             mpv.set_wid(wid);
+
+            // Keep the Win32 libmpv underlay locked in screen coordinates & Z-order directly behind
+            // the main transparent WebView2 window across drags, resizes, minimize/restore, focus
+            // changes, and window close.
+            let overlay_for_events = Arc::clone(&overlay);
+            let mpv_for_events = Arc::clone(&mpv);
+            win.on_window_event(move |event| match event {
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    overlay_for_events.sync_to_parent();
+                }
+                tauri::WindowEvent::Resized(size) => {
+                    if size.width == 0 || size.height == 0 {
+                        overlay_for_events.suspend();
+                    } else {
+                        overlay_for_events.sync_to_parent();
+                    }
+                }
+                tauri::WindowEvent::Focused(true) => {
+                    overlay_for_events.sync_to_parent();
+                }
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    overlay_for_events.hide();
+                }
+                tauri::WindowEvent::Destroyed => {
+                    overlay_for_events.destroy();
+                    let _ = mpv_for_events.stop();
+                }
+                _ => {}
+            });
 
             let app_handle = app.handle().clone();
             mpv.set_event_sink(Arc::new(move |ev| {

@@ -24,25 +24,76 @@
     return invoker(cmd, args || {});
   }
 
+  var lastHoleRect = null;
+  var mpvStageActive = false;
+
   function ensureTransparentStyle() {
     if (document.getElementById('cinebox-desktop-mpv-style')) return;
     var style = document.createElement('style');
     style.id = 'cinebox-desktop-mpv-style';
     style.textContent =
-      'html.cinebox-mpv-active, html.cinebox-mpv-active body { background: transparent !important; background-color: transparent !important; }';
+      'html.cinebox-mpv-active, html.cinebox-mpv-active body, html[data-cinebox-mpv-active="true"], html[data-cinebox-mpv-active="true"] body { background: transparent !important; background-color: transparent !important; }\n' +
+      '#cinebox-desktop-opaque-backdrop { position: fixed; inset: 0; z-index: -1; pointer-events: none; background-color: #0b0c10; display: none; }\n' +
+      'html.cinebox-mpv-active #cinebox-desktop-opaque-backdrop, html[data-cinebox-mpv-active="true"] #cinebox-desktop-opaque-backdrop { display: block; }\n' +
+      'html.cinebox-mpv-active header, html[data-cinebox-mpv-active="true"] header { background-color: #0b0c10 !important; }';
     (document.head || document.documentElement).appendChild(style);
   }
 
-  function setMpvStageActive(active) {
+  function ensureOpaqueBackdrop() {
+    var existing = document.getElementById('cinebox-desktop-opaque-backdrop');
+    if (existing) return existing;
+    if (!document.body) return null;
+    var el = document.createElement('div');
+    el.id = 'cinebox-desktop-opaque-backdrop';
+    el.setAttribute('aria-hidden', 'true');
+    document.body.insertBefore(el, document.body.firstChild);
+    return el;
+  }
+
+  function applyBackdropCutout() {
+    var backdrop = ensureOpaqueBackdrop();
+    if (!backdrop) return;
+    if (mpvStageActive && lastHoleRect) {
+      var h = lastHoleRect;
+      backdrop.style.clipPath =
+        'polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, ' +
+        h.x1 + 'px ' + h.y1 + 'px, ' +
+        h.x2 + 'px ' + h.y1 + 'px, ' +
+        h.x2 + 'px ' + h.y2 + 'px, ' +
+        h.x1 + 'px ' + h.y2 + 'px, ' +
+        h.x1 + 'px ' + h.y1 + 'px)';
+    } else {
+      backdrop.style.clipPath = 'none';
+    }
+  }
+
+  function setMpvStageActive(active, holeRect) {
+    mpvStageActive = Boolean(active);
+    lastHoleRect = active && holeRect ? holeRect : null;
     try {
       if (!document.documentElement) return;
       ensureTransparentStyle();
-      if (active) {
+      if (mpvStageActive) {
         document.documentElement.classList.add('cinebox-mpv-active');
       } else {
         document.documentElement.classList.remove('cinebox-mpv-active');
       }
+      applyBackdropCutout();
     } catch (_) {}
+  }
+
+  if (typeof document !== 'undefined') {
+    var onReady = function () {
+      try {
+        ensureTransparentStyle();
+        applyBackdropCutout();
+      } catch (_) {}
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', onReady, { once: true });
+    } else {
+      onReady();
+    }
   }
 
   window.__CINEBOX_DESKTOP_DISPATCH__ = function (ev) {
@@ -148,7 +199,14 @@
         dpr: Number((rect && rect.dpr) || window.devicePixelRatio || 1),
         visible: Boolean(rect && rect.visible),
       };
-      setMpvStageActive(r.visible && r.width > 0 && r.height > 0);
+      var vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+      var vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+      var x1 = Math.max(0, Math.min(vw, Math.round(r.x)));
+      var y1 = Math.max(0, Math.min(vh, Math.round(r.y)));
+      var x2 = Math.max(0, Math.min(vw, Math.round(r.x + r.width)));
+      var y2 = Math.max(0, Math.min(vh, Math.round(r.y + r.height)));
+      var hasHole = r.visible && x2 > x1 && y2 > y1;
+      setMpvStageActive(hasHole, hasHole ? { x1: x1, y1: y1, x2: x2, y2: y2 } : null);
       return tauriInvoke('mpv_set_bounds', { rect: r });
     },
     onEvent: function (cb) {
