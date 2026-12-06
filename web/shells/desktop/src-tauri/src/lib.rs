@@ -49,18 +49,24 @@ pub struct DesktopDiagnostics {
 // =========================================================================
 
 #[tauri::command]
-fn live_cookie_open(app: AppHandle, platform: String) -> Result<(), String> {
-    open_login_window(&app, &platform)
+async fn live_cookie_open(app: AppHandle, platform: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_login_window(&app, &platform))
+        .await
+        .map_err(|e| format!("打开登录窗口任务异常: {e}"))?
 }
 
 #[tauri::command]
-fn live_cookie_read(app: AppHandle, platform: String) -> Result<CookieReadResult, String> {
-    read_login_cookies(&app, &platform)
+async fn live_cookie_read(app: AppHandle, platform: String) -> Result<CookieReadResult, String> {
+    tauri::async_runtime::spawn_blocking(move || read_login_cookies(&app, &platform))
+        .await
+        .map_err(|e| format!("读取 Cookie 任务异常: {e}"))?
 }
 
 #[tauri::command]
-fn live_cookie_close(app: AppHandle) -> Result<bool, String> {
-    close_login_window(&app)
+async fn live_cookie_close(app: AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || close_login_window(&app))
+        .await
+        .map_err(|e| format!("关闭登录窗口任务异常: {e}"))?
 }
 
 #[tauri::command]

@@ -1,9 +1,35 @@
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
-pub const COOKIE_LOGIN_WINDOW_LABEL: &str = "live-cookie-login";
+pub const COOKIE_LOGIN_WINDOW_LABEL_PREFIX: &str = "live-cookie-login";
+
+static LOGIN_WINDOW_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_LOGIN_LABEL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn active_label_slot() -> &'static Mutex<Option<String>> {
+    ACTIVE_LOGIN_LABEL.get_or_init(|| Mutex::new(None))
+}
+
+fn next_login_window_label() -> String {
+    let seq = LOGIN_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    format!("{COOKIE_LOGIN_WINDOW_LABEL_PREFIX}-{seq}")
+}
+
+fn get_active_label() -> Option<String> {
+    active_label_slot().lock().ok().and_then(|g| g.clone())
+}
+
+fn set_active_label(label: Option<String>) -> Option<String> {
+    if let Ok(mut guard) = active_label_slot().lock() {
+        std::mem::replace(&mut *guard, label)
+    } else {
+        None
+    }
+}
 
 struct PlatformLoginSpec {
     title: &'static str,
@@ -47,32 +73,49 @@ pub fn open_login_window(app: &AppHandle, platform: &str) -> Result<(), String> 
     let spec = resolve_platform_spec(platform)?;
     let login_url = Url::parse(spec.login_url).map_err(|e| format!("无效登录地址: {e}"))?;
 
-    if let Some(existing) = app.get_webview_window(COOKIE_LOGIN_WINDOW_LABEL) {
-        let _ = existing.close();
+    if let Some(prev_label) = set_active_label(None) {
+        if let Some(existing) = app.get_webview_window(&prev_label) {
+            let _ = existing.destroy();
+        }
     }
 
-    // 独立原生 WebView2 登录窗：不注入 bridge_init.js，仅加载官方登录页面
-    let builder = WebviewWindowBuilder::new(
-        app,
-        COOKIE_LOGIN_WINDOW_LABEL,
-        WebviewUrl::External(login_url),
-    )
-    .title(spec.title)
-    .inner_size(1040.0, 740.0)
-    .min_inner_size(760.0, 560.0)
-    .center()
-    .resizable(true)
-    .focused(true);
+    let label = next_login_window_label();
+
+    // 独立原生 WebView2 登录窗：
+    // 1. 必须在非主线程（async command / spawn_blocking）中 build，避免 Windows WebView2
+    //    在主线程 IPC 回调内同步创建控制器导致死锁白屏；
+    // 2. 不注入 bridge_init.js，且使用无痕会话（incognito）避免读到旧的过期登录 Cookie；
+    // 3. 每次打开使用递增唯一 label，避免旧窗口异步销毁尚未完成时触发重复 label 报错。
+    let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(login_url))
+        .title(spec.title)
+        .inner_size(1040.0, 740.0)
+        .min_inner_size(760.0, 560.0)
+        .center()
+        .prevent_overflow()
+        .resizable(true)
+        .focused(true)
+        .incognito(true);
 
     builder
         .build()
         .map_err(|e| format!("无法打开原生登录窗口: {e}"))?;
+
+    set_active_label(Some(label));
     Ok(())
 }
 
 pub fn read_login_cookies(app: &AppHandle, platform: &str) -> Result<CookieReadResult, String> {
     let spec = resolve_platform_spec(platform)?;
-    let Some(win) = app.get_webview_window(COOKIE_LOGIN_WINDOW_LABEL) else {
+    let Some(label) = get_active_label() else {
+        return Ok(CookieReadResult {
+            window_open: false,
+            authenticated: false,
+            cookie: String::new(),
+            cookie_count: 0,
+        });
+    };
+    let Some(win) = app.get_webview_window(&label) else {
+        set_active_label(None);
         return Ok(CookieReadResult {
             window_open: false,
             authenticated: false,
@@ -126,9 +169,38 @@ pub fn read_login_cookies(app: &AppHandle, platform: &str) -> Result<CookieReadR
 }
 
 pub fn close_login_window(app: &AppHandle) -> Result<bool, String> {
-    if let Some(win) = app.get_webview_window(COOKIE_LOGIN_WINDOW_LABEL) {
-        win.close().map_err(|e| format!("关闭登录窗口失败: {e}"))?;
-        return Ok(true);
+    if let Some(label) = set_active_label(None) {
+        if let Some(win) = app.get_webview_window(&label) {
+            win.destroy().map_err(|e| format!("关闭登录窗口失败: {e}"))?;
+            return Ok(true);
+        }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_supported_platforms_and_rejects_unknown() {
+        let bili = resolve_platform_spec("bilibili").expect("bilibili spec");
+        assert!(bili.login_url.contains("bilibili.com"));
+        assert!(bili.auth_cookie_names.contains(&"SESSDATA"));
+
+        let dy = resolve_platform_spec("DouYin").expect("douyin spec");
+        assert!(dy.login_url.contains("live.douyin.com"));
+        assert!(dy.auth_cookie_names.contains(&"sessionid"));
+
+        assert!(resolve_platform_spec("unknown").is_err());
+    }
+
+    #[test]
+    fn generates_unique_login_window_labels() {
+        let a = next_login_window_label();
+        let b = next_login_window_label();
+        assert_ne!(a, b);
+        assert!(a.starts_with(COOKIE_LOGIN_WINDOW_LABEL_PREFIX));
+        assert!(b.starts_with(COOKIE_LOGIN_WINDOW_LABEL_PREFIX));
+    }
 }
