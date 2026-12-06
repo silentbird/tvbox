@@ -458,6 +458,7 @@ export interface TMDBSearchItem {
   overview?: string;
   rating?: number;
   voteCount?: number;
+  popularity?: number;
   genreIds?: number[];
   imageBase: string;
 }

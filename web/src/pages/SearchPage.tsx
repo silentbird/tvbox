@@ -13,6 +13,12 @@ import {
 } from 'lucide-react';
 import { api, subscribeSiteSearch, tmdbImageUrl } from '../lib/api';
 import { formatDepartment } from '../lib/personLabels';
+import {
+  rankSearchSections,
+  sortMediaByRelevance,
+  sortPeopleByRelevance,
+  type SearchSectionKind,
+} from '../lib/searchRanking';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { containsKeyword, matchSource, parseTitle } from '../lib/tmdbMatcher';
 import {
@@ -177,27 +183,49 @@ export function SearchPage() {
     return { matchedByTmdb: matched, sureSitesByTmdb: sureSites, others: unmatched };
   }, [siteItems, tmdbItems]);
 
-  const filteredTmdbItems = useMemo(() => {
-    if (mediaFilter === 'person') return [];
-    const list = tmdbItems.filter(item => !mediaFilter || item.mediaType === mediaFilter);
-    // 有资源的排在前面，方便第一时间点开看
-    return [...list].sort((a, b) => {
-      const ca = sureSitesByTmdb[tmdbItemId(a)]?.size ?? 0;
-      const cb = sureSitesByTmdb[tmdbItemId(b)]?.size ?? 0;
-      if ((ca > 0) !== (cb > 0)) return cb - ca;
-      return 0;
-    });
-  }, [tmdbItems, mediaFilter, sureSitesByTmdb]);
+  const tvTmdbItems = useMemo(
+    () =>
+      sortMediaByRelevance(
+        tmdbItems.filter(item => item.mediaType === 'tv'),
+        cleanQuery,
+        sureSitesByTmdb,
+        parsed.season,
+      ),
+    [tmdbItems, cleanQuery, sureSitesByTmdb, parsed.season],
+  );
 
-  const displayedPeople = useMemo(() => {
-    if (mediaFilter === 'tv' || mediaFilter === 'movie') return [];
-    if (mediaFilter === 'person') return tmdbPeople;
-    // 在「全部」视图下：若没有影片结果则展示全部影人；若有影片结果则先展示最相关的前 6 位
-    return filteredTmdbItems.length === 0 ? tmdbPeople : tmdbPeople.slice(0, 6);
-  }, [tmdbPeople, mediaFilter, filteredTmdbItems.length]);
+  const movieTmdbItems = useMemo(
+    () =>
+      sortMediaByRelevance(
+        tmdbItems.filter(item => item.mediaType === 'movie'),
+        cleanQuery,
+        sureSitesByTmdb,
+        parsed.season,
+      ),
+    [tmdbItems, cleanQuery, sureSitesByTmdb, parsed.season],
+  );
+
+  const rankedPeople = useMemo(
+    () => sortPeopleByRelevance(tmdbPeople, cleanQuery),
+    [tmdbPeople, cleanQuery],
+  );
+
+  // 根据各板块（剧集 / 电影 / 影人）与搜索词的综合匹配程度，动态决定展示先后顺序
+  const orderedSections = useMemo<SearchSectionKind[]>(() => {
+    if (mediaFilter === 'tv') return tvTmdbItems.length > 0 ? ['tv'] : [];
+    if (mediaFilter === 'movie') return movieTmdbItems.length > 0 ? ['movie'] : [];
+    if (mediaFilter === 'person') return rankedPeople.length > 0 ? ['person'] : [];
+    return rankSearchSections({
+      query: cleanQuery,
+      seasonHint: parsed.season,
+      tvItems: tvTmdbItems,
+      movieItems: movieTmdbItems,
+      people: rankedPeople,
+    });
+  }, [mediaFilter, cleanQuery, parsed.season, tvTmdbItems, movieTmdbItems, rankedPeople]);
 
   const totalTmdbHits = tmdbItems.length + tmdbPeople.length;
-  const hasVisibleTmdbResults = filteredTmdbItems.length > 0 || displayedPeople.length > 0;
+  const hasVisibleTmdbResults = orderedSections.length > 0;
 
   const itemsWithSourcesCount = useMemo(
     () => Object.values(sureSitesByTmdb).filter(s => s.size > 0).length,
@@ -265,9 +293,9 @@ export function SearchPage() {
               {(
                 [
                   { label: '全部', value: null },
-                  { label: '剧集', value: 'tv' },
-                  { label: '电影', value: 'movie' },
-                  { label: '影人', value: 'person', count: tmdbPeople.length },
+                  { label: '剧集', value: 'tv', count: tvTmdbItems.length },
+                  { label: '电影', value: 'movie', count: movieTmdbItems.length },
+                  { label: '影人', value: 'person', count: rankedPeople.length },
                 ] as ReadonlyArray<{ label: string; value: SearchFilter; count?: number }>
               ).map(chip => {
                 const selected = mediaFilter === chip.value;
@@ -398,179 +426,213 @@ export function SearchPage() {
                 </div>
               ) : (
                 <div className="space-y-6 sm:space-y-8">
-                  {/* 相关演员 / 导演 */}
-                  {displayedPeople.length > 0 && (
-                    <section>
-                      <div className="mb-3 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <h2 className="text-sm font-medium text-zinc-200">
-                            {mediaFilter === 'person' ? '演员 / 导演' : '相关影人'}
-                          </h2>
-                          <span className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-400 tabular-nums">
-                            {tmdbPeople.length}
-                          </span>
-                        </div>
-                        {mediaFilter === null && tmdbPeople.length > displayedPeople.length && (
-                          <button
-                            type="button"
-                            onClick={() => setMediaFilter('person')}
-                            className="inline-flex items-center gap-0.5 text-xs font-medium text-amber-300 transition-colors hover:text-amber-200"
-                          >
-                            <span>查看全部 {tmdbPeople.length} 位</span>
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
+                  {orderedSections.map((sectionKind, sectionIdx) => {
+                    const isSingleSection = mediaFilter !== null || orderedSections.length === 1;
+                    const isPrimarySection = sectionIdx === 0;
 
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                        {displayedPeople.map(person => {
-                          const avatar = tmdbImageUrl(person.imageBase, person.profilePath, 'w185');
-                          const deptLabel = formatDepartment(person.knownForDepartment);
-                          const knownForText = person.knownFor.map(k => k.title).join(' · ');
-                          const subName = [
-                            person.matchedAlias ? `又名 ${person.matchedAlias}` : null,
-                            person.originalName,
-                          ]
-                            .filter(Boolean)
-                            .join(' · ');
-                          return (
-                            <button
-                              key={person.id}
-                              type="button"
-                              onClick={() => openPersonDetail(person)}
-                              className="group flex items-center gap-3.5 rounded-2xl border border-white/8 bg-[#12141a] p-3 text-left transition-colors hover:border-amber-400/40 hover:bg-[#171a22] active:scale-[0.99] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
-                            >
-                              <div className="h-16 w-16 shrink-0 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10 transition-colors group-hover:ring-amber-400/50">
-                                {avatar ? (
-                                  <img
-                                    src={avatar}
-                                    alt={person.name}
-                                    loading="lazy"
-                                    className="h-full w-full object-cover"
-                                  />
-                                ) : (
-                                  <div className="flex h-full w-full items-center justify-center text-zinc-600">
-                                    <User className="h-7 w-7" strokeWidth={1.5} />
+                    if (sectionKind === 'person') {
+                      const limit = isSingleSection
+                        ? rankedPeople.length
+                        : isPrimarySection
+                          ? 6
+                          : 3;
+                      const visiblePeople = rankedPeople.slice(0, limit);
+                      return (
+                        <section key="person">
+                          <div className="mb-3 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <h2 className="text-sm font-medium text-zinc-200">
+                                {mediaFilter === 'person' ? '演员 / 导演' : '相关影人'}
+                              </h2>
+                              <span className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-400 tabular-nums">
+                                {rankedPeople.length}
+                              </span>
+                            </div>
+                            {mediaFilter === null && rankedPeople.length > visiblePeople.length && (
+                              <button
+                                type="button"
+                                onClick={() => setMediaFilter('person')}
+                                className="inline-flex items-center gap-0.5 text-xs font-medium text-amber-300 transition-colors hover:text-amber-200"
+                              >
+                                <span>查看全部 {rankedPeople.length} 位</span>
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                            {visiblePeople.map(person => {
+                              const avatar = tmdbImageUrl(person.imageBase, person.profilePath, 'w185');
+                              const deptLabel = formatDepartment(person.knownForDepartment);
+                              const knownForText = person.knownFor.map(k => k.title).join(' · ');
+                              const subName = [
+                                person.matchedAlias ? `又名 ${person.matchedAlias}` : null,
+                                person.originalName,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ');
+                              return (
+                                <button
+                                  key={person.id}
+                                  type="button"
+                                  onClick={() => openPersonDetail(person)}
+                                  className="group flex items-center gap-3.5 rounded-2xl border border-white/8 bg-[#12141a] p-3 text-left transition-colors hover:border-amber-400/40 hover:bg-[#171a22] active:scale-[0.99] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
+                                >
+                                  <div className="h-16 w-16 shrink-0 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10 transition-colors group-hover:ring-amber-400/50">
+                                    {avatar ? (
+                                      <img
+                                        src={avatar}
+                                        alt={person.name}
+                                        loading="lazy"
+                                        className="h-full w-full object-cover"
+                                      />
+                                    ) : (
+                                      <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                                        <User className="h-7 w-7" strokeWidth={1.5} />
+                                      </div>
+                                    )}
                                   </div>
-                                )}
-                              </div>
 
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-2">
-                                  <h3 className="truncate text-sm font-semibold text-white transition-colors group-hover:text-amber-300">
-                                    {person.name}
-                                  </h3>
-                                  <span className="shrink-0 rounded-md border border-amber-400/25 bg-amber-400/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200">
-                                    {deptLabel}
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-2">
+                                      <h3 className="truncate text-sm font-semibold text-white transition-colors group-hover:text-amber-300">
+                                        {person.name}
+                                      </h3>
+                                      <span className="shrink-0 rounded-md border border-amber-400/25 bg-amber-400/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200">
+                                        {deptLabel}
+                                      </span>
+                                    </div>
+                                    {subName && (
+                                      <p className="mt-0.5 truncate text-xs text-zinc-400">{subName}</p>
+                                    )}
+                                    <p className="mt-1 line-clamp-1 text-xs text-zinc-500">
+                                      {knownForText ? `代表作：${knownForText}` : '点击查看参演与执导作品'}
+                                    </p>
+                                  </div>
+
+                                  <ChevronRight className="h-4 w-4 shrink-0 text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-amber-300" />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </section>
+                      );
+                    }
+
+                    const isTv = sectionKind === 'tv';
+                    const allItems = isTv ? tvTmdbItems : movieTmdbItems;
+                    const limit = isSingleSection
+                      ? allItems.length
+                      : isPrimarySection
+                        ? 12
+                        : 6;
+                    const visibleItems = allItems.slice(0, limit);
+
+                    return (
+                      <section key={sectionKind}>
+                        {(orderedSections.length > 1 || mediaFilter === null) && (
+                          <div className="mb-3 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <h2 className="text-sm font-medium text-zinc-200">
+                                {isTv ? '相关剧集' : '相关电影'}
+                              </h2>
+                              <span className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-400 tabular-nums">
+                                {allItems.length}
+                              </span>
+                            </div>
+                            {mediaFilter === null && allItems.length > visibleItems.length && (
+                              <button
+                                type="button"
+                                onClick={() => setMediaFilter(sectionKind)}
+                                className="inline-flex items-center gap-0.5 text-xs font-medium text-amber-300 transition-colors hover:text-amber-200"
+                              >
+                                <span>查看全部 {allItems.length} 部</span>
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                          {visibleItems.map(item => {
+                            const id = tmdbItemId(item);
+                            const count = sureSitesByTmdb[id]?.size ?? 0;
+                            const isEmpty = count === 0 && !isSearchingSites;
+                            const poster = tmdbImageUrl(item.imageBase, item.posterPath, 'w342');
+                            const fav = lookupWatchFavorite(watchStatusIndex, {
+                              tmdbType: item.mediaType,
+                              tmdbId: item.tmdbID,
+                              title: item.title,
+                            });
+                            return (
+                              <button
+                                key={id}
+                                type="button"
+                                onClick={() => openTmdbDetail(item)}
+                                className="group flex flex-col rounded-xl text-left transition-transform duration-150 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
+                              >
+                                <div
+                                  className={`relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 transition-colors duration-150 group-hover:ring-amber-400/50 ${
+                                    isEmpty ? 'opacity-55 grayscale' : ''
+                                  }`}
+                                >
+                                  {poster ? (
+                                    <img
+                                      src={poster}
+                                      alt={item.title}
+                                      loading="lazy"
+                                      className="h-full w-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-zinc-600">
+                                      <Film className="h-8 w-8" strokeWidth={1.5} />
+                                      <span className="max-w-[80%] truncate text-xs">{item.title}</span>
+                                    </div>
+                                  )}
+
+                                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+
+                                  {fav && (
+                                    <span
+                                      className={`absolute right-2 top-2 rounded px-1.5 py-0.5 text-[11px] font-medium backdrop-blur-sm ${WATCH_STATUS_META[fav.status].badgeClass}`}
+                                    >
+                                      {WATCH_STATUS_META[fav.status].shortLabel}
+                                    </span>
+                                  )}
+
+                                  {/* 左下角实时资源数角标 */}
+                                  <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm tabular-nums">
+                                    {count > 0 && (
+                                      <>
+                                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                                        <span>{count} 源</span>
+                                      </>
+                                    )}
+                                    {isSearchingSites ? (
+                                      <>
+                                        <Loader2 className="h-3 w-3 animate-spin text-amber-300" />
+                                        {count === 0 && <span>查找中</span>}
+                                      </>
+                                    ) : (
+                                      count === 0 && <span className="text-zinc-400">无源</span>
+                                    )}
                                   </span>
                                 </div>
-                                {subName && (
-                                  <p className="mt-0.5 truncate text-xs text-zinc-400">{subName}</p>
-                                )}
-                                <p className="mt-1 line-clamp-1 text-xs text-zinc-500">
-                                  {knownForText ? `代表作：${knownForText}` : '点击查看参演与执导作品'}
+
+                                <h3 className="mt-2 line-clamp-1 text-sm font-medium text-zinc-100 transition-colors group-hover:text-amber-300">
+                                  {item.title}
+                                </h3>
+                                <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500 tabular-nums">
+                                  {[item.mediaType === 'tv' ? '剧集' : '电影', item.year]
+                                    .filter(Boolean)
+                                    .join(' · ')}
                                 </p>
-                              </div>
-
-                              <ChevronRight className="h-4 w-4 shrink-0 text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-amber-300" />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </section>
-                  )}
-
-                  {/* 影片与剧集网格 */}
-                  {filteredTmdbItems.length > 0 && (
-                    <section>
-                      {displayedPeople.length > 0 && (
-                        <div className="mb-3 flex items-center gap-2">
-                          <h2 className="text-sm font-medium text-zinc-200">相关影片与剧集</h2>
-                          <span className="rounded-md bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-400 tabular-nums">
-                            {filteredTmdbItems.length}
-                          </span>
+                              </button>
+                            );
+                          })}
                         </div>
-                      )}
-                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                  {filteredTmdbItems.map(item => {
-                    const id = tmdbItemId(item);
-                    const count = sureSitesByTmdb[id]?.size ?? 0;
-                    const isEmpty = count === 0 && !isSearchingSites;
-                    const poster = tmdbImageUrl(item.imageBase, item.posterPath, 'w342');
-                    const fav = lookupWatchFavorite(watchStatusIndex, {
-                      tmdbType: item.mediaType,
-                      tmdbId: item.tmdbID,
-                      title: item.title,
-                    });
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => openTmdbDetail(item)}
-                        className="group flex flex-col text-left transition-transform duration-150 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 rounded-xl"
-                      >
-                        <div
-                          className={`relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 transition-colors duration-150 group-hover:ring-amber-400/50 ${
-                            isEmpty ? 'opacity-55 grayscale' : ''
-                          }`}
-                        >
-                          {poster ? (
-                            <img
-                              src={poster}
-                              alt={item.title}
-                              loading="lazy"
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-zinc-600">
-                              <Film className="h-8 w-8" strokeWidth={1.5} />
-                              <span className="max-w-[80%] truncate text-xs">{item.title}</span>
-                            </div>
-                          )}
-
-                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-
-                          {fav && (
-                            <span
-                              className={`absolute right-2 top-2 rounded px-1.5 py-0.5 text-[11px] font-medium backdrop-blur-sm ${WATCH_STATUS_META[fav.status].badgeClass}`}
-                            >
-                              {WATCH_STATUS_META[fav.status].shortLabel}
-                            </span>
-                          )}
-
-                          {/* 左下角实时资源数角标 */}
-                          <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm tabular-nums">
-                            {count > 0 && (
-                              <>
-                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                                <span>{count} 源</span>
-                              </>
-                            )}
-                            {isSearchingSites ? (
-                              <>
-                                <Loader2 className="h-3 w-3 animate-spin text-amber-300" />
-                                {count === 0 && <span>查找中</span>}
-                              </>
-                            ) : (
-                              count === 0 && <span className="text-zinc-400">无源</span>
-                            )}
-                          </span>
-                        </div>
-
-                        <h3 className="mt-2 line-clamp-1 text-sm font-medium text-zinc-100 transition-colors group-hover:text-amber-300">
-                          {item.title}
-                        </h3>
-                        <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500 tabular-nums">
-                          {[item.mediaType === 'tv' ? '剧集' : '电影', item.year]
-                            .filter(Boolean)
-                            .join(' · ')}
-                        </p>
-                      </button>
+                      </section>
                     );
                   })}
-                      </div>
-                    </section>
-                  )}
                 </div>
               )}
 

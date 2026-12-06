@@ -996,6 +996,10 @@ class TMDBService {
               typeof item.vote_count === 'number' && item.vote_count > 0
                 ? item.vote_count
                 : undefined,
+            popularity:
+              typeof item.popularity === 'number' && item.popularity > 0
+                ? Number(item.popularity.toFixed(2))
+                : undefined,
             genreIds:
               Array.isArray(item.genre_ids) && item.genre_ids.length > 0
                 ? item.genre_ids
