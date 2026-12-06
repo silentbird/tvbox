@@ -32,6 +32,7 @@ import { tmdbScanJobService, type ScanJobMode } from '../services/tmdbScanJob.js
 import { store } from '../services/store.js';
 import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
 import { registerLiveRoutes } from './liveApi.js';
+import { getShellLatestRelease } from '../services/shellRelease.js';
 import { transcodeService, type TranscodeMode } from '../services/transcode.js';
 import type {
   DanmakuSettings,
@@ -2142,6 +2143,20 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       .header('Content-Disposition', 'attachment; filename="cinebox-direct-play-extension.zip"')
       .header('Cache-Control', 'no-cache')
       .send(zipBuf);
+  });
+
+  // 客户端（Android / iOS / Windows）最新 GitHub Release 版本检测（服务端缓存，规避客户端直连 GitHub API 限流/超时）
+  app.get('/api/shell/latest-release', async (req, reply) => {
+    const query = req.query as { force?: string };
+    const force = query.force === '1' || query.force === 'true';
+    try {
+      const info = await getShellLatestRelease({ force });
+      return info;
+    } catch (err) {
+      reply.code(502).send({
+        error: err instanceof Error ? err.message : '获取最新客户端版本失败',
+      });
+    }
   });
 
   await registerLiveRoutes(app);

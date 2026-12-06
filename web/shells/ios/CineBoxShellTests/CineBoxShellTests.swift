@@ -211,6 +211,91 @@ final class CineBoxShellTests: XCTestCase {
         XCTAssertTrue(stats.compactBadgeText.contains("24fps"))
         XCTAssertTrue(stats.compactBadgeText.contains("12.5 MB/s"))
     }
+
+    // MARK: - DLNA Cast Manager Tests
+
+    func testDlnaDeviceDescriptionXmlParsing() {
+        let xml = """
+        <?xml version="1.0"?>
+        <root xmlns="urn:schemas-upnp-org:device-1-0">
+          <device>
+            <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+            <friendlyName>客厅小米电视</friendlyName>
+            <manufacturer>Xiaomi</manufacturer>
+            <modelName>MiTV-AXSO0</modelName>
+            <UDN>uuid:1234-5678-tv</UDN>
+            <serviceList>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                <controlURL>/upnp/control/AVTransport1</controlURL>
+              </service>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+                <controlURL>upnp/control/RenderingControl1</controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>
+        """
+        let locUrl = URL(string: "http://192.168.1.88:49152/description.xml")!
+        let parsed = DlnaCastManager.parseDeviceDescriptionXml(data: Data(xml.utf8), locationUrl: locUrl)
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.id, "uuid:1234-5678-tv")
+        XCTAssertEqual(parsed?.name, "客厅小米电视")
+        XCTAssertEqual(parsed?.ip, "192.168.1.88")
+        XCTAssertEqual(parsed?.manufacturer, "Xiaomi")
+        XCTAssertEqual(parsed?.modelName, "MiTV-AXSO0")
+        XCTAssertEqual(parsed?.controlUrl, "http://192.168.1.88:49152/upnp/control/AVTransport1")
+        XCTAssertEqual(parsed?.renderingControlUrl, "http://192.168.1.88:49152/upnp/control/RenderingControl1")
+    }
+
+    func testDlnaTimeAndSoapHelpers() {
+        XCTAssertEqual(DlnaCastManager.formatDlnaTime(0), "00:00:00")
+        XCTAssertEqual(DlnaCastManager.formatDlnaTime(3661), "01:01:01")
+        XCTAssertEqual(DlnaCastManager.parseDlnaTime("01:02:03"), 3723)
+        XCTAssertEqual(DlnaCastManager.parseDlnaTime("00:15:30.500"), 930)
+        XCTAssertEqual(DlnaCastManager.parseDlnaTime("NOT_IMPLEMENTED"), 0)
+
+        let soap = """
+        <s:Envelope><s:Body><u:GetPositionInfoResponse>
+          <TrackDuration>01:18:00</TrackDuration>
+          <RelTime>00:12:34</RelTime>
+        </u:GetPositionInfoResponse></s:Body></s:Envelope>
+        """
+        XCTAssertEqual(DlnaCastManager.extractXmlTag("TrackDuration", in: soap), "01:18:00")
+        XCTAssertEqual(DlnaCastManager.extractXmlTag("RelTime", in: soap), "00:12:34")
+        XCTAssertEqual(LocalStreamProxy.extractStreamToken(path: "/stream/abcd1234.mp4", query: [:]), "abcd1234")
+        XCTAssertEqual(LocalStreamProxy.extractStreamToken(path: "/stream", query: ["id": "xyz987"]), "xyz987")
+    }
+
+    func testEmbeddedPlayerBoundsParsing() {
+        let parsed = EmbeddedPlayerBounds.parse(from: [
+            "x": 12.5,
+            "y": 54.0,
+            "width": 390,
+            "height": 220,
+            "visible": true,
+            "isFixed": true,
+            "rotationDeg": 90,
+        ])
+        XCTAssertEqual(parsed.x, 12.5)
+        XCTAssertEqual(parsed.y, 54.0)
+        XCTAssertEqual(parsed.width, 390)
+        XCTAssertEqual(parsed.height, 220)
+        XCTAssertTrue(parsed.visible)
+        XCTAssertTrue(parsed.isFixed)
+        XCTAssertEqual(parsed.rotationDeg, 90)
+
+        let invalidRot = EmbeddedPlayerBounds.parse(from: [
+            "width": -10,
+            "height": -5,
+            "rotationDeg": 45,
+        ])
+        XCTAssertEqual(invalidRot.width, 0)
+        XCTAssertEqual(invalidRot.height, 0)
+        XCTAssertFalse(invalidRot.visible)
+        XCTAssertEqual(invalidRot.rotationDeg, 0)
+    }
 }
 
 /// Tiny loopback HTTP server for verifying Range/206 and custom header injection in unit tests.

@@ -65,6 +65,9 @@ class CineBoxApp : Application() {
     lateinit var localStreamProxy: LocalStreamProxy
         private set
 
+    lateinit var dlnaCastManager: DlnaCastManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         configStore = ServerConfigStore(this)
@@ -75,6 +78,7 @@ class CineBoxApp : Application() {
         )
         // Start local 127.0.0.1 streaming proxy immediately so WebView always has a live port
         localStreamProxy.start()
+        dlnaCastManager = DlnaCastManager(this, localStreamProxy)
     }
 
     override fun onTerminate() {

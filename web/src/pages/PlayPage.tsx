@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Calendar,
+  Cast,
   Check,
   ChevronDown,
   Copy,
@@ -34,14 +35,20 @@ import {
   useDirectPlayExtension,
 } from '../lib/directPlayExtension';
 import {
+  castToDlnaDevice,
+  dlnaStop,
   getAndroidShell,
   getDesktopShell,
+  getEmbeddedNativePlayer,
   getIosShell,
   getMobileAutoNativePlayer,
+  hasSeparateMobileNativePlayer,
+  isDlnaSupported,
   launchMobileNativePlayer,
   rewriteUrlForNativeShell,
   setMobileAutoNativePlayer,
   subscribeMobilePlayerEvents,
+  type DlnaDevice,
 } from '../lib/nativeShellBridge';
 import { formatDuration, getExternalPlayerLinks } from '../lib/player';
 import {
@@ -64,6 +71,7 @@ import {
   type SourceRankMeta,
 } from '../lib/sourceRanking';
 import { DanmakuModal } from '../components/DanmakuModal';
+import { DlnaCastModal, DlnaRemoteBar } from '../components/DlnaCastModal';
 import { ExtensionGuideModal } from '../components/ExtensionGuideModal';
 import { PanConfigModal } from '../components/PanConfigModal';
 import { SkipConfigModal } from '../components/SkipConfigModal';
@@ -229,19 +237,28 @@ export function PlayPage() {
   const androidShell = getAndroidShell();
   const iosShell = getIosShell();
   const mobileShell = androidShell || iosShell;
+  const separateMobileNative = hasSeparateMobileNativePlayer();
   const inNativeShell = Boolean(desktopShell || mobileShell);
   const [usedExtDirect, setUsedExtDirect] = useState(false);
   const [needsExtension, setNeedsExtension] = useState(false);
   const [extGuideOpen, setExtGuideOpen] = useState(false);
-  const [activeEngine, setActiveEngine] = useState<PlayerEngineKind>(() =>
-    getDesktopShell()?.mpv ? 'mpv' : 'native',
-  );
+  const [activeEngine, setActiveEngine] = useState<PlayerEngineKind>(() => {
+    const embedded = getEmbeddedNativePlayer();
+    if (embedded) return embedded.platform === 'ios' ? 'ios-native' : 'mpv';
+    return 'native';
+  });
   const [playerReloadKey, setPlayerReloadKey] = useState(0);
   const [mobileAutoNative, setMobileAutoNative] = useState<boolean>(() =>
     getMobileAutoNativePlayer(),
   );
   const autoLaunchedMobileEpRef = useRef<string>('');
   const pendingMobileNativeSwitchRef = useRef<boolean>(false);
+  const [showDlnaModal, setShowDlnaModal] = useState(false);
+  const [activeCastDevice, setActiveCastDevice] = useState<DlnaDevice | null>(null);
+  const [activeCastProxyMode, setActiveCastProxyMode] = useState<'direct' | 'lan_proxy'>('direct');
+  const [dlnaForceProxy, setDlnaForceProxy] = useState(false);
+  const lastCastEpKeyRef = useRef<string>('');
+  const canShowDlnaCast = Boolean(mobileShell || isDlnaSupported());
 
   useEffect(() => {
     return () => {
@@ -761,7 +778,8 @@ export function PlayPage() {
       setNeedsExtension(false);
       setMediaInfo(null);
       setHeaderFormat(null);
-      setActiveEngine(getDesktopShell()?.mpv ? 'mpv' : 'native');
+      const embedded = getEmbeddedNativePlayer();
+      setActiveEngine(embedded ? (embedded.platform === 'ios' ? 'ios-native' : 'mpv') : 'native');
       triedExtCorsRef.current = false;
       currentProgressRef.current = 0;
       knownDurationRef.current = 0;
@@ -1739,9 +1757,84 @@ export function PlayPage() {
     });
   }, []);
 
-  // Android / iOS 壳：开启自动原生播放或在原生播放器内切换上下集时自动唤起原生播放器
+  const pauseLocalVideos = useCallback(() => {
+    if (typeof document === 'undefined') return;
+    document.querySelectorAll('video').forEach(v => {
+      try {
+        v.pause();
+      } catch {
+        // ignore
+      }
+    });
+    const embedded = getEmbeddedNativePlayer();
+    if (embedded) {
+      void embedded.api.pause().catch(() => {});
+    }
+  }, []);
+
+  const handleStopDlnaCast = useCallback(async () => {
+    const dev = activeCastDevice;
+    setActiveCastDevice(null);
+    lastCastEpKeyRef.current = '';
+    if (dev) {
+      await dlnaStop(dev.id);
+    }
+  }, [activeCastDevice]);
+
+  // 投屏期间切换集数/线路时，自动将新集推送到当前连接的电视
   useEffect(() => {
-    if (!mobileShell || !resolved?.rawUrl || !currentEpKey || resolvedEpKey !== currentEpKey) {
+    if (
+      !activeCastDevice ||
+      !resolved?.rawUrl ||
+      !currentEpKey ||
+      resolvedEpKey !== currentEpKey ||
+      lastCastEpKeyRef.current === currentEpKey
+    ) {
+      return;
+    }
+    lastCastEpKeyRef.current = currentEpKey;
+    const castTitle = [tmdbMeta?.title || info?.vod_name, currentEpisodeDisplay]
+      .filter(Boolean)
+      .join(' - ');
+    const hasHeaders = Boolean(resolved.rawHeaders && Object.keys(resolved.rawHeaders).length > 0);
+    pauseLocalVideos();
+    void castToDlnaDevice({
+      deviceId: activeCastDevice.id,
+      url: resolved.rawUrl,
+      headers: resolved.rawHeaders ?? {},
+      title: castTitle,
+      positionSec: Math.floor(initialTime || 0),
+      forceProxy: dlnaForceProxy || hasHeaders,
+    }).then(res => {
+      if (res.ok) {
+        if (res.proxyMode) setActiveCastProxyMode(res.proxyMode);
+      } else {
+        setPlayerNotice(res.error || `切换集数投屏到「${activeCastDevice.name}」失败`);
+      }
+    });
+  }, [
+    activeCastDevice,
+    resolved?.rawUrl,
+    resolved?.rawHeaders,
+    currentEpKey,
+    resolvedEpKey,
+    tmdbMeta?.title,
+    info?.vod_name,
+    currentEpisodeDisplay,
+    initialTime,
+    dlnaForceProxy,
+    pauseLocalVideos,
+  ]);
+
+  // Android 壳（或旧版无内嵌播放器的 iOS 壳）：开启自动原生播放或在原生播放器内切换上下集时自动唤起独立播放器
+  useEffect(() => {
+    if (
+      activeCastDevice ||
+      !separateMobileNative ||
+      !resolved?.rawUrl ||
+      !currentEpKey ||
+      resolvedEpKey !== currentEpKey
+    ) {
       return;
     }
     const shouldLaunch = mobileAutoNative || pendingMobileNativeSwitchRef.current;
@@ -1756,7 +1849,8 @@ export function PlayPage() {
     pendingMobileNativeSwitchRef.current = false;
     launchMobileNative();
   }, [
-    mobileShell,
+    activeCastDevice,
+    separateMobileNative,
     mobileAutoNative,
     resolved?.rawUrl,
     currentEpKey,
@@ -1764,9 +1858,9 @@ export function PlayPage() {
     launchMobileNative,
   ]);
 
-  // Android / iOS 壳：订阅原生播放器回传的进度、播完、上下集、退出与错误事件
+  // Android / 旧版 iOS 壳：订阅独立原生播放器回传事件
   useEffect(() => {
-    if (!mobileShell) return;
+    if (!separateMobileNative) return;
     return subscribeMobilePlayerEvents(detail => {
       if (detail.type === 'progress') {
         const cur = typeof detail.currentTime === 'number' ? detail.currentTime : 0;
@@ -1827,7 +1921,7 @@ export function PlayPage() {
       }
     });
   }, [
-    mobileShell,
+    separateMobileNative,
     iosShell,
     handleTimeTick,
     handleProgress,
@@ -1871,32 +1965,36 @@ export function PlayPage() {
   const baseRouteLabel =
     activeEngine === 'mpv'
       ? '桌面端 libmpv · 0 流量'
-      : activeEngine === 'wasm'
-        ? '前端兼容解码 · 0 流量'
-        : iosShell
-          ? 'iOS 端内置直连 · 0 流量'
-          : androidShell
-            ? '安卓端内置直连 · 0 流量'
-            : desktopShell
-              ? '桌面端内置直连 · 0 流量'
-              : usedExtDirect
-                ? '扩展直连 · 0 流量'
-                : '前端直连 · 0 流量';
+      : activeEngine === 'ios-native'
+        ? 'iOS 硬解直连 · 0 流量'
+        : activeEngine === 'wasm'
+          ? '前端兼容解码 · 0 流量'
+          : iosShell
+            ? 'iOS 端内置直连 · 0 流量'
+            : androidShell
+              ? '安卓端内置直连 · 0 流量'
+              : desktopShell
+                ? '桌面端内置直连 · 0 流量'
+                : usedExtDirect
+                  ? '扩展直连 · 0 流量'
+                  : '前端直连 · 0 流量';
 
   const shortRouteName =
     activeEngine === 'mpv'
       ? '桌面端 libmpv'
-      : activeEngine === 'wasm'
-        ? '前端兼容解码'
-        : iosShell
-          ? 'iOS 端直连'
-          : androidShell
-            ? '安卓端直连'
-            : desktopShell
-              ? '桌面端直连'
-              : usedExtDirect
-                ? '扩展直连'
-                : '前端直连';
+      : activeEngine === 'ios-native'
+        ? 'iOS 直连'
+        : activeEngine === 'wasm'
+          ? '前端兼容解码'
+          : iosShell
+            ? 'iOS 端直连'
+            : androidShell
+              ? '安卓端直连'
+              : desktopShell
+                ? '桌面端直连'
+                : usedExtDirect
+                  ? '扩展直连'
+                  : '前端直连';
 
   const detailedFormatText = useMemo(() => {
     const fromName = parsedFileFormat;
@@ -2187,7 +2285,7 @@ export function PlayPage() {
                         {shortRouteName} ·{' '}
                         {activeEngine === 'wasm'
                           ? 'WebCodecs+WASM'
-                          : activeEngine === 'mpv'
+                          : activeEngine === 'mpv' || activeEngine === 'ios-native'
                             ? '硬解'
                             : '原生直解'}{' '}
                         ·{' '}
@@ -2430,7 +2528,7 @@ export function PlayPage() {
                 onToggleDanmaku={() =>
                   handleUpdateDanmakuSettings({ enabled: !danmakuSettings.enabled })
                 }
-                onLaunchNativePlayer={mobileShell ? launchMobileNative : undefined}
+                onLaunchNativePlayer={separateMobileNative ? launchMobileNative : undefined}
                 onEngineChange={eng => setActiveEngine(eng)}
                 onMediaInfo={m => {
                   setMediaInfo(prev => ({
@@ -2570,7 +2668,7 @@ export function PlayPage() {
                       换站 ({crossSiteSources.length})
                     </button>
                   )}
-                  {mobileShell && resolved?.rawUrl && (
+                  {separateMobileNative && resolved?.rawUrl && (
                     <button
                       type="button"
                       onClick={launchMobileNative}
@@ -2667,11 +2765,55 @@ export function PlayPage() {
             </div>
           )}
 
+          {/* 正在 DLNA 投屏时的内联遥控条 */}
+          {activeCastDevice && (
+            <DlnaRemoteBar
+              device={activeCastDevice}
+              proxyMode={activeCastProxyMode}
+              episodeTitle={[tmdbMeta?.title || info.vod_name, currentEpisodeDisplay]
+                .filter(Boolean)
+                .join(' - ')}
+              hasPrev={prevTargetIdx !== null}
+              hasNext={nextTargetIdx !== null}
+              onPrev={() => {
+                if (prevTargetIdx !== null) goToEpisode(sourceIdx, prevTargetIdx);
+              }}
+              onNext={() => {
+                if (nextTargetIdx !== null) goToEpisode(sourceIdx, nextTargetIdx);
+              }}
+              onSwitchDevice={() => setShowDlnaModal(true)}
+              onStopCast={handleStopDlnaCast}
+              onProgressSync={(posSec, durSec) => {
+                currentProgressRef.current = posSec;
+                if (durSec > 0) knownDurationRef.current = durSec;
+              }}
+            />
+          )}
+
           {/* 精简单行控制条（Unslop：移除所有服务端代理/转码/引擎切换按钮，仅在未安装或需更新时展示插件按钮） */}
           {resolved && (
             <div className="flex flex-col gap-3 rounded-xl border border-white/8 bg-[#14161b] px-3 py-2.5 lg:flex-row lg:items-center lg:justify-between">
               <div className="scroll-fade-r no-scrollbar flex flex-nowrap items-center gap-2 overflow-x-auto pr-4 sm:flex-wrap sm:pr-0">
-                {mobileShell && (
+                {canShowDlnaCast && (
+                  <button
+                    type="button"
+                    onClick={() => setShowDlnaModal(true)}
+                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                      activeCastDevice
+                        ? 'border-amber-400/50 bg-amber-400/20 text-amber-200 hover:bg-amber-400/25'
+                        : 'border-white/10 bg-[#1b1e25] text-zinc-200 hover:bg-white/10 hover:text-white'
+                    }`}
+                    title={
+                      activeCastDevice
+                        ? `正在投屏到 ${activeCastDevice.name}，点击切换设备或退出`
+                        : '扫描局域网 DLNA 电视/盒子投屏'
+                    }
+                  >
+                    <Cast className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
+                    <span>{activeCastDevice ? '投屏中' : '投屏'}</span>
+                  </button>
+                )}
+                {separateMobileNative && (
                   <>
                     <button
                       type="button"
@@ -3502,6 +3644,27 @@ export function PlayPage() {
           setNeedsExtension(false);
           setResolveRetryKey(k => k + 1);
         }}
+      />
+      <DlnaCastModal
+        open={showDlnaModal}
+        streamUrl={resolved?.rawUrl || ''}
+        headers={resolved?.rawHeaders}
+        title={[tmdbMeta?.title || info.vod_name, currentEpisodeDisplay].filter(Boolean).join(' - ')}
+        positionSec={Math.floor(currentProgressRef.current || initialTime || 0)}
+        activeDevice={activeCastDevice}
+        forceProxy={dlnaForceProxy}
+        onChangeForceProxy={setDlnaForceProxy}
+        onClose={() => setShowDlnaModal(false)}
+        onCastSuccess={(device, proxyMode) => {
+          lastCastEpKeyRef.current = currentEpKey;
+          setActiveCastDevice(device);
+          setActiveCastProxyMode(proxyMode);
+          pauseLocalVideos();
+          setPlayerNotice(
+            `已投屏至「${device.name}」（${proxyMode === 'lan_proxy' ? '本机局域网中继' : '电视直连'}）`,
+          );
+        }}
+        onStopCast={handleStopDlnaCast}
       />
     </div>
   );

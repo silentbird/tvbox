@@ -8,7 +8,9 @@ export type DesktopMpvEventType =
   | 'ended'
   | 'error'
   | 'mediaInfo'
-  | 'tracks';
+  | 'tracks'
+  | 'subtitle'
+  | 'stats';
 
 export interface DesktopMpvEvent {
   type: DesktopMpvEventType;
@@ -30,6 +32,8 @@ export interface DesktopMpvBounds {
   height: number;
   dpr: number;
   visible: boolean;
+  isFixed?: boolean;
+  rotationDeg?: number;
 }
 
 export interface DesktopMpvApi {
@@ -45,7 +49,36 @@ export interface DesktopMpvApi {
   selectAudio(id: number): Promise<void>;
   selectSub(id: number): Promise<void>;
   setBounds(rect: DesktopMpvBounds): Promise<void>;
+  togglePiP?(): Promise<boolean>;
   onEvent(cb: (ev: DesktopMpvEvent) => void): () => void;
+}
+
+export type EmbeddedNativePlayerApi = DesktopMpvApi;
+export type EmbeddedNativePlayerBounds = DesktopMpvBounds;
+
+export type ShellUpdaterStatus =
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'permission_required'
+  | 'cancelled'
+  | 'error';
+
+export interface ShellUpdaterEvent {
+  status: ShellUpdaterStatus;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBps: number;
+  filePath?: string;
+  message?: string;
+}
+
+export interface ShellUpdaterApi {
+  startDownload(opts: { url: string; fileName?: string }): Promise<boolean>;
+  cancelDownload(): Promise<boolean>;
+  installDownloaded(): Promise<boolean>;
+  onEvent(cb: (ev: ShellUpdaterEvent) => void): () => void;
 }
 
 export interface CineBoxDesktopBridge {
@@ -58,6 +91,8 @@ export interface CineBoxDesktopBridge {
     slot?: number;
   }): Promise<{ ok: boolean; proxyUrl?: string }>;
   mpv: DesktopMpvApi;
+  updater?: ShellUpdaterApi;
+  openExternalUrl?(url: string): Promise<boolean> | void;
   openServerSettings(): Promise<void>;
 }
 
@@ -98,6 +133,63 @@ export interface MobilePlayerEventDetail {
 
 export type AndroidPlayerEventDetail = MobilePlayerEventDetail;
 
+export interface DlnaDevice {
+  id: string;
+  name: string;
+  ip: string;
+  manufacturer?: string;
+  modelName?: string;
+  controlUrl: string;
+  renderingControlUrl?: string;
+  serviceType?: string;
+}
+
+export interface DlnaCastPayload {
+  deviceId: string;
+  url: string;
+  headers?: Record<string, string>;
+  title?: string;
+  positionSec?: number;
+  forceProxy?: boolean;
+}
+
+export interface DlnaCastResult {
+  ok: boolean;
+  proxyMode?: 'direct' | 'lan_proxy';
+  castUrl?: string;
+  error?: string;
+}
+
+export type DlnaTransportState =
+  | 'PLAYING'
+  | 'PAUSED_PLAYBACK'
+  | 'TRANSITIONING'
+  | 'STOPPED'
+  | 'NO_MEDIA_PRESENT'
+  | 'UNKNOWN';
+
+export interface DlnaPlaybackState {
+  connected: boolean;
+  deviceId?: string;
+  deviceName?: string;
+  transportState: DlnaTransportState;
+  positionSec: number;
+  durationSec: number;
+  volume?: number;
+  proxyMode?: 'direct' | 'lan_proxy';
+}
+
+export interface NativeDlnaApi {
+  discover(timeoutMs?: number): Promise<{ ok: boolean; devices: DlnaDevice[]; error?: string }>;
+  cast(payload: DlnaCastPayload): Promise<DlnaCastResult>;
+  play(deviceId: string): Promise<boolean>;
+  pause(deviceId: string): Promise<boolean>;
+  stop(deviceId: string): Promise<boolean>;
+  seek(deviceId: string, positionSec: number): Promise<boolean>;
+  setVolume(deviceId: string, volume: number): Promise<boolean>;
+  getState(deviceId: string): Promise<DlnaPlaybackState | null>;
+}
+
 export interface CineBoxAndroidBridge {
   version: string;
   platform: 'android';
@@ -106,7 +198,10 @@ export interface CineBoxAndroidBridge {
   registerStreamRule(payloadJson: string): string;
   playNative(payloadJson: string): void;
   openServerSettings(): void;
+  openExternalUrl?(url: string): Promise<boolean> | boolean | void;
   setWebFullscreen?(enabled: boolean): void;
+  updater?: ShellUpdaterApi;
+  dlna?: NativeDlnaApi;
 }
 
 export interface CineBoxIosBridge {
@@ -127,8 +222,11 @@ export interface CineBoxIosBridge {
     headers?: Record<string, string>;
     title?: string;
   }): Promise<boolean> | void;
+  openExternalUrl?(url: string): Promise<boolean> | void;
   openServerSettings(): Promise<void> | void;
   setWebFullscreen?(enabled: boolean): Promise<boolean> | void;
+  player?: EmbeddedNativePlayerApi;
+  dlna?: NativeDlnaApi;
 }
 
 declare global {
@@ -172,6 +270,32 @@ export function getIosShell(): CineBoxIosBridge | null {
   const bridge = window.__CINEBOX_IOS__;
   if (!bridge || bridge.platform !== 'ios') return null;
   return bridge;
+}
+
+export function getEmbeddedNativePlayer(): {
+  platform: 'windows' | 'ios';
+  api: EmbeddedNativePlayerApi;
+} | null {
+  const desktop = getDesktopShell();
+  if (desktop?.mpv) {
+    return { platform: 'windows', api: desktop.mpv };
+  }
+  const ios = getIosShell();
+  if (ios?.player && typeof ios.player.load === 'function') {
+    return { platform: 'ios', api: ios.player };
+  }
+  return null;
+}
+
+/**
+ * 是否需要独立的移动端全屏原生播放器入口（Android 壳或不支持内嵌引擎的旧版 iOS 壳）。
+ * 新版 iOS 壳已通过透明 WKWebView 内嵌双内核硬解，不再区分网页/原生播放器。
+ */
+export function hasSeparateMobileNativePlayer(): boolean {
+  if (getAndroidShell()) return true;
+  const ios = getIosShell();
+  if (ios && !(ios.player && typeof ios.player.load === 'function')) return true;
+  return false;
 }
 
 export function isNativeShell(): boolean {
@@ -461,4 +585,277 @@ export function getAndroidAutoNativePlayer(): boolean {
 
 export function setAndroidAutoNativePlayer(enabled: boolean): void {
   setMobileAutoNativePlayer(enabled);
+}
+
+// MARK: - Native Shell DLNA Casting Bridge (iOS / Android)
+
+function getActiveDlnaApi(): NativeDlnaApi | null {
+  const ios = getIosShell();
+  if (ios?.dlna && typeof ios.dlna.discover === 'function') {
+    return ios.dlna;
+  }
+  const android = getAndroidShell();
+  if (android?.dlna && typeof android.dlna.discover === 'function') {
+    return android.dlna;
+  }
+  return null;
+}
+
+export function isDlnaSupported(): boolean {
+  return getActiveDlnaApi() !== null;
+}
+
+export async function discoverDlnaDevices(
+  timeoutMs = 3000,
+): Promise<{ ok: boolean; devices: DlnaDevice[]; error?: string }> {
+  const api = getActiveDlnaApi();
+  if (!api) {
+    return { ok: false, devices: [], error: '当前环境不支持原生 DLNA 投屏' };
+  }
+  try {
+    const res = await api.discover(timeoutMs);
+    const devices = Array.isArray(res?.devices) ? res.devices : [];
+    return {
+      ok: Boolean(res?.ok ?? true),
+      devices,
+      error: res?.error,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      devices: [],
+      error: err instanceof Error ? err.message : '扫描局域网电视设备失败',
+    };
+  }
+}
+
+export async function castToDlnaDevice(payload: DlnaCastPayload): Promise<DlnaCastResult> {
+  const api = getActiveDlnaApi();
+  if (!api) {
+    return { ok: false, error: '当前环境不支持原生 DLNA 投屏' };
+  }
+  try {
+    const res = await api.cast(payload);
+    return {
+      ok: Boolean(res?.ok),
+      proxyMode: res?.proxyMode,
+      castUrl: res?.castUrl,
+      error: res?.error,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '投屏指令发送失败',
+    };
+  }
+}
+
+export async function dlnaPlay(deviceId: string): Promise<boolean> {
+  const api = getActiveDlnaApi();
+  if (!api) return false;
+  try {
+    return Boolean(await api.play(deviceId));
+  } catch {
+    return false;
+  }
+}
+
+export async function dlnaPause(deviceId: string): Promise<boolean> {
+  const api = getActiveDlnaApi();
+  if (!api) return false;
+  try {
+    return Boolean(await api.pause(deviceId));
+  } catch {
+    return false;
+  }
+}
+
+export async function dlnaStop(deviceId: string): Promise<boolean> {
+  const api = getActiveDlnaApi();
+  if (!api) return false;
+  try {
+    return Boolean(await api.stop(deviceId));
+  } catch {
+    return false;
+  }
+}
+
+export async function dlnaSeek(deviceId: string, positionSec: number): Promise<boolean> {
+  const api = getActiveDlnaApi();
+  if (!api) return false;
+  try {
+    return Boolean(await api.seek(deviceId, Math.max(0, Math.floor(positionSec))));
+  } catch {
+    return false;
+  }
+}
+
+export async function dlnaSetVolume(deviceId: string, volume: number): Promise<boolean> {
+  const api = getActiveDlnaApi();
+  if (!api) return false;
+  const clamped = Math.max(0, Math.min(100, Math.round(volume)));
+  try {
+    return Boolean(await api.setVolume(deviceId, clamped));
+  } catch {
+    return false;
+  }
+}
+
+export async function dlnaGetState(deviceId: string): Promise<DlnaPlaybackState | null> {
+  const api = getActiveDlnaApi();
+  if (!api) return null;
+  try {
+    const state = await api.getState(deviceId);
+    if (!state || typeof state !== 'object') return null;
+    return state;
+  } catch {
+    return null;
+  }
+}
+
+// =========================================================================
+// Client Shell App Updater & GitHub Mirror Prefix Helpers
+// =========================================================================
+
+export const CHECK_APP_UPDATE_EVENT_NAME = 'cinebox-check-app-update';
+const UPDATE_MIRROR_STORAGE_KEY = 'cinebox.updater.githubMirrorPrefix';
+const UPDATE_IGNORED_VERSION_KEY = 'cinebox.updater.ignoredVersion';
+
+export const GITHUB_MIRROR_PRESETS: Array<{ label: string; prefix: string }> = [
+  { label: '直连 GitHub', prefix: '' },
+  { label: 'ghfast.top', prefix: 'https://ghfast.top/' },
+  { label: 'gh-proxy.com', prefix: 'https://gh-proxy.com/' },
+  { label: 'ghproxy.net', prefix: 'https://ghproxy.net/' },
+];
+
+export function getShellUpdater(): ShellUpdaterApi | null {
+  const desktop = getDesktopShell();
+  if (desktop?.updater && typeof desktop.updater.startDownload === 'function') {
+    return desktop.updater;
+  }
+  const android = getAndroidShell();
+  if (android?.updater && typeof android.updater.startDownload === 'function') {
+    return android.updater;
+  }
+  return null;
+}
+
+export async function openShellExternalUrl(url: string): Promise<boolean> {
+  const clean = url.trim();
+  if (!clean) return false;
+  const desktop = getDesktopShell();
+  if (desktop?.openExternalUrl) {
+    try {
+      await Promise.resolve(desktop.openExternalUrl(clean));
+      return true;
+    } catch {
+      // fall through
+    }
+  }
+  const android = getAndroidShell();
+  if (android?.openExternalUrl) {
+    try {
+      const ok = await Promise.resolve(android.openExternalUrl(clean));
+      if (ok !== false) return true;
+    } catch {
+      // fall through
+    }
+  }
+  const ios = getIosShell();
+  if (ios?.openExternalUrl) {
+    try {
+      const ok = await Promise.resolve(ios.openExternalUrl(clean));
+      if (ok !== false) return true;
+    } catch {
+      // fall through
+    }
+  }
+  try {
+    window.open(clean, '_blank', 'noopener,noreferrer');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function compareShellVersions(a: string, b: string): number {
+  const parse = (raw: string) =>
+    (raw || '')
+      .trim()
+      .replace(/^v/i, '')
+      .split(/[-+]/)[0]
+      .split('.')
+      .map(part => {
+        const n = Number.parseInt(part, 10);
+        return Number.isFinite(n) && n >= 0 ? n : 0;
+      });
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}
+
+export function normalizeGithubMirrorPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+}
+
+export function applyGithubMirrorPrefix(rawUrl: string, mirrorPrefix: string): string {
+  const cleanUrl = rawUrl.trim();
+  if (!cleanUrl) return '';
+  const prefix = normalizeGithubMirrorPrefix(mirrorPrefix);
+  if (!prefix) return cleanUrl;
+  if (cleanUrl.startsWith(prefix)) return cleanUrl;
+  return `${prefix}${cleanUrl}`;
+}
+
+export function getSavedGithubMirrorPrefix(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(UPDATE_MIRROR_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setSavedGithubMirrorPrefix(prefix: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(UPDATE_MIRROR_STORAGE_KEY, normalizeGithubMirrorPrefix(prefix));
+  } catch {
+    // ignore
+  }
+}
+
+export function getIgnoredUpdateVersion(platform: string): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.localStorage.getItem(`${UPDATE_IGNORED_VERSION_KEY}.${platform}`) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setIgnoredUpdateVersion(platform: string, version: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (version) {
+      window.localStorage.setItem(`${UPDATE_IGNORED_VERSION_KEY}.${platform}`, version);
+    } else {
+      window.localStorage.removeItem(`${UPDATE_IGNORED_VERSION_KEY}.${platform}`);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function triggerCheckAppUpdate(): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(CHECK_APP_UPDATE_EVENT_NAME));
 }

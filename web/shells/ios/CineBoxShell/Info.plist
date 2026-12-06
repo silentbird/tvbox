@@ -43,7 +43,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>CineBox 需要访问局域网与本机直连代理以播放自建服务和网盘直链视频。</string>
+	<string>CineBox 需要访问局域网与本机直连代理，用于发现局域网 DLNA 电视投屏设备以及播放自建服务和网盘直链视频。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

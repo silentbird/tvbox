@@ -89,6 +89,27 @@ export function tmdbImageUrl(
   return proxyImageUrl(`${base}/t/p/${size}${imgPath}`);
 }
 
+export interface ShellReleaseAsset {
+  platform: 'android' | 'ios' | 'windows';
+  version: string;
+  fileName: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface ShellLatestReleaseInfo {
+  repo: string;
+  tagName: string;
+  releaseUrl: string;
+  releaseTitle: string;
+  releaseNotes: string;
+  publishedAt: string;
+  defaultMirrorPrefix: string;
+  checkedAt: number;
+  platforms: Partial<Record<'android' | 'ios' | 'windows', ShellReleaseAsset>>;
+}
+
 export const api = {
   // Auth & Branding
   authStatus: () =>
@@ -271,6 +292,8 @@ export const api = {
     request<{ ok: boolean }>(`/api/transcode/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
 
   // History & Favorites
+  getShellLatestRelease: (force = false) =>
+    request<ShellLatestReleaseInfo>(`/api/shell/latest-release${force ? '?force=1' : ''}`),
   getHistory: () => request<{ items: WatchHistoryItem[] }>('/api/history'),
   saveHistory: (payload: Omit<WatchHistoryItem, 'id' | 'updatedAt'>) =>
     request<{ item: WatchHistoryItem }>('/api/history', {

@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		0336677D6C9BAA1B58EE8914 /* ServerSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CDE84658E1D14A8F02839D7 /* ServerSettingsView.swift */; };
+		128465AB2EB047ED88378E6F /* EmbeddedShellPlayerController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 643514655919FBE0C638F359 /* EmbeddedShellPlayerController.swift */; };
 		1F8E360FB6B62D05F3184532 /* NetworkResilience.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2C703190F15EBE08D879A45 /* NetworkResilience.swift */; };
 		2FD2BD818354FC42ED6B9554 /* NativePlayPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 871C9CEFC7A1EBD215ACE659 /* NativePlayPayload.swift */; };
 		4B52AAAE2DE81CD4D5EF6E7D /* CineBoxShellApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B259AA909E9DE1A1EAED4F43 /* CineBoxShellApp.swift */; };
@@ -20,6 +21,7 @@
 		A78C9C43A0AB79CEB4CF3495 /* KSPlayer in Frameworks */ = {isa = PBXBuildFile; productRef = A0D8E2AE10FB1712048E1D43 /* KSPlayer */; };
 		A89F18CF1AC35359FAB3957E /* CineBoxShellTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B24C9A57F4F7AB09A8B659CA /* CineBoxShellTests.swift */; };
 		AE26813F82BE76CB9C5E5B5E /* NativePlayerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C87D6A682B0F23A4800EA3 /* NativePlayerViewController.swift */; };
+		B9132C8FE7F27B47FF51652F /* DlnaCastManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = E869827FCC28D8931817609D /* DlnaCastManager.swift */; };
 		FBA0C1756604CDA98A05524D /* ExternalSubtitleParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5783DE0FD24668D6BB9945B /* ExternalSubtitleParser.swift */; };
 /* End PBXBuildFile section */
 
@@ -35,11 +37,12 @@
 
 /* Begin PBXFileReference section */
 		023E90409C17A3AA1720EBE2 /* ServerConfigStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerConfigStore.swift; sourceTree = "<group>"; };
-		07F07F5168BA3A093D6D0105 /* KSPlayer */ = {isa = PBXFileReference; lastKnownFileType = folder; name = KSPlayer; path = ../ios/Vendor/KSPlayer; sourceTree = SOURCE_ROOT; };
+		07F07F5168BA3A093D6D0105 /* KSPlayer */ = {isa = PBXFileReference; lastKnownFileType = folder; name = KSPlayer; path = ../../../ios/Vendor/KSPlayer; sourceTree = SOURCE_ROOT; };
 		2FD8FE07700200B5EF82DB47 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		3311F1D32C3CC17E2867144F /* WebShellViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebShellViewController.swift; sourceTree = "<group>"; };
 		4CDE84658E1D14A8F02839D7 /* ServerSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerSettingsView.swift; sourceTree = "<group>"; };
 		4D38D3EB08120AE3C5FC87A8 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		643514655919FBE0C638F359 /* EmbeddedShellPlayerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedShellPlayerController.swift; sourceTree = "<group>"; };
 		6AD85DA023C0E706346CB8FE /* ShellPlayerEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellPlayerEngine.swift; sourceTree = "<group>"; };
 		871C9CEFC7A1EBD215ACE659 /* NativePlayPayload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePlayPayload.swift; sourceTree = "<group>"; };
 		911C78C5F7850A676DDB952D /* CineBoxShellTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CineBoxShellTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -50,6 +53,7 @@
 		B4739D546CC32C09D5F2A5E5 /* CineBoxShell.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = CineBoxShell.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C5783DE0FD24668D6BB9945B /* ExternalSubtitleParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalSubtitleParser.swift; sourceTree = "<group>"; };
 		D2C703190F15EBE08D879A45 /* NetworkResilience.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkResilience.swift; sourceTree = "<group>"; };
+		E869827FCC28D8931817609D /* DlnaCastManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DlnaCastManager.swift; sourceTree = "<group>"; };
 		FBCBC644909EB66DFED41957 /* LocalStreamProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalStreamProxy.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -107,6 +111,7 @@
 		3FAB3266706888338F90DCE4 /* Player */ = {
 			isa = PBXGroup;
 			children = (
+				643514655919FBE0C638F359 /* EmbeddedShellPlayerController.swift */,
 				C5783DE0FD24668D6BB9945B /* ExternalSubtitleParser.swift */,
 				B2C87D6A682B0F23A4800EA3 /* NativePlayerViewController.swift */,
 				871C9CEFC7A1EBD215ACE659 /* NativePlayPayload.swift */,
@@ -137,6 +142,7 @@
 		B85FD12D106534B7A7F98A2E /* Core */ = {
 			isa = PBXGroup;
 			children = (
+				E869827FCC28D8931817609D /* DlnaCastManager.swift */,
 				FBCBC644909EB66DFED41957 /* LocalStreamProxy.swift */,
 				D2C703190F15EBE08D879A45 /* NetworkResilience.swift */,
 				023E90409C17A3AA1720EBE2 /* ServerConfigStore.swift */,
@@ -217,7 +223,7 @@
 			mainGroup = 86CF04C85320A41E17932685;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				039E6D707A3D3E5C602B5025 /* XCLocalSwiftPackageReference "../ios/Vendor/KSPlayer" */,
+				2676B74AE498BBC7BDFC0617 /* XCLocalSwiftPackageReference "../../../ios/Vendor/KSPlayer" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 39F1415702CBAEAD31D85DF6 /* Products */;
@@ -247,6 +253,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				4B52AAAE2DE81CD4D5EF6E7D /* CineBoxShellApp.swift in Sources */,
+				B9132C8FE7F27B47FF51652F /* DlnaCastManager.swift in Sources */,
+				128465AB2EB047ED88378E6F /* EmbeddedShellPlayerController.swift in Sources */,
 				FBA0C1756604CDA98A05524D /* ExternalSubtitleParser.swift in Sources */,
 				891580DAF3F8ACD8B13CB0D3 /* LocalStreamProxy.swift in Sources */,
 				2FD2BD818354FC42ED6B9554 /* NativePlayPayload.swift in Sources */,
@@ -523,9 +531,9 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		039E6D707A3D3E5C602B5025 /* XCLocalSwiftPackageReference "../ios/Vendor/KSPlayer" */ = {
+		2676B74AE498BBC7BDFC0617 /* XCLocalSwiftPackageReference "../../../ios/Vendor/KSPlayer" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = ../ios/Vendor/KSPlayer;
+			relativePath = ../../../ios/Vendor/KSPlayer;
 		};
 /* End XCLocalSwiftPackageReference section */
 

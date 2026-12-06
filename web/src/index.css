@@ -16,11 +16,24 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  /* Windows 桌面端 libmpv 底层渲染激活时，允许透明 WebView2 透出底层视频舞台 */
+  /* Windows 桌面端 libmpv / iOS 端内嵌硬解底层渲染激活时，允许透明 WebView 透出底层视频舞台 */
   html[data-cinebox-mpv-active="true"],
   html[data-cinebox-mpv-active="true"] body,
-  html[data-cinebox-mpv-active="true"] .cinebox-app-shell {
+  html[data-cinebox-mpv-active="true"] .cinebox-app-shell,
+  html[data-cinebox-mpv-active="true"] .cinebox-player-sticky-wrap,
+  html[data-cinebox-embedded-native="true"],
+  html[data-cinebox-embedded-native="true"] body,
+  html[data-cinebox-embedded-native="true"] .cinebox-app-shell,
+  html[data-cinebox-embedded-native="true"] .cinebox-player-sticky-wrap {
     background-color: transparent !important;
+  }
+
+  /* iOS 壳内嵌视频时，手机端取消播放器吸顶（改随文档自然滚动，由原生 scrollViewDidScroll 120Hz 同步坐标，避免下方选集滚过透明视频区造成重叠） */
+  @media (max-width: 639px) {
+    html[data-cinebox-ios-embedded="true"]:not([data-cinebox-web-fullscreen="true"]) .cinebox-player-sticky-wrap {
+      position: relative !important;
+      top: auto !important;
+    }
   }
 
   /* 移动端/网页模拟横屏全屏时，抬升吸顶播放器容器层级并隐藏页面导航栏，确保舞台与弹幕盖满整屏 */

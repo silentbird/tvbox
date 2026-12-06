@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, RefreshCw, WifiOff } from 'lucide-react';
 import { api } from './lib/api';
 import { useOnlineStatus } from './lib/mobile';
+import { AppUpdateManager } from './components/AppUpdateModal';
 import { AuthGate } from './components/AuthGate';
 import { BackgroundScanDock } from './components/BackgroundScanDock';
 import { MobileBottomNav, Navbar } from './components/Navbar';
@@ -94,6 +95,7 @@ function AppShell() {
         </Suspense>
       </main>
       <BackgroundScanDock />
+      <AppUpdateManager />
       {!isPlayRoute && <MobileBottomNav />}
     </div>
   );

@@ -1,6 +1,7 @@
 pub mod local_bridge;
 pub mod mpv_engine;
 pub mod server_config;
+pub mod updater;
 pub mod window_overlay;
 
 use crate::local_bridge::{LocalBridge, RegisterRuleRequest, RegisterRuleResponse};
@@ -9,6 +10,7 @@ use crate::server_config::{
     default_config_path, load_config, normalize_endpoint_url, probe_all_endpoints, probe_endpoint,
     save_config, select_best_endpoint, AppConfig, EndpointHealth, ServerEndpoint,
 };
+use crate::updater::DesktopUpdater;
 use crate::window_overlay::{OverlayRect, WindowOverlay};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Serialize;
@@ -25,6 +27,7 @@ pub struct AppState {
     pub bridge: LocalBridge,
     pub mpv: Arc<MpvEngine>,
     pub overlay: Arc<WindowOverlay>,
+    pub updater: Arc<DesktopUpdater>,
     pub launcher_url: Url,
 }
 
@@ -120,6 +123,34 @@ fn open_server_settings(app: AppHandle, state: State<'_, AppState>) -> Result<()
     let mut target = state.launcher_url.clone();
     target.set_fragment(Some("settings"));
     win.navigate(target).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn updater_start_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    file_name: Option<String>,
+) -> Result<(), String> {
+    state.updater.start_download(app, url, file_name)
+}
+
+#[tauri::command]
+fn updater_cancel_download(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.updater.cancel_download(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn updater_install_and_restart(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.overlay.hide();
+    let _ = state.mpv.stop();
+    state.updater.install_and_restart(&app)
+}
+
+#[tauri::command]
+fn updater_open_external_url(url: String) -> Result<(), String> {
+    crate::updater::open_external_url(&url)
 }
 
 // =========================================================================
@@ -293,9 +324,11 @@ pub fn run() {
             let search_dirs = collect_libmpv_search_dirs(app.handle());
             let mpv = Arc::new(MpvEngine::new(search_dirs, config.mpv.clone()));
             let overlay = Arc::new(WindowOverlay::new());
+            let updater = Arc::new(DesktopUpdater::new());
 
             let init_script = BRIDGE_INIT_SCRIPT_TEMPLATE
-                .replace("__LOCAL_PROXY_BASE_URL__", bridge.base_url());
+                .replace("__LOCAL_PROXY_BASE_URL__", bridge.base_url())
+                .replace("__APP_VERSION__", env!("CARGO_PKG_VERSION"));
 
             let builder = WebviewWindowBuilder::new(
                 app,
@@ -338,6 +371,7 @@ pub fn run() {
                 bridge,
                 mpv,
                 overlay,
+                updater,
                 launcher_url,
             });
 
@@ -358,6 +392,10 @@ pub fn run() {
             mpv_select_sub,
             mpv_set_bounds,
             open_server_settings,
+            updater_start_download,
+            updater_cancel_download,
+            updater_install_and_restart,
+            updater_open_external_url,
             get_app_config,
             save_app_config,
             probe_servers,

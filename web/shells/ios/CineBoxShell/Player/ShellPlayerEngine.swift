@@ -243,6 +243,8 @@ protocol ShellPlayerEngine: AnyObject {
     func play()
     func pause()
     func seek(to seconds: Double)
+    func setVolume(_ volume: Float)
+    func setMuted(_ muted: Bool)
     func setRate(_ rate: Float)
     func setAspectMode(_ mode: VideoAspectMode)
     func audioTracks() -> [ShellTrackOption]
@@ -271,6 +273,8 @@ final class AVShellPlayerEngine: NSObject, ShellPlayerEngine {
     private var failObserver: NSObjectProtocol?
     private var pipController: AVPictureInPictureController?
     private var pendingStartSec: Double = 0
+    private var desiredVolume: Float = 1.0
+    private var desiredMuted: Bool = false
     private var desiredRate: Float = 1.0
     private var hasNotifiedReady = false
     private var sourceUrlString = ""
@@ -346,6 +350,8 @@ final class AVShellPlayerEngine: NSObject, ShellPlayerEngine {
         let avPlayer = AVPlayer(playerItem: item)
         avPlayer.automaticallyWaitsToMinimizeStalling = true
         avPlayer.allowsExternalPlayback = true
+        avPlayer.volume = desiredVolume
+        avPlayer.isMuted = desiredMuted
 
         self.playerItem = item
         self.player = avPlayer
@@ -534,6 +540,17 @@ final class AVShellPlayerEngine: NSObject, ShellPlayerEngine {
         player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
+    func setVolume(_ volume: Float) {
+        let clamped = max(0, min(1, volume))
+        desiredVolume = clamped
+        player?.volume = clamped
+    }
+
+    func setMuted(_ muted: Bool) {
+        desiredMuted = muted
+        player?.isMuted = muted
+    }
+
     func setRate(_ rate: Float) {
         desiredRate = rate
         if isPlaying {
@@ -666,6 +683,8 @@ final class KSShellPlayerEngine: NSObject, ShellPlayerEngine {
     private let containerView: UIView
     private var playerLayer: KSPlayerLayer?
     private var pendingStartSec: Double = 0
+    private var desiredVolume: Float = 1.0
+    private var desiredMuted: Bool = false
     private var desiredRate: Float = 1.0
     private var hasNotifiedReady = false
     private var didSelectDefaultSub = false
@@ -752,6 +771,8 @@ final class KSShellPlayerEngine: NSObject, ShellPlayerEngine {
 
         let layer = KSPlayerLayer(url: url, options: options, delegate: self)
         self.playerLayer = layer
+        layer.player.playbackVolume = desiredVolume
+        layer.player.isMuted = desiredMuted
 
         if let pv = layer.player.view {
             pv.translatesAutoresizingMaskIntoConstraints = false
@@ -779,6 +800,17 @@ final class KSShellPlayerEngine: NSObject, ShellPlayerEngine {
     func seek(to seconds: Double) {
         guard let playerLayer else { return }
         playerLayer.seek(time: max(0, seconds), autoPlay: playerLayer.state.isPlaying) { _ in }
+    }
+
+    func setVolume(_ volume: Float) {
+        let clamped = max(0, min(1, volume))
+        desiredVolume = clamped
+        playerLayer?.player.playbackVolume = clamped
+    }
+
+    func setMuted(_ muted: Bool) {
+        desiredMuted = muted
+        playerLayer?.player.isMuted = muted
     }
 
     func setRate(_ rate: Float) {
@@ -985,6 +1017,8 @@ extension KSShellPlayerEngine: KSPlayerLayerDelegate {
             case .readyToPlay:
                 if !self.hasNotifiedReady {
                     self.hasNotifiedReady = true
+                    self.playerLayer?.player.playbackVolume = self.desiredVolume
+                    self.playerLayer?.player.isMuted = self.desiredMuted
                     self.playerLayer?.player.playbackRate = self.desiredRate
                     self.onEvent?(.ready(duration: self.duration))
                     self.onEvent?(.buffering(false))

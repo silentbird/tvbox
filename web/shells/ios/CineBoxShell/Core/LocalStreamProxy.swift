@@ -37,6 +37,9 @@ final class LocalStreamProxy {
     private var listener: NWListener?
     private var listenPort: UInt16 = 0
     private var isRunning = false
+    private var lanListener: NWListener?
+    private var lanListenPort: UInt16 = 0
+    private var isLanRunning = false
     private var rules: [String: StreamRule] = [:]
 
     private let sessionDelegate: ProxySessionDelegate
@@ -155,8 +158,112 @@ final class LocalStreamProxy {
         listener = nil
         isRunning = false
         listenPort = 0
+        let currentLanListener = lanListener
+        lanListener = nil
+        isLanRunning = false
+        lanListenPort = 0
         stateLock.unlock()
         currentListener?.cancel()
+        currentLanListener?.cancel()
+    }
+
+    /// Starts an on-demand LAN-accessible HTTP relay listener (0.0.0.0:<ephemeralPort>)
+    /// strictly for DLNA TV casting when upstream requires custom headers or loopback proxying.
+    @discardableResult
+    func startLanRelay(preferredPort: UInt16 = 0) -> UInt16 {
+        stateLock.lock()
+        if isLanRunning && lanListenPort > 0 {
+            let existing = lanListenPort
+            stateLock.unlock()
+            return existing
+        }
+        stateLock.unlock()
+
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let nwPort: NWEndpoint.Port = preferredPort > 0 ? (NWEndpoint.Port(rawValue: preferredPort) ?? .any) : .any
+
+        guard let newListener = try? NWListener(using: params, on: nwPort) else {
+            if preferredPort != 0 {
+                return startLanRelay(preferredPort: 0)
+            }
+            return 0
+        }
+
+        let readySem = DispatchSemaphore(value: 0)
+        var resolvedPort: UInt16 = 0
+        var signaled = false
+        let signalOnce = {
+            if !signaled {
+                signaled = true
+                readySem.signal()
+            }
+        }
+
+        newListener.stateUpdateHandler = { [weak self] state in
+            guard let self else {
+                signalOnce()
+                return
+            }
+            switch state {
+            case .ready:
+                resolvedPort = newListener.port?.rawValue ?? 0
+                self.stateLock.lock()
+                self.lanListenPort = resolvedPort
+                self.isLanRunning = resolvedPort > 0
+                self.stateLock.unlock()
+                signalOnce()
+            case .failed, .cancelled:
+                self.stateLock.lock()
+                if self.lanListener === newListener {
+                    self.isLanRunning = false
+                }
+                self.stateLock.unlock()
+                signalOnce()
+            default:
+                break
+            }
+        }
+
+        newListener.newConnectionHandler = { [weak self] connection in
+            self?.handleConnection(connection)
+        }
+
+        stateLock.lock()
+        lanListener?.cancel()
+        lanListener = newListener
+        stateLock.unlock()
+
+        newListener.start(queue: listenerQueue)
+        _ = readySem.wait(timeout: .now() + 3.0)
+
+        if resolvedPort == 0 && preferredPort != 0 {
+            newListener.cancel()
+            return startLanRelay(preferredPort: 0)
+        }
+        return resolvedPort
+    }
+
+    func stopLanRelay() {
+        stateLock.lock()
+        let current = lanListener
+        lanListener = nil
+        isLanRunning = false
+        lanListenPort = 0
+        stateLock.unlock()
+        current?.cancel()
+    }
+
+    @discardableResult
+    func ensureLanRelayRunning() -> UInt16 {
+        stateLock.lock()
+        let running = isLanRunning
+        let port = lanListenPort
+        stateLock.unlock()
+        if running && port > 0 {
+            return port
+        }
+        return startLanRelay(preferredPort: port)
     }
 
     /// Call on foreground resume because iOS may suspend idle listening sockets in background.
@@ -165,7 +272,13 @@ final class LocalStreamProxy {
         stateLock.lock()
         let running = isRunning
         let port = listenPort
+        let hadLan = lanListener != nil
+        let oldLanPort = lanListenPort
+        let lanRunning = isLanRunning
         stateLock.unlock()
+        if hadLan && !lanRunning {
+            _ = startLanRelay(preferredPort: oldLanPort)
+        }
         if running && port > 0 {
             return port
         }
@@ -182,15 +295,118 @@ final class LocalStreamProxy {
 
     func registerRule(url: String, headers: [String: String] = [:]) -> String {
         let port = getPort()
+        let token = storeRule(url: url, headers: headers)
+        return "http://127.0.0.1:\(port)/stream?id=\(token)"
+    }
+
+    /// Registers a stream rule and exposes a TV-friendly LAN URL (`http://<wifi-ip>:<lanPort>/stream/<token>.<ext>`).
+    func registerLanRule(url: String, headers: [String: String] = [:]) -> String? {
+        guard let lanIp = Self.localWiFiIPv4Address(), !lanIp.isEmpty else {
+            return nil
+        }
+        let lanPort = ensureLanRelayRunning()
+        guard lanPort > 0 else { return nil }
+        let token = storeRule(url: url, headers: headers)
+        let ext = Self.inferStreamExtension(for: url)
+        return "http://\(lanIp):\(lanPort)/stream/\(token).\(ext)"
+    }
+
+    /// Unwraps a local loopback proxy URL back to its underlying upstream StreamRule when available.
+    func unwrapLocalRule(from urlString: String) -> StreamRule? {
+        guard let parsed = URL(string: urlString),
+              let host = parsed.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost" else {
+            return nil
+        }
+        let (_, query) = Self.splitPathAndQuery(parsed.path + (parsed.query.map { "?\($0)" } ?? ""))
+        if let token = Self.extractStreamToken(path: parsed.path, query: query) {
+            return getRule(token: token)
+        }
+        return nil
+    }
+
+    private func storeRule(url: String, headers: [String: String]) -> String {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
+        let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())
 
         stateLock.lock()
         pruneOldRulesLocked()
-        rules[String(token)] = StreamRule(url: trimmed, headers: headers)
+        rules[token] = StreamRule(url: trimmed, headers: headers)
         stateLock.unlock()
 
-        return "http://127.0.0.1:\(port)/stream?id=\(token)"
+        return token
+    }
+
+    static func inferStreamExtension(for urlString: String) -> String {
+        let lowerPath = (URL(string: urlString)?.path ?? urlString).lowercased()
+        if lowerPath.contains(".m3u8") || lowerPath.contains("m3u8") { return "m3u8" }
+        if lowerPath.hasSuffix(".mkv") { return "mkv" }
+        if lowerPath.hasSuffix(".ts") { return "ts" }
+        if lowerPath.hasSuffix(".flv") { return "flv" }
+        if lowerPath.hasSuffix(".webm") { return "webm" }
+        if lowerPath.hasSuffix(".mov") { return "mov" }
+        return "mp4"
+    }
+
+    static func extractStreamToken(path: String, query: [String: String]) -> String? {
+        if path == "/stream", let token = query["id"], !token.isEmpty {
+            return token
+        }
+        if path.hasPrefix("/stream/") {
+            let suffix = String(path.dropFirst("/stream/".count))
+            let rawToken = suffix.split(separator: ".").first.map(String.init) ?? suffix
+            if !rawToken.isEmpty {
+                return rawToken
+            }
+        }
+        return nil
+    }
+
+    static func localWiFiIPv4Address() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var preferred: String?
+        var fallback: String?
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isRunning = (flags & IFF_RUNNING) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && isRunning && !isLoopback,
+               let addr = current.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let res = getnameinfo(
+                    addr,
+                    socklen_t(addr.pointee.sa_len),
+                    &hostname,
+                    socklen_t(hostname.count),
+                    nil,
+                    0,
+                    NI_NUMERICHOST
+                )
+                if res == 0 {
+                    let ip = String(cString: hostname)
+                    let ifName = String(cString: current.pointee.ifa_name)
+                    if !ip.hasPrefix("169.254.") {
+                        if ifName == "en0" {
+                            preferred = ip
+                            break
+                        } else if ifName.hasPrefix("en") && preferred == nil {
+                            preferred = ip
+                        } else if fallback == nil {
+                            fallback = ip
+                        }
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return preferred ?? fallback
     }
 
     func getRule(token: String) -> StreamRule? {
@@ -298,7 +514,7 @@ final class LocalStreamProxy {
             return
         }
 
-        guard path == "/stream" else {
+        guard path == "/stream" || path.hasPrefix("/stream/") else {
             sendSimpleResponse(connection: connection, code: 404, reason: "Not Found", body: "Unknown route")
             return
         }
@@ -308,7 +524,7 @@ final class LocalStreamProxy {
             return
         }
 
-        guard let token = query["id"], !token.isEmpty else {
+        guard let token = Self.extractStreamToken(path: path, query: query), !token.isEmpty else {
             sendSimpleResponse(connection: connection, code: 400, reason: "Bad Request", body: "Missing stream id")
             return
         }
@@ -673,10 +889,16 @@ final class LocalStreamProxy {
 
     // MARK: - HLS Playlist Rewriting
 
-    fileprivate func rewriteHlsPlaylistIfNeeded(_ rawText: String, baseUrl: URL, headers: [String: String]) -> String {
+    fileprivate func rewriteHlsPlaylistIfNeeded(
+        _ rawText: String,
+        baseUrl: URL,
+        headers: [String: String],
+        requestHost: String? = nil
+    ) -> String {
         let lines = rawText.components(separatedBy: .newlines)
         var rewritten: [String] = []
         rewritten.reserveCapacity(lines.count)
+        let hostPrefix = resolvedProxyOrigin(requestHost: requestHost)
 
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
@@ -690,7 +912,7 @@ final class LocalStreamProxy {
             if trimmed.hasPrefix("#") {
                 // Rewrite URI="..." inside #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA, #EXT-X-I-FRAME-STREAM-INF
                 if trimmed.contains("URI=\"") {
-                    let updated = rewriteQuotedUris(in: line, baseUrl: baseUrl, headers: headers)
+                    let updated = rewriteQuotedUris(in: line, baseUrl: baseUrl, headers: headers, hostPrefix: hostPrefix)
                     rewritten.append(updated)
                 } else {
                     rewritten.append(line)
@@ -701,7 +923,7 @@ final class LocalStreamProxy {
             if let resolved = URL(string: trimmed, relativeTo: baseUrl)?.absoluteURL,
                let scheme = resolved.scheme?.lowercased(),
                scheme == "http" || scheme == "https" {
-                let proxied = registerRule(url: resolved.absoluteString, headers: headers)
+                let proxied = registerRuleWithOrigin(url: resolved.absoluteString, headers: headers, hostPrefix: hostPrefix)
                 rewritten.append(proxied)
             } else {
                 rewritten.append(line)
@@ -711,7 +933,26 @@ final class LocalStreamProxy {
         return rewritten.joined(separator: "\n")
     }
 
-    private func rewriteQuotedUris(in line: String, baseUrl: URL, headers: [String: String]) -> String {
+    private func resolvedProxyOrigin(requestHost: String?) -> String {
+        if let rawHost = requestHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawHost.isEmpty,
+           !rawHost.contains("/"),
+           !rawHost.contains(" ") {
+            return "http://\(rawHost)"
+        }
+        return "http://127.0.0.1:\(getPort())"
+    }
+
+    private func registerRuleWithOrigin(url: String, headers: [String: String], hostPrefix: String) -> String {
+        let token = storeRule(url: url, headers: headers)
+        if hostPrefix.hasPrefix("http://127.0.0.1:") || hostPrefix.hasPrefix("http://localhost:") {
+            return "\(hostPrefix)/stream?id=\(token)"
+        }
+        let ext = Self.inferStreamExtension(for: url)
+        return "\(hostPrefix)/stream/\(token).\(ext)"
+    }
+
+    private func rewriteQuotedUris(in line: String, baseUrl: URL, headers: [String: String], hostPrefix: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: #"URI="([^"]+)""#, options: []) else {
             return line
         }
@@ -728,7 +969,7 @@ final class LocalStreamProxy {
                let scheme = resolved.scheme?.lowercased(),
                scheme == "http" || scheme == "https",
                let swiftRange = Range(uriRange, in: result) {
-                let proxied = registerRule(url: resolved.absoluteString, headers: headers)
+                let proxied = registerRuleWithOrigin(url: resolved.absoluteString, headers: headers, hostPrefix: hostPrefix)
                 result.replaceSubrange(swiftRange, with: proxied)
             }
         }
@@ -980,7 +1221,12 @@ private final class StreamRelay {
             let rawText = String(data: buffered, encoding: .utf8)
                 ?? String(data: buffered, encoding: .isoLatin1)
                 ?? ""
-            let rewritten = proxy.rewriteHlsPlaylistIfNeeded(rawText, baseUrl: baseUrl, headers: rule.headers)
+            let rewritten = proxy.rewriteHlsPlaylistIfNeeded(
+                rawText,
+                baseUrl: baseUrl,
+                headers: rule.headers,
+                requestHost: clientHeaders["host"]
+            )
             proxy.sendSimpleResponse(
                 connection: connection,
                 code: statusCode,

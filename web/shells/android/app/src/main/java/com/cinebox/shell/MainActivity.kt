@@ -57,6 +57,7 @@ class MainActivity : AppCompatActivity() {
     private var originalOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var isWebFullscreen: Boolean = false
     private var webFsOriginalOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    private lateinit var appUpdater: AppUpdater
 
     private val settingsLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -79,6 +80,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         isTvDevice = DeviceUtils.isAndroidTv(this)
+        appUpdater = AppUpdater(applicationContext) { eventJson ->
+            dispatchUpdaterEventToWebView(eventJson)
+        }
         configureWindowAppearance()
         setupUiControls()
         setupWebView()
@@ -91,7 +95,17 @@ class MainActivity : AppCompatActivity() {
         connectBestEndpoint()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::appUpdater.isInitialized) {
+            appUpdater.onHostResumed()
+        }
+    }
+
     override fun onDestroy() {
+        if (::appUpdater.isInitialized) {
+            appUpdater.destroy()
+        }
         PlayerEventBus.setListener(null)
         startupJob?.cancel()
         uiScope.cancel()
@@ -152,7 +166,7 @@ class MainActivity : AppCompatActivity() {
         }
         val baseUa = settings.userAgentString ?: ""
         val tvTag = if (isTvDevice) " CineBoxTV/1.0" else ""
-        settings.userAgentString = "$baseUa CineBoxAndroidShell/1.0.0$tvTag"
+        settings.userAgentString = "$baseUa CineBoxAndroidShell/${BuildConfig.VERSION_NAME}$tvTag"
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
@@ -439,15 +453,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveDlnaCallbackInWebView(reqId: String, resultJson: String) {
+        val safeReqId = JSONObject.quote(reqId)
+        val js = "if (window.__cineboxAndroidDlnaResolve) { window.__cineboxAndroidDlnaResolve($safeReqId, $resultJson); }"
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                binding.webView.evaluateJavascript(js, null)
+            }
+        }
+    }
+
+    private fun dispatchUpdaterEventToWebView(eventJson: JSONObject) {
+        val json = eventJson.toString()
+        val js = "if (window.__cineboxAndroidUpdaterDispatch) { window.__cineboxAndroidUpdaterDispatch($json); }"
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                binding.webView.evaluateJavascript(js, null)
+            }
+        }
+    }
+
     private fun buildBridgeBootstrapJs(): String {
         val tvFlag = if (isTvDevice) "true" else "false"
+        val appVersion = BuildConfig.VERSION_NAME
         return """
             (function() {
               var native = window.$NATIVE_BRIDGE_NAME;
               if (!native) return;
-              if (window.__CINEBOX_ANDROID__ && window.__CINEBOX_ANDROID__.version === '1.0.0') return;
+              if (window.__CINEBOX_ANDROID__ && window.__CINEBOX_ANDROID__.dlna && window.__CINEBOX_ANDROID__.updater && typeof window.__CINEBOX_ANDROID__.updater.startDownload === 'function') return;
+              var pendingDlna = {};
+              var dlnaSeq = 1;
+              var updaterListeners = new Set();
+              window.__cineboxAndroidUpdaterDispatch = function(ev) {
+                if (!ev || typeof ev !== 'object') return;
+                updaterListeners.forEach(function(cb) {
+                  try { cb(ev); } catch (_) {}
+                });
+              };
+              window.__cineboxAndroidDlnaResolve = function(reqId, result) {
+                var cb = pendingDlna[reqId];
+                if (!cb) return;
+                delete pendingDlna[reqId];
+                cb.resolve(result);
+              };
+              function callAndroidDlna(action, payload) {
+                if (typeof native.dlnaAction !== 'function') {
+                  return Promise.reject(new Error('Android DLNA bridge unavailable'));
+                }
+                return new Promise(function(resolve) {
+                  var reqId = 'dlna_' + (dlnaSeq++) + '_' + Date.now();
+                  pendingDlna[reqId] = { resolve: resolve };
+                  try {
+                    native.dlnaAction(reqId, action, JSON.stringify(payload || {}));
+                  } catch (e) {
+                    delete pendingDlna[reqId];
+                    resolve(null);
+                  }
+                });
+              }
               var bridge = {
-                version: '1.0.0',
+                version: '$appVersion',
                 platform: 'android',
                 isTv: $tvFlag,
                 getLocalProxyBaseUrl: function() {
@@ -464,9 +529,69 @@ class MainActivity : AppCompatActivity() {
                 openServerSettings: function() {
                   native.openServerSettings();
                 },
+                openExternalUrl: function(url) {
+                  if (typeof native.openExternalUrl === 'function') {
+                    return Promise.resolve(Boolean(native.openExternalUrl(String(url || ''))));
+                  }
+                  return Promise.resolve(false);
+                },
                 setWebFullscreen: function(enabled) {
                   if (typeof native.setWebFullscreen === 'function') {
                     native.setWebFullscreen(Boolean(enabled));
+                  }
+                },
+                updater: {
+                  startDownload: function(opts) {
+                    var o = opts || {};
+                    if (typeof native.updaterStartDownload === 'function') {
+                      native.updaterStartDownload(String(o.url || ''), String(o.fileName || ''));
+                      return Promise.resolve(true);
+                    }
+                    return Promise.resolve(false);
+                  },
+                  cancelDownload: function() {
+                    if (typeof native.updaterCancelDownload === 'function') {
+                      native.updaterCancelDownload();
+                    }
+                    return Promise.resolve(true);
+                  },
+                  installDownloaded: function() {
+                    if (typeof native.updaterInstallDownloaded === 'function') {
+                      return Promise.resolve(Boolean(native.updaterInstallDownloaded()));
+                    }
+                    return Promise.resolve(false);
+                  },
+                  onEvent: function(cb) {
+                    if (typeof cb !== 'function') return function() {};
+                    updaterListeners.add(cb);
+                    return function() { updaterListeners.delete(cb); };
+                  }
+                },
+                dlna: {
+                  discover: function(timeoutMs) {
+                    return callAndroidDlna('discover', { timeoutMs: Number(timeoutMs) || 3000 });
+                  },
+                  cast: function(payload) {
+                    var obj = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
+                    return callAndroidDlna('cast', obj);
+                  },
+                  play: function(deviceId) {
+                    return callAndroidDlna('play', { deviceId: String(deviceId || '') });
+                  },
+                  pause: function(deviceId) {
+                    return callAndroidDlna('pause', { deviceId: String(deviceId || '') });
+                  },
+                  stop: function(deviceId) {
+                    return callAndroidDlna('stop', { deviceId: String(deviceId || '') });
+                  },
+                  seek: function(deviceId, positionSec) {
+                    return callAndroidDlna('seek', { deviceId: String(deviceId || ''), positionSec: Number(positionSec) || 0 });
+                  },
+                  setVolume: function(deviceId, volume) {
+                    return callAndroidDlna('setVolume', { deviceId: String(deviceId || ''), volume: Number(volume) || 0 });
+                  },
+                  getState: function(deviceId) {
+                    return callAndroidDlna('getState', { deviceId: String(deviceId || '') });
                   }
                 }
               };
@@ -491,7 +616,7 @@ class MainActivity : AppCompatActivity() {
     inner class CineBoxJsBridge {
 
         @JavascriptInterface
-        fun getVersion(): String = "1.0.0"
+        fun getVersion(): String = BuildConfig.VERSION_NAME
 
         @JavascriptInterface
         fun getPlatform(): String = "android"
@@ -547,6 +672,85 @@ class MainActivity : AppCompatActivity() {
         fun setWebFullscreen(enabled: Boolean) {
             runOnUiThread {
                 this@MainActivity.applyWebFullscreen(enabled)
+            }
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            return appUpdater.openExternalUrl(url)
+        }
+
+        @JavascriptInterface
+        fun updaterStartDownload(url: String?, fileName: String?) {
+            if (url.isNullOrBlank()) return
+            appUpdater.startDownload(url, fileName)
+        }
+
+        @JavascriptInterface
+        fun updaterCancelDownload() {
+            appUpdater.cancelDownload()
+        }
+
+        @JavascriptInterface
+        fun updaterInstallDownloaded(): Boolean {
+            return appUpdater.installDownloadedApk()
+        }
+
+        @JavascriptInterface
+        fun dlnaAction(reqId: String?, action: String?, payloadJson: String?) {
+            val safeReqId = reqId ?: return
+            val safeAction = action ?: return
+            uiScope.launch(Dispatchers.IO) {
+                val obj = try {
+                    if (payloadJson.isNullOrBlank()) JSONObject() else JSONObject(payloadJson)
+                } catch (_: Exception) {
+                    JSONObject()
+                }
+                val manager = app.dlnaCastManager
+                val resultJson: String = try {
+                    when (safeAction) {
+                        "discover" -> {
+                            val timeoutMs = obj.optInt("timeoutMs", 3000)
+                            val devices = manager.discover(timeoutMs)
+                            JSONObject().apply {
+                                put("ok", true)
+                                put("devices", DlnaCastManager.devicesToJsonArray(devices))
+                            }.toString()
+                        }
+                        "cast" -> {
+                            val deviceId = obj.optString("deviceId", "")
+                            val url = obj.optString("url", "")
+                            val title = obj.optString("title", "")
+                            val positionSec = obj.optDouble("positionSec", 0.0)
+                            val forceProxy = obj.optBoolean("forceProxy", false)
+                            val headers = linkedMapOf<String, String>()
+                            val hObj = obj.optJSONObject("headers")
+                            if (hObj != null) {
+                                val keys = hObj.keys()
+                                while (keys.hasNext()) {
+                                    val k = keys.next()
+                                    val v = hObj.optString(k, "")
+                                    if (k.isNotBlank() && v.isNotBlank()) headers[k] = v
+                                }
+                            }
+                            manager.cast(deviceId, url, headers, title, positionSec, forceProxy).toString()
+                        }
+                        "play" -> manager.play(obj.optString("deviceId", "")).toString()
+                        "pause" -> manager.pause(obj.optString("deviceId", "")).toString()
+                        "stop" -> manager.stop(obj.optString("deviceId", "")).toString()
+                        "seek" -> manager.seek(obj.optString("deviceId", ""), obj.optInt("positionSec", 0)).toString()
+                        "setVolume" -> manager.setVolume(obj.optString("deviceId", ""), obj.optInt("volume", 50)).toString()
+                        "getState" -> manager.getState(obj.optString("deviceId", ""))?.toString() ?: "null"
+                        else -> "null"
+                    }
+                } catch (e: Exception) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("error", e.message ?: "DLNA 操作异常")
+                    }.toString()
+                }
+                resolveDlnaCallbackInWebView(safeReqId, resultJson)
             }
         }
     }

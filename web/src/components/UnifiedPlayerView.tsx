@@ -25,7 +25,10 @@ import {
 import { PipMiniHud, PipStagePlaceholder } from './PipMiniHud';
 import { loadAVPlayer } from '../lib/loadAvPlayer';
 import { isMobileDevice } from '../lib/mobile';
-import { getDesktopShell, type DesktopMpvBounds } from '../lib/nativeShellBridge';
+import {
+  getEmbeddedNativePlayer,
+  type EmbeddedNativePlayerBounds,
+} from '../lib/nativeShellBridge';
 import { formatDuration } from '../lib/player';
 import {
   evaluateTelemetry,
@@ -43,7 +46,13 @@ import type { DanmakuItem, DanmakuSettings, SubtitleTrack } from '../lib/types';
 
 export type { PlayerTelemetrySnapshot };
 
-export type PlayerEngineKind = 'native' | 'wasm' | 'mpv';
+export type PlayerEngineKind = 'native' | 'wasm' | 'mpv' | 'ios-native';
+
+function isEmbeddedNativeEngine(engine: PlayerEngineKind): boolean {
+  return engine === 'mpv' || engine === 'ios-native';
+}
+
+const IOS_EXTERNAL_SUB_ID_BASE = 10000;
 
 export interface PlayerMediaInfo {
   width: number;
@@ -284,7 +293,29 @@ function parseSrtOrVttTime(raw: string): number {
 
 function parseSubtitleText(text: string): ParsedCue[] {
   const cues: ParsedCue[] = [];
-  const blocks = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split(/\n{2,}/);
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (/^\[Script Info\]/im.test(normalized) || /^Dialogue:/im.test(normalized)) {
+    for (const rawLine of normalized.split('\n')) {
+      const line = rawLine.trim();
+      if (!line.startsWith('Dialogue:')) continue;
+      const body = line.slice('Dialogue:'.length);
+      const parts = body.split(',');
+      if (parts.length < 10) continue;
+      const start = parseSrtOrVttTime(parts[1]);
+      const end = parseSrtOrVttTime(parts[2]);
+      const rawText = parts.slice(9).join(',');
+      const content = rawText
+        .replace(/\{[^}]*\}/g, '')
+        .replace(/\\N|\\n/g, '\n')
+        .replace(/\\h/g, ' ')
+        .trim();
+      if (content && end > start) {
+        cues.push({ start, end, text: content });
+      }
+    }
+    return cues;
+  }
+  const blocks = normalized.split(/\n{2,}/);
   for (const block of blocks) {
     const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
     const timeIdx = lines.findIndex(l => l.includes('-->'));
@@ -528,7 +559,8 @@ export function UnifiedPlayerView({
   const activeCueTextRef = useRef('');
 
   const [engine, setEngine] = useState<PlayerEngineKind>(() => {
-    if (getDesktopShell()?.mpv) return 'mpv';
+    const embedded = getEmbeddedNativePlayer();
+    if (embedded) return embedded.platform === 'ios' ? 'ios-native' : 'mpv';
     return streamKind === 'dash' ? 'wasm' : 'native';
   });
   const engineRef = useRef<PlayerEngineKind>(engine);
@@ -610,6 +642,16 @@ export function UnifiedPlayerView({
   const [subTracks, setSubTracks] = useState<InternalSubTrack[]>([]);
   const [selectedSubId, setSelectedSubId] = useState<number>(-1);
   const [parsedCues, setParsedCues] = useState<ParsedCue[]>([]);
+  const [nativeSubText, setNativeSubText] = useState<string>('');
+  const iosNativeStatsRef = useRef<{
+    speedBps?: number;
+    displayFps?: number;
+    droppedFrames?: number;
+    bufferAheadSec?: number;
+    videoBitrateBps?: number;
+    engineLabel?: string;
+    hardwareDecode?: boolean;
+  } | null>(null);
 
   const initialTimeRef = useRef<number>(initialTime);
   initialTimeRef.current = initialTime;
@@ -729,7 +771,7 @@ export function UnifiedPlayerView({
       }
     },
     title,
-    disabled: engine === 'mpv',
+    disabled: isEmbeddedNativeEngine(engine),
     onNotice: msg => showToast(msg, 3000),
   });
 
@@ -760,14 +802,18 @@ export function UnifiedPlayerView({
 
   // 重置新视频状态（仅当播放地址或流类型变化时重置，不随外部传入的 initialTime 刷新而误触发）
   useEffect(() => {
-    const startEngine: PlayerEngineKind = getDesktopShell()?.mpv
-      ? 'mpv'
+    const embedded = getEmbeddedNativePlayer();
+    const startEngine: PlayerEngineKind = embedded
+      ? embedded.platform === 'ios'
+        ? 'ios-native'
+        : 'mpv'
       : streamKind === 'dash'
         ? 'wasm'
         : 'native';
     triedWasmFallbackRef.current = startEngine !== 'native';
     soughtInitialRef.current = false;
     resumeTimeRef.current = initialTimeRef.current;
+    iosNativeStatsRef.current = null;
     setEngine(startEngine);
     setLoading(true);
     setHasStartedPlayback(false);
@@ -778,6 +824,7 @@ export function UnifiedPlayerView({
     setAudioTracks([]);
     setSelectedAudioId(-1);
     setParsedCues([]);
+    setNativeSubText('');
     setOpenMenu('none');
     callbacksRef.current.onEngineChange?.(startEngine);
   }, [url, rawUrl, streamKind]);
@@ -1446,28 +1493,54 @@ export function UnifiedPlayerView({
     };
   }, [engine, url, fileExtHint, subs, introSkipSec, reportTime]);
 
-  // Windows 桌面端 libmpv 激活时启用文档透明穿透（离开播放页或非 mpv 引擎时立即恢复）
+  // Windows 桌面端 libmpv / iOS 端内嵌双内核激活时启用文档透明穿透（离开播放页或切回非内嵌引擎时立即恢复）
   useEffect(() => {
-    if (engine !== 'mpv' || typeof document === 'undefined') return;
-    document.documentElement.dataset.cineboxMpvActive = 'true';
+    if (!isEmbeddedNativeEngine(engine) || typeof document === 'undefined') return;
+    document.documentElement.dataset.cineboxEmbeddedNative = 'true';
+    if (engine === 'mpv') {
+      document.documentElement.dataset.cineboxMpvActive = 'true';
+    } else if (engine === 'ios-native') {
+      document.documentElement.dataset.cineboxIosEmbedded = 'true';
+    }
     return () => {
+      delete document.documentElement.dataset.cineboxEmbeddedNative;
       delete document.documentElement.dataset.cineboxMpvActive;
+      delete document.documentElement.dataset.cineboxIosEmbedded;
     };
   }, [engine]);
 
-  // 引擎 3：Windows 桌面端原生 libmpv（零拷贝 GPU 硬解 + 原生请求头直连 + 透明顶层 OSD/弹幕）
+  // 引擎 3：内嵌原生硬解引擎（Windows 桌面端 libmpv / iOS 端透明内嵌 KSPlayer+AVPlayer 双内核无感切换）
   useEffect(() => {
-    const mpvTargetUrl = rawUrl || url;
-    if (engine !== 'mpv' || !mpvTargetUrl) return;
-    const desktop = getDesktopShell();
-    if (!desktop?.mpv) return;
+    const targetUrl = rawUrl || url;
+    if (!isEmbeddedNativeEngine(engine) || !targetUrl) return;
+    const embedded = getEmbeddedNativePlayer();
+    if (!embedded) return;
 
     let disposed = false;
+    const isIosEmbedded = engine === 'ios-native';
+    const nativePlayer = embedded.api;
+    iosNativeStatsRef.current = null;
     setLoading(true);
     setPaused(false);
+    setNativeSubText('');
 
-    const mpv = desktop.mpv;
-    const unsub = mpv.onEvent(ev => {
+    const externalSubList: InternalSubTrack[] = isIosEmbedded
+      ? subs
+          .map((s, idx) => ({
+            id: IOS_EXTERNAL_SUB_ID_BASE + idx,
+            label: s.name || `外挂字幕 ${idx + 1}`,
+            externalUrl: s.proxyUrl || s.url,
+            isAss: isAssSubtitle(s),
+          }))
+          .filter(s => Boolean(s.externalUrl))
+      : [];
+
+    if (isIosEmbedded && externalSubList.length > 0) {
+      setSubTracks(externalSubList);
+      setSelectedSubId(externalSubList[0].id);
+    }
+
+    const unsub = nativePlayer.onEvent(ev => {
       if (disposed || !ev) return;
       switch (ev.type) {
         case 'time': {
@@ -1516,7 +1589,7 @@ export function UnifiedPlayerView({
           setLoading(false);
           const msg =
             extractMpvString(ev.payload, ['message', 'error', 'reason']) ||
-            'libmpv 播放失败，请尝试切换线路';
+            (isIosEmbedded ? '视频解码失败，请尝试切换线路' : 'libmpv 播放失败，请尝试切换线路');
           callbacksRef.current.onFatalError?.(msg);
           break;
         }
@@ -1534,16 +1607,50 @@ export function UnifiedPlayerView({
           if (parsed.selectedAudioId !== undefined) {
             setSelectedAudioId(parsed.selectedAudioId);
           }
-          setSubTracks(parsed.sub);
-          if (parsed.selectedSubId !== undefined) {
-            setSelectedSubId(parsed.selectedSubId);
+          if (isIosEmbedded) {
+            const mergedSubs = [...parsed.sub, ...externalSubList];
+            setSubTracks(mergedSubs);
+            setSelectedSubId(prev => {
+              // 若用户已选中外挂字幕，保持不变
+              if (prev >= IOS_EXTERNAL_SUB_ID_BASE && externalSubList.some(s => s.id === prev)) {
+                return prev;
+              }
+              if (parsed.selectedSubId !== undefined) return parsed.selectedSubId;
+              if (prev >= 0 && mergedSubs.some(s => s.id === prev)) return prev;
+              return externalSubList.length > 0 ? externalSubList[0].id : -1;
+            });
+          } else {
+            setSubTracks(parsed.sub);
+            if (parsed.selectedSubId !== undefined) {
+              setSelectedSubId(parsed.selectedSubId);
+            }
+          }
+          break;
+        }
+        case 'subtitle': {
+          const text = extractMpvString(ev.payload, ['text', 'value']) ?? '';
+          setNativeSubText(text);
+          break;
+        }
+        case 'stats': {
+          if (ev.payload && typeof ev.payload === 'object') {
+            const rec = ev.payload as Record<string, unknown>;
+            iosNativeStatsRef.current = {
+              speedBps: extractMpvNumber(rec, ['speedBps']) ?? undefined,
+              displayFps: extractMpvNumber(rec, ['displayFps']) ?? undefined,
+              droppedFrames: extractMpvNumber(rec, ['droppedFrames']) ?? undefined,
+              bufferAheadSec: extractMpvNumber(rec, ['bufferAheadSec']) ?? undefined,
+              videoBitrateBps: extractMpvNumber(rec, ['videoBitrateBps']) ?? undefined,
+              engineLabel: extractMpvString(rec, ['engineLabel']) ?? undefined,
+              hardwareDecode: extractMpvBoolean(rec, ['hardwareDecode']) ?? undefined,
+            };
           }
           break;
         }
       }
     });
 
-    const startMpv = async () => {
+    const startEmbedded = async () => {
       try {
         const useIntroSkip = resumeTimeRef.current <= 3 && introSkipSec > 3;
         const startSec =
@@ -1558,12 +1665,12 @@ export function UnifiedPlayerView({
           .map(s => ({ name: s.name || '字幕', url: s.url || s.proxyUrl }))
           .filter(s => Boolean(s.url));
 
-        await mpv.load({
-          url: mpvTargetUrl,
+        await nativePlayer.load({
+          url: targetUrl,
           ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
           ...(startSec !== undefined ? { startSec } : {}),
           ...(title ? { title } : {}),
-          ...(subList.length > 0 ? { subs: subList } : {}),
+          ...(!isIosEmbedded && subList.length > 0 ? { subs: subList } : {}),
         });
         if (disposed) return;
 
@@ -1572,22 +1679,22 @@ export function UnifiedPlayerView({
         }
 
         await Promise.allSettled([
-          mpv.setVolume(volumeRef.current),
-          mpv.setMuted(mutedRef.current),
-          mpv.setRate(playbackRateRef.current),
-          mpv.setFitMode(fitModeRef.current),
+          nativePlayer.setVolume(volumeRef.current),
+          nativePlayer.setMuted(mutedRef.current),
+          nativePlayer.setRate(playbackRateRef.current),
+          nativePlayer.setFitMode(fitModeRef.current),
         ]);
       } catch (err) {
         if (!disposed) {
           setLoading(false);
           callbacksRef.current.onFatalError?.(
-            `libmpv 启动失败：${err instanceof Error ? err.message : String(err)}`,
+            `${isIosEmbedded ? '视频播放' : 'libmpv '}启动失败：${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }
     };
 
-    void startMpv();
+    void startEmbedded();
 
     return () => {
       disposed = true;
@@ -1596,9 +1703,33 @@ export function UnifiedPlayerView({
       } catch {
         // ignore
       }
-      void mpv.stop().catch(() => {});
+      void nativePlayer.stop().catch(() => {});
     };
   }, [engine, url, rawUrl, headers, title, subs, introSkipSec, reportTime, showToast]);
+
+  // iOS 内嵌引擎的外挂字幕（SRT/VTT/ASS）加载与解析，与内封字幕统一在网页层呈现
+  useEffect(() => {
+    if (engine !== 'ios-native') return;
+    let cancelled = false;
+    const activeSub = subTracks.find(s => s.id === selectedSubId);
+    if (!activeSub?.externalUrl) {
+      setParsedCues([]);
+      return;
+    }
+    void fetch(activeSub.externalUrl)
+      .then(r => (r.ok ? r.text() : ''))
+      .then(text => {
+        if (!cancelled) {
+          setParsedCues(text ? parseSubtitleText(text) : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setParsedCues([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [engine, selectedSubId, subTracks]);
 
   // 实时播放状态采样器（每秒采集拉流速度、前方缓冲、帧率与丢帧，并生成瓶颈诊断）
   useEffect(() => {
@@ -1837,7 +1968,9 @@ export function UnifiedPlayerView({
         } catch {
           // ignore transient avplayer stats read errors during teardown
         }
-      } else if (engine === 'mpv') {
+      }
+      let decodeLabelOverride: string | undefined;
+      if (engine === 'mpv') {
         const curTime = currentTimeRef.current;
         const bufEnd = bufferedEndRef.current;
         bufferAheadSec = Math.max(0, bufEnd - curTime);
@@ -1855,6 +1988,30 @@ export function UnifiedPlayerView({
             speedEstimated = true;
           }
         }
+        prevBufEnd = bufEnd;
+        prevCurTime = curTime;
+      } else if (engine === 'ios-native') {
+        const curTime = currentTimeRef.current;
+        const bufEnd = bufferedEndRef.current;
+        const st = iosNativeStatsRef.current;
+        bufferAheadSec =
+          st?.bufferAheadSec !== undefined ? Math.max(0, st.bufferAheadSec) : Math.max(0, bufEnd - curTime);
+        decodeLabelOverride = st?.engineLabel;
+        if (st?.displayFps !== undefined && st.displayFps >= 1) {
+          currentFps = st.displayFps;
+        }
+        if (st?.droppedFrames !== undefined && st.droppedFrames >= 0) {
+          droppedFrames = st.droppedFrames;
+        }
+        if (st?.speedBps !== undefined && st.speedBps >= 0) {
+          rawSpeedBps = st.speedBps;
+          speedSource = 'ios-native';
+          speedEstimated = false;
+          if (st.speedBps === 0 && !isLoading && bufferAheadSec >= 12) {
+            bufferIdleFull = true;
+          }
+        }
+        networkStateLabel = isLoading ? '缓冲中' : bufferAheadSec >= 12 ? '缓冲充足' : '硬解直连中';
         prevBufEnd = bufEnd;
         prevCurTime = curTime;
       }
@@ -1884,6 +2041,7 @@ export function UnifiedPlayerView({
         paused: isPaused,
         stallDurationSec,
         networkStateLabel,
+        decodeLabelOverride,
         speedHistoryBps: history,
       });
 
@@ -1895,21 +2053,24 @@ export function UnifiedPlayerView({
     return () => window.clearInterval(timer);
   }, [engine, url]);
 
-  // Windows 桌面端 libmpv 窗口几何位置与可见性同步（ResizeObserver + 滚动/窗口缩放）
+  // 内嵌原生引擎（Windows libmpv / iOS 双内核）窗口几何位置与可见性同步（ResizeObserver + 滚动/全屏/旋转）
   useEffect(() => {
-    if (engine !== 'mpv') return;
-    const desktop = getDesktopShell();
+    if (!isEmbeddedNativeEngine(engine)) return;
+    const embedded = getEmbeddedNativePlayer();
     const stage = stageRef.current;
-    if (!desktop?.mpv || !stage) return;
+    if (!embedded || !stage) return;
 
     let rafId = 0;
-    let lastBounds: DesktopMpvBounds | null = null;
+    let settleTimer: number | null = null;
+    let lastBounds: EmbeddedNativePlayerBounds | null = null;
 
     const pushBounds = (forceHide = false) => {
       const dpr = window.devicePixelRatio || 1;
       const rect = stage.getBoundingClientRect();
       const visible = !forceHide && !document.hidden && rect.width > 0 && rect.height > 0;
-      const next: DesktopMpvBounds = visible
+      const isFixed = isWebFullscreen && !isFullscreen;
+      const rotationDeg = isFixed ? webFs.rotationDeg : 0;
+      const next: EmbeddedNativePlayerBounds = visible
         ? {
             x: Math.round(rect.left),
             y: Math.round(rect.top),
@@ -1917,8 +2078,19 @@ export function UnifiedPlayerView({
             height: Math.round(rect.height),
             dpr,
             visible: true,
+            isFixed,
+            rotationDeg,
           }
-        : { x: 0, y: 0, width: 0, height: 0, dpr, visible: false };
+        : {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            dpr,
+            visible: false,
+            isFixed: false,
+            rotationDeg: 0,
+          };
 
       if (
         lastBounds &&
@@ -1927,12 +2099,14 @@ export function UnifiedPlayerView({
         lastBounds.width === next.width &&
         lastBounds.height === next.height &&
         lastBounds.dpr === next.dpr &&
-        lastBounds.visible === next.visible
+        lastBounds.visible === next.visible &&
+        lastBounds.isFixed === next.isFixed &&
+        lastBounds.rotationDeg === next.rotationDeg
       ) {
         return;
       }
       lastBounds = next;
-      void desktop.mpv.setBounds(next).catch(() => {});
+      void embedded.api.setBounds(next).catch(() => {});
     };
 
     const scheduleSync = () => {
@@ -1946,21 +2120,28 @@ export function UnifiedPlayerView({
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
     ro?.observe(stage);
     window.addEventListener('resize', scheduleSync, { passive: true });
+    window.addEventListener('orientationchange', scheduleSync, { passive: true });
+    window.visualViewport?.addEventListener('resize', scheduleSync, { passive: true });
     window.addEventListener('scroll', scheduleSync, { passive: true, capture: true });
     const onVisibility = () => pushBounds(document.hidden);
     document.addEventListener('visibilitychange', onVisibility);
 
     pushBounds(false);
+    // 全屏/旋转过渡动画结束后补一次精准对齐
+    settleTimer = window.setTimeout(() => pushBounds(false), 260);
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
       ro?.disconnect();
       window.removeEventListener('resize', scheduleSync);
+      window.removeEventListener('orientationchange', scheduleSync);
+      window.visualViewport?.removeEventListener('resize', scheduleSync);
       window.removeEventListener('scroll', scheduleSync, true);
       document.removeEventListener('visibilitychange', onVisibility);
       pushBounds(true);
     };
-  }, [engine, isWebFullscreen, isFullscreen]);
+  }, [engine, isWebFullscreen, isFullscreen, webFs.rotationDeg, webFs.entered, webFs.viewport.width, webFs.viewport.height]);
 
   // 统一弹幕 Canvas 渲染层（在 Native <video> 与 WASM <canvas> 上 100% 一致）
   const sortedDanmaku = useMemo(
@@ -2236,17 +2417,17 @@ export function UnifiedPlayerView({
     };
   }, [isPip, pipWindow]);
 
-  // 统一播放控制方法（透明代理给 Native、WASM 或桌面端 libmpv 内核）
+  // 统一播放控制方法（透明代理给 Native、WASM、桌面端 libmpv 或 iOS 内嵌硬解内核）
   const togglePlay = useCallback(() => {
     bumpControls();
-    if (engineRef.current === 'mpv') {
-      const mpv = getDesktopShell()?.mpv;
-      if (!mpv) return;
+    if (isEmbeddedNativeEngine(engineRef.current)) {
+      const nativeApi = getEmbeddedNativePlayer()?.api;
+      if (!nativeApi) return;
       if (pausedRef.current) {
-        void mpv.play().catch(() => {});
+        void nativeApi.play().catch(() => {});
         setPaused(false);
       } else {
-        void mpv.pause().catch(() => {});
+        void nativeApi.pause().catch(() => {});
         setPaused(true);
       }
       return;
@@ -2277,8 +2458,8 @@ export function UnifiedPlayerView({
     (targetSec: number) => {
       const clamped = Math.max(0, durationRef.current > 0 ? Math.min(durationRef.current, targetSec) : targetSec);
       setCurrentTime(clamped);
-      if (engineRef.current === 'mpv') {
-        void getDesktopShell()?.mpv.seek(clamped).catch(() => {});
+      if (isEmbeddedNativeEngine(engineRef.current)) {
+        void getEmbeddedNativePlayer()?.api.seek(clamped).catch(() => {});
         return;
       }
       if (engineRef.current === 'wasm') {
@@ -2300,10 +2481,10 @@ export function UnifiedPlayerView({
     mutedRef.current = v === 0;
     setVolume(v);
     setMuted(v === 0);
-    if (engineRef.current === 'mpv') {
-      const mpv = getDesktopShell()?.mpv;
-      void mpv?.setVolume(v).catch(() => {});
-      void mpv?.setMuted(v === 0).catch(() => {});
+    if (isEmbeddedNativeEngine(engineRef.current)) {
+      const nativeApi = getEmbeddedNativePlayer()?.api;
+      void nativeApi?.setVolume(v).catch(() => {});
+      void nativeApi?.setMuted(v === 0).catch(() => {});
     } else if (engineRef.current === 'wasm') {
       avPlayerRef.current?.setVolume(v);
     } else if (videoRef.current) {
@@ -2316,8 +2497,8 @@ export function UnifiedPlayerView({
   const toggleMute = useCallback(() => {
     const nextMuted = !mutedRef.current;
     setMuted(nextMuted);
-    if (engineRef.current === 'mpv') {
-      void getDesktopShell()?.mpv.setMuted(nextMuted).catch(() => {});
+    if (isEmbeddedNativeEngine(engineRef.current)) {
+      void getEmbeddedNativePlayer()?.api.setMuted(nextMuted).catch(() => {});
     } else if (engineRef.current === 'wasm') {
       avPlayerRef.current?.setVolume(nextMuted ? 0 : volumeRef.current);
     } else if (videoRef.current) {
@@ -2328,8 +2509,8 @@ export function UnifiedPlayerView({
   const applyRate = useCallback((rate: number) => {
     const r = Math.max(0.5, Math.min(3, rate));
     setPlaybackRate(r);
-    if (engineRef.current === 'mpv') {
-      void getDesktopShell()?.mpv.setRate(r).catch(() => {});
+    if (isEmbeddedNativeEngine(engineRef.current)) {
+      void getEmbeddedNativePlayer()?.api.setRate(r).catch(() => {});
     } else if (engineRef.current === 'wasm') {
       avPlayerRef.current?.setPlaybackRate(r);
     } else if (videoRef.current) {
@@ -2340,8 +2521,8 @@ export function UnifiedPlayerView({
   const applyFitMode = useCallback(
     (mode: VideoFitMode) => {
       setFitMode(mode);
-      if (engineRef.current === 'mpv') {
-        void getDesktopShell()?.mpv.setFitMode(mode).catch(() => {});
+      if (isEmbeddedNativeEngine(engineRef.current)) {
+        void getEmbeddedNativePlayer()?.api.setFitMode(mode).catch(() => {});
       } else if (engineRef.current === 'wasm') {
         avPlayerRef.current?.setRenderMode(mode === 'contain' ? 0 : 1);
       }
@@ -2999,11 +3180,33 @@ export function UnifiedPlayerView({
   }, [togglePlay, seekTo, applyVolume, applyRate, toggleFullscreen, toggleWebFullscreen, isWebFullscreen, webFs, toggleMute, toggleStatsPanel, bumpControls, showToast]);
 
   const activeCueText = useMemo(() => {
+    if (engine === 'ios-native') {
+      if (selectedSubId >= IOS_EXTERNAL_SUB_ID_BASE && parsedCues.length > 0) {
+        const hit = parsedCues.find(c => currentTime >= c.start && currentTime <= c.end);
+        return hit?.text ?? '';
+      }
+      if (selectedSubId >= 0) {
+        return nativeSubText;
+      }
+      return '';
+    }
     if (engine !== 'native' || parsedCues.length === 0) return '';
     const hit = parsedCues.find(c => currentTime >= c.start && currentTime <= c.end);
     return hit?.text ?? '';
-  }, [engine, parsedCues, currentTime]);
+  }, [engine, parsedCues, currentTime, selectedSubId, nativeSubText]);
   activeCueTextRef.current = activeCueText;
+
+  const isEmbeddedNative = isEmbeddedNativeEngine(engine);
+  const canIosNativePip =
+    engine === 'ios-native' && typeof getEmbeddedNativePlayer()?.api.togglePiP === 'function';
+  const effectiveCanPip = canPip || canIosNativePip;
+  const handleTogglePip = useCallback(() => {
+    if (canIosNativePip) {
+      void getEmbeddedNativePlayer()?.api.togglePiP?.().catch(() => {});
+      return;
+    }
+    void togglePip();
+  }, [canIosNativePip, togglePip]);
 
   const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
   const bufferedPct = duration > 0 ? Math.min(100, Math.max(0, (bufferedEnd / duration) * 100)) : 0;
@@ -3034,8 +3237,8 @@ export function UnifiedPlayerView({
 
   return (
     <>
-      {/* 模拟/网页横屏全屏时的沉浸黑底幕（覆盖旋转入场/退场过渡期间的底层页面，防止露底闪白） */}
-      {isWebFullscreen && !isFullscreen && (
+      {/* 模拟/网页横屏全屏时的沉浸黑底幕（内嵌原生引擎模式下由底层宿主视图承接，避免黑幕遮住底层视频） */}
+      {isWebFullscreen && !isFullscreen && !isEmbeddedNative && (
         <div
           aria-hidden="true"
           className={`fixed inset-0 z-[58] bg-black transition-opacity duration-200 ${
@@ -3065,8 +3268,8 @@ export function UnifiedPlayerView({
         }}
         className={
           isWebFullscreen && !isFullscreen
-            ? `overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none`
-            : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${engine === 'mpv' ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[78dvh] sm:rounded-xl sm:border sm:border-white/8`
+            ? `overflow-hidden ${isEmbeddedNative ? 'bg-transparent' : 'bg-[#07080a]'} select-none`
+            : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${isEmbeddedNative ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[78dvh] sm:rounded-xl sm:border sm:border-white/8`
         }
       >
       {/* 持久化媒体层容器（供 Document PiP 零断流物理搬移至置顶小窗，包含视频与弹幕 Canvas） */}
@@ -3244,7 +3447,9 @@ export function UnifiedPlayerView({
                   ? '前端兼容解码（无服务端转码）'
                   : engine === 'mpv'
                     ? 'libmpv 硬解（未转码）'
-                    : '原生直解（未转码）'}
+                    : engine === 'ios-native'
+                      ? 'VideoToolbox 硬解（未转码）'
+                      : '原生直解（未转码）'}
             </p>
           </div>
         </div>
@@ -3315,9 +3520,11 @@ export function UnifiedPlayerView({
               {routeLabel ||
                 (engine === 'mpv'
                   ? 'libmpv 直连 · 0 流量'
-                  : engine === 'wasm'
-                    ? '前端兼容解码 · 0 流量'
-                    : '前端直连 · 0 流量')}
+                  : engine === 'ios-native'
+                    ? 'iOS 硬解直连 · 0 流量'
+                    : engine === 'wasm'
+                      ? '前端兼容解码 · 0 流量'
+                      : '前端直连 · 0 流量')}
             </span>
 
             <span className="text-zinc-500">转码/解码</span>
@@ -3326,9 +3533,11 @@ export function UnifiedPlayerView({
                 {telemetry?.decodeLabel ||
                   (engine === 'mpv'
                     ? 'libmpv 硬解'
-                    : engine === 'wasm'
-                      ? 'WebCodecs + WASM'
-                      : '浏览器原生直解')}
+                    : engine === 'ios-native'
+                      ? 'VideoToolbox 硬解'
+                      : engine === 'wasm'
+                        ? 'WebCodecs + WASM'
+                        : '浏览器原生直解')}
               </span>
               <span
                 className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
@@ -3581,12 +3790,12 @@ export function UnifiedPlayerView({
               <span className="text-[11px] text-amber-300">{selectedSubId >= 0 ? '已开' : '关闭'} ›</span>
             </button>
           )}
-          {canPip && (
+          {effectiveCanPip && (
             <button
               type="button"
               onClick={() => {
                 setOpenMenu('none');
-                void togglePip();
+                handleTogglePip();
               }}
               className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/8"
             >
@@ -3634,8 +3843,8 @@ export function UnifiedPlayerView({
               onClick={() => {
                 setSelectedAudioId(track.id);
                 setOpenMenu('none');
-                if (engine === 'mpv') {
-                  void getDesktopShell()?.mpv.selectAudio(track.id).catch(() => {});
+                if (isEmbeddedNative) {
+                  void getEmbeddedNativePlayer()?.api.selectAudio(track.id).catch(() => {});
                 } else {
                   void avPlayerRef.current?.selectAudio(track.id).catch(() => {});
                 }
@@ -3664,8 +3873,9 @@ export function UnifiedPlayerView({
             onClick={() => {
               setSelectedSubId(-1);
               setOpenMenu('none');
-              if (engine === 'mpv') {
-                void getDesktopShell()?.mpv.selectSub(-1).catch(() => {});
+              if (isEmbeddedNative) {
+                setNativeSubText('');
+                void getEmbeddedNativePlayer()?.api.selectSub(-1).catch(() => {});
               } else if (engine === 'wasm') {
                 avPlayerRef.current?.setSubtitleEnable(false);
               }
@@ -3686,8 +3896,15 @@ export function UnifiedPlayerView({
               onClick={() => {
                 setSelectedSubId(track.id);
                 setOpenMenu('none');
-                if (engine === 'mpv') {
-                  void getDesktopShell()?.mpv.selectSub(track.id).catch(() => {});
+                if (engine === 'ios-native') {
+                  if (track.id >= IOS_EXTERNAL_SUB_ID_BASE) {
+                    setNativeSubText('');
+                    void getEmbeddedNativePlayer()?.api.selectSub(-1).catch(() => {});
+                  } else {
+                    void getEmbeddedNativePlayer()?.api.selectSub(track.id).catch(() => {});
+                  }
+                } else if (engine === 'mpv') {
+                  void getEmbeddedNativePlayer()?.api.selectSub(track.id).catch(() => {});
                 } else if (engine === 'wasm') {
                   avPlayerRef.current?.setSubtitleEnable(true);
                   void avPlayerRef.current?.selectSubtitle(track.id).catch(() => {});
@@ -3997,11 +4214,11 @@ export function UnifiedPlayerView({
               <MoreHorizontal className="h-4 w-4" strokeWidth={1.75} />
             </button>
 
-            {canPip && (
+            {effectiveCanPip && (
               <button
                 type="button"
-                onClick={() => void togglePip()}
-                title={isPip ? '退出画中画' : '画中画小窗置顶（带弹幕）'}
+                onClick={handleTogglePip}
+                title={isPip ? '退出画中画' : '画中画小窗置顶'}
                 aria-label={isPip ? '退出画中画' : '画中画'}
                 className={`hidden h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors sm:inline-flex ${
                   isPip

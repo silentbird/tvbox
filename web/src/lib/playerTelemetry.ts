@@ -5,6 +5,7 @@ export type TelemetrySpeedSource =
   | 'mpegts'
   | 'wasm'
   | 'mpv'
+  | 'ios-native'
   | 'decoded'
   | 'buffered'
   | 'none';
@@ -88,6 +89,7 @@ export interface EvaluateTelemetryInput {
   paused: boolean;
   stallDurationSec: number;
   networkStateLabel: string;
+  decodeLabelOverride?: string;
   speedHistoryBps: number[];
 }
 
@@ -109,17 +111,23 @@ export function evaluateTelemetry(input: EvaluateTelemetryInput): PlayerTelemetr
     paused,
     stallDurationSec,
     networkStateLabel,
+    decodeLabelOverride,
     speedHistoryBps,
   } = input;
 
   const isWasm = engine === 'wasm';
   const isMpv = engine === 'mpv';
+  const isIosNative = engine === 'ios-native';
 
-  const decodeLabel = isMpv
-    ? 'libmpv 硬解'
-    : isWasm
-      ? 'WebCodecs + WASM'
-      : '浏览器原生直解';
+  const decodeLabel =
+    decodeLabelOverride ||
+    (isMpv
+      ? 'libmpv 硬解'
+      : isIosNative
+        ? 'VideoToolbox 硬解'
+        : isWasm
+          ? 'WebCodecs + WASM'
+          : '浏览器原生直解');
 
   const hasDecodeDrop =
     !loading &&

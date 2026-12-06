@@ -6,7 +6,7 @@ import {
   useDirectPlayExtension,
 } from '../lib/directPlayExtension';
 import { copyTextToClipboard, isAndroidDevice, isIosDevice } from '../lib/mobile';
-import { openNativeServerSettings } from '../lib/nativeShellBridge';
+import { openNativeServerSettings, triggerCheckAppUpdate } from '../lib/nativeShellBridge';
 
 export function DirectPlayExtensionSection() {
   const { installed, version, needsUpdate, latestVersion, nativeShell, extensionSupported, recheck } =
@@ -66,14 +66,24 @@ export function DirectPlayExtensionSection() {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void openNativeServerSettings()}
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
-          >
-            <Settings2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-            客户端服务器设置
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => triggerCheckAppUpdate()}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/12 px-3.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20"
+            >
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              检查更新
+            </button>
+            <button
+              type="button"
+              onClick={() => void openNativeServerSettings()}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
+            >
+              <Settings2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              客户端服务器设置
+            </button>
+          </div>
         </div>
       </section>
     );

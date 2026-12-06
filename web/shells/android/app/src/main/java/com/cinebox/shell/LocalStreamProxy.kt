@@ -12,9 +12,12 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
 import java.net.URLDecoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -47,6 +50,14 @@ class LocalStreamProxy(
     @Volatile
     private var listenPort: Int = 0
 
+    private val lanRunning = AtomicBoolean(false)
+
+    @Volatile
+    private var lanServerSocket: ServerSocket? = null
+
+    @Volatile
+    private var lanListenPort: Int = 0
+
     @Volatile
     private var cachedClientConfigHash: Int = 0
 
@@ -76,6 +87,34 @@ class LocalStreamProxy(
         }
         serverSocket = null
         listenPort = 0
+        stopLanRelay()
+    }
+
+    @Synchronized
+    fun startLanRelay(): Int {
+        if (lanRunning.get() && lanListenPort > 0 && lanServerSocket?.isClosed == false) {
+            return lanListenPort
+        }
+        val socket = ServerSocket(0, 64, InetAddress.getByName("0.0.0.0"))
+        lanServerSocket = socket
+        lanListenPort = socket.localPort
+        lanRunning.set(true)
+
+        scope.launch {
+            acceptLanLoop(socket)
+        }
+        return lanListenPort
+    }
+
+    @Synchronized
+    fun stopLanRelay() {
+        lanRunning.set(false)
+        try {
+            lanServerSocket?.close()
+        } catch (_: Exception) {
+        }
+        lanServerSocket = null
+        lanListenPort = 0
     }
 
     fun getPort(): Int {
@@ -89,10 +128,42 @@ class LocalStreamProxy(
 
     fun registerRule(url: String, headers: Map<String, String> = emptyMap()): String {
         val port = getPort()
+        val token = storeRule(url, headers)
+        return "http://127.0.0.1:$port/stream?id=$token"
+    }
+
+    fun registerLanRule(url: String, headers: Map<String, String> = emptyMap()): String? {
+        val lanIp = getLocalWiFiIPv4Address() ?: return null
+        val port = try {
+            startLanRelay()
+        } catch (_: Exception) {
+            return null
+        }
+        if (port <= 0) return null
+        val token = storeRule(url, headers)
+        val ext = inferStreamExtension(url)
+        return "http://$lanIp:$port/stream/$token.$ext"
+    }
+
+    fun unwrapLocalRule(urlString: String): StreamRule? {
+        return try {
+            val uri = URI(urlString)
+            val host = uri.host?.lowercase() ?: return null
+            if (host != "127.0.0.1" && host != "localhost") return null
+            val rawTarget = (uri.rawPath ?: "") + (uri.rawQuery?.let { "?$it" } ?: "")
+            val (path, query) = splitPathAndQuery(rawTarget)
+            val token = extractStreamToken(path, query) ?: return null
+            rules[token]
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun storeRule(url: String, headers: Map<String, String>): String {
         pruneOldRulesIfNeeded()
         val token = UUID.randomUUID().toString().replace("-", "").substring(0, 16)
         rules[token] = StreamRule(url = url.trim(), headers = headers.toMap())
-        return "http://127.0.0.1:$port/stream?id=$token"
+        return token
     }
 
     fun getRule(token: String): StreamRule? = rules[token]
@@ -133,6 +204,19 @@ class LocalStreamProxy(
                 }
             } catch (_: IOException) {
                 if (!running.get()) break
+            }
+        }
+    }
+
+    private fun acceptLanLoop(server: ServerSocket) {
+        while (lanRunning.get() && !server.isClosed) {
+            try {
+                val clientSocket = server.accept()
+                scope.launch {
+                    handleClient(clientSocket)
+                }
+            } catch (_: IOException) {
+                if (!lanRunning.get()) break
             }
         }
     }
@@ -178,7 +262,7 @@ class LocalStreamProxy(
                 return
             }
 
-            if (path != "/stream") {
+            if (path != "/stream" && !path.startsWith("/stream/")) {
                 writeSimpleResponse(output, 404, "Not Found", "Unknown route")
                 return
             }
@@ -188,7 +272,7 @@ class LocalStreamProxy(
                 return
             }
 
-            val token = query["id"]
+            val token = extractStreamToken(path, query)
             if (token.isNullOrBlank()) {
                 writeSimpleResponse(output, 400, "Bad Request", "Missing stream id")
                 return
@@ -258,6 +342,19 @@ class LocalStreamProxy(
             call.execute().use { resp ->
                 val statusCode = resp.code
                 val statusMsg = resp.message.ifBlank { defaultReasonPhrase(statusCode) }
+                val finalUrl = resp.request.url.toString()
+                val ctLower = resp.header("Content-Type")?.lowercase() ?: ""
+                val isHls = ctLower.contains("mpegurl") ||
+                    ctLower.contains("x-mpegurl") ||
+                    finalUrl.substringBefore('?').lowercase().endsWith(".m3u8")
+
+                if (method == "GET" && statusCode == 200 && isHls && rule.headers.isNotEmpty()) {
+                    val rawText = resp.body?.string() ?: ""
+                    val rewritten = rewriteHlsPlaylist(rawText, finalUrl, rule.headers, clientHeaders["host"])
+                    val ct = resp.header("Content-Type") ?: "application/vnd.apple.mpegurl; charset=utf-8"
+                    writeSimpleResponse(output, statusCode, statusMsg, rewritten, ct)
+                    return
+                }
 
                 val headerBuilder = StringBuilder(512)
                 headerBuilder.append("HTTP/1.1 ").append(statusCode).append(' ').append(statusMsg).append("\r\n")
@@ -402,8 +499,129 @@ class LocalStreamProxy(
         else -> "Status"
     }
 
+    private fun rewriteHlsPlaylist(
+        rawText: String,
+        baseUrl: String,
+        headers: Map<String, String>,
+        requestHost: String?
+    ): String {
+        val hostPrefix = if (!requestHost.isNullOrBlank() && !requestHost.contains("/") && !requestHost.contains(" ")) {
+            "http://${requestHost.trim()}"
+        } else {
+            "http://127.0.0.1:${getPort()}"
+        }
+        val baseUri = try {
+            URI(baseUrl)
+        } catch (_: Exception) {
+            return rawText
+        }
+        val uriRegex = Regex("""URI="([^"]+)"""")
+
+        fun registerForHost(targetUrl: String): String {
+            val token = storeRule(targetUrl, headers)
+            return if (hostPrefix.startsWith("http://127.0.0.1:") || hostPrefix.startsWith("http://localhost:")) {
+                "$hostPrefix/stream?id=$token"
+            } else {
+                "$hostPrefix/stream/$token.${inferStreamExtension(targetUrl)}"
+            }
+        }
+
+        return rawText.lines().joinToString("\n") { rawLine ->
+            val trimmed = rawLine.trim()
+            when {
+                trimmed.isEmpty() -> rawLine
+                trimmed.startsWith("#") -> {
+                    if (trimmed.contains("URI=\"")) {
+                        uriRegex.replace(rawLine) { m ->
+                            val rawUri = m.groupValues[1]
+                            val resolved = try {
+                                baseUri.resolve(rawUri).toString()
+                            } catch (_: Exception) {
+                                rawUri
+                            }
+                            if (resolved.startsWith("http://") || resolved.startsWith("https://")) {
+                                """URI="${registerForHost(resolved)}""""
+                            } else {
+                                m.value
+                            }
+                        }
+                    } else {
+                        rawLine
+                    }
+                }
+                else -> {
+                    val resolved = try {
+                        baseUri.resolve(trimmed).toString()
+                    } catch (_: Exception) {
+                        trimmed
+                    }
+                    if (resolved.startsWith("http://") || resolved.startsWith("https://")) {
+                        registerForHost(resolved)
+                    } else {
+                        rawLine
+                    }
+                }
+            }
+        }
+    }
+
     companion object {
         private const val STREAM_BUFFER_SIZE = 64 * 1024
         private const val MAX_RULES = 256
+
+        fun extractStreamToken(path: String, query: Map<String, String>): String? {
+            if (path == "/stream") {
+                return query["id"]?.takeIf { it.isNotBlank() }
+            }
+            if (path.startsWith("/stream/")) {
+                val suffix = path.removePrefix("/stream/")
+                val token = suffix.substringBefore('.')
+                return token.takeIf { it.isNotBlank() }
+            }
+            return null
+        }
+
+        fun inferStreamExtension(url: String): String {
+            val lower = url.substringBefore('?').lowercase()
+            return when {
+                lower.contains(".m3u8") || lower.contains("m3u8") -> "m3u8"
+                lower.endsWith(".mkv") -> "mkv"
+                lower.endsWith(".ts") -> "ts"
+                lower.endsWith(".flv") -> "flv"
+                lower.endsWith(".webm") -> "webm"
+                lower.endsWith(".mov") -> "mov"
+                else -> "mp4"
+            }
+        }
+
+        fun getLocalWiFiIPv4Address(): String? {
+            return try {
+                var preferred: String? = null
+                var fallback: String? = null
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+                while (interfaces.hasMoreElements()) {
+                    val nif = interfaces.nextElement()
+                    if (!nif.isUp || nif.isLoopback) continue
+                    val name = nif.name.lowercase()
+                    val addrs = nif.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (name.startsWith("wlan") || name.startsWith("eth")) {
+                                preferred = ip
+                                break
+                            } else if (fallback == null) {
+                                fallback = ip
+                            }
+                        }
+                    }
+                    if (preferred != null) break
+                }
+                preferred ?: fallback
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 }

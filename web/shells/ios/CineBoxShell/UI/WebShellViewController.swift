@@ -10,6 +10,8 @@ final class WebShellViewController: UIViewController {
     private let configStore: ServerConfigStore
     private let networkResilience: NetworkResilience
     private let localStreamProxy: LocalStreamProxy
+    private let dlnaCastManager: DlnaCastManager
+    private var embeddedPlayer: EmbeddedShellPlayerController!
 
     private var webView: WKWebView!
     private var currentLoadedUrl: String?
@@ -39,6 +41,7 @@ final class WebShellViewController: UIViewController {
         self.configStore = configStore
         self.networkResilience = networkResilience
         self.localStreamProxy = localStreamProxy
+        self.dlnaCastManager = DlnaCastManager(localStreamProxy: localStreamProxy)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -67,6 +70,7 @@ final class WebShellViewController: UIViewController {
         view.backgroundColor = UIColor(red: 0.043, green: 0.051, blue: 0.071, alpha: 1)
 
         setupWebView()
+        setupEmbeddedPlayer()
         setupOverlays()
         setupFloatingButton()
 
@@ -78,6 +82,11 @@ final class WebShellViewController: UIViewController {
         )
 
         connectBestEndpoint()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        embeddedPlayer?.handleHostContainerLayout()
     }
 
     deinit {
@@ -113,8 +122,9 @@ final class WebShellViewController: UIViewController {
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.isOpaque = false
-        wv.backgroundColor = UIColor(red: 0.043, green: 0.051, blue: 0.071, alpha: 1)
-        wv.scrollView.backgroundColor = UIColor(red: 0.043, green: 0.051, blue: 0.071, alpha: 1)
+        wv.backgroundColor = .clear
+        wv.scrollView.backgroundColor = .clear
+        wv.scrollView.delegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .automatic
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
@@ -141,16 +151,50 @@ final class WebShellViewController: UIViewController {
         self.webView = wv
     }
 
+    private func setupEmbeddedPlayer() {
+        let controller = EmbeddedShellPlayerController(
+            localProxy: localStreamProxy,
+            configStore: configStore
+        ) { [weak self] type, payload in
+            self?.dispatchEmbeddedPlayerEvent(type: type, payload: payload)
+        }
+        self.embeddedPlayer = controller
+        view.insertSubview(controller.hostView, belowSubview: webView)
+    }
+
+    private func dispatchEmbeddedPlayerEvent(type: String, payload: Any) {
+        let envelope: [String: Any] = ["type": type, "payload": payload]
+        guard JSONSerialization.isValidJSONObject(envelope),
+              let data = try? JSONSerialization.data(withJSONObject: envelope),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let js = "if (window.__CINEBOX_IOS_PLAYER_DISPATCH__) { window.__CINEBOX_IOS_PLAYER_DISPATCH__(\(json)); }"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     private func buildBridgeBootstrapJs() -> String {
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            ?? "1.0.0"
         let isPadFlag = UIDevice.current.userInterfaceIdiom == .pad ? "true" : "false"
         let hasKsPlayer = ShellEngineKind.isKSPlayerAvailable ? "true" : "false"
         let proxyBase = localStreamProxy.getBaseUrl()
         return """
         (function() {
-          if (window.__CINEBOX_IOS__ && typeof window.__CINEBOX_IOS__.setWebFullscreen === 'function') {
+          if (window.__CINEBOX_IOS__ && window.__CINEBOX_IOS__.dlna && window.__CINEBOX_IOS__.player && typeof window.__CINEBOX_IOS__.openExternalUrl === 'function') {
             window.__CINEBOX_IOS__.localProxyBaseUrl = '\(proxyBase)';
             return;
           }
+          var playerListeners = new Set();
+          window.__CINEBOX_IOS_PLAYER_DISPATCH__ = function(ev) {
+            if (!ev || typeof ev !== 'object') return;
+            playerListeners.forEach(function(cb) {
+              try {
+                cb(ev);
+              } catch (_) {}
+            });
+          };
           function callNative(action, payload) {
             var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.bridgeHandlerName);
             if (!handler || typeof handler.postMessage !== 'function') {
@@ -159,7 +203,7 @@ final class WebShellViewController: UIViewController {
             return handler.postMessage({ action: action, payload: payload || {} });
           }
           var bridge = {
-            version: '1.0.0',
+            version: '\(appVersion)',
             platform: 'ios',
             isPad: \(isPadFlag),
             hasKsPlayer: \(hasKsPlayer),
@@ -184,11 +228,106 @@ final class WebShellViewController: UIViewController {
               var obj = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
               return callNative('openExternalPlayer', obj);
             },
+            openExternalUrl: function(url) {
+              return callNative('openExternalUrl', { url: String(url || '') });
+            },
             openServerSettings: function() {
               return callNative('openServerSettings', {});
             },
             setWebFullscreen: function(enabled) {
               return callNative('setWebFullscreen', { enabled: Boolean(enabled) });
+            },
+            player: {
+              load: function(opts) {
+                var o = opts || {};
+                return callNative('playerLoad', {
+                  url: String(o.url || ''),
+                  headers: o.headers || {},
+                  startSec: (typeof o.startSec === 'number' && isFinite(o.startSec)) ? o.startSec : 0,
+                  title: typeof o.title === 'string' ? o.title : ''
+                });
+              },
+              stop: function() {
+                return callNative('playerStop', {});
+              },
+              play: function() {
+                return callNative('playerPlay', {});
+              },
+              pause: function() {
+                return callNative('playerPause', {});
+              },
+              seek: function(sec) {
+                return callNative('playerSeek', { sec: Number(sec) || 0 });
+              },
+              setVolume: function(vol01) {
+                var clamped = Math.max(0, Math.min(1, Number(vol01)));
+                return callNative('playerSetVolume', { vol01: isFinite(clamped) ? clamped : 1 });
+              },
+              setMuted: function(muted) {
+                return callNative('playerSetMuted', { muted: Boolean(muted) });
+              },
+              setRate: function(rate) {
+                var val = Number(rate);
+                return callNative('playerSetRate', { rate: (isFinite(val) && val > 0) ? val : 1.0 });
+              },
+              setFitMode: function(mode) {
+                var m = (mode === 'cover' || mode === 'fill') ? mode : 'contain';
+                return callNative('playerSetFitMode', { mode: m });
+              },
+              selectAudio: function(id) {
+                return callNative('playerSelectAudio', { id: Number(id) || 0 });
+              },
+              selectSub: function(id) {
+                return callNative('playerSelectSub', { id: Number(id) || 0 });
+              },
+              setBounds: function(rect) {
+                var r = rect || {};
+                return callNative('playerSetBounds', {
+                  x: Number(r.x) || 0,
+                  y: Number(r.y) || 0,
+                  width: Math.max(0, Number(r.width) || 0),
+                  height: Math.max(0, Number(r.height) || 0),
+                  dpr: Number(r.dpr) || window.devicePixelRatio || 1,
+                  visible: Boolean(r.visible),
+                  isFixed: Boolean(r.isFixed),
+                  rotationDeg: Number(r.rotationDeg) || 0
+                });
+              },
+              togglePiP: function() {
+                return callNative('playerTogglePiP', {});
+              },
+              onEvent: function(cb) {
+                if (typeof cb !== 'function') return function() {};
+                playerListeners.add(cb);
+                return function() { playerListeners.delete(cb); };
+              }
+            },
+            dlna: {
+              discover: function(timeoutMs) {
+                return callNative('dlnaDiscover', { timeoutMs: Number(timeoutMs) || 3000 });
+              },
+              cast: function(payload) {
+                var obj = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
+                return callNative('dlnaCast', obj);
+              },
+              play: function(deviceId) {
+                return callNative('dlnaPlay', { deviceId: String(deviceId || '') });
+              },
+              pause: function(deviceId) {
+                return callNative('dlnaPause', { deviceId: String(deviceId || '') });
+              },
+              stop: function(deviceId) {
+                return callNative('dlnaStop', { deviceId: String(deviceId || '') });
+              },
+              seek: function(deviceId, positionSec) {
+                return callNative('dlnaSeek', { deviceId: String(deviceId || ''), positionSec: Number(positionSec) || 0 });
+              },
+              setVolume: function(deviceId, volume) {
+                return callNative('dlnaSetVolume', { deviceId: String(deviceId || ''), volume: Number(volume) || 0 });
+              },
+              getState: function(deviceId) {
+                return callNative('dlnaGetState', { deviceId: String(deviceId || '') });
+              }
             }
           };
           try {
@@ -409,6 +548,7 @@ final class WebShellViewController: UIViewController {
     }
 
     private func loadServerUrl(_ rawUrl: String) {
+        embeddedPlayer?.stop()
         let normalized = ServerConfigStore.normalizeUrl(rawUrl)
         guard let url = URL(string: normalized) else {
             showErrorOverlay(title: "无效的服务器地址", detail: "请检查地址格式：\(rawUrl)")
@@ -423,6 +563,7 @@ final class WebShellViewController: UIViewController {
     }
 
     private func showErrorOverlay(title: String, detail: String, showSwitchButton: Bool = true) {
+        embeddedPlayer?.stop()
         loadingOverlay.isHidden = true
         loadingSpinner.stopAnimating()
         errorTitleLabel.text = title
@@ -451,12 +592,14 @@ final class WebShellViewController: UIViewController {
     }
 
     func openServerSettings() {
+        embeddedPlayer?.setTemporarilySuppressed(true)
         let settingsView = ServerSettingsView(
             configStore: configStore,
             networkResilience: networkResilience,
             localStreamProxy: localStreamProxy,
             onApply: { [weak self] forcedUrl in
                 self?.dismiss(animated: true) {
+                    self?.embeddedPlayer?.setTemporarilySuppressed(false)
                     if let forcedUrl, !forcedUrl.isEmpty {
                         self?.loadServerUrl(forcedUrl)
                     } else {
@@ -465,11 +608,14 @@ final class WebShellViewController: UIViewController {
                 }
             },
             onDismiss: { [weak self] in
-                self?.dismiss(animated: true)
+                self?.dismiss(animated: true) {
+                    self?.embeddedPlayer?.setTemporarilySuppressed(false)
+                }
             }
         )
         let host = UIHostingController(rootView: settingsView)
         host.modalPresentationStyle = .pageSheet
+        host.presentationController?.delegate = self
         present(host, animated: true)
     }
 
@@ -558,6 +704,16 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
                 replyHandler(ok, nil)
             }
 
+        case "openExternalUrl":
+            let rawUrl = (payload["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let targetUrl = URL(string: rawUrl), !rawUrl.isEmpty else {
+                replyHandler(false, "Invalid external URL")
+                return
+            }
+            UIApplication.shared.open(targetUrl) { ok in
+                replyHandler(ok, nil)
+            }
+
         case "openServerSettings":
             openServerSettings()
             replyHandler(true, nil)
@@ -566,6 +722,181 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
             let enabled = (payload["enabled"] as? Bool) ?? false
             applyWebFullscreen(enabled)
             replyHandler(true, nil)
+
+        case "playerLoad":
+            let url = (payload["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let startSec = (payload["startSec"] as? NSNumber)?.doubleValue ?? 0
+            let title = payload["title"] as? String
+            var headers: [String: String] = [:]
+            if let rawHeaders = payload["headers"] as? [String: Any] {
+                for (k, v) in rawHeaders {
+                    let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let val = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !key.isEmpty && !val.isEmpty { headers[key] = val }
+                }
+            }
+            embeddedPlayer.load(url: url, headers: headers, startSec: startSec, title: title)
+            replyHandler(true, nil)
+
+        case "playerStop":
+            embeddedPlayer.stop()
+            replyHandler(true, nil)
+
+        case "playerPlay":
+            embeddedPlayer.play()
+            replyHandler(true, nil)
+
+        case "playerPause":
+            embeddedPlayer.pause()
+            replyHandler(true, nil)
+
+        case "playerSeek":
+            let sec = (payload["sec"] as? NSNumber)?.doubleValue ?? 0
+            embeddedPlayer.seek(to: sec)
+            replyHandler(true, nil)
+
+        case "playerSetVolume":
+            let vol = (payload["vol01"] as? NSNumber)?.floatValue ?? 1.0
+            embeddedPlayer.setVolume(vol)
+            replyHandler(true, nil)
+
+        case "playerSetMuted":
+            let muted = (payload["muted"] as? Bool) ?? false
+            embeddedPlayer.setMuted(muted)
+            replyHandler(true, nil)
+
+        case "playerSetRate":
+            let rate = (payload["rate"] as? NSNumber)?.floatValue ?? 1.0
+            embeddedPlayer.setRate(rate)
+            replyHandler(true, nil)
+
+        case "playerSetFitMode":
+            let mode = (payload["mode"] as? String) ?? "contain"
+            embeddedPlayer.setFitMode(mode)
+            replyHandler(true, nil)
+
+        case "playerSelectAudio":
+            let id = (payload["id"] as? NSNumber)?.intValue ?? 0
+            embeddedPlayer.selectAudio(id: id)
+            replyHandler(true, nil)
+
+        case "playerSelectSub":
+            let id = (payload["id"] as? NSNumber)?.intValue ?? 0
+            embeddedPlayer.selectSub(id: id)
+            replyHandler(true, nil)
+
+        case "playerSetBounds":
+            let bounds = EmbeddedPlayerBounds.parse(from: payload)
+            embeddedPlayer.setBounds(bounds, scrollOffset: webView.scrollView.contentOffset)
+            replyHandler(true, nil)
+
+        case "playerTogglePiP":
+            let ok = embeddedPlayer.togglePiP()
+            replyHandler(ok, nil)
+
+        case "dlnaDiscover":
+            let timeoutMs = (payload["timeoutMs"] as? Int)
+                ?? (payload["timeoutMs"] as? Double).map(Int.init)
+                ?? 3000
+            let manager = dlnaCastManager
+            Task {
+                let devices = await manager.discover(timeoutMs: timeoutMs)
+                let dicts = devices.map { $0.toDictionary() }
+                replyHandler(["ok": true, "devices": dicts], nil)
+            }
+
+        case "dlnaCast":
+            let deviceId = (payload["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let url = (payload["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title = (payload["title"] as? String) ?? ""
+            let positionSec = (payload["positionSec"] as? Double)
+                ?? (payload["positionSec"] as? Int).map(Double.init)
+                ?? 0
+            let forceProxy = (payload["forceProxy"] as? Bool) ?? false
+            var headers: [String: String] = [:]
+            if let rawHeaders = payload["headers"] as? [String: Any] {
+                for (k, v) in rawHeaders {
+                    let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let val = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !key.isEmpty && !val.isEmpty { headers[key] = val }
+                }
+            }
+            guard !deviceId.isEmpty, !url.isEmpty else {
+                replyHandler(["ok": false, "error": "缺少投屏设备或播放地址"], nil)
+                return
+            }
+            let manager = dlnaCastManager
+            Task {
+                let res = await manager.cast(
+                    deviceId: deviceId,
+                    url: url,
+                    headers: headers,
+                    title: title,
+                    positionSec: positionSec,
+                    forceProxy: forceProxy
+                )
+                var out: [String: Any] = ["ok": res.ok, "proxyMode": res.proxyMode]
+                if let castUrl = res.castUrl { out["castUrl"] = castUrl }
+                if let error = res.error { out["error"] = error }
+                replyHandler(out, nil)
+            }
+
+        case "dlnaPlay":
+            let deviceId = (payload["deviceId"] as? String) ?? ""
+            let manager = dlnaCastManager
+            Task {
+                let ok = await manager.play(deviceId: deviceId)
+                replyHandler(ok, nil)
+            }
+
+        case "dlnaPause":
+            let deviceId = (payload["deviceId"] as? String) ?? ""
+            let manager = dlnaCastManager
+            Task {
+                let ok = await manager.pause(deviceId: deviceId)
+                replyHandler(ok, nil)
+            }
+
+        case "dlnaStop":
+            let deviceId = (payload["deviceId"] as? String) ?? ""
+            let manager = dlnaCastManager
+            Task {
+                let ok = await manager.stop(deviceId: deviceId)
+                replyHandler(ok, nil)
+            }
+
+        case "dlnaSeek":
+            let deviceId = (payload["deviceId"] as? String) ?? ""
+            let sec = (payload["positionSec"] as? Int)
+                ?? (payload["positionSec"] as? Double).map(Int.init)
+                ?? 0
+            let manager = dlnaCastManager
+            Task {
+                let ok = await manager.seek(deviceId: deviceId, positionSec: sec)
+                replyHandler(ok, nil)
+            }
+
+        case "dlnaSetVolume":
+            let deviceId = (payload["deviceId"] as? String) ?? ""
+            let vol = (payload["volume"] as? Int)
+                ?? (payload["volume"] as? Double).map(Int.init)
+                ?? 50
+            let manager = dlnaCastManager
+            Task {
+                let ok = await manager.setVolume(deviceId: deviceId, volume: vol)
+                replyHandler(ok, nil)
+            }
+
+        case "dlnaGetState":
+            let deviceId = (payload["deviceId"] as? String) ?? ""
+            let manager = dlnaCastManager
+            Task {
+                if let snapshot = await manager.getState(deviceId: deviceId) {
+                    replyHandler(snapshot.toDictionary(), nil)
+                } else {
+                    replyHandler(NSNull(), nil)
+                }
+            }
 
         default:
             replyHandler(nil, "Unknown bridge action: \(action)")
@@ -576,6 +907,10 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
 // MARK: - WKNavigationDelegate & WKUIDelegate
 
 extension WebShellViewController: WKNavigationDelegate, WKUIDelegate {
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        embeddedPlayer?.stop()
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         webView.evaluateJavaScript(buildBridgeBootstrapJs(), completionHandler: nil)
     }
@@ -642,5 +977,19 @@ extension WebShellViewController: WKNavigationDelegate, WKUIDelegate {
             }
         }
         return nil
+    }
+}
+
+// MARK: - UIScrollViewDelegate & Presentation Delegate
+
+extension WebShellViewController: UIScrollViewDelegate {
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        embeddedPlayer?.syncScrollOffset(scrollView.contentOffset)
+    }
+}
+
+extension WebShellViewController: UIAdaptivePresentationControllerDelegate {
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        embeddedPlayer?.setTemporarilySuppressed(false)
     }
 }

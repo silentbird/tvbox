@@ -1,10 +1,12 @@
 (function () {
-  if (window.__CINEBOX_DESKTOP__ && window.__CINEBOX_DESKTOP__.version === '1.0.0') {
+  var APP_VERSION = '__APP_VERSION__';
+  if (window.__CINEBOX_DESKTOP__ && window.__CINEBOX_DESKTOP__.updater) {
     return;
   }
 
   var LOCAL_PROXY_BASE_URL = '__LOCAL_PROXY_BASE_URL__';
   var listeners = new Set();
+  var updaterListeners = new Set();
 
   function tauriInvoke(cmd, args) {
     var invoker =
@@ -53,6 +55,15 @@
           console.error('[CineBox Desktop] mpv event listener error:', err);
         }
       }
+    });
+  };
+
+  window.__CINEBOX_DESKTOP_UPDATER_DISPATCH__ = function (ev) {
+    if (!ev || typeof ev !== 'object') return;
+    updaterListeners.forEach(function (cb) {
+      try {
+        cb(ev);
+      } catch (_) {}
     });
   };
 
@@ -156,6 +167,44 @@
     return tauriInvoke('open_server_settings', {});
   }
 
+  function openExternalUrl(url) {
+    return tauriInvoke('updater_open_external_url', { url: String(url || '') }).then(function () {
+      return true;
+    });
+  }
+
+  var updaterApi = {
+    startDownload: function (opts) {
+      var o = opts || {};
+      return tauriInvoke('updater_start_download', {
+        url: String(o.url || ''),
+        fileName: typeof o.fileName === 'string' && o.fileName ? o.fileName : null,
+      }).then(function () {
+        return true;
+      });
+    },
+    cancelDownload: function () {
+      return tauriInvoke('updater_cancel_download', {}).then(function () {
+        return true;
+      });
+    },
+    installDownloaded: function () {
+      setMpvStageActive(false);
+      return tauriInvoke('updater_install_and_restart', {}).then(function () {
+        return true;
+      });
+    },
+    onEvent: function (cb) {
+      if (typeof cb !== 'function') {
+        return function () {};
+      }
+      updaterListeners.add(cb);
+      return function () {
+        updaterListeners.delete(cb);
+      };
+    },
+  };
+
   // Global desktop shortcut: Ctrl+Shift+, or F9 opens built-in server/decoder settings
   window.addEventListener(
     'keydown',
@@ -178,11 +227,13 @@
 
   Object.defineProperty(window, '__CINEBOX_DESKTOP__', {
     value: Object.freeze({
-      version: '1.0.0',
+      version: APP_VERSION,
       platform: 'windows',
       localProxyBaseUrl: LOCAL_PROXY_BASE_URL,
       registerRule: registerRule,
       mpv: Object.freeze(mpvApi),
+      updater: Object.freeze(updaterApi),
+      openExternalUrl: openExternalUrl,
       openServerSettings: openServerSettings,
     }),
     writable: false,
