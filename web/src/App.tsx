@@ -39,8 +39,8 @@ const LiveDualStudioPage = lazyWithRetry(() =>
 const LiveMultiPage = lazyWithRetry(() =>
   import('./pages/LiveMultiPage').then(m => ({ default: m.LiveMultiPage })),
 );
-const LiveIptvPlaceholderPage = lazyWithRetry(() =>
-  import('./pages/LiveIptvPlaceholderPage').then(m => ({ default: m.LiveIptvPlaceholderPage })),
+const LiveIptvPage = lazyWithRetry(() =>
+  import('./pages/LiveIptvPage').then(m => ({ default: m.LiveIptvPage })),
 );
 
 function RouteFallback() {
@@ -87,7 +87,7 @@ function AppShell() {
             <Route path="/live/watch/:platform/:roomId" element={<LiveWatchPage />} />
             <Route path="/live/studio" element={<LiveDualStudioPage />} />
             <Route path="/live/multi" element={<LiveMultiPage />} />
-            <Route path="/live/iptv" element={<LiveIptvPlaceholderPage />} />
+            <Route path="/live/iptv" element={<LiveIptvPage />} />
             <Route path="/history" element={<HistoryPage />} />
             <Route path="/favorites" element={<FavoritesPage />} />
             <Route path="/settings" element={<SettingsPage />} />

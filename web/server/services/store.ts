@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_EPG_URLS } from './live/epg.js';
+import { buildDefaultIptvSettings } from './live/iptvPresets.js';
+import type { IptvSettings, IptvSourceConfig, IptvSourceType } from './live/iptvTypes.js';
 import type {
   LiveDualPreset,
   LiveFavoriteItem,
@@ -116,6 +119,95 @@ function normalizeLiveSettings(raw: Partial<LiveSettings> | undefined): LiveSett
   };
 }
 
+function isValidIptvSourceType(v: unknown): v is IptvSourceType {
+  return v === 'm3u' || v === 'txt' || v === 'tvbox_lives' || v === 'inline';
+}
+
+function sanitizeIptvSources(raw: unknown): IptvSourceConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: IptvSourceConfig[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Partial<IptvSourceConfig>;
+    const type: IptvSourceType = isValidIptvSourceType(s.type) ? s.type : 'm3u';
+    const url = typeof s.url === 'string' ? s.url.trim().slice(0, 2048) : '';
+    const content = typeof s.content === 'string' ? s.content.slice(0, 2_000_000) : undefined;
+    if (type !== 'inline' && !/^https?:\/\//i.test(url)) continue;
+    if (type === 'inline' && !content?.trim()) continue;
+    const id =
+      typeof s.id === 'string' && s.id.trim()
+        ? s.id.trim().slice(0, 64)
+        : `iptv_${crypto.createHash('md5').update(url || content || String(out.length)).digest('hex').slice(0, 10)}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const headers: Record<string, string> = {};
+    if (s.headers && typeof s.headers === 'object') {
+      for (const [k, v] of Object.entries(s.headers)) {
+        if (typeof v === 'string' && k.trim() && v.trim()) {
+          headers[k.trim().slice(0, 64)] = v.trim().slice(0, 512);
+        }
+      }
+    }
+    out.push({
+      id,
+      name:
+        typeof s.name === 'string' && s.name.trim()
+          ? s.name.trim().slice(0, 80)
+          : url || '自定义 IPTV 源',
+      type,
+      url: url || `inline://${id}`,
+      ...(content !== undefined ? { content } : {}),
+      ...(typeof s.epgUrl === 'string' && /^https?:\/\//i.test(s.epgUrl.trim())
+        ? { epgUrl: s.epgUrl.trim().slice(0, 1024) }
+        : {}),
+      enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
+      ...(typeof s.ua === 'string' && s.ua.trim() ? { ua: s.ua.trim().slice(0, 256) } : {}),
+      ...(typeof s.referer === 'string' && s.referer.trim()
+        ? { referer: s.referer.trim().slice(0, 512) }
+        : {}),
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(typeof s.presetId === 'string' && s.presetId.trim() ? { presetId: s.presetId.trim() } : {}),
+      ...(typeof s.repoUrl === 'string' && /^https?:\/\//i.test(s.repoUrl.trim())
+        ? { repoUrl: s.repoUrl.trim() }
+        : {}),
+      ...(typeof s.starsLabel === 'string' && s.starsLabel.trim()
+        ? { starsLabel: s.starsLabel.trim().slice(0, 32) }
+        : {}),
+      ...(typeof s.builtin === 'boolean' ? { builtin: s.builtin } : {}),
+    });
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+
+function normalizeIptvSettings(raw: Partial<IptvSettings> | undefined): IptvSettings {
+  if (!raw || typeof raw !== 'object') {
+    return buildDefaultIptvSettings();
+  }
+  const hasExplicitSources = Array.isArray(raw.sources);
+  const sources = hasExplicitSources
+    ? sanitizeIptvSources(raw.sources)
+    : buildDefaultIptvSettings().sources;
+  const epgUrls = Array.isArray(raw.epgUrls)
+    ? Array.from(
+        new Set(
+          raw.epgUrls
+            .filter((u): u is string => typeof u === 'string')
+            .map(u => u.trim())
+            .filter(u => /^https?:\/\//i.test(u)),
+        ),
+      ).slice(0, 10)
+    : [...DEFAULT_EPG_URLS];
+  return {
+    sources,
+    epgUrls: epgUrls.length > 0 ? epgUrls : [...DEFAULT_EPG_URLS],
+    autoSyncTvboxLives:
+      typeof raw.autoSyncTvboxLives === 'boolean' ? raw.autoSyncTvboxLives : true,
+    hideIpv6: typeof raw.hideIpv6 === 'boolean' ? raw.hideIpv6 : false,
+  };
+}
+
 function sanitizeLiveFavorites(raw: unknown): LiveFavoriteItem[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -205,6 +297,7 @@ const DEFAULT_STATE: StoredState = {
   liveDualPresets: [],
   liveMultiPresets: [],
   liveSettings: { ...DEFAULT_LIVE_SETTINGS },
+  iptvSettings: buildDefaultIptvSettings(),
 };
 
 function normalizeJarBridgeSettings(
@@ -594,7 +687,7 @@ function sanitizeSubscriptions(raw: unknown): SubscriptionSource[] {
       lastError: typeof s.lastError === 'string' ? s.lastError : null,
     });
   }
-  return out.slice(0, 50);
+  return out.slice(0, 80);
 }
 
 class StoreService {
@@ -678,6 +771,7 @@ class StoreService {
         liveDualPresets: sanitizeLiveDualPresets(parsed.liveDualPresets),
         liveMultiPresets: sanitizeLiveMultiPresets(parsed.liveMultiPresets),
         liveSettings: normalizeLiveSettings(parsed.liveSettings),
+        iptvSettings: normalizeIptvSettings(parsed.iptvSettings),
       };
     } catch (err) {
       console.warn('[store] 读取 state.json 失败，使用默认状态:', err);
@@ -815,7 +909,7 @@ class StoreService {
     if (existingIdx >= 0) {
       this.state.subscriptions[existingIdx] = record;
     } else {
-      this.state.subscriptions = [...this.state.subscriptions, record].slice(0, 50);
+      this.state.subscriptions = [...this.state.subscriptions, record].slice(0, 80);
     }
     if (trimmedUrl) {
       this.state.apiHistory = [trimmedUrl, ...this.state.apiHistory.filter(u => u !== trimmedUrl)].slice(0, 30);
@@ -1356,6 +1450,7 @@ class StoreService {
         liveDualPresets: sanitizeLiveDualPresets(incomingRaw.liveDualPresets),
         liveMultiPresets: sanitizeLiveMultiPresets(incomingRaw.liveMultiPresets),
         liveSettings: normalizeLiveSettings(incomingRaw.liveSettings),
+        iptvSettings: normalizeIptvSettings(incomingRaw.iptvSettings),
       };
     } else {
       // merge: 保留现有数据，按 ID 合并（保留更新时间较新的记录）
@@ -1492,6 +1587,19 @@ class StoreService {
           ...incomingRaw.liveSettings,
         });
       }
+      if (incomingRaw.iptvSettings) {
+        const incomingIptv = normalizeIptvSettings(incomingRaw.iptvSettings);
+        const existingUrls = new Set(this.state.iptvSettings.sources.map(s => s.url.toLowerCase()));
+        const mergedSources = [
+          ...this.state.iptvSettings.sources,
+          ...incomingIptv.sources.filter(s => !existingUrls.has(s.url.toLowerCase())),
+        ].slice(0, 40);
+        this.state.iptvSettings = normalizeIptvSettings({
+          ...this.state.iptvSettings,
+          ...incomingIptv,
+          sources: mergedSources,
+        });
+      }
     }
 
     this.save();
@@ -1620,6 +1728,76 @@ class StoreService {
     });
     this.save();
     return this.getLiveSettings();
+  }
+
+  getIptvSettings(): IptvSettings {
+    return {
+      ...this.state.iptvSettings,
+      sources: this.state.iptvSettings.sources.map(s => ({
+        ...s,
+        ...(s.headers ? { headers: { ...s.headers } } : {}),
+      })),
+      epgUrls: [...this.state.iptvSettings.epgUrls],
+    };
+  }
+
+  updateIptvSettings(patch: Partial<IptvSettings>): IptvSettings {
+    this.state.iptvSettings = normalizeIptvSettings({
+      ...this.state.iptvSettings,
+      ...patch,
+    });
+    this.save();
+    return this.getIptvSettings();
+  }
+
+  upsertIptvSource(
+    input: Partial<IptvSourceConfig> & { name: string; type?: IptvSourceType; url?: string },
+  ): IptvSourceConfig {
+    const type: IptvSourceType = isValidIptvSourceType(input.type) ? input.type : 'm3u';
+    const id =
+      input.id?.trim() ||
+      input.presetId?.trim() ||
+      `iptv_${crypto.randomBytes(6).toString('hex')}`;
+    const existing = this.state.iptvSettings.sources.find(s => s.id === id);
+    const merged: IptvSourceConfig = {
+      ...(existing ?? {}),
+      ...input,
+      id,
+      type,
+      name: input.name.trim().slice(0, 80) || existing?.name || '自定义 IPTV 源',
+      url:
+        type === 'inline'
+          ? input.url?.trim() || existing?.url || `inline://${id}`
+          : (input.url ?? existing?.url ?? '').trim(),
+      enabled: typeof input.enabled === 'boolean' ? input.enabled : existing?.enabled ?? true,
+    };
+    const [sanitized] = sanitizeIptvSources([merged]);
+    if (!sanitized) {
+      throw new Error('IPTV 源地址或内容无效');
+    }
+    const others = this.state.iptvSettings.sources.filter(s => s.id !== sanitized.id);
+    const nextList = existing
+      ? this.state.iptvSettings.sources.map(s => (s.id === sanitized.id ? sanitized : s))
+      : [...others, sanitized];
+    this.state.iptvSettings = normalizeIptvSettings({
+      ...this.state.iptvSettings,
+      sources: nextList,
+    });
+    this.save();
+    return sanitized;
+  }
+
+  removeIptvSource(id: string): boolean {
+    const before = this.state.iptvSettings.sources.length;
+    this.state.iptvSettings = normalizeIptvSettings({
+      ...this.state.iptvSettings,
+      sources: this.state.iptvSettings.sources.filter(s => s.id !== id),
+    });
+    if (this.state.iptvSettings.sources.length !== before) {
+      this.save();
+      return true;
+    }
+    return false;
   }
 }
 

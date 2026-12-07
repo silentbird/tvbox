@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -33,6 +41,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { IptvWatchSidebar } from '../components/live/IptvWatchSidebar';
 import { LiveDanmakuContent } from '../components/live/LiveDanmakuContent';
 import {
   LiveDanmakuOverlay,
@@ -111,6 +120,9 @@ export function LiveWatchPage() {
   const liveMediaSlotRef = useRef<HTMLDivElement | null>(null);
   const liveMediaHostRef = useRef<HTMLDivElement | null>(null);
   const chatListRef = useRef<HTMLDivElement | null>(null);
+  const chatContentRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
   const hudPopRootRef = useRef<HTMLDivElement | null>(null);
   const hudHideTimerRef = useRef<number | null>(null);
 
@@ -224,6 +236,10 @@ export function LiveWatchPage() {
 
     setMessages([]);
     setUnreadCount(0);
+    setScrollLocked(false);
+    scrollLockedRef.current = false;
+    stickToBottomRef.current = true;
+    lastScrollTopRef.current = 0;
     setExpandedScKey(null);
     recentTimestampsRef.current = [];
     setDanmakuRate(0);
@@ -240,9 +256,7 @@ export function LiveWatchPage() {
         const next = [...prev, ev];
         return next.length > 260 ? next.slice(-260) : next;
       });
-      const el = chatListRef.current;
-      const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 64;
-      if (scrollLockedRef.current || !nearBottom) {
+      if (scrollLockedRef.current || !stickToBottomRef.current) {
         setUnreadCount(c => c + 1);
       }
       danmakuOverlayRef.current?.push({
@@ -280,17 +294,12 @@ export function LiveWatchPage() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Auto-scroll chat list when unlocked and near bottom
-  useEffect(() => {
-    if (scrollLocked) return;
+  const scrollToBottomInstant = useCallback(() => {
     const el = chatListRef.current;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-    if (nearBottom) {
-      el.scrollTop = el.scrollHeight;
-      setUnreadCount(0);
-    }
-  }, [messages, scrollLocked, chatFilter, onlySc, blockedUsers]);
+    if (!el || el.clientHeight === 0) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
 
   // Close quality/line popover on outside pointerdown or Escape
   useEffect(() => {
@@ -370,6 +379,55 @@ export function LiveWatchPage() {
   const isWebFullscreen = webFs.active && !isFullscreen;
   const isAnyFullscreen = isFullscreen || webFs.active;
   const showWebFsChat = isWebFullscreen && !webFs.isRotated && webFsChatOpen;
+  const chatPanelMounted = (!theaterMode || showWebFsChat) && platform !== 'iptv';
+
+  // Keep chat list pinned to bottom synchronously on new messages / layout changes
+  useLayoutEffect(() => {
+    if (!chatPanelMounted) return;
+    const el = chatListRef.current;
+    if (!el || el.clientHeight === 0) return;
+    if (!scrollLocked && stickToBottomRef.current) {
+      scrollToBottomInstant();
+      setUnreadCount(0);
+    } else {
+      const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (gap <= 24) {
+        stickToBottomRef.current = true;
+        if (!scrollLocked) setUnreadCount(0);
+      }
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, [
+    chatPanelMounted,
+    messages,
+    scrollLocked,
+    chatFilter,
+    onlySc,
+    blockedUsers,
+    compactChat,
+    showTimestamps,
+    expandedScKey,
+    scrollToBottomInstant,
+  ]);
+
+  // Keep pinned when container or content resizes (pinned SC bar, images, window resize)
+  useEffect(() => {
+    if (!chatPanelMounted || typeof ResizeObserver === 'undefined') return;
+    const listEl = chatListRef.current;
+    const contentEl = chatContentRef.current;
+    if (!listEl) return;
+    const ro = new ResizeObserver(() => {
+      if (listEl.clientHeight === 0) return;
+      if (!scrollLockedRef.current && stickToBottomRef.current) {
+        scrollToBottomInstant();
+      } else {
+        lastScrollTopRef.current = listEl.scrollTop;
+      }
+    });
+    ro.observe(listEl);
+    if (contentEl) ro.observe(contentEl);
+    return () => ro.disconnect();
+  }, [chatPanelMounted, scrollToBottomInstant]);
   const effectiveStageStyle = useMemo<CSSProperties | undefined>(() => {
     if (!isWebFullscreen) return undefined;
     if (webFs.isRotated) return webFs.stageStyle;
@@ -596,12 +654,13 @@ export function LiveWatchPage() {
   const danmakuConnected = danmakuStatus.includes('已连接');
   const effectiveHudVisible = hudVisible || pinnedHud;
 
-  const jumpToBottom = () => {
+  const jumpToBottom = useCallback(() => {
+    stickToBottomRef.current = true;
+    scrollLockedRef.current = false;
     setScrollLocked(false);
     setUnreadCount(0);
-    const el = chatListRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  };
+    scrollToBottomInstant();
+  }, [scrollToBottomInstant]);
 
   return (
     <LiveShell
@@ -609,8 +668,8 @@ export function LiveWatchPage() {
       leftSlot={
         <button
           type="button"
-          onClick={() => navigate('/live')}
-          title="返回直播大厅"
+          onClick={() => navigate(platform === 'iptv' ? '/live/iptv' : '/live')}
+          title={platform === 'iptv' ? '返回 IPTV 频道页' : '返回直播大厅'}
           className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#171a24] px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/15 hover:bg-[#202433] hover:text-white"
         >
           <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -633,11 +692,15 @@ export function LiveWatchPage() {
           <button
             type="button"
             onClick={() => {
-              assignDualSlot('a', currentRef);
+              assignDualSlot(platform === 'iptv' ? 'b' : 'a', currentRef);
               navigate('/live/studio');
             }}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#171a24] px-2.5 text-xs text-[#67c2ff] transition-colors hover:border-white/15 hover:bg-[#202433]"
-            title="作为 A 路进入双房合并"
+            title={
+              platform === 'iptv'
+                ? '作为 B 路高清主画面进入双房合并'
+                : '作为 A 路进入双房合并'
+            }
           >
             <PictureInPicture2 className="h-3.5 w-3.5" strokeWidth={1.6} />
             <span className="hidden sm:inline">双房合并</span>
@@ -726,8 +789,10 @@ export function LiveWatchPage() {
                     muted={muted}
                     volume={volume / 100}
                     paused={paused}
+                    autoFallbackTimeoutMs={platform === 'iptv' ? 8000 : 0}
                     label={resolved?.anchorName}
                     onStateChange={state => setPlayerState(state)}
+                    onActiveSourceChange={idx => setSourceIdx(idx)}
                     onRequestRefreshSources={() => void refetch()}
                   />
                 )}
@@ -1398,7 +1463,7 @@ export function LiveWatchPage() {
           </div>
         </section>
 
-        {/* 右侧：重构后的导播级实时弹幕面板（支持窗口内全屏态右侧展开停靠） */}
+        {/* 右侧：IPTV 显示节目单与快捷换台，网络直播显示导播级实时弹幕面板 */}
         {(!theaterMode || showWebFsChat) && (
           <aside
             className={
@@ -1407,6 +1472,14 @@ export function LiveWatchPage() {
                 : 'flex h-[calc(100dvh-390px)] min-h-[280px] flex-col overflow-hidden bg-[#0f1117] lg:h-full lg:min-h-0'
             }
           >
+            {platform === 'iptv' ? (
+              <IptvWatchSidebar
+                channelId={resolved?.roomId || roomId}
+                showCloseButton={showWebFsChat}
+                onClose={() => setWebFsChatOpen(false)}
+              />
+            ) : (
+              <>
             {/* 弹幕顶栏：连接状态 + 弹幕速率 + 外观/收起 */}
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] px-3 py-2.5">
               <div className="flex min-w-0 items-center gap-2">
@@ -1521,15 +1594,27 @@ export function LiveWatchPage() {
                 ref={chatListRef}
                 onScroll={e => {
                   const el = e.currentTarget;
-                  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-                  if (nearBottom) {
-                    setUnreadCount(0);
+                  if (el.clientHeight === 0) return;
+                  const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+                  const prevTop = lastScrollTopRef.current;
+                  lastScrollTopRef.current = el.scrollTop;
+                  if (gap <= 24) {
+                    stickToBottomRef.current = true;
+                    if (!scrollLockedRef.current) {
+                      setUnreadCount(0);
+                    }
+                  } else if (el.scrollTop < prevTop - 1) {
+                    stickToBottomRef.current = false;
                   }
                 }}
-                className={`flex flex-1 flex-col overflow-y-auto px-2 py-2 ${
-                  compactChat ? 'gap-0' : 'gap-0.5'
-                }`}
+                className="min-h-0 flex-1 overflow-y-auto"
               >
+                <div
+                  ref={chatContentRef}
+                  className={`flex min-h-full flex-col px-2 py-2 ${
+                    compactChat ? 'gap-0' : 'gap-0.5'
+                  }`}
+                >
                 {visibleMessages.length === 0 ? (
                   <div className="my-auto px-4 text-center text-xs text-zinc-500">
                     {chatFilter.trim()
@@ -1633,6 +1718,7 @@ export function LiveWatchPage() {
                     );
                   })
                 )}
+                </div>
               </div>
 
               {unreadCount > 0 && (
@@ -1678,15 +1764,11 @@ export function LiveWatchPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      setScrollLocked(v => {
-                        const next = !v;
-                        if (!next) {
-                          setUnreadCount(0);
-                          const el = chatListRef.current;
-                          if (el) el.scrollTop = el.scrollHeight;
-                        }
-                        return next;
-                      });
+                      if (scrollLocked) {
+                        jumpToBottom();
+                      } else {
+                        setScrollLocked(true);
+                      }
                     }}
                     className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors ${
                       scrollLocked
@@ -1723,6 +1805,8 @@ export function LiveWatchPage() {
                   <button
                     type="button"
                     onClick={() => {
+                      stickToBottomRef.current = true;
+                      lastScrollTopRef.current = 0;
                       setMessages([]);
                       setUnreadCount(0);
                       setExpandedScKey(null);
@@ -1755,6 +1839,8 @@ export function LiveWatchPage() {
                 </span>
               </div>
             </div>
+              </>
+            )}
           </aside>
         )}
       </div>

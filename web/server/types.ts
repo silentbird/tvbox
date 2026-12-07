@@ -1,3 +1,4 @@
+import type { IptvSettings } from './services/live/iptvTypes.js';
 import type {
   LiveDualPreset,
   LiveFavoriteItem,
@@ -552,6 +553,7 @@ export interface StoredState {
   liveDualPresets: LiveDualPreset[];
   liveMultiPresets: LiveMultiPreset[];
   liveSettings: LiveSettings;
+  iptvSettings: IptvSettings;
 }
 
 export interface ConfigSnapshot {

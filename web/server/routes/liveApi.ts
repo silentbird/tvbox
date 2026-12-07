@@ -6,6 +6,8 @@ import {
 } from '../services/live/auth.js';
 import { liveDanmakuHub } from '../services/live/danmakuHub.js';
 import { fetchProxiedEmojiImage, normalizeAllowedEmojiUrl } from '../services/live/emoji.js';
+import { iptvService } from '../services/live/iptv.js';
+import type { IptvSourceConfig } from '../services/live/iptvTypes.js';
 import {
   checkFavoritesStatus,
   getLiveRecommend,
@@ -391,4 +393,160 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
       }
     },
   );
+
+  // ==================== IPTV 电视直播源 & EPG 接口 ====================
+
+  app.get('/api/iptv/presets', async () => ({
+    presets: iptvService.getPresets(),
+  }));
+
+  app.get('/api/iptv/sources', async () => iptvService.getSourcesWithRuntime());
+
+  app.post('/api/iptv/sources', async (req, reply) => {
+    const body = (req.body ?? {}) as Partial<IptvSourceConfig> & { presetId?: string };
+    try {
+      let payload: Partial<IptvSourceConfig> & { name: string };
+      if (body.presetId) {
+        const preset = iptvService.getPresets().find(p => p.id === body.presetId);
+        if (!preset) {
+          reply.code(404).send({ error: '未找到指定预设直播源' });
+          return;
+        }
+        payload = {
+          id: preset.id,
+          name: preset.name,
+          type: preset.type,
+          url: preset.url,
+          content: preset.content,
+          epgUrl: preset.epgUrl,
+          enabled: true,
+          presetId: preset.id,
+          repoUrl: preset.repoUrl,
+          starsLabel: preset.starsLabel,
+          builtin: true,
+        };
+      } else {
+        const type =
+          body.type === 'txt' || body.type === 'inline' || body.type === 'tvbox_lives'
+            ? body.type
+            : 'm3u';
+        if (type === 'inline' && !body.content?.trim()) {
+          reply.code(400).send({ error: '请粘贴 M3U、TVBox TXT 或 TVBox 配置 JSON 内容' });
+          return;
+        }
+        if (type !== 'inline' && !body.url?.trim()) {
+          reply.code(400).send({ error: '请填写有效的 http/https 订阅地址' });
+          return;
+        }
+        payload = {
+          id: body.id,
+          name: (body.name || '').trim() || body.url?.trim() || '自定义 IPTV 源',
+          type,
+          url: body.url?.trim() || '',
+          content: body.content,
+          epgUrl: body.epgUrl?.trim() || undefined,
+          ua: body.ua?.trim() || undefined,
+          referer: body.referer?.trim() || undefined,
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
+        };
+      }
+      const item = store.upsertIptvSource(payload);
+      iptvService.onSettingsChanged();
+      await iptvService.refresh({ sourceId: item.id });
+      return { item, ...iptvService.getSourcesWithRuntime() };
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : '添加 IPTV 源失败' });
+    }
+  });
+
+  app.patch<{ Params: { id: string } }>('/api/iptv/sources/:id', async (req, reply) => {
+    const id = decodeURIComponent(req.params.id);
+    const existing = store.getIptvSettings().sources.find(s => s.id === id);
+    if (!existing) {
+      reply.code(404).send({ error: '未找到指定 IPTV 源' });
+      return;
+    }
+    const body = (req.body ?? {}) as Partial<IptvSourceConfig>;
+    try {
+      const updated = store.upsertIptvSource({
+        ...existing,
+        ...body,
+        id: existing.id,
+        name: typeof body.name === 'string' && body.name.trim() ? body.name : existing.name,
+      });
+      iptvService.onSettingsChanged();
+      if (updated.enabled && (!existing.enabled || body.url !== undefined || body.content !== undefined)) {
+        await iptvService.refresh({ sourceId: updated.id });
+      }
+      return { item: updated, ...iptvService.getSourcesWithRuntime() };
+    } catch (err) {
+      reply.code(400).send({ error: err instanceof Error ? err.message : '更新 IPTV 源失败' });
+    }
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/iptv/sources/:id', async req => {
+    const id = decodeURIComponent(req.params.id);
+    store.removeIptvSource(id);
+    iptvService.onSettingsChanged();
+    return { ok: true, ...iptvService.getSourcesWithRuntime() };
+  });
+
+  app.post('/api/iptv/settings', async req => {
+    const body = (req.body ?? {}) as {
+      epgUrls?: string[];
+      autoSyncTvboxLives?: boolean;
+      hideIpv6?: boolean;
+    };
+    const patch: Record<string, unknown> = {};
+    if (Array.isArray(body.epgUrls)) patch.epgUrls = body.epgUrls;
+    if (typeof body.autoSyncTvboxLives === 'boolean') {
+      patch.autoSyncTvboxLives = body.autoSyncTvboxLives;
+    }
+    if (typeof body.hideIpv6 === 'boolean') patch.hideIpv6 = body.hideIpv6;
+    store.updateIptvSettings(patch);
+    iptvService.onSettingsChanged();
+    if (Array.isArray(body.epgUrls) || body.autoSyncTvboxLives !== undefined) {
+      await iptvService.refresh({ forceEpg: Array.isArray(body.epgUrls) });
+    }
+    return iptvService.getSourcesWithRuntime();
+  });
+
+  app.post('/api/iptv/refresh', async req => {
+    const body = (req.body ?? {}) as { sourceId?: string; forceEpg?: boolean };
+    await iptvService.refresh({
+      sourceId: body.sourceId,
+      forceEpg: body.forceEpg ?? true,
+    });
+    return iptvService.getSourcesWithRuntime();
+  });
+
+  app.get<{
+    Querystring: {
+      group?: string;
+      q?: string;
+      httpsOnly?: string;
+      hideIpv6?: string;
+      favoritesOnly?: string;
+    };
+  }>('/api/iptv/channels', async req => {
+    const hideIpv6 =
+      req.query.hideIpv6 === '1' ? true : req.query.hideIpv6 === '0' ? false : undefined;
+    return iptvService.getChannels({
+      group: req.query.group,
+      q: req.query.q,
+      httpsOnly: req.query.httpsOnly === '1',
+      hideIpv6,
+      favoritesOnly: req.query.favoritesOnly === '1',
+    });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/iptv/channels/:id/epg', async (req, reply) => {
+    const id = decodeURIComponent(req.params.id);
+    const data = await iptvService.getChannelEpg(id);
+    if (!data.channel) {
+      reply.code(404).send({ error: '未找到该 IPTV 频道' });
+      return;
+    }
+    return data;
+  });
 }

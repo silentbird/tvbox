@@ -20,6 +20,7 @@ import { jsSpiderManager, runJsSpider } from './jsSpider.js';
 import { runPythonSpider } from './pythonSpider.js';
 import { parseQuarkSharePayload, quarkPanService } from './quarkPan.js';
 import { store } from './store.js';
+import { tryParseLooseJson } from './tvboxDecode.js';
 import { xbpqCategory, xbpqDetail, xbpqHome, xbpqPlay, xbpqSearch } from './xbpq.js';
 
 const DYNAMIC_HOST_PREFIX = 'js2p://_WEB_';
@@ -225,7 +226,13 @@ class SpiderService {
       throw new Error(`站点接口请求失败 (HTTP ${res.status})`);
     }
     const text = await res.text();
-    return JSON.parse(text) as Record<string, unknown>;
+    try {
+      return JSON.parse(text) as Record<string, unknown>;
+    } catch (err) {
+      const loose = tryParseLooseJson(text);
+      if (loose) return loose;
+      throw err;
+    }
   }
 
   private async fetchRemoteSpider(
@@ -246,7 +253,13 @@ class SpiderService {
       throw new Error(`远程爬虫接口请求失败 (HTTP ${res.status})`);
     }
     const text = await res.text();
-    return JSON.parse(text) as Record<string, unknown>;
+    try {
+      return JSON.parse(text) as Record<string, unknown>;
+    } catch (err) {
+      const loose = tryParseLooseJson(text);
+      if (loose) return loose;
+      throw err;
+    }
   }
 
   private normalizePlayResult(

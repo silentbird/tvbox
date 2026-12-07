@@ -1,8 +1,201 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import zlib from 'node:zlib';
 
 export const BROWSER_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 export const OKHTTP_UA = 'okhttp/3.15';
+
+export interface ParsedTvboxLiveItem {
+  name: string;
+  url: string;
+  epgUrl?: string;
+  ua?: string;
+  headers?: Record<string, string>;
+}
+
+export interface FallbackFetchResult {
+  ok: boolean;
+  status: number;
+  buf: Buffer;
+  finalUrl: string;
+  headers: Record<string, string>;
+}
+
+function isIpLiteral(hostname: string): boolean {
+  const clean = hostname.replace(/^\[|\]$/g, '');
+  return net.isIP(clean) !== 0;
+}
+
+function decompressHttpBody(buf: Buffer, encoding?: string): Buffer {
+  const enc = (encoding || '').toLowerCase().trim();
+  if (!enc || enc === 'identity') return buf;
+  try {
+    if (enc.includes('gzip')) return zlib.gunzipSync(buf);
+    if (enc.includes('br')) return zlib.brotliDecompressSync(buf);
+    if (enc.includes('deflate')) return zlib.inflateSync(buf);
+  } catch {
+    // fallback to raw buffer if upstream header lies about encoding
+  }
+  return buf;
+}
+
+function requestWithIpv4(
+  urlStr: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  redirectsLeft = 5,
+): Promise<FallbackFetchResult> {
+  return new Promise((resolve, reject) => {
+    let target: URL;
+    try {
+      target = new URL(urlStr);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const isHttps = target.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const reqHeaders: Record<string, string> = {
+      'Accept-Encoding': 'gzip, deflate, br',
+      ...headers,
+    };
+
+    let settled = false;
+    const finishErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+    const finishOk = (result: FallbackFetchResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const req = lib.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port || undefined,
+        path: `${target.pathname}${target.search}`,
+        method: 'GET',
+        headers: reqHeaders,
+        family: 4,
+      },
+      res => {
+        const status = res.statusCode ?? 0;
+        const location = res.headers.location;
+        if (
+          location &&
+          redirectsLeft > 0 &&
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)
+        ) {
+          res.resume();
+          const nextUrl = new URL(location, target).toString();
+          clearTimeout(timer);
+          settled = true;
+          requestWithIpv4(nextUrl, headers, timeoutMs, redirectsLeft - 1).then(resolve, reject);
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        res.on('data', chunk => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on('end', () => {
+          const rawBuf = Buffer.concat(chunks);
+          const contentEncoding =
+            typeof res.headers['content-encoding'] === 'string'
+              ? res.headers['content-encoding']
+              : undefined;
+          const buf = decompressHttpBody(rawBuf, contentEncoding);
+          const flatHeaders: Record<string, string> = {};
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === 'string') flatHeaders[k.toLowerCase()] = v;
+            else if (Array.isArray(v)) flatHeaders[k.toLowerCase()] = v.join(', ');
+          }
+          finishOk({
+            ok: status >= 200 && status < 300,
+            status,
+            buf,
+            finalUrl: target.toString(),
+            headers: flatHeaders,
+          });
+        });
+        res.on('error', finishErr);
+      },
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`请求超时 (${timeoutMs}ms)`));
+    }, timeoutMs);
+
+    req.on('error', finishErr);
+    req.end();
+  });
+}
+
+/**
+ * 带 IPv4 回退的 HTTP GET：
+ * 优先使用 Node fetch；当网络层异常（如 Cloudflare 双栈域名走 IPv6 触发 TLS Connection reset）
+ * 且目标主机为域名时，自动使用 family: 4 重试，避免影响 IPv6-only 站点。
+ */
+export async function fetchBufferWithIpv4Fallback(
+  urlStr: string,
+  options: {
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+  } = {},
+): Promise<FallbackFetchResult> {
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const headers = options.headers ?? {};
+
+  try {
+    const res = await fetch(urlStr, {
+      headers,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const buf = Buffer.from(await res.arrayBuffer());
+    const flatHeaders: Record<string, string> = {};
+    res.headers.forEach((v, k) => {
+      flatHeaders[k.toLowerCase()] = v;
+    });
+    return {
+      ok: res.ok,
+      status: res.status,
+      buf,
+      finalUrl: res.url || urlStr,
+      headers: flatHeaders,
+    };
+  } catch (primaryErr) {
+    let shouldFallbackIpv4 = false;
+    try {
+      const u = new URL(urlStr);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && !isIpLiteral(u.hostname)) {
+        shouldFallbackIpv4 = true;
+      }
+    } catch {
+      shouldFallbackIpv4 = false;
+    }
+
+    if (!shouldFallbackIpv4) {
+      throw primaryErr;
+    }
+
+    try {
+      return await requestWithIpv4(urlStr, headers, timeoutMs);
+    } catch {
+      throw primaryErr;
+    }
+  }
+}
 
 export interface ParsedTvboxUrl {
   /** 去掉 ;pk; 后缀的原始地址 */
@@ -55,7 +248,13 @@ export async function fetchAuthSafe(
     headers?: Record<string, string>;
     timeoutMs?: number;
   } = {},
-): Promise<{ res: Response; buf: Buffer; text: string; finalUrl: string; pk?: string }> {
+): Promise<{
+  res: { ok: boolean; status: number };
+  buf: Buffer;
+  text: string;
+  finalUrl: string;
+  pk?: string;
+}> {
   const parsed = parseTvboxUrl(rawUrl);
   const headers: Record<string, string> = {
     'User-Agent': options.ua ?? BROWSER_UA,
@@ -65,18 +264,16 @@ export async function fetchAuthSafe(
     headers.Authorization = parsed.authorization;
   }
 
-  const res = await fetch(parsed.fetchUrl, {
+  const fetched = await fetchBufferWithIpv4Fallback(parsed.fetchUrl, {
     headers,
-    redirect: 'follow',
-    signal: AbortSignal.timeout(options.timeoutMs ?? 25_000),
+    timeoutMs: options.timeoutMs ?? 25_000,
   });
-  const buf = Buffer.from(await res.arrayBuffer());
-  const text = buf.toString('utf8');
+  const text = fetched.buf.toString('utf8');
   return {
-    res,
-    buf,
+    res: { ok: fetched.ok, status: fetched.status },
+    buf: fetched.buf,
     text,
-    finalUrl: res.url || parsed.fetchUrl,
+    finalUrl: fetched.finalUrl || parsed.fetchUrl,
     pk: parsed.pk,
   };
 }
@@ -110,41 +307,179 @@ function rightPad(s: string, ch: string, len: number): string {
 }
 
 export function stripJsonComments(input: string): string {
-  // 去掉 TVBox 配置文件里常见的整行 // / # 注释与块注释，同时保留字符串 URL 里的 https://
-  return input
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n')
-    .map(line => {
-      const trimmed = line.trim();
-      if (trimmed.startsWith('//') || trimmed.startsWith('#')) {
-        return '';
+  // 去掉 TVBox 配置文件里常见的 // / /* */ 注释与整行 # 注释，同时保留字符串字面量内的 https:// 等内容
+  const source = input.replace(/^\uFEFF/, '');
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let lineStart = true;
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
       }
-      return line;
-    })
-    .join('\n')
-    .replace(/^\uFEFF/, '');
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      lineStart = false;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i++;
+      if (i < source.length && source[i] === '\n') {
+        out += '\n';
+        lineStart = true;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
+        if (source[i] === '\n') out += '\n';
+        i++;
+      }
+      i++; // skip '/'
+      continue;
+    }
+
+    if (lineStart && ch === '#') {
+      while (i < source.length && source[i] !== '\n') i++;
+      if (i < source.length && source[i] === '\n') {
+        out += '\n';
+        lineStart = true;
+      }
+      continue;
+    }
+
+    if (ch === '\n') {
+      lineStart = true;
+    } else if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+      lineStart = false;
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
+export function escapeControlCharsInJsonStrings(input: string, fixInvalidEscapes = false): string {
+  // 兼容部分 TVBox 配置与站点接口在字符串值内直接写裸换行/制表符（如 "优\n酷"、多行简介）及非法转义（如 \'）
+  let out = '';
+  let inString = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const code = ch.charCodeAt(0);
+
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '\\') {
+      const next = input[i + 1];
+      if (next === undefined) {
+        out += '\\\\';
+        continue;
+      }
+      if (next === '\r' || next === '\n') {
+        if (next === '\r' && input[i + 2] === '\n') i += 2;
+        else i += 1;
+        out += '\\n';
+        continue;
+      }
+      const isValidEscape =
+        next === '"' ||
+        next === '\\' ||
+        next === '/' ||
+        next === 'b' ||
+        next === 'f' ||
+        next === 'n' ||
+        next === 'r' ||
+        next === 't' ||
+        (next === 'u' && /^[0-9a-fA-F]{4}$/.test(input.slice(i + 2, i + 6)));
+      if (!fixInvalidEscapes || isValidEscape) {
+        out += ch + next;
+      } else {
+        out += '\\\\' + next;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      continue;
+    }
+
+    if (code < 0x20) {
+      if (ch === '\r') {
+        if (input[i + 1] === '\n') continue;
+        out += '\\r';
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\t') {
+        out += '\\t';
+      }
+      continue;
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
+function parseJsonObjectCandidate(raw: string): Record<string, unknown> | null {
+  if (!raw) return null;
+  const attempts = [
+    () => raw,
+    () => raw.replace(/,\s*([}\]])/g, '$1'),
+    () => escapeControlCharsInJsonStrings(raw, false).replace(/,\s*([}\]])/g, '$1'),
+    () => escapeControlCharsInJsonStrings(raw, true).replace(/,\s*([}\]])/g, '$1'),
+  ];
+  for (const build of attempts) {
+    try {
+      const val = JSON.parse(build());
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        return val as Record<string, unknown>;
+      }
+    } catch {
+      // try next strategy
+    }
+  }
+  return null;
 }
 
 export function tryParseLooseJson(input: string): Record<string, unknown> | null {
   const cleaned = stripJsonComments(input).trim();
   if (!cleaned) return null;
-  try {
-    const val = JSON.parse(cleaned);
-    return val && typeof val === 'object' && !Array.isArray(val)
-      ? (val as Record<string, unknown>)
-      : null;
-  } catch {
-    // 兼容部分 TVBox JSON 尾随逗号
-    try {
-      const noTrailingComma = cleaned.replace(/,\s*([}\]])/g, '$1');
-      const val = JSON.parse(noTrailingComma);
-      return val && typeof val === 'object' && !Array.isArray(val)
-        ? (val as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
+  const direct = parseJsonObjectCandidate(cleaned);
+  if (direct) return direct;
+
+  // 兼容免费托管空间在 JSON 前后注入的 HTML 广告片段（如 fh4u.org 尾部 <div>）
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace && (firstBrace > 0 || lastBrace < cleaned.length - 1)) {
+    return parseJsonObjectCandidate(cleaned.slice(firstBrace, lastBrace + 1));
   }
+  return null;
 }
 
 function tryDecodeBase64Stego(buf: Buffer): string | null {
@@ -326,6 +661,74 @@ export function resolveRelativeUrl(raw: string, baseUrl: string): string {
     }
   }
   return trimmed;
+}
+
+export function parseTvboxLivesList(raw: unknown, sourceUrl: string): ParsedTvboxLiveItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ParsedTvboxLiveItem[] = [];
+  const seen = new Set<string>();
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawUrl = typeof obj.url === 'string' ? obj.url.trim() : '';
+    if (rawUrl) {
+      const resolvedUrl =
+        rawUrl.startsWith('./') || rawUrl.startsWith('../') || rawUrl.startsWith('/')
+          ? resolveRelativeUrl(rawUrl, sourceUrl)
+          : rawUrl;
+      if (/^https?:\/\//i.test(resolvedUrl) && !seen.has(resolvedUrl)) {
+        seen.add(resolvedUrl);
+        const epgRaw = typeof obj.epg === 'string' ? obj.epg.trim() : '';
+        const epgUrl =
+          epgRaw && /^https?:\/\//i.test(epgRaw) && !epgRaw.includes('{') ? epgRaw : undefined;
+        let headers: Record<string, string> | undefined;
+        const rawHeaders = obj.header ?? obj.headers;
+        if (rawHeaders && typeof rawHeaders === 'object' && !Array.isArray(rawHeaders)) {
+          const collected: Record<string, string> = {};
+          for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>)) {
+            if (typeof v === 'string' && v.trim()) {
+              collected[k] = v.trim();
+            }
+          }
+          if (Object.keys(collected).length > 0) headers = collected;
+        }
+        out.push({
+          name: String(obj.name ?? obj.group ?? 'TVBox 直播源').trim().slice(0, 60) || 'TVBox 直播源',
+          url: resolvedUrl,
+          epgUrl,
+          ua: typeof obj.ua === 'string' && obj.ua.trim() ? obj.ua.trim().slice(0, 200) : undefined,
+          headers,
+        });
+      }
+      continue;
+    }
+
+    // Legacy TVBox lives format: { group: "redirect", channels: [{ name, urls: ["proxy://do=live&type=txt&ext=<base64>"] }] }
+    if (Array.isArray(obj.channels)) {
+      for (const ch of obj.channels as Array<Record<string, unknown>>) {
+        const urls = Array.isArray(ch?.urls) ? ch.urls : [];
+        for (const u of urls) {
+          if (typeof u !== 'string') continue;
+          const m = u.match(/[?&]ext=([^&]+)/i);
+          if (!m) continue;
+          try {
+            const decoded = Buffer.from(decodeURIComponent(m[1]), 'base64').toString('utf8').trim();
+            if (/^https?:\/\//i.test(decoded) && !seen.has(decoded)) {
+              seen.add(decoded);
+              out.push({
+                name: String(ch.name ?? obj.group ?? 'TVBox 直播源').trim().slice(0, 60) || 'TVBox 直播源',
+                url: decoded,
+              });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 
 export function normalizeEndpointKey(raw: string): string {

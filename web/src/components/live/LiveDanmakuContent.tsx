@@ -33,12 +33,11 @@ function EmojiImg({
         src={url}
         alt={alt}
         title={alt}
-        loading="lazy"
         decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className={`mt-1 block w-auto rounded object-contain select-none ${
-          compact ? 'max-h-10 max-w-[132px]' : 'max-h-12 max-w-[168px]'
+        className={`mt-1 block w-auto rounded object-contain object-left select-none ${
+          compact ? 'h-10 max-w-[132px]' : 'h-12 max-w-[168px]'
         }`}
       />
     );
@@ -50,7 +49,6 @@ function EmojiImg({
         src={url}
         alt={alt}
         title={alt}
-        loading="lazy"
         decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
@@ -64,7 +62,6 @@ function EmojiImg({
       src={url}
       alt={alt}
       title={alt}
-      loading="lazy"
       decoding="async"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}

@@ -1,4 +1,10 @@
 import type {
+  EpgProgram,
+  IptvChannel,
+  IptvChannelsResponse,
+  IptvPresetItem,
+  IptvSourceConfig,
+  IptvSourcesResponse,
   LiveCategoryItem,
   LiveDanmakuEvent,
   LiveDualPreset,
@@ -158,6 +164,85 @@ export const liveApi = {
       hasBilibiliCookie?: boolean;
       bilibiliCookieMasked?: string;
     }>(`/api/live/auth/bilibili/qr/poll?qrcodeKey=${encodeURIComponent(qrcodeKey)}`),
+
+  // ==================== IPTV ====================
+
+  getIptvPresets: () => liveRequest<{ presets: IptvPresetItem[] }>('/api/iptv/presets'),
+
+  getIptvSources: () => liveRequest<IptvSourcesResponse>('/api/iptv/sources'),
+
+  addIptvSource: (
+    payload:
+      | { presetId: string }
+      | {
+          id?: string;
+          name: string;
+          type: 'm3u' | 'txt' | 'tvbox_lives' | 'inline';
+          url?: string;
+          content?: string;
+          epgUrl?: string;
+          ua?: string;
+          referer?: string;
+          enabled?: boolean;
+        },
+  ) =>
+    liveRequest<{ item: IptvSourceConfig } & IptvSourcesResponse>('/api/iptv/sources', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateIptvSource: (id: string, patch: Partial<IptvSourceConfig>) =>
+    liveRequest<{ item: IptvSourceConfig } & IptvSourcesResponse>(
+      `/api/iptv/sources/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  removeIptvSource: (id: string) =>
+    liveRequest<{ ok: boolean } & IptvSourcesResponse>(
+      `/api/iptv/sources/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  updateIptvSettings: (patch: {
+    epgUrls?: string[];
+    autoSyncTvboxLives?: boolean;
+    hideIpv6?: boolean;
+  }) =>
+    liveRequest<IptvSourcesResponse>('/api/iptv/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+
+  refreshIptv: (payload?: { sourceId?: string; forceEpg?: boolean }) =>
+    liveRequest<IptvSourcesResponse>('/api/iptv/refresh', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  getIptvChannels: (params?: {
+    group?: string;
+    q?: string;
+    httpsOnly?: boolean;
+    hideIpv6?: boolean;
+    favoritesOnly?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.group) qs.set('group', params.group);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.httpsOnly) qs.set('httpsOnly', '1');
+    if (params?.hideIpv6 !== undefined) qs.set('hideIpv6', params.hideIpv6 ? '1' : '0');
+    if (params?.favoritesOnly) qs.set('favoritesOnly', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return liveRequest<IptvChannelsResponse>(`/api/iptv/channels${suffix}`);
+  },
+
+  getIptvChannelEpg: (channelId: string) =>
+    liveRequest<{ channel: IptvChannel; programs: EpgProgram[] }>(
+      `/api/iptv/channels/${encodeURIComponent(channelId)}/epg`,
+    ),
 };
 
 /** 订阅后端聚合的实时弹幕 SSE 流 */

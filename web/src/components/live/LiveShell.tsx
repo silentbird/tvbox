@@ -66,7 +66,6 @@ export function LiveShell({
             <NavLink to="/live/iptv" className={tabClass}>
               <Tv className="h-4 w-4 shrink-0" strokeWidth={1.5} />
               <span>电视 IPTV</span>
-              <span className="hidden font-mono text-[11px] text-zinc-500 md:inline">预留</span>
             </NavLink>
             </nav>
           </div>

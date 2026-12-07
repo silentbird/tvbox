@@ -9,6 +9,7 @@ import type {
   SubscriptionSource,
 } from '../types.js';
 import { catNodeRuntime } from './catnode.js';
+import type { DiscoveredTvboxLive } from './live/iptvTypes.js';
 import { store } from './store.js';
 import {
   decodeTvboxConfig,
@@ -18,6 +19,7 @@ import {
   isConfigCenterHTML,
   normalizeEndpointKey,
   OKHTTP_UA,
+  parseTvboxLivesList,
   resolveRelativeUrl,
   tryParseLooseJson,
 } from './tvboxDecode.js';
@@ -30,6 +32,7 @@ interface CachedSubscriptionPayload {
   syncedAt: number;
   sites: SiteBean[];
   parses: ParseBean[];
+  lives?: Array<{ name: string; url: string; epgUrl?: string; ua?: string }>;
   /** 若为多仓配置，记录仓内子链接列表 */
   repoUrls?: Array<{ name: string; url: string }>;
 }
@@ -460,6 +463,34 @@ class ConfigService {
     } else {
       this.sourceType = 'json';
     }
+  }
+
+  getDiscoveredLives(): DiscoveredTvboxLive[] {
+    const enabledIds = new Set(
+      store
+        .getSubscriptions()
+        .filter(s => s.enabled)
+        .map(s => s.id),
+    );
+    const out: DiscoveredTvboxLive[] = [];
+    const seen = new Set<string>();
+    for (const [subId, payload] of this.bySubscription.entries()) {
+      if (enabledIds.size > 0 && !enabledIds.has(subId)) continue;
+      if (!Array.isArray(payload.lives) || payload.lives.length === 0) continue;
+      for (const live of payload.lives) {
+        const key = live.url.trim().toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          name: live.name,
+          url: live.url,
+          epgUrl: live.epgUrl,
+          ua: live.ua,
+          subscriptionName: payload.name || payload.url,
+        });
+      }
+    }
+    return out;
   }
 
   getSites(): SiteBean[] {
@@ -915,6 +946,7 @@ class ConfigService {
     content: string,
     sourceUrl: string,
     sub: SubscriptionSource,
+    depth = 0,
   ): Promise<CachedSubscriptionPayload> {
     const parsed = tryParseLooseJson(content);
     if (!parsed) {
@@ -923,6 +955,9 @@ class ConfigService {
 
     // 1) 多仓格式: { urls: [{ name, url }] }
     if (Array.isArray(parsed.urls) && parsed.urls.length > 0 && !Array.isArray(parsed.sites)) {
+      if (depth >= 2) {
+        throw new Error('多仓嵌套层级过深');
+      }
       const repoUrls = (parsed.urls as Array<Record<string, unknown>>)
         .map(u => ({
           name: String(u.name ?? u.url ?? '').trim(),
@@ -932,20 +967,31 @@ class ConfigService {
       if (repoUrls.length === 0) {
         throw new Error('多仓配置中未找到有效子源链接');
       }
-      // 自动拉取多仓首个可用子源作为内容，同时保留全部子链接
-      const first = repoUrls[0];
-      const childFetched = await fetchTvboxResource(normalizeConfigUrl(first.url), 20_000);
-      const childDecoded = decodeTvboxConfig(childFetched.buf, childFetched.pk);
-      const childPayload = await this.parseJsonConfig(
-        childDecoded.text,
-        childFetched.finalUrl || first.url,
-        sub,
-      );
-      return {
-        ...childPayload,
-        sourceType: 'multi-repo',
-        repoUrls,
-      };
+      // 自动顺延尝试仓内子源，取首个可用子源作为内容，同时保留全部子链接
+      const maxAttempts = Math.min(repoUrls.length, 10);
+      let lastErr: unknown = null;
+      for (let i = 0; i < maxAttempts; i++) {
+        const candidate = repoUrls[i];
+        try {
+          const childFetched = await fetchTvboxResource(normalizeConfigUrl(candidate.url), 15_000);
+          const childDecoded = decodeTvboxConfig(childFetched.buf, childFetched.pk);
+          const childPayload = await this.parseJsonConfig(
+            childDecoded.text,
+            childFetched.finalUrl || candidate.url,
+            sub,
+            depth + 1,
+          );
+          return {
+            ...childPayload,
+            sourceType: 'multi-repo',
+            repoUrls,
+          };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      const reason = lastErr instanceof Error ? lastErr.message : String(lastErr ?? '未知错误');
+      throw new Error(`多仓前 ${maxAttempts} 条子源均加载失败（最后错误: ${reason}）`);
     }
 
     // 2) ConfigCenter full-config 格式: { video: { sites: [...] } }
@@ -989,6 +1035,7 @@ class ConfigService {
         syncedAt: Date.now(),
         sites: resolvedSites,
         parses: parseParsesList(parsed.parses ?? (videoObj as Record<string, unknown>).parses),
+        lives: parseTvboxLivesList(parsed.lives ?? (videoObj as Record<string, unknown>).lives, sourceUrl),
       };
     }
 
@@ -1045,6 +1092,7 @@ class ConfigService {
         syncedAt: Date.now(),
         sites: resolvedSites,
         parses: parseParsesList(parsed.parses),
+        lives: parseTvboxLivesList(parsed.lives, sourceUrl),
       };
     }
 

@@ -28,6 +28,7 @@ import {
   resolveHuyaRoom,
   searchHuyaRooms,
 } from './huya.js';
+import { iptvService } from './iptv.js';
 import type {
   LiveCategoryItem,
   LiveFavoriteItem,
@@ -111,6 +112,11 @@ export async function parseLiveInput(raw: string): Promise<{ platform: LivePlatf
   }
   if (/^\d+$/.test(text)) {
     return { platform: 'bilibili', roomId: text };
+  }
+  if (/^iptv:/i.test(text)) {
+    const channelId = text.slice(5).trim();
+    if (!channelId) throw new Error('请提供有效的 IPTV 频道标识');
+    return { platform: 'iptv', roomId: channelId };
   }
   // 支持直接粘贴抖音/各平台 App 复制的整段分享文案（自动提取其中的 http/https 链接）
   const embeddedUrl = text.match(/https?:\/\/[^\s"'<>]+/i)?.[0] || text;
@@ -328,8 +334,10 @@ export async function resolveLiveRoom(
       line: '0',
       sources: [{ url: parsed.href, type: kind, quality: 0, line: '直链' }],
     };
+  } else if (platform === 'iptv') {
+    resolved = await iptvService.resolveIptvRoom(roomId, line);
   } else {
-    throw new Error('IPTV 频道源接入将在下一阶段开放');
+    throw new Error('不支持的直播平台');
   }
 
   // 纯前端直连模式：不再创建服务端直播反代会话，直接返回源 CDN 地址与必需请求头（0 VPS 流量）
@@ -364,6 +372,8 @@ export async function getLiveRoomStatus(
     status = await getDouyuRoomStatus(roomId);
   } else if (platform === 'douyin') {
     status = await getDouyinRoomStatus(roomId, getDouyinCookie());
+  } else if (platform === 'iptv') {
+    status = await iptvService.getIptvRoomStatus(roomId);
   } else {
     status = {
       platform,
@@ -395,7 +405,8 @@ export async function checkFavoritesStatus(
       f.platform === 'bilibili' ||
       f.platform === 'huya' ||
       f.platform === 'douyu' ||
-      f.platform === 'douyin',
+      f.platform === 'douyin' ||
+      f.platform === 'iptv',
   );
   let cursor = 0;
   const concurrency = Math.min(5, Math.max(1, queue.length));

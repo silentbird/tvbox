@@ -170,6 +170,124 @@ export interface LiveSettingsResponse {
   defaultBaseBuffer: 3 | 5 | 8;
 }
 
+// ==================== IPTV Types ====================
+
+export type IptvSourceType = 'm3u' | 'txt' | 'tvbox_lives' | 'inline';
+
+export interface IptvSourceConfig {
+  id: string;
+  name: string;
+  type: IptvSourceType;
+  url: string;
+  content?: string;
+  epgUrl?: string;
+  enabled: boolean;
+  ua?: string;
+  referer?: string;
+  headers?: Record<string, string>;
+  presetId?: string;
+  repoUrl?: string;
+  starsLabel?: string;
+  builtin?: boolean;
+  channelCount?: number;
+  lastSyncAt?: number | null;
+  lastError?: string | null;
+}
+
+export interface IptvPresetItem {
+  id: string;
+  name: string;
+  description: string;
+  repo: string;
+  repoUrl: string;
+  starsLabel: string;
+  type: 'm3u' | 'txt' | 'inline';
+  url: string;
+  content?: string;
+  epgUrl?: string;
+  tags: string[];
+  defaultEnabled: boolean;
+}
+
+export interface EpgProgram {
+  channelId: string;
+  title: string;
+  desc?: string;
+  start: number;
+  end: number;
+}
+
+export interface IptvChannelLine {
+  url: string;
+  headers?: Record<string, string>;
+  sourceId: string;
+  sourceName: string;
+  label?: string;
+  protocol: 'https' | 'http';
+  isIpv6: boolean;
+  format: 'hls' | 'flv';
+}
+
+export interface IptvChannel {
+  id: string;
+  name: string;
+  tvgId?: string;
+  tvgName?: string;
+  logo?: string;
+  group: string;
+  lines: IptvChannelLine[];
+  hasHttps: boolean;
+  hasIpv4: boolean;
+  hasIpv6: boolean;
+  currentProgram?: EpgProgram;
+  nextProgram?: EpgProgram;
+}
+
+export interface IptvGroupSummary {
+  name: string;
+  count: number;
+}
+
+export interface IptvSettings {
+  sources: IptvSourceConfig[];
+  epgUrls: string[];
+  autoSyncTvboxLives: boolean;
+  hideIpv6: boolean;
+}
+
+export interface DiscoveredTvboxLive {
+  name: string;
+  url: string;
+  epgUrl?: string;
+  ua?: string;
+  subscriptionName: string;
+}
+
+export interface IptvEpgStatus {
+  dateKey: string;
+  channelCount: number;
+  updatedAt: number;
+  loading: boolean;
+  lastError: string | null;
+}
+
+export interface IptvSourcesResponse {
+  settings: IptvSettings;
+  discoveredTvboxLives: DiscoveredTvboxLive[];
+  epgStatus: IptvEpgStatus;
+  updatedAt: number;
+  totalChannels: number;
+  refreshing: boolean;
+}
+
+export interface IptvChannelsResponse {
+  channels: IptvChannel[];
+  groups: IptvGroupSummary[];
+  total: number;
+  updatedAt: number;
+  epgStatus: IptvEpgStatus;
+}
+
 export const PLATFORM_META: Record<
   LivePlatform,
   { name: string; short: string; dotColor: string }

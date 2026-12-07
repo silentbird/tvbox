@@ -40,9 +40,12 @@ export interface LivePlayerProps {
   syncManaged?: boolean;
   /** 仅用于显示加载/错误提示时的清晰标识 */
   label?: string;
+  /** 若当前线路长时间无首帧且存在备选线路，超时自动切换下一条线路（ms） */
+  autoFallbackTimeoutMs?: number;
   className?: string;
   videoStyle?: CSSProperties;
   onStateChange?: (state: 'loading' | 'playing' | 'error' | 'idle', message?: string) => void;
+  onActiveSourceChange?: (index: number) => void;
   onRequestRefreshSources?: () => void;
 }
 
@@ -55,9 +58,11 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     paused = false,
     syncManaged = false,
     label,
+    autoFallbackTimeoutMs = 0,
     className = '',
     videoStyle,
     onStateChange,
+    onActiveSourceChange,
     onRequestRefreshSources,
   },
   ref,
@@ -79,8 +84,10 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
   const [extGuideOpen, setExtGuideOpen] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const onStateChangeRef = useRef(onStateChange);
+  const onActiveSourceChangeRef = useRef(onActiveSourceChange);
   const onRefreshRef = useRef(onRequestRefreshSources);
   onStateChangeRef.current = onStateChange;
+  onActiveSourceChangeRef.current = onActiveSourceChange;
   onRefreshRef.current = onRequestRefreshSources;
 
   const [sourceIdx, setSourceIdx] = useState(activeSourceIndex);
@@ -92,6 +99,10 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     setSourceIdx(activeSourceIndex);
     retryAttemptRef.current = 0;
   }, [activeSourceIndex, sources]);
+
+  useEffect(() => {
+    onActiveSourceChangeRef.current?.(sourceIdx);
+  }, [sourceIdx]);
 
   useImperativeHandle(
     ref,
@@ -199,7 +210,19 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     // 纯前端直连直播 CDN（已禁止服务端直播流代理以节省 VPS 流量）
     const playUrl = src.url;
     const needsCustomHeaders = Boolean(src.headers && Object.keys(src.headers).length > 0);
+    const isMixedContentBlocked =
+      !isNativeShell() &&
+      typeof window !== 'undefined' &&
+      window.location.protocol === 'https:' &&
+      /^http:\/\//i.test(playUrl);
     let disposed = false;
+    let loadTimeoutTimer: number | null = null;
+    const clearLoadTimeout = () => {
+      if (loadTimeoutTimer !== null) {
+        window.clearTimeout(loadTimeoutTimer);
+        loadTimeoutTimer = null;
+      }
+    };
 
     setStatus('loading');
     setErrorText('');
@@ -207,17 +230,18 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     onStateChangeRef.current?.('loading');
 
     const scheduleFallback = (reason: string) => {
+      clearLoadTimeout();
       if (disposed || retryTimerRef.current !== null) return;
       if (sourceIdx + 1 < sources.length) {
         setStatus('loading');
         retryTimerRef.current = window.setTimeout(() => {
           retryTimerRef.current = null;
           if (!disposed) setSourceIdx(idx => idx + 1);
-        }, 400);
+        }, 350);
         return;
       }
       retryAttemptRef.current += 1;
-      if (retryAttemptRef.current <= 2) {
+      if (!isMixedContentBlocked && retryAttemptRef.current <= 2) {
         const waitMs = 1500 * retryAttemptRef.current;
         setStatus('loading');
         retryTimerRef.current = window.setTimeout(() => {
@@ -229,20 +253,42 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
         }, waitMs);
         return;
       }
+      const mixedHint = isMixedContentBlocked
+        ? '（当前为 HTTPS 页面，浏览器会拦截 HTTP 直播流；请切换 HTTPS 线路、开启「仅 HTTPS」筛选，或使用桌面端/移动端客户端播放）'
+        : '';
       const extHint =
-        needsCustomHeaders && canInstallDesktopExtension() && !getInstalledExtensionVersionSync()
+        !mixedHint && needsCustomHeaders && canInstallDesktopExtension() && !getInstalledExtensionVersionSync()
           ? '（需要安装直连扩展注入平台请求头，已禁止服务器代理）'
-          : needsCustomHeaders && !isNativeShell() && !canInstallDesktopExtension()
+          : !mixedHint && needsCustomHeaders && !isNativeShell() && !canInstallDesktopExtension()
             ? '（当前移动浏览器限制直连带自定义请求头的流，可切换其他线路或使用安卓客户端）'
             : '';
-      const finalErr = `${reason || '直播流中断'}${extHint}`;
+      const finalErr = `${reason || '直播流中断'}${mixedHint || extHint}`;
       setStatus('error');
       setErrorText(finalErr);
       onStateChangeRef.current?.('error', finalErr);
     };
 
+    if (isMixedContentBlocked) {
+      scheduleFallback('当前线路为 HTTP 协议，HTTPS 页面无法直接播放');
+      return () => {
+        disposed = true;
+        clearLoadTimeout();
+        cleanupEngine();
+      };
+    }
+
+    if (autoFallbackTimeoutMs > 0 && sourceIdx + 1 < sources.length) {
+      loadTimeoutTimer = window.setTimeout(() => {
+        loadTimeoutTimer = null;
+        if (!disposed) {
+          scheduleFallback('当前线路连接超时，正在切换备选线路');
+        }
+      }, autoFallbackTimeoutMs);
+    }
+
     const onPlaying = () => {
       if (disposed) return;
+      clearLoadTimeout();
       retryAttemptRef.current = 0;
       setAutoplayBlocked(false);
       setStatus('playing');
@@ -389,6 +435,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
 
     return () => {
       disposed = true;
+      clearLoadTimeout();
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('waiting', onWaiting);
       video.removeEventListener('error', onVideoError);

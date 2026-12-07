@@ -591,6 +591,62 @@ globalThis.rsaDecrypt = rsaDecrypt;
 let spiderObj = null;
 let initPromise = null;
 
+function escapeRawControlsInJson(input) {
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const code = ch.charCodeAt(0);
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '\\') {
+      const next = input[i + 1];
+      if (next === undefined) {
+        out += '\\\\';
+        continue;
+      }
+      if (next === '\r' || next === '\n') {
+        if (next === '\r' && input[i + 2] === '\n') i += 2;
+        else i += 1;
+        out += '\\n';
+        continue;
+      }
+      out += ch + next;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      continue;
+    }
+    if (code < 0x20) {
+      if (ch === '\r') {
+        if (input[i + 1] === '\n') continue;
+        out += '\\r';
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\t') {
+        out += '\\t';
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseLooseJsonObject(trimmed) {
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return JSON.parse(escapeRawControlsInJson(trimmed).replace(/,\s*([}\]])/g, '$1'));
+  }
+}
+
 function parseResultJson(raw) {
   if (raw == null) return {};
   if (typeof raw === 'object') return raw;
@@ -598,7 +654,7 @@ function parseResultJson(raw) {
     const trimmed = raw.trim();
     if (!trimmed) return {};
     try {
-      const parsed = JSON.parse(trimmed);
+      const parsed = parseLooseJsonObject(trimmed);
       return parsed && typeof parsed === 'object' ? parsed : {};
     } catch {
       return {};
@@ -659,7 +715,7 @@ async function ensureInitialized() {
       let parsedExt = extArg;
       if (typeof extArg === 'string' && extArg.trim().startsWith('{')) {
         try {
-          parsedExt = JSON.parse(extArg);
+          parsedExt = parseLooseJsonObject(extArg.trim());
         } catch {
           parsedExt = extArg;
         }

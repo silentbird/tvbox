@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -87,6 +88,7 @@ function sourceToInput(ref: LiveSourceRef | null): string {
   if (ref.platform === 'huya') return `https://www.huya.com/${ref.roomId}`;
   if (ref.platform === 'douyu') return `https://www.douyu.com/${ref.roomId}`;
   if (ref.platform === 'douyin') return `https://live.douyin.com/${ref.roomId}`;
+  if (ref.platform === 'iptv') return `iptv:${ref.roomId}`;
   return ref.roomId;
 }
 
@@ -151,6 +153,9 @@ export function LiveDualStudioPage() {
   const playerBRef = useRef<LivePlayerHandle | null>(null);
   const danmakuOverlayRef = useRef<LiveDanmakuOverlayHandle | null>(null);
   const chatListRef = useRef<HTMLDivElement | null>(null);
+  const chatContentRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
 
   const playoutARef = useRef<PlayoutState>({});
   const playoutBRef = useRef<PlayoutState>({});
@@ -581,13 +586,45 @@ export function LiveDualStudioPage() {
     return () => window.clearInterval(timer);
   }, [running, pushMergedMessages]);
 
-  // Auto-scroll merged chat
-  useEffect(() => {
+  const scrollChatToBottom = useCallback(() => {
     const el = chatListRef.current;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
-    if (nearBottom) el.scrollTop = el.scrollHeight;
-  }, [chatRows]);
+    if (!el || el.clientHeight === 0) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
+
+  // Auto-scroll merged chat synchronously when sticking to bottom
+  useLayoutEffect(() => {
+    const el = chatListRef.current;
+    if (!el || el.clientHeight === 0) return;
+    if (stickToBottomRef.current) {
+      scrollChatToBottom();
+    } else {
+      const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (gap <= 24) {
+        stickToBottomRef.current = true;
+      }
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, [chatRows, scrollChatToBottom]);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const listEl = chatListRef.current;
+    const contentEl = chatContentRef.current;
+    if (!listEl) return;
+    const ro = new ResizeObserver(() => {
+      if (listEl.clientHeight === 0) return;
+      if (stickToBottomRef.current) {
+        scrollChatToBottom();
+      } else {
+        lastScrollTopRef.current = listEl.scrollTop;
+      }
+    });
+    ro.observe(listEl);
+    if (contentEl) ro.observe(contentEl);
+    return () => ro.disconnect();
+  }, [scrollChatToBottom]);
 
   // Keyboard shortcuts: Space pause/resume, ArrowLeft/Right ±0.1s
   useEffect(() => {
@@ -1636,8 +1673,24 @@ export function LiveDualStudioPage() {
             {/* 弹幕流列表 */}
             <div
               ref={chatListRef}
-              className="flex flex-1 flex-col gap-2 overflow-y-auto px-3 py-3 text-[13px] leading-5"
+              onScroll={e => {
+                const el = e.currentTarget;
+                if (el.clientHeight === 0) return;
+                const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+                const prevTop = lastScrollTopRef.current;
+                lastScrollTopRef.current = el.scrollTop;
+                if (gap <= 24) {
+                  stickToBottomRef.current = true;
+                } else if (el.scrollTop < prevTop - 1) {
+                  stickToBottomRef.current = false;
+                }
+              }}
+              className="min-h-0 flex-1 overflow-y-auto"
             >
+              <div
+                ref={chatContentRef}
+                className="flex min-h-full flex-col gap-2 px-3 py-3 text-[13px] leading-5"
+              >
               {chatRows.length === 0 ? (
                 <div className="my-auto text-center text-xs text-zinc-500">
                   <div>A：{chatStatusA}</div>
@@ -1676,6 +1729,7 @@ export function LiveDualStudioPage() {
                   </div>
                 ))
               )}
+              </div>
             </div>
 
             {/* 弹幕微调与关键词屏蔽 */}
