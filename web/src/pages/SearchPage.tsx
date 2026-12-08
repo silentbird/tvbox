@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -11,7 +11,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import { api, subscribeSiteSearch, tmdbImageUrl } from '../lib/api';
+import { api, subscribeSiteSearch, tmdbImageUrl, type SiteSearchTier } from '../lib/api';
 import { formatDepartment } from '../lib/personLabels';
 import {
   rankSearchSections,
@@ -84,10 +84,17 @@ export function SearchPage() {
   const [finishedSites, setFinishedSites] = useState(0);
   const [totalSites, setTotalSites] = useState(0);
   const [siteSearchDone, setSiteSearchDone] = useState(false);
+  const [searchTier, setSearchTier] = useState<SiteSearchTier>('full');
+  const [remainingSites, setRemainingSites] = useState(0);
+  const [skippedCooldownSites, setSkippedCooldownSites] = useState(0);
+  const [expandingRest, setExpandingRest] = useState(false);
+  const restUnsubRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!q) return;
     let cancelled = false;
+    restUnsubRef.current?.();
+    restUnsubRef.current = null;
 
     setTmdbItems([]);
     setTmdbPeople([]);
@@ -97,6 +104,10 @@ export function SearchPage() {
     setFinishedSites(0);
     setTotalSites(0);
     setSiteSearchDone(false);
+    setSearchTier('full');
+    setRemainingSites(0);
+    setSkippedCooldownSites(0);
+    setExpandingRest(false);
     setMediaFilter(null);
     setShowOthers(false);
 
@@ -116,13 +127,18 @@ export function SearchPage() {
         if (!cancelled) setTmdbLoading(false);
       });
 
-    // 2. 并行流式搜索所有已配置站点
+    // 2. 并行流式搜索站点（按策略优先精选池，未满全量时可一键续搜剩余站点）
     const unsubscribe = subscribeSiteSearch(
       cleanQuery,
       evt => {
         if (cancelled) return;
         if (evt.type === 'start') {
           setTotalSites(evt.total);
+          if (evt.tier) setSearchTier(evt.tier);
+          if (typeof evt.remainingCount === 'number') setRemainingSites(evt.remainingCount);
+          if (typeof evt.skippedCooldownCount === 'number') {
+            setSkippedCooldownSites(evt.skippedCooldownCount);
+          }
         } else if (evt.type === 'site') {
           setFinishedSites(evt.finished);
           setTotalSites(evt.total);
@@ -135,6 +151,11 @@ export function SearchPage() {
         } else if (evt.type === 'done') {
           setFinishedSites(evt.finished);
           setTotalSites(evt.total);
+          if (evt.tier) setSearchTier(evt.tier);
+          if (typeof evt.remainingCount === 'number') setRemainingSites(evt.remainingCount);
+          if (typeof evt.skippedCooldownCount === 'number') {
+            setSkippedCooldownSites(evt.skippedCooldownCount);
+          }
           setSiteSearchDone(true);
           void queryClient.invalidateQueries({ queryKey: ['search', 'history'] });
         }
@@ -147,8 +168,52 @@ export function SearchPage() {
     return () => {
       cancelled = true;
       unsubscribe();
+      restUnsubRef.current?.();
+      restUnsubRef.current = null;
     };
   }, [q, cleanQuery, queryClient, retryEpoch]);
+
+  const handleExpandRestSites = () => {
+    if (!cleanQuery || expandingRest || remainingSites <= 0) return;
+    restUnsubRef.current?.();
+    setExpandingRest(true);
+    setSiteSearchDone(false);
+    setSearchTier('rest');
+    setFinishedSites(0);
+    setTotalSites(remainingSites);
+
+    restUnsubRef.current = subscribeSiteSearch(
+      cleanQuery,
+      evt => {
+        if (evt.type === 'start') {
+          setTotalSites(evt.total);
+          setRemainingSites(0);
+        } else if (evt.type === 'site') {
+          setFinishedSites(evt.finished);
+          setTotalSites(evt.total);
+          if (evt.items.length > 0) {
+            const relevant = evt.items.filter(m => containsKeyword(m.vod_name, cleanQuery));
+            if (relevant.length > 0) {
+              setSiteItems(prev => [...prev, ...relevant]);
+            }
+          }
+        } else if (evt.type === 'done') {
+          setFinishedSites(evt.finished);
+          setTotalSites(evt.total);
+          setRemainingSites(0);
+          setExpandingRest(false);
+          setSiteSearchDone(true);
+          restUnsubRef.current = null;
+        }
+      },
+      () => {
+        setExpandingRest(false);
+        setSiteSearchDone(true);
+        restUnsubRef.current = null;
+      },
+      { tier: 'rest' },
+    );
+  };
 
   // 与 iOS TMDBSearchViewModel.assign 一致的归类逻辑
   const { matchedByTmdb, sureSitesByTmdb, others } = useMemo(() => {
@@ -325,19 +390,39 @@ export function SearchPage() {
               })}
             </div>
 
-            <div className="flex items-center gap-2 text-xs text-zinc-400 tabular-nums">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400 tabular-nums">
               {isSearchingSites ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
                   <span>
-                    匹配片源 {finishedSites}/{totalSites || '…'}
+                    {searchTier === 'curated'
+                      ? '精选匹配'
+                      : searchTier === 'rest'
+                        ? '扩展匹配'
+                        : '匹配片源'}{' '}
+                    {finishedSites}/{totalSites || '…'}
                   </span>
                 </>
               ) : (
-                <span>
-                  已扫 {totalSites} 站 ·{' '}
-                  <strong className="font-medium text-emerald-300">{itemsWithSourcesCount}</strong> 部有源
-                </span>
+                <>
+                  <span>
+                    {searchTier === 'curated' && remainingSites > 0
+                      ? `已扫精选 ${totalSites} 站`
+                      : `已扫 ${totalSites} 站`}
+                    {' · '}
+                    <strong className="font-medium text-emerald-300">{itemsWithSourcesCount}</strong> 部有源
+                    {skippedCooldownSites > 0 ? ` · 已跳过 ${skippedCooldownSites} 熔断站` : ''}
+                  </span>
+                  {remainingSites > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleExpandRestSites}
+                      className="inline-flex h-7 items-center rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 text-[11px] font-medium text-sky-200 transition-colors hover:bg-sky-500/22"
+                    >
+                      继续搜剩余 {remainingSites} 站
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </div>

@@ -13,14 +13,21 @@ const CN_DIGITS: Record<string, number> = {
 };
 
 function chineseNumber(text: string): number | null {
-  if (text === '十') return 10;
-  const tenIdx = text.indexOf('十');
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed === '十') return 10;
+  const tenIdx = trimmed.indexOf('十');
   if (tenIdx >= 0) {
-    const tens = tenIdx > 0 ? CN_DIGITS[text[0]] ?? 1 : 1;
-    const ones = tenIdx + 1 < text.length ? CN_DIGITS[text[tenIdx + 1]] ?? 0 : 0;
+    if (trimmed.indexOf('十', tenIdx + 1) >= 0) return null;
+    if (tenIdx > 1 || trimmed.length - tenIdx - 1 > 1) return null;
+    const tens = tenIdx === 1 ? CN_DIGITS[trimmed[0]] : 1;
+    if (!tens) return null;
+    const ones = tenIdx + 1 < trimmed.length ? CN_DIGITS[trimmed[tenIdx + 1]] : 0;
+    if (tenIdx + 1 < trimmed.length && !ones) return null;
     return tens * 10 + ones;
   }
-  return text.length > 0 ? CN_DIGITS[text[0]] ?? null : null;
+  if (trimmed.length !== 1) return null;
+  return CN_DIGITS[trimmed[0]] ?? null;
 }
 
 export function parseTitle(name: string): { query: string; season: number | null } {
@@ -192,8 +199,150 @@ const STRICT_EXTRA_TAGS = [
   '超前营业',
 ] as const;
 
+function splitEpisodeFileAndFolder(name: string): { filePart: string; folderPath: string } {
+  const trimmed = name.trim();
+  if (!trimmed.endsWith('】')) {
+    return { filePart: trimmed, folderPath: '' };
+  }
+  let depth = 0;
+  let openIdx = -1;
+  for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+    const ch = trimmed[i];
+    if (ch === '】') {
+      depth += 1;
+    } else if (ch === '【') {
+      depth -= 1;
+      if (depth === 0) {
+        openIdx = i;
+        break;
+      }
+    }
+  }
+  if (openIdx <= 0) {
+    return { filePart: trimmed, folderPath: '' };
+  }
+  return {
+    filePart: trimmed.slice(0, openIdx).trim(),
+    folderPath: trimmed.slice(openIdx + 1, -1).trim(),
+  };
+}
+
+function parseSeasonToken(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (/^\d{1,2}$/.test(trimmed)) {
+    const n = Number.parseInt(trimmed, 10);
+    return Number.isFinite(n) && n >= 0 && n <= 99 ? n : null;
+  }
+  return chineseNumber(trimmed);
+}
+
+function stripMultiSeasonRanges(text: string, isFolder: boolean): string {
+  let out = text
+    .replace(/[\u200b-\u200f\ufeff]/g, '')
+    .replace(/[全共]\s*[0-9一二三四五六七八九十两二]+\s*季/g, ' ')
+    .replace(
+      /第?\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*[-~～至到&+、/]\s*第?\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季/g,
+      ' ',
+    )
+    .replace(
+      /第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季\s*[-~～至到&+、/]\s*第?\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季/g,
+      ' ',
+    )
+    .replace(/(?<![a-z0-9])s0*\d{1,2}\s*[-~～&+,/]\s*s0*\d{1,2}(?![a-z0-9])/gi, ' ')
+    .replace(
+      /(?<![a-z0-9])seasons?[\s._-]*0*\d{1,2}\s*[-~～&+,/]\s*(?:seasons?[\s._-]*)?0*\d{1,2}(?![a-z0-9])/gi,
+      ' ',
+    )
+    .replace(/(?<![a-z0-9])(?:all\s+)?\d{1,2}\s*seasons(?![a-z0-9])/gi, ' ');
+  if (isFolder) {
+    out = out.replace(/(?<![a-z0-9])s0*\d{1,2}\s*[-~～&+,/]\s*0*\d{1,2}(?![a-z0-9])/gi, ' ');
+  }
+  return out;
+}
+
+function extractSeasonFromSegment(
+  segment: string,
+  allowStandaloneS: boolean,
+  isFolder: boolean,
+): number | null {
+  if (!segment) return null;
+  const cleaned = stripMultiSeasonRanges(segment, isFolder);
+  const found = new Set<number>();
+
+  const collect = (re: RegExp, input: string = cleaned) => {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(input)) !== null) {
+      const n = parseSeasonToken(m[1] ?? '');
+      if (n !== null) found.add(n);
+    }
+  };
+
+  // 1) 明确 SxxExx / Sxx EPxx / Sxx 第x集（最高优先级）
+  collect(/(?<![a-z0-9])s0*(\d{1,2})[\s._-]*(?:ep?\s*\d{1,4}|第\s*\d{1,4}\s*[集期话話])(?!\d)/gi);
+  if (found.size === 1) return [...found][0];
+  if (found.size > 1) return null;
+
+  // 2) 明确「第X季」与「Season X / 2nd Season」
+  collect(/(?<![全共\d])第\s*(\d{1,2}|[一二三四五六七八九十]+)\s*季/g);
+  collect(/(?<![a-z0-9])season[\s._-]*0*(\d{1,2})(?![a-z0-9])/gi);
+  collect(/(?<![a-z0-9])(\d{1,2})(?:st|nd|rd|th)[\s._-]+season(?![a-z0-9])/gi);
+  if (found.size === 1) return [...found][0];
+  if (found.size > 1) return null;
+
+  // 3) 独立季标 S01 / S04（如目录 "S04 纯享"、"S04.2026.2160p" 或文件名 "极速前进S39 1-1"）
+  if (allowStandaloneS) {
+    const noDevice = cleaned.replace(
+      /\b(?:galaxy|iphone|pixel|redmi|mate|nova|watch|tab|audi|bmw|benz|tesla|sony|canon|nikon|ps)\s+s0*\d{1,2}\b/gi,
+      ' ',
+    );
+    collect(/(?<![a-z0-9])s0*(\d{1,2})(?![a-z0-9])/gi, noDevice);
+    if (found.size === 1) return [...found][0];
+  }
+
+  return null;
+}
+
+/** 从网盘/站点单集文件名及附带目录路径中提取明确的季数（0 表示特别篇 S00，null 表示未标季数或多季合集） */
+export function extractEpisodeSeason(name: string): number | null {
+  const { filePart, folderPath } = splitEpisodeFileAndFolder(name);
+
+  // 1) 文件名本身的强季标（S01E01 / 第1季 / Season 1）最可靠
+  const strongFromFile = extractSeasonFromSegment(filePart, false, false);
+  if (strongFromFile !== null) return strongFromFile;
+
+  // 2) 网盘附带目录路径（从最内层子目录向外层逐级查找）
+  if (folderPath) {
+    const segments = folderPath
+      .split(/[\\/]/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    for (let i = segments.length - 1; i >= 0; i -= 1) {
+      const fromDir = extractSeasonFromSegment(segments[i], true, true);
+      if (fromDir !== null) return fromDir;
+    }
+  }
+
+  // 3) 兜底检查文件名中的独立季标
+  return extractSeasonFromSegment(filePart, true, false);
+}
+
+/** 判断该单集是否明确标注了与当前 TMDB 季数冲突的其他正片季（如当前为第2季但文件明确标为 S01 / 第一季） */
+export function isEpisodeSeasonMismatch(
+  episodeName: string,
+  metadata: VodMetadata | null,
+): boolean {
+  if (!metadata || metadata.mediaType !== 'tv') return false;
+  const targetSeason =
+    typeof metadata.season === 'number' && metadata.season > 0 ? metadata.season : null;
+  if (targetSeason === null) return false;
+  const episodeSeason = extractEpisodeSeason(episodeName);
+  return episodeSeason !== null && episodeSeason !== 0 && episodeSeason !== targetSeason;
+}
+
 export function cleanEpisodeName(name: string): string {
-  return name
+  const { filePart } = splitEpisodeFileAndFolder(name);
+  return filePart
     // 仅剥离方括号/粗方括号里的体积、画质、季标等标签（如 [516.57MB]、【第1季】），
     // 保留圆括号内的分集与纯享/加更副标题（如 20261017(第2期上·二指追击战纯享)）
     .replace(/[\[【][^\]】]*[\]】]/g, ' ')
@@ -243,7 +392,7 @@ export function extractEpisodeNumber(name: string): number | null {
   const patterns: RegExp[] = [
     /第?\s*(\d{1,4})\s*[集话話]/,
     /episode\s*(\d{1,4})/i,
-    /(?<![a-z])(?:s\d{1,2}\s*)?ep?\s*(\d{1,4})(?!\d)/i,
+    /(?<![a-z])(?:s\d{1,2}[\s._-]*)?ep?\s*(\d{1,4})(?!\d)/i,
     /^\s*(\d{1,4})\s*$/,
     /^(\d{1,3})(?=[\s._-])/,
   ];
@@ -466,8 +615,52 @@ export function matchEpisodeRefDetailed(
   metadata: VodMetadata | null,
 ): EpisodeRuleMatch | null {
   if (!metadata) return null;
+  const targetSeason =
+    metadata.mediaType === 'tv' && typeof metadata.season === 'number' && metadata.season > 0
+      ? metadata.season
+      : null;
+  const episodeSeason = targetSeason !== null ? extractEpisodeSeason(episodeName) : null;
+  // 明确标注了其他季数（如多季网盘合集中的 S01E01 / 第一季 落在第 2 季），直接排除
+  if (targetSeason !== null && episodeSeason !== null && episodeSeason !== 0 && episodeSeason !== targetSeason) {
+    return null;
+  }
+
   const parsedNumber = extractEpisodeNumber(episodeName);
   const variety = varietyKey(episodeName);
+
+  // S00 / 第0季 明确指向 TMDB 特别篇（Season 0），不误归入正片分集
+  if (episodeSeason === 0) {
+    if (parsedNumber !== null && metadata.specials.some(ep => ep.number === parsedNumber)) {
+      return { ref: `S0E${parsedNumber}`, confidence: 3, specificity: 15 };
+    }
+    const specialsOnly = metadata.specials.map(ep => ({
+      ref: `S0E${ep.number}` as EpisodeRefString,
+      ep,
+      isSpecial: true,
+    }));
+    const fileSig = parseVarietySignature(variety.title);
+    if (fileSig.norm.length > 0 && specialsOnly.length > 0) {
+      let best: { ref: EpisodeRefString; score: number; confidence: number; specificity: number } | null =
+        null;
+      for (const cand of specialsOnly) {
+        const scored = scoreVarietyCandidate(fileSig, variety.airDate, cand);
+        if (scored && (!best || scored.score > best.score)) {
+          best = scored;
+        }
+      }
+      if (best) {
+        return {
+          ref: best.ref,
+          confidence: best.confidence,
+          specificity: best.specificity,
+        };
+      }
+    }
+    return null;
+  }
+
+  const seasonSpecificityBonus =
+    targetSeason !== null && episodeSeason === targetSeason ? 5 : 0;
 
   if (variety.isPart || variety.airDate !== null || parsedNumber === null) {
     const all: Array<{ ref: EpisodeRefString; ep: TMDBEpisode; isSpecial: boolean }> = [
@@ -489,7 +682,7 @@ export function matchEpisodeRefDetailed(
         return {
           ref: best.ref,
           confidence: best.confidence,
-          specificity: best.specificity,
+          specificity: best.specificity + seasonSpecificityBonus,
         };
       }
     }
@@ -498,11 +691,11 @@ export function matchEpisodeRefDetailed(
     if (variety.airDate && fileSig.norm.length === 0 && !variety.isExtra) {
       const exact = all.filter(x => x.ep.airDate === variety.airDate);
       if (exact.length === 1) {
-        return { ref: exact[0].ref, confidence: 2, specificity: 3 };
+        return { ref: exact[0].ref, confidence: 2, specificity: 3 + seasonSpecificityBonus };
       }
       const regular = exact.filter(c => !c.isSpecial);
       if (regular.length === 1) {
-        return { ref: regular[0].ref, confidence: 2, specificity: 2 };
+        return { ref: regular[0].ref, confidence: 2, specificity: 2 + seasonSpecificityBonus };
       }
     }
   }
@@ -514,7 +707,7 @@ export function matchEpisodeRefDetailed(
     return {
       ref: `E${num}`,
       confidence: parsedNumber !== null ? 3 : 2,
-      specificity: parsedNumber !== null ? 10 : 1,
+      specificity: (parsedNumber !== null ? 10 : 1) + seasonSpecificityBonus,
     };
   }
   return null;
@@ -670,7 +863,7 @@ export function groupEpisodesByTmdb(
       confidence = 4;
       specificity = 100;
       isManual = true;
-    } else {
+    } else if (!isEpisodeSeasonMismatch(ep.name, metadata)) {
       const ruleHit = matchEpisodeRefDetailed(ep.name, idx, byOrder, metadata);
       if (ruleHit) {
         rawRef = ruleHit.ref;

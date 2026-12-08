@@ -31,6 +31,9 @@ import {
 import { parserService } from '../services/parser.js';
 import { proxyService, SsrfBlockedError } from '../services/proxy.js';
 import { ratingsService } from '../services/ratings.js';
+import { siteHealthService, type SearchTier } from '../services/siteHealth.js';
+import { siteProbeJobService } from '../services/siteProbeJob.js';
+import { runSitePoolSearch } from '../services/siteSearchRunner.js';
 import { sourceStore, type SourceStoreEntry } from '../services/sourceStore.js';
 import { spiderService } from '../services/spider.js';
 import { tmdbScanJobService, type ScanJobMode } from '../services/tmdbScanJob.js';
@@ -43,7 +46,10 @@ import type {
   DanmakuSettings,
   DoubanSortBy,
   JarBridgeSettings,
+  SiteCleanAction,
   SitePrefs,
+  SiteProbeMode,
+  SiteProbeScope,
   StoredState,
   TMDBDiscoverSortBy,
   TMDBMediaType,
@@ -618,6 +624,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
     try {
       const info = await spiderService.detail(query.siteKey, query.id);
+      if (info.sources && info.sources.length > 0) {
+        const site = configService.getSite(query.siteKey);
+        siteHealthService.recordDetailSample(query.siteKey, site?.name ?? query.siteKey, info);
+      }
       if (!info.sources || info.sources.length === 0) {
         const cached = sourceStore.findCachedVod(query.siteKey, query.id, cacheHint);
         if (cached) {
@@ -682,16 +692,20 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     return { items: [] };
   });
 
-  // SSE 流式并发搜索全部站点，每完成一个站点立刻推送结果（供 TMDB 搜索页和详情页找源实时展示进度）
+  // SSE 流式并发搜索站点，支持分层精选（curated / rest / full）与分池并发调度
   app.get('/api/spider/search/stream', async (req, reply) => {
-    const query = req.query as { keyword?: string; onlyJar?: string };
+    const query = req.query as { keyword?: string; onlyJar?: string; tier?: string };
     const keyword = (query.keyword || '').trim();
     const onlyJar = query.onlyJar === '1' || query.onlyJar === 'true';
+    const requestedTier: SearchTier | undefined =
+      query.tier === 'curated' || query.tier === 'rest' || query.tier === 'full'
+        ? query.tier
+        : undefined;
     if (!keyword) {
       reply.code(400).send({ error: '请输入搜索关键词' });
       return;
     }
-    if (!onlyJar) {
+    if (!onlyJar && requestedTier !== 'rest') {
       store.addSearchHistory(keyword);
     }
 
@@ -714,36 +728,43 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       raw.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
-    const sites = onlyJar ? spiderService.getJarSearchableSites() : spiderService.getSearchableSites();
+    const allSites = onlyJar ? spiderService.getJarSearchableSites() : spiderService.getSearchableSites();
+    const selection = onlyJar
+      ? siteHealthService.selectSearchSites(allSites, { tier: 'full', includeCooldown: true })
+      : siteHealthService.selectSearchSites(allSites, { tier: requestedTier });
+
+    const sites = selection.sites;
     const total = sites.length;
-    sendEvent({ type: 'start', total });
+    sendEvent({
+      type: 'start',
+      total,
+      tier: selection.effectiveTier,
+      totalEligible: selection.totalEligible,
+      remainingCount: selection.remainingCount,
+      skippedCooldownCount: selection.skippedCooldownCount,
+    });
 
     if (total === 0) {
-      sendEvent({ type: 'done', finished: 0, total: 0 });
+      sendEvent({
+        type: 'done',
+        finished: 0,
+        total: 0,
+        tier: selection.effectiveTier,
+        totalEligible: selection.totalEligible,
+        remainingCount: selection.remainingCount,
+        skippedCooldownCount: selection.skippedCooldownCount,
+      });
       raw.end();
       return;
     }
 
     let finished = 0;
-    let cursor = 0;
-    const concurrency = Math.min(onlyJar ? 4 : 8, total);
-    const timeoutMs = onlyJar ? 20_000 : 10_000;
-
-    const worker = async () => {
-      while (!closed) {
-        const idx = cursor++;
-        if (idx >= total) return;
-        const site = sites[idx];
-        let items: Awaited<ReturnType<typeof spiderService.search>> = [];
-        let error: string | undefined;
-        try {
-          items = await Promise.race([
-            spiderService.search(site.key, keyword, true, 1),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs)),
-          ]);
-        } catch (err) {
-          error = err instanceof Error ? err.message : String(err);
-        }
+    await runSitePoolSearch({
+      sites,
+      keyword,
+      isCancelled: () => closed,
+      onSiteDone: ({ site, items, error }) => {
+        if (closed) return;
         finished += 1;
         sendEvent({
           type: 'site',
@@ -754,11 +775,18 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
           items,
           error,
         });
-      }
-    };
+      },
+    });
 
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    sendEvent({ type: 'done', finished, total });
+    sendEvent({
+      type: 'done',
+      finished,
+      total,
+      tier: selection.effectiveTier,
+      totalEligible: selection.totalEligible,
+      remainingCount: selection.remainingCount,
+      skippedCooldownCount: selection.skippedCooldownCount,
+    });
     if (!raw.writableEnded) {
       raw.end();
     }
@@ -788,6 +816,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
           ]);
           if (info.sources.length > 0) {
             const site = configService.getSite(target.siteKey);
+            siteHealthService.recordDetailSample(target.siteKey, site?.name ?? target.siteKey, info);
             results.push({
               siteKey: target.siteKey,
               siteName: site?.name ?? target.siteKey,
@@ -821,6 +850,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     try {
       const content = await spiderService.play(body.siteKey, body.flag ?? '', body.id);
       if (!content.url) {
+        siteHealthService.recordPlayResult(body.siteKey, false);
         reply.code(404).send({ error: content.message || '该剧集未能解析出有效播放地址' });
         return;
       }
@@ -871,6 +901,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       const rawHeaders =
         finalHeaders && Object.keys(finalHeaders).length > 0 ? finalHeaders : undefined;
 
+      siteHealthService.recordPlayResult(body.siteKey, true);
       return {
         sessionId: session.id,
         proxyUrl: '',
@@ -887,6 +918,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         probe: null,
       };
     } catch (err) {
+      siteHealthService.recordPlayResult(body.siteKey, false);
       reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
@@ -1467,6 +1499,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       title?: string;
       keyword?: string;
       mode?: ScanJobMode;
+      tier?: SearchTier;
       force?: boolean;
     };
     const keyword = (body.keyword || '').trim();
@@ -1479,6 +1512,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       return;
     }
     const mode: ScanJobMode = body.mode === 'jar' ? 'jar' : 'full';
+    const tier: SearchTier | undefined =
+      body.tier === 'curated' || body.tier === 'rest' || body.tier === 'full'
+        ? body.tier
+        : undefined;
     const job = tmdbScanJobService.startJob({
       mediaType: body.type,
       tmdbId: body.id!,
@@ -1486,6 +1523,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       title: (body.title || keyword).trim(),
       keyword,
       mode,
+      tier,
       force: Boolean(body.force),
     });
     return { job };
@@ -2070,7 +2108,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     }
   });
 
-  // 站点管理偏好与流式测速体检
+  // 站点管理偏好、持久化健康评分与服务端托管后台体检
   app.get('/api/sites/prefs', async () => store.getSitePrefs());
 
   app.post('/api/sites/prefs', async req => {
@@ -2082,7 +2120,110 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     };
   });
 
+  app.get('/api/sites/health', async req => {
+    const query = req.query as { slowMs?: string };
+    const slowMs = Number.parseInt(query.slowMs || '', 10);
+    const execSites = siteProbeJobService.getExecutableSites();
+    const { disabledKeys } = store.getSitePrefs();
+    const data = siteHealthService.getOverviewAndRecords(
+      execSites,
+      disabledKeys,
+      Number.isFinite(slowMs) && slowMs >= 500 ? slowMs : 3_000,
+    );
+    return {
+      ...data,
+      probeJob: siteProbeJobService.getSummary(),
+      searchPolicy: store.getSiteSearchPolicy(),
+      schedule: siteProbeJobService.getScheduleStatus(),
+      scopeCounts: siteProbeJobService.getSiteScopeCounts(),
+    };
+  });
+
+  app.post('/api/sites/probe/start', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      mode?: SiteProbeMode;
+      scope?: SiteProbeScope;
+      keyword?: string;
+    };
+    const mode: SiteProbeMode =
+      body.mode === 'home' ? 'home' : body.mode === 'quick' ? 'quick' : 'deep';
+    const scope: SiteProbeScope =
+      body.scope === 'all' ? 'all' : body.scope === 'jar' ? 'jar' : 'enabled';
+    if (scope === 'jar' && !jarBridgeService.isReadyForSearch()) {
+      reply.code(400).send({ error: '请先在上方「Android JAR 桥接」中启动模拟器或配置外部地址后再体检 JAR 站点' });
+      return;
+    }
+    const job = siteProbeJobService.start({
+      mode,
+      scope,
+      keyword: typeof body.keyword === 'string' ? body.keyword : undefined,
+      trigger: 'manual',
+    });
+    return { job };
+  });
+
+  app.post('/api/sites/probe/cancel', async () => {
+    return { job: siteProbeJobService.cancel() };
+  });
+
+  app.post('/api/sites/clean', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      action?: SiteCleanAction;
+      maxLatencyMs?: number;
+      topN?: number;
+      keys?: string[];
+    };
+    const validActions: SiteCleanAction[] = [
+      'disable_failed',
+      'disable_slow',
+      'disable_empty_search',
+      'disable_low_quality',
+      'disable_cooldown',
+      'keep_top_n',
+      'clear_cooldown',
+      'reset_health',
+    ];
+    if (!body.action || !validActions.includes(body.action)) {
+      reply.code(400).send({ error: '无效的清洗操作' });
+      return;
+    }
+    const execSites = siteProbeJobService.getExecutableSites();
+    const result = siteHealthService.cleanSites(execSites, body.action, {
+      maxLatencyMs: body.maxLatencyMs,
+      topN: body.topN,
+      keys: Array.isArray(body.keys) ? body.keys : undefined,
+    });
+    const prefs = store.getSitePrefs();
+    const health = siteHealthService.getOverviewAndRecords(execSites, prefs.disabledKeys);
+    return {
+      ...result,
+      prefs,
+      snapshot: configService.getSnapshot(),
+      overview: health.overview,
+      records: health.records,
+    };
+  });
+
   app.get('/api/sites/probe/stream', async (req, reply) => {
+    const query = req.query as {
+      autostart?: string;
+      mode?: string;
+      scope?: string;
+      keyword?: string;
+    };
+    if (query.autostart === '1' && !siteProbeJobService.isRunning()) {
+      const mode: SiteProbeMode =
+        query.mode === 'home' ? 'home' : query.mode === 'quick' ? 'quick' : 'deep';
+      const scope: SiteProbeScope =
+        query.scope === 'all' ? 'all' : query.scope === 'jar' ? 'jar' : 'enabled';
+      siteProbeJobService.start({
+        mode,
+        scope,
+        keyword: query.keyword,
+        trigger: 'manual',
+      });
+    }
+
     reply.hijack();
     const raw = reply.raw;
     raw.writeHead(200, {
@@ -2093,74 +2234,27 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     });
 
     let closed = false;
-    req.raw.on('close', () => {
-      closed = true;
-    });
-
     const sendEvent = (payload: Record<string, unknown>) => {
       if (closed || raw.writableEnded) return;
       raw.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
-    const jarReady = jarBridgeService.isReadyForSearch();
-    const sites = configService
-      .getSites()
-      .filter(s => (s.runtime === 'android-jar' ? jarReady : isSiteExecutable(s)));
-    const total = sites.length;
-    sendEvent({ type: 'start', total });
-
-    if (total === 0) {
-      sendEvent({ type: 'done', finished: 0, total: 0 });
-      raw.end();
-      return;
-    }
-
-    let finished = 0;
-    let cursor = 0;
-    const concurrency = Math.min(6, total);
-
-    const worker = async () => {
-      while (!closed) {
-        const idx = cursor++;
-        if (idx >= total) return;
-        const site = sites[idx];
-        const start = Date.now();
-        let ok = false;
-        let count = 0;
-        let error: string | undefined;
-        try {
-          const home = await Promise.race([
-            spiderService.home(site.key, false),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('请求超时 (>8s)')), 8_000)),
-          ]);
-          count = home.categories.length + home.videos.length;
-          ok = count > 0;
-          if (!ok) {
-            error = '站点返回空数据';
-          }
-        } catch (err) {
-          error = err instanceof Error ? err.message : String(err);
-        }
-        finished += 1;
-        sendEvent({
-          type: 'site',
-          finished,
-          total,
-          key: site.key,
-          name: site.name,
-          ok,
-          latencyMs: Date.now() - start,
-          count,
-          error,
-        });
+    const unsub = siteProbeJobService.subscribe(evt => {
+      sendEvent(evt as unknown as Record<string, unknown>);
+      if (
+        evt.type === 'done' ||
+        evt.type === 'cancelled' ||
+        evt.type === 'error' ||
+        (evt.type === 'snapshot' && evt.job.state !== 'running')
+      ) {
+        if (!raw.writableEnded) raw.end();
       }
-    };
+    });
 
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    sendEvent({ type: 'done', finished, total });
-    if (!raw.writableEnded) {
-      raw.end();
-    }
+    req.raw.on('close', () => {
+      closed = true;
+      unsub();
+    });
   });
 
   // 数据备份与恢复

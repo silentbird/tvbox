@@ -32,6 +32,7 @@ import { buildWatchStatusIndex, lookupWatchFavorite } from '../lib/watchStatus';
 import {
   checkEpisodeMismatch,
   groupEpisodesByTmdb,
+  isEpisodeSeasonMismatch,
   matchEpisodeRef,
   matchSource,
   shouldNumberByOrder,
@@ -198,6 +199,9 @@ export function TMDBDetailPage() {
   const hasSearchedSites = scanSnap?.hasSearchedSites ?? false;
   const searchingSites = scanSnap?.searchingSites ?? false;
   const searchProgress = scanSnap?.searchProgress ?? EMPTY_PROGRESS;
+  const searchTier = scanSnap?.searchTier ?? 'full';
+  const remainingSites = scanSnap?.remainingSites ?? 0;
+  const skippedCooldownSites = scanSnap?.skippedCooldownSites ?? 0;
   const customSearchQuery = scanSnap?.customKeyword ?? null;
   const detailCacheVersion = scanSnap?.detailCacheVersion ?? 0;
   const loadingDetails = (scanSnap?.loadingDetailBatches ?? 0) > 0;
@@ -471,7 +475,7 @@ export function TMDBDetailPage() {
     }
   };
 
-  // 手动触发「重新检索」：清空旧缓存并重新扫全部站点
+  // 手动触发「重新检索」：清空旧缓存并重新检索（按策略优先精选池）
   const triggerFullRescan = (newCustomKeyword?: string) => {
     if (!matchTarget) return;
     const nextCustom = newCustomKeyword !== undefined ? newCustomKeyword : customSearchQuery;
@@ -493,6 +497,29 @@ export function TMDBDetailPage() {
       matchTarget: { ...matchTarget, titles: nextTitles.length > 0 ? nextTitles : matchTarget.titles },
       meta,
       reset: true,
+    });
+  };
+
+  // 继续检索精选池以外的剩余站点（保留现有片源和线路缓存）
+  const triggerExpandScan = () => {
+    if (!matchTarget) return;
+    const nextKeyword = (customSearchQuery ?? meta?.title ?? state.searchItem?.title ?? '').trim();
+    if (!nextKeyword) return;
+
+    const nextTitles = [meta?.title, meta?.originalTitle, customSearchQuery].filter((x): x is string =>
+      Boolean(x && x.trim()),
+    );
+    tmdbScanManager.startFullScan({
+      mediaType,
+      tmdbId,
+      season,
+      title: meta?.title || state.searchItem?.title || nextKeyword,
+      keyword: nextKeyword,
+      customKeyword: customSearchQuery,
+      matchTarget: { ...matchTarget, titles: nextTitles.length > 0 ? nextTitles : matchTarget.titles },
+      meta,
+      tier: 'rest',
+      reset: false,
     });
   };
 
@@ -539,7 +566,9 @@ export function TMDBDetailPage() {
     const byOrder = shouldNumberByOrder(names);
     const pending = names.filter(
       (name, idx) =>
-        episodeOverrides[name] === undefined && matchEpisodeRef(name, idx, byOrder, meta) === null,
+        episodeOverrides[name] === undefined &&
+        !isEpisodeSeasonMismatch(name, meta) &&
+        matchEpisodeRef(name, idx, byOrder, meta) === null,
     );
     if (pending.length === 0) return null;
     return {
@@ -1194,7 +1223,7 @@ export function TMDBDetailPage() {
                     : jarSupplementPhase === 'searching'
                       ? `JAR 补搜 ${jarSupplementProgress.finished}/${jarSupplementProgress.total || '…'}`
                       : searchingSites
-                        ? `检索站点 ${searchProgress.finished}/${searchProgress.total || '…'}`
+                        ? `${searchTier === 'curated' ? '精选检索' : searchTier === 'rest' ? '扩展检索' : '检索站点'} ${searchProgress.finished}/${searchProgress.total || '…'}`
                         : '加载线路中…'}
                 </span>
               ) : (
@@ -1202,11 +1231,26 @@ export function TMDBDetailPage() {
                   <span className="tabular-nums">
                     {[
                       resolvedSources.length > 0 ? `${resolvedSources.length} 个片源` : '暂无片源',
-                      relativeDateText ? `已缓存 · ${relativeDateText}` : '',
+                      searchTier === 'curated' && remainingSites > 0
+                        ? `已搜精选 ${searchProgress.total || cachedSiteCount} 站`
+                        : relativeDateText
+                          ? `已缓存 · ${relativeDateText}`
+                          : '',
+                      skippedCooldownSites > 0 ? `已跳过 ${skippedCooldownSites} 熔断站` : '',
                     ]
                       .filter(Boolean)
                       .join(' · ')}
                   </span>
+                  {remainingSites > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => triggerExpandScan()}
+                      title={`精选池已检索完毕，点击继续搜索剩余 ${remainingSites} 个站点（保留已有片源）`}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 text-xs font-medium text-sky-200 transition-colors hover:bg-sky-500/22 tabular-nums"
+                    >
+                      继续搜剩余 {remainingSites} 站
+                    </button>
+                  )}
                   {jarBridgeStatus?.enabled && (
                     <button
                       type="button"
@@ -1420,13 +1464,22 @@ export function TMDBDetailPage() {
                           : jarSupplementPhase === 'searching'
                             ? `JAR 补搜 ${jarSupplementProgress.finished}/${jarSupplementProgress.total || '…'}`
                             : searchingSites
-                              ? `检索中 ${searchProgress.finished}/${searchProgress.total || '…'}`
+                              ? `${searchTier === 'curated' ? '精选检索' : searchTier === 'rest' ? '扩展检索' : '检索中'} ${searchProgress.finished}/${searchProgress.total || '…'}`
                               : '加载线路中…'}
                       </span>
                     )}
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {!isFindingSources && remainingSites > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => triggerExpandScan()}
+                      className="inline-flex h-9 items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 text-xs font-medium text-sky-200 hover:bg-sky-500/22 sm:h-8 tabular-nums"
+                    >
+                      搜剩余 {remainingSites} 站
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={isFindingSources}
@@ -1480,10 +1533,21 @@ export function TMDBDetailPage() {
                     <p>
                       {isFindingSources
                         ? searchingSites
-                          ? `正在检索站点 ${searchProgress.finished}/${searchProgress.total || '…'}，匹配到片源后将实时展示…`
+                          ? `正在${searchTier === 'curated' ? '精选检索' : searchTier === 'rest' ? '扩展检索' : '检索站点'} ${searchProgress.finished}/${searchProgress.total || '…'}，匹配到片源后将实时展示…`
                           : '正在加载更多片源...'
-                        : '暂无可用片源'}
+                        : remainingSites > 0
+                          ? `前 ${searchProgress.total || cachedSiteCount} 个精选站点暂未找到片源，可继续检索剩余 ${remainingSites} 个站点`
+                          : '暂无可用片源'}
                     </p>
+                    {!isFindingSources && remainingSites > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => triggerExpandScan()}
+                        className="mt-1 inline-flex h-8 items-center rounded-lg border border-sky-400/30 bg-sky-500/15 px-3 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                      >
+                        继续检索剩余 {remainingSites} 个站点
+                      </button>
+                    )}
                   </div>
                 ) : (
                 <>

@@ -1,5 +1,7 @@
 import type { MovieItem } from '../types.js';
 import { jarBridgeService } from './jarBridge.js';
+import { siteHealthService, type SearchTier } from './siteHealth.js';
+import { runSitePoolSearch } from './siteSearchRunner.js';
 import { spiderService } from './spider.js';
 import { store } from './store.js';
 
@@ -14,9 +16,13 @@ export interface TmdbScanJobSummary {
   title: string;
   keyword: string;
   mode: ScanJobMode;
+  tier: SearchTier;
   state: ScanJobState;
   finished: number;
   total: number;
+  totalEligible: number;
+  remainingCount: number;
+  skippedCooldownCount: number;
   startedAt: number;
   finishedAt: number | null;
   error?: string;
@@ -46,9 +52,16 @@ interface ScanJobInternal {
   title: string;
   keyword: string;
   mode: ScanJobMode;
+  requestedTier?: SearchTier;
+  tier: SearchTier;
   state: ScanJobState;
   finished: number;
   total: number;
+  totalEligible: number;
+  remainingCount: number;
+  skippedCooldownCount: number;
+  searchedKeys: Set<string>;
+  excludeKeys?: Set<string>;
   startedAt: number;
   finishedAt: number | null;
   error?: string;
@@ -69,9 +82,13 @@ function toSummary(job: ScanJobInternal): TmdbScanJobSummary {
     title: job.title,
     keyword: job.keyword,
     mode: job.mode,
+    tier: job.tier,
     state: job.state,
     finished: job.finished,
     total: job.total,
+    totalEligible: job.totalEligible,
+    remainingCount: job.remainingCount,
+    skippedCooldownCount: job.skippedCooldownCount,
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
     error: job.error,
@@ -104,31 +121,57 @@ class TmdbScanJobService {
     title: string;
     keyword: string;
     mode: ScanJobMode;
+    tier?: SearchTier;
     force?: boolean;
   }): TmdbScanJobSummary {
     const workKey = `${params.mediaType}_${params.tmdbId}`;
     const keyword = params.keyword.trim();
     const existing = this.jobs.get(workKey);
+    const requestedTier: SearchTier | undefined =
+      params.mode === 'jar' ? 'full' : params.tier;
 
     if (
       existing &&
       !params.force &&
       (existing.state === 'starting' || existing.state === 'searching') &&
       existing.mode === params.mode &&
-      existing.keyword === keyword
+      existing.keyword === keyword &&
+      (!requestedTier || existing.requestedTier === requestedTier || existing.tier === requestedTier)
     ) {
       if (params.title) existing.title = params.title;
       existing.season = params.season;
       return toSummary(existing);
     }
 
+    // 如果是续搜剩余站点，保留同关键词旧任务已搜过的站点集合与已有命中，防止刷新丢结果
+    const carryExcludeKeys =
+      requestedTier === 'rest' &&
+      existing &&
+      existing.mode === 'full' &&
+      existing.keyword === keyword &&
+      existing.searchedKeys.size > 0
+        ? new Set(existing.searchedKeys)
+        : undefined;
+    const carryItems =
+      requestedTier === 'rest' &&
+      existing &&
+      existing.mode === 'full' &&
+      existing.keyword === keyword
+        ? [...existing.items]
+        : [];
+
     if (existing) {
       this.cancelJobInternal(existing);
     }
 
-    if (params.mode === 'full' && keyword) {
+    if (params.mode === 'full' && requestedTier !== 'rest' && keyword) {
       store.addSearchHistory(keyword);
     }
+
+    const defaultTier: SearchTier =
+      params.mode === 'jar'
+        ? 'full'
+        : requestedTier ?? (store.getSiteSearchPolicy().curatedFirst ? 'curated' : 'full');
 
     const job: ScanJobInternal = {
       workKey,
@@ -138,12 +181,19 @@ class TmdbScanJobService {
       title: params.title || keyword,
       keyword,
       mode: params.mode,
+      requestedTier,
+      tier: defaultTier,
       state: params.mode === 'jar' ? 'starting' : 'searching',
       finished: 0,
       total: 0,
+      totalEligible: 0,
+      remainingCount: 0,
+      skippedCooldownCount: 0,
+      searchedKeys: carryExcludeKeys ? new Set(carryExcludeKeys) : new Set(),
+      excludeKeys: carryExcludeKeys,
       startedAt: Date.now(),
       finishedAt: null,
-      items: [],
+      items: carryItems,
       cancelled: false,
       subscribers: new Set(),
       cleanupTimer: null,
@@ -237,10 +287,23 @@ class TmdbScanJobService {
         }
       }
 
-      const sites = onlyJar
+      const allSites = onlyJar
         ? spiderService.getJarSearchableSites()
         : spiderService.getSearchableSites();
+
+      const selection = onlyJar
+        ? siteHealthService.selectSearchSites(allSites, { tier: 'full', includeCooldown: true })
+        : siteHealthService.selectSearchSites(allSites, {
+            tier: job.requestedTier,
+            excludeKeys: job.excludeKeys,
+          });
+
+      const sites = selection.sites;
+      job.tier = selection.effectiveTier;
       job.total = sites.length;
+      job.totalEligible = selection.totalEligible;
+      job.remainingCount = selection.remainingCount;
+      job.skippedCooldownCount = selection.skippedCooldownCount;
       job.state = 'searching';
       this.broadcast(job, { type: 'state', job: toSummary(job) });
 
@@ -253,30 +316,14 @@ class TmdbScanJobService {
         return;
       }
 
-      let cursor = 0;
-      const concurrency = Math.min(onlyJar ? 4 : 8, sites.length);
-      const timeoutMs = onlyJar ? 20_000 : 10_000;
-
-      const worker = async () => {
-        while (!job.cancelled) {
-          const idx = cursor++;
-          if (idx >= sites.length) return;
-          const site = sites[idx];
-          let items: MovieItem[] = [];
-          let error: string | undefined;
-          try {
-            items = await Promise.race([
-              spiderService.search(site.key, job.keyword, true, 1),
-              new Promise<never>((_, reject) =>
-                setTimeout(() => reject(new Error('timeout')), timeoutMs),
-              ),
-            ]);
-          } catch (err) {
-            error = err instanceof Error ? err.message : String(err);
-          }
+      await runSitePoolSearch({
+        sites,
+        keyword: job.keyword,
+        isCancelled: () => job.cancelled,
+        onSiteDone: ({ site, items, error }) => {
           if (job.cancelled) return;
-
           job.finished += 1;
+          job.searchedKeys.add(site.key);
           if (items.length > 0) {
             job.items.push(...items);
           }
@@ -288,10 +335,8 @@ class TmdbScanJobService {
             items,
             error,
           });
-        }
-      };
-
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        },
+      });
       if (job.cancelled) return;
 
       job.state = 'done';

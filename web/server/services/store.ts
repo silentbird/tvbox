@@ -19,6 +19,7 @@ import type {
   JarBridgeSettings,
   RatingsSettings,
   SitePrefs,
+  SiteSearchPolicy,
   SkipConfig,
   StoredState,
   SubscriptionSource,
@@ -54,9 +55,70 @@ const DEFAULT_RATINGS_SETTINGS: RatingsSettings = {
   mdblistApiKey: '',
 };
 
+export const DEFAULT_SITE_SEARCH_POLICY: SiteSearchPolicy = {
+  curatedFirst: true,
+  curatedLimit: 120,
+  circuitBreakerThreshold: 3,
+  circuitBreakerCooldownHours: 72,
+  autoProbeEnabled: false,
+  autoProbeIntervalHours: 72,
+  autoProbeHour: 4,
+  autoProbeMode: 'deep',
+  autoProbeScope: 'enabled',
+  autoProbeAutoDisableFailed: false,
+};
+
+function normalizeSiteSearchPolicy(raw?: Partial<SiteSearchPolicy> | null): SiteSearchPolicy {
+  const limitRaw = Number(raw?.curatedLimit);
+  const thresholdRaw = Number(raw?.circuitBreakerThreshold);
+  const cooldownRaw = Number(raw?.circuitBreakerCooldownHours);
+  const intervalRaw = Number(raw?.autoProbeIntervalHours);
+  const hourRaw = Number(raw?.autoProbeHour);
+  const mode =
+    raw?.autoProbeMode === 'home' || raw?.autoProbeMode === 'quick' || raw?.autoProbeMode === 'deep'
+      ? raw.autoProbeMode
+      : DEFAULT_SITE_SEARCH_POLICY.autoProbeMode;
+  const scope =
+    raw?.autoProbeScope === 'all' || raw?.autoProbeScope === 'enabled' || raw?.autoProbeScope === 'jar'
+      ? raw.autoProbeScope
+      : DEFAULT_SITE_SEARCH_POLICY.autoProbeScope;
+  return {
+    curatedFirst:
+      typeof raw?.curatedFirst === 'boolean'
+        ? raw.curatedFirst
+        : DEFAULT_SITE_SEARCH_POLICY.curatedFirst,
+    curatedLimit: Number.isFinite(limitRaw)
+      ? Math.max(20, Math.min(1000, Math.round(limitRaw)))
+      : DEFAULT_SITE_SEARCH_POLICY.curatedLimit,
+    circuitBreakerThreshold: Number.isFinite(thresholdRaw)
+      ? Math.max(0, Math.min(20, Math.round(thresholdRaw)))
+      : DEFAULT_SITE_SEARCH_POLICY.circuitBreakerThreshold,
+    circuitBreakerCooldownHours: Number.isFinite(cooldownRaw)
+      ? Math.max(1, Math.min(720, Math.round(cooldownRaw)))
+      : DEFAULT_SITE_SEARCH_POLICY.circuitBreakerCooldownHours,
+    autoProbeEnabled:
+      typeof raw?.autoProbeEnabled === 'boolean'
+        ? raw.autoProbeEnabled
+        : DEFAULT_SITE_SEARCH_POLICY.autoProbeEnabled,
+    autoProbeIntervalHours: Number.isFinite(intervalRaw)
+      ? Math.max(6, Math.min(720, Math.round(intervalRaw)))
+      : DEFAULT_SITE_SEARCH_POLICY.autoProbeIntervalHours,
+    autoProbeHour: Number.isFinite(hourRaw)
+      ? Math.max(0, Math.min(23, Math.round(hourRaw)))
+      : DEFAULT_SITE_SEARCH_POLICY.autoProbeHour,
+    autoProbeMode: mode,
+    autoProbeScope: scope,
+    autoProbeAutoDisableFailed:
+      typeof raw?.autoProbeAutoDisableFailed === 'boolean'
+        ? raw.autoProbeAutoDisableFailed
+        : DEFAULT_SITE_SEARCH_POLICY.autoProbeAutoDisableFailed,
+  };
+}
+
 const DEFAULT_SITE_PREFS: SitePrefs = {
   disabledKeys: [],
   pinnedKeys: [],
+  searchPolicy: { ...DEFAULT_SITE_SEARCH_POLICY },
 };
 
 function resolveEnvJarBridgeUrl(): string {
@@ -288,7 +350,11 @@ const DEFAULT_STATE: StoredState = {
   tmdb: { ...DEFAULT_TMDB_SETTINGS },
   ratings: { ...DEFAULT_RATINGS_SETTINGS },
   aiMatch: { ...DEFAULT_AI_SETTINGS },
-  sitePrefs: { disabledKeys: [], pinnedKeys: [] },
+  sitePrefs: {
+    disabledKeys: [],
+    pinnedKeys: [],
+    searchPolicy: { ...DEFAULT_SITE_SEARCH_POLICY },
+  },
   jarBridge: { ...DEFAULT_JAR_BRIDGE_SETTINGS },
   danmaku: { ...DEFAULT_DANMAKU_SETTINGS },
   skipConfigs: {},
@@ -762,6 +828,7 @@ class StoreService {
         sitePrefs: {
           disabledKeys: sanitizeStringList(rawSitePrefs.disabledKeys),
           pinnedKeys: sanitizeStringList(rawSitePrefs.pinnedKeys),
+          searchPolicy: normalizeSiteSearchPolicy(rawSitePrefs.searchPolicy),
         },
         jarBridge: normalizeJarBridgeSettings(parsed.jarBridge),
         danmaku: normalizeDanmakuSettings(rawDanmaku),
@@ -1262,7 +1329,12 @@ class StoreService {
     return {
       disabledKeys: [...this.state.sitePrefs.disabledKeys],
       pinnedKeys: [...this.state.sitePrefs.pinnedKeys],
+      searchPolicy: normalizeSiteSearchPolicy(this.state.sitePrefs.searchPolicy),
     };
+  }
+
+  getSiteSearchPolicy(): SiteSearchPolicy {
+    return normalizeSiteSearchPolicy(this.state.sitePrefs.searchPolicy);
   }
 
   updateSitePrefs(patch: Partial<SitePrefs>): SitePrefs {
@@ -1271,6 +1343,12 @@ class StoreService {
     }
     if (patch.pinnedKeys !== undefined) {
       this.state.sitePrefs.pinnedKeys = sanitizeStringList(patch.pinnedKeys);
+    }
+    if (patch.searchPolicy !== undefined) {
+      this.state.sitePrefs.searchPolicy = normalizeSiteSearchPolicy({
+        ...this.state.sitePrefs.searchPolicy,
+        ...patch.searchPolicy,
+      });
     }
     this.save();
     return this.getSitePrefs();
@@ -1441,6 +1519,7 @@ class StoreService {
         sitePrefs: {
           disabledKeys: sanitizeStringList(rawSitePrefs.disabledKeys),
           pinnedKeys: sanitizeStringList(rawSitePrefs.pinnedKeys),
+          searchPolicy: normalizeSiteSearchPolicy(rawSitePrefs.searchPolicy),
         },
         jarBridge: normalizeJarBridgeSettings(incomingRaw.jarBridge),
         danmaku: normalizeDanmakuSettings(incomingRaw.danmaku),
@@ -1533,6 +1612,10 @@ class StoreService {
             ...this.state.sitePrefs.pinnedKeys,
             ...(incomingRaw.sitePrefs.pinnedKeys ?? []),
           ]),
+          searchPolicy: normalizeSiteSearchPolicy({
+            ...this.state.sitePrefs.searchPolicy,
+            ...(incomingRaw.sitePrefs.searchPolicy ?? {}),
+          }),
         };
       }
       if (incomingRaw.jarBridge) {

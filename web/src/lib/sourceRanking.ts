@@ -1,4 +1,4 @@
-import { matchEpisodeRef, shouldNumberByOrder } from './tmdbMatcher';
+import { isEpisodeSeasonMismatch, matchEpisodeRef, shouldNumberByOrder } from './tmdbMatcher';
 import type { TMDBMediaType, VodInfo, VodMetadata, VodPlaySource } from './types';
 
 export type SourceSortMode = 'balanced' | 'pan' | 'quality' | 'episodes';
@@ -420,9 +420,14 @@ function detectCompleteness(source: VodPlaySource, ctx: RankContext): Completene
   const byOrder = shouldNumberByOrder(names);
 
   let matchedRegularCount = 0;
+  let seasonMismatchCount = 0;
   if (ctx.metadata && (ctx.metadata.episodes.length > 0 || ctx.metadata.specials.length > 0)) {
     const regularSet = new Set<string>();
     for (let i = 0; i < names.length; i += 1) {
+      if (isEpisodeSeasonMismatch(names[i], ctx.metadata)) {
+        seasonMismatchCount += 1;
+        continue;
+      }
       const ref = matchEpisodeRef(names[i], i, byOrder, ctx.metadata);
       if (ref && ref.startsWith('E')) {
         regularSet.add(ref);
@@ -431,10 +436,28 @@ function detectCompleteness(source: VodPlaySource, ctx: RankContext): Completene
     matchedRegularCount = regularSet.size;
   }
 
-  const nonExtraCount = eps.filter(ep => !TRAILER_ONLY_RE.test(ep.name)).length;
+  const nonExtraCount = eps.filter(
+    ep => !TRAILER_ONLY_RE.test(ep.name) && !isEpisodeSeasonMismatch(ep.name, ctx.metadata),
+  ).length;
+  if (matchedRegularCount === 0 && seasonMismatchCount > 0 && nonExtraCount === 0) {
+    return {
+      score: 0,
+      covered: 0,
+      expected: expected && expected > 0 ? expected : null,
+      isComplete: false,
+      label: '仅其他季',
+    };
+  }
   // 若成功匹配到 TMDB 正片编号，优先用去重正片数（防止综艺混入几十个花絮/纯享虚高集数）
-  // 若完全未能匹配（如特殊命名），则回退到非花絮条目数
-  const covered = matchedRegularCount > 0 ? matchedRegularCount : nonExtraCount > 0 ? nonExtraCount : rawCount;
+  // 若有条目因季数不符被排除，也不把其他季条目回退算作本季集数
+  const covered =
+    matchedRegularCount > 0
+      ? matchedRegularCount
+      : seasonMismatchCount > 0
+        ? nonExtraCount
+        : nonExtraCount > 0
+          ? nonExtraCount
+          : rawCount;
 
   if (expected && expected > 0) {
     const capped = Math.min(covered, expected);

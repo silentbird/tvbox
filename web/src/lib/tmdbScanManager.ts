@@ -1,6 +1,7 @@
 import {
   api,
   subscribeTmdbScanJob,
+  type SiteSearchTier,
   type TmdbScanJobSummary,
 } from './api';
 import { buildRankContext, compareRankedSources, evaluateSourceRank } from './sourceRanking';
@@ -46,6 +47,10 @@ export interface TmdbScanSnapshot {
 
   searchingSites: boolean;
   searchProgress: { finished: number; total: number };
+  searchTier: SiteSearchTier;
+  remainingSites: number;
+  totalEligibleSites: number;
+  skippedCooldownSites: number;
   hasSearchedSites: boolean;
   lastSearchDate: number | null;
   siteCount: number;
@@ -92,6 +97,10 @@ interface SessionInternal {
 
   searchingSites: boolean;
   searchProgress: { finished: number; total: number };
+  searchTier: SiteSearchTier;
+  remainingSites: number;
+  totalEligibleSites: number;
+  skippedCooldownSites: number;
   hasSearchedSites: boolean;
   lastSearchDate: number | null;
   siteCount: number;
@@ -180,6 +189,10 @@ function buildSnapshot(session: SessionInternal): TmdbScanSnapshot {
     cacheHydrated: session.cacheHydrated,
     searchingSites: session.searchingSites,
     searchProgress: { ...session.searchProgress },
+    searchTier: session.searchTier,
+    remainingSites: session.remainingSites,
+    totalEligibleSites: session.totalEligibleSites,
+    skippedCooldownSites: session.skippedCooldownSites,
     hasSearchedSites: session.hasSearchedSites,
     lastSearchDate: session.lastSearchDate,
     siteCount: session.siteCount,
@@ -366,6 +379,10 @@ class TmdbScanManager {
       loadingDetailBatches: 0,
       searchingSites: false,
       searchProgress: { finished: 0, total: 0 },
+      searchTier: 'full',
+      remainingSites: 0,
+      totalEligibleSites: 0,
+      skippedCooldownSites: 0,
       hasSearchedSites: false,
       lastSearchDate: null,
       siteCount: 0,
@@ -653,7 +670,19 @@ class TmdbScanManager {
       }
     } else {
       session.searchProgress = { finished: job.finished, total: job.total };
-      if (job.total > 0) session.siteCount = job.total;
+      if (job.tier) session.searchTier = job.tier;
+      if (typeof job.remainingCount === 'number') session.remainingSites = job.remainingCount;
+      if (typeof job.totalEligible === 'number') session.totalEligibleSites = job.totalEligible;
+      if (typeof job.skippedCooldownCount === 'number') {
+        session.skippedCooldownSites = job.skippedCooldownCount;
+      }
+      if (job.tier === 'rest') {
+        if (job.totalEligible && job.totalEligible > 0) {
+          session.siteCount = job.totalEligible;
+        }
+      } else if (job.total > 0) {
+        session.siteCount = job.total;
+      }
       session.searchingSites = job.state === 'starting' || job.state === 'searching';
       if (job.state === 'done') {
         session.hasSearchedSites = true;
@@ -877,13 +906,14 @@ class TmdbScanManager {
     customKeyword?: string | null;
     matchTarget: SourceMatchTarget;
     meta: VodMetadata | null;
+    tier?: SiteSearchTier;
     reset?: boolean;
   }): void {
     const keyword = params.keyword.trim();
     if (!keyword || !Number.isFinite(params.tmdbId)) return;
 
     const session = this.getOrCreateSession(params.mediaType, params.tmdbId, params.season);
-    if (session.searchingSites && !params.reset) return;
+    if (session.searchingSites && !params.reset && params.tier !== 'rest') return;
 
     this.stopLocalStream(session);
 
@@ -908,13 +938,21 @@ class TmdbScanManager {
       session.lastSavedSig = '';
       session.lastSearchDate = null;
       session.siteCount = 0;
+      session.remainingSites = 0;
+      session.totalEligibleSites = 0;
+      session.skippedCooldownSites = 0;
       session.detailCacheVersion += 1;
       session.jarMsg = null;
     }
 
     session.cacheHydrated = true;
     session.searchingSites = true;
-    session.hasSearchedSites = false;
+    if (params.tier !== 'rest') {
+      session.hasSearchedSites = false;
+    }
+    if (params.tier) {
+      session.searchTier = params.tier;
+    }
     session.searchProgress = { finished: 0, total: 0 };
     session.finishedAt = null;
     session.lastFinishedSummary = null;
@@ -930,7 +968,8 @@ class TmdbScanManager {
       title: session.title,
       keyword,
       mode: 'full',
-      force: Boolean(params.reset),
+      tier: params.tier,
+      force: Boolean(params.reset || params.tier === 'rest'),
     })
       .then(({ job }) => {
         if (session.streamToken !== token) return;

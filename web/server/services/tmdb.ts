@@ -41,14 +41,21 @@ const CN_DIGITS: Record<string, number> = {
 };
 
 function chineseNumber(text: string): number | null {
-  if (text === '十') return 10;
-  const tenIdx = text.indexOf('十');
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed === '十') return 10;
+  const tenIdx = trimmed.indexOf('十');
   if (tenIdx >= 0) {
-    const tens = tenIdx > 0 ? CN_DIGITS[text[0]] ?? 1 : 1;
-    const ones = tenIdx + 1 < text.length ? CN_DIGITS[text[tenIdx + 1]] ?? 0 : 0;
+    if (trimmed.indexOf('十', tenIdx + 1) >= 0) return null;
+    if (tenIdx > 1 || trimmed.length - tenIdx - 1 > 1) return null;
+    const tens = tenIdx === 1 ? CN_DIGITS[trimmed[0]] : 1;
+    if (!tens) return null;
+    const ones = tenIdx + 1 < trimmed.length ? CN_DIGITS[trimmed[tenIdx + 1]] : 0;
+    if (tenIdx + 1 < trimmed.length && !ones) return null;
     return tens * 10 + ones;
   }
-  return text.length > 0 ? CN_DIGITS[text[0]] ?? null : null;
+  if (trimmed.length !== 1) return null;
+  return CN_DIGITS[trimmed[0]] ?? null;
 }
 
 export function parseTitle(name: string): { query: string; season: number | null } {
@@ -125,8 +132,142 @@ const STRICT_EXTRA_TAGS = [
   '超前营业',
 ] as const;
 
+function splitEpisodeFileAndFolder(name: string): { filePart: string; folderPath: string } {
+  const trimmed = name.trim();
+  if (!trimmed.endsWith('】')) {
+    return { filePart: trimmed, folderPath: '' };
+  }
+  let depth = 0;
+  let openIdx = -1;
+  for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+    const ch = trimmed[i];
+    if (ch === '】') {
+      depth += 1;
+    } else if (ch === '【') {
+      depth -= 1;
+      if (depth === 0) {
+        openIdx = i;
+        break;
+      }
+    }
+  }
+  if (openIdx <= 0) {
+    return { filePart: trimmed, folderPath: '' };
+  }
+  return {
+    filePart: trimmed.slice(0, openIdx).trim(),
+    folderPath: trimmed.slice(openIdx + 1, -1).trim(),
+  };
+}
+
+function parseSeasonToken(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (/^\d{1,2}$/.test(trimmed)) {
+    const n = Number.parseInt(trimmed, 10);
+    return Number.isFinite(n) && n >= 0 && n <= 99 ? n : null;
+  }
+  return chineseNumber(trimmed);
+}
+
+function stripMultiSeasonRanges(text: string, isFolder: boolean): string {
+  let out = text
+    .replace(/[\u200b-\u200f\ufeff]/g, '')
+    .replace(/[全共]\s*[0-9一二三四五六七八九十两二]+\s*季/g, ' ')
+    .replace(
+      /第?\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*[-~～至到&+、/]\s*第?\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季/g,
+      ' ',
+    )
+    .replace(
+      /第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季\s*[-~～至到&+、/]\s*第?\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季/g,
+      ' ',
+    )
+    .replace(/(?<![a-z0-9])s0*\d{1,2}\s*[-~～&+,/]\s*s0*\d{1,2}(?![a-z0-9])/gi, ' ')
+    .replace(
+      /(?<![a-z0-9])seasons?[\s._-]*0*\d{1,2}\s*[-~～&+,/]\s*(?:seasons?[\s._-]*)?0*\d{1,2}(?![a-z0-9])/gi,
+      ' ',
+    )
+    .replace(/(?<![a-z0-9])(?:all\s+)?\d{1,2}\s*seasons(?![a-z0-9])/gi, ' ');
+  if (isFolder) {
+    out = out.replace(/(?<![a-z0-9])s0*\d{1,2}\s*[-~～&+,/]\s*0*\d{1,2}(?![a-z0-9])/gi, ' ');
+  }
+  return out;
+}
+
+function extractSeasonFromSegment(
+  segment: string,
+  allowStandaloneS: boolean,
+  isFolder: boolean,
+): number | null {
+  if (!segment) return null;
+  const cleaned = stripMultiSeasonRanges(segment, isFolder);
+  const found = new Set<number>();
+
+  const collect = (re: RegExp, input: string = cleaned) => {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(input)) !== null) {
+      const n = parseSeasonToken(m[1] ?? '');
+      if (n !== null) found.add(n);
+    }
+  };
+
+  collect(/(?<![a-z0-9])s0*(\d{1,2})[\s._-]*(?:ep?\s*\d{1,4}|第\s*\d{1,4}\s*[集期话話])(?!\d)/gi);
+  if (found.size === 1) return [...found][0];
+  if (found.size > 1) return null;
+
+  collect(/(?<![全共\d])第\s*(\d{1,2}|[一二三四五六七八九十]+)\s*季/g);
+  collect(/(?<![a-z0-9])season[\s._-]*0*(\d{1,2})(?![a-z0-9])/gi);
+  collect(/(?<![a-z0-9])(\d{1,2})(?:st|nd|rd|th)[\s._-]+season(?![a-z0-9])/gi);
+  if (found.size === 1) return [...found][0];
+  if (found.size > 1) return null;
+
+  if (allowStandaloneS) {
+    const noDevice = cleaned.replace(
+      /\b(?:galaxy|iphone|pixel|redmi|mate|nova|watch|tab|audi|bmw|benz|tesla|sony|canon|nikon|ps)\s+s0*\d{1,2}\b/gi,
+      ' ',
+    );
+    collect(/(?<![a-z0-9])s0*(\d{1,2})(?![a-z0-9])/gi, noDevice);
+    if (found.size === 1) return [...found][0];
+  }
+
+  return null;
+}
+
+export function extractEpisodeSeason(name: string): number | null {
+  const { filePart, folderPath } = splitEpisodeFileAndFolder(name);
+
+  const strongFromFile = extractSeasonFromSegment(filePart, false, false);
+  if (strongFromFile !== null) return strongFromFile;
+
+  if (folderPath) {
+    const segments = folderPath
+      .split(/[\\/]/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    for (let i = segments.length - 1; i >= 0; i -= 1) {
+      const fromDir = extractSeasonFromSegment(segments[i], true, true);
+      if (fromDir !== null) return fromDir;
+    }
+  }
+
+  return extractSeasonFromSegment(filePart, true, false);
+}
+
+export function isEpisodeSeasonMismatch(
+  episodeName: string,
+  metadata: VodMetadata | null,
+): boolean {
+  if (!metadata || metadata.mediaType !== 'tv') return false;
+  const targetSeason =
+    typeof metadata.season === 'number' && metadata.season > 0 ? metadata.season : null;
+  if (targetSeason === null) return false;
+  const episodeSeason = extractEpisodeSeason(episodeName);
+  return episodeSeason !== null && episodeSeason !== 0 && episodeSeason !== targetSeason;
+}
+
 function cleanEpisodeName(name: string): string {
-  return name
+  const { filePart } = splitEpisodeFileAndFolder(name);
+  return filePart
     .replace(/[\[【][^\]】]*[\]】]/g, ' ')
     .replace(/[()（）]/g, ' ')
     .replace(/\.(mkv|mp4|avi|ts|flv|rmvb|mov|m4v|webm|iso)\s*$/i, '')
@@ -174,7 +315,7 @@ function extractEpisodeNumber(name: string): number | null {
   const patterns: RegExp[] = [
     /第?\s*(\d{1,4})\s*[集话話]/,
     /episode\s*(\d{1,4})/i,
-    /(?<![a-z])(?:s\d{1,2}\s*)?ep?\s*(\d{1,4})(?!\d)/i,
+    /(?<![a-z])(?:s\d{1,2}[\s._-]*)?ep?\s*(\d{1,4})(?!\d)/i,
     /^\s*(\d{1,4})\s*$/,
     /^(\d{1,3})(?=[\s._-])/,
   ];
@@ -374,8 +515,37 @@ export function matchEpisodeForSite(
   numberByOrder: boolean,
   metadata: VodMetadata,
 ): TMDBEpisode | null {
+  const targetSeason =
+    metadata.mediaType === 'tv' && typeof metadata.season === 'number' && metadata.season > 0
+      ? metadata.season
+      : null;
+  const episodeSeason = targetSeason !== null ? extractEpisodeSeason(episodeName) : null;
+  if (targetSeason !== null && episodeSeason !== null && episodeSeason !== 0 && episodeSeason !== targetSeason) {
+    return null;
+  }
+
   const parsedNumber = extractEpisodeNumber(episodeName);
   const variety = varietyKey(episodeName);
+
+  if (episodeSeason === 0) {
+    if (parsedNumber !== null) {
+      const hit = metadata.specials.find(ep => ep.number === parsedNumber);
+      if (hit) return hit;
+    }
+    const specialsOnly = metadata.specials.map(ep => ({ ep, isSpecial: true }));
+    const fileSig = parseVarietySignature(variety.title);
+    if (fileSig.norm.length > 0 && specialsOnly.length > 0) {
+      let best: { ep: TMDBEpisode; score: number } | null = null;
+      for (const cand of specialsOnly) {
+        const score = scoreVarietyCandidate(fileSig, variety.airDate, cand);
+        if (score !== null && (!best || score > best.score)) {
+          best = { ep: cand.ep, score };
+        }
+      }
+      if (best) return best.ep;
+    }
+    return null;
+  }
 
   if (variety.isPart || variety.airDate !== null || parsedNumber === null) {
     const all = [

@@ -57,6 +57,7 @@ export interface ConfigResponse {
   parses: ParseBean[];
   disabledSiteKeys: string[];
   pinnedSiteKeys: string[];
+  siteSearchPolicy?: SiteSearchPolicy;
   subscriptions?: SubscriptionSource[];
   dedupRemovedCount?: number;
   catNodeRunning: boolean;
@@ -619,10 +620,136 @@ export interface DanmakuAutoMatchResponse {
   notice?: string | null;
 }
 
+export interface SiteSearchPolicy {
+  curatedFirst: boolean;
+  curatedLimit: number;
+  circuitBreakerThreshold: number;
+  circuitBreakerCooldownHours: number;
+  autoProbeEnabled: boolean;
+  autoProbeIntervalHours: number;
+  autoProbeHour: number;
+  autoProbeMode: SiteProbeMode;
+  autoProbeScope: SiteProbeScope;
+  autoProbeAutoDisableFailed: boolean;
+}
+
 export interface SitePrefs {
   disabledKeys: string[];
   pinnedKeys: string[];
+  searchPolicy?: SiteSearchPolicy;
 }
+
+export interface SiteHealthRecord {
+  key: string;
+  searchAttempts: number;
+  searchSuccesses: number;
+  searchHits: number;
+  consecutiveFailures: number;
+  avgLatencyMs: number | null;
+  lastSearchOk: boolean | null;
+  lastSearchError?: string;
+  lastSearchAt: number | null;
+  lastProbeAt: number | null;
+  lastProbeHomeOk: boolean | null;
+  lastProbeHomeLatencyMs: number | null;
+  lastProbeHomeCount: number;
+  lastProbeSearchOk: boolean | null;
+  lastProbeSearchLatencyMs: number | null;
+  lastProbeSearchCount: number;
+  lastProbeError?: string;
+  cooldownUntil: number | null;
+
+  qualityTierAvg: number | null;
+  bestQualityLabel?: string;
+  hasPan: boolean;
+  panLabels?: string[];
+  hasOriginalStream: boolean;
+  hasAdWarning: boolean;
+  isNonVideo: boolean;
+  detailSamples: number;
+  playAttempts: number;
+  playSuccesses: number;
+
+  probeKeywordsTested: number;
+  probeKeywordsHit: number;
+  avgSourceFlags: number | null;
+  avgEpisodes: number | null;
+  homeCategoryCount: number;
+
+  recentYearRatio: number | null;
+  newestYear: number | null;
+  ongoingUpdateRatio: number | null;
+  freshKeywordHit: boolean | null;
+
+  score: number;
+  qualityScore: number;
+  coverageScore: number;
+  freshnessScore: number;
+  stabilityScore: number;
+  staleSite: boolean;
+  lowQuality: boolean;
+}
+
+export interface SiteHealthOverview {
+  totalExecutable: number;
+  enabledCount: number;
+  healthyCount: number;
+  slowCount: number;
+  emptySearchCount: number;
+  lowQualityCount: number;
+  staleCount: number;
+  failedCount: number;
+  cooldownCount: number;
+  untestedCount: number;
+  lastProbeFinishedAt: number | null;
+  lastProbeKeyword: string | null;
+}
+
+export type SiteProbeMode = 'deep' | 'quick' | 'home';
+export type SiteProbeScope = 'enabled' | 'all' | 'jar';
+export type SiteProbeState = 'idle' | 'running' | 'done' | 'cancelled' | 'error';
+
+export interface SiteProbeJobSummary {
+  state: SiteProbeState;
+  mode: SiteProbeMode;
+  scope: SiteProbeScope;
+  trigger?: 'manual' | 'scheduled';
+  keyword: string;
+  keywords: string[];
+  finished: number;
+  total: number;
+  okCount: number;
+  failedCount: number;
+  emptySearchCount: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  error?: string;
+}
+
+export interface SiteProbeScheduleStatus {
+  enabled: boolean;
+  nextRunAt: number | null;
+  lastAutoRunAt: number | null;
+  lastAutoSummary: string | null;
+}
+
+export interface SiteScopeCounts {
+  webTotal: number;
+  webEnabled: number;
+  jarTotal: number;
+  jarEnabled: number;
+  jarReady: boolean;
+}
+
+export type SiteCleanAction =
+  | 'disable_failed'
+  | 'disable_slow'
+  | 'disable_empty_search'
+  | 'disable_low_quality'
+  | 'disable_cooldown'
+  | 'keep_top_n'
+  | 'clear_cooldown'
+  | 'reset_health';
 
 export interface JarBridgeSettings {
   enabled: boolean;

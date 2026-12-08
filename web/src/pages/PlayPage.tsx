@@ -61,6 +61,7 @@ import {
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
   groupEpisodesByTmdb,
+  isEpisodeSeasonMismatch,
   matchEpisodeRef,
   shouldNumberByOrder,
 } from '../lib/tmdbMatcher';
@@ -588,6 +589,20 @@ export function PlayPage() {
       nextEpIdx = Math.max(0, Math.min(nextEpIdx, targetEpisodes.length - 1));
     }
 
+    // 多季网盘合集在当前季打开时，若初始下标落到明确属于其他季的文件（如 ep=0 的 S01E01），自动切到本季首个可播分集
+    if (
+      tmdbMeta &&
+      tmdbMeta.mediaType === 'tv' &&
+      targetEpisodes[nextEpIdx] &&
+      isEpisodeSeasonMismatch(targetEpisodes[nextEpIdx].name, tmdbMeta)
+    ) {
+      const targetGrouping = groupEpisodesByTmdb(targetEpisodes, tmdbMeta);
+      const firstPlayableIdx = targetGrouping.playableItems[0]?.primary?.idx;
+      if (firstPlayableIdx !== undefined) {
+        nextEpIdx = firstPlayableIdx;
+      }
+    }
+
     return { sourceIdx: nextSourceIdx, epIdx: nextEpIdx };
   }, [
     info?.sources,
@@ -1067,7 +1082,9 @@ export function PlayPage() {
     const byOrder = shouldNumberByOrder(names);
     const pending = names.filter(
       (name, idx) =>
-        overrides[name] === undefined && matchEpisodeRef(name, idx, byOrder, tmdbMeta) === null,
+        overrides[name] === undefined &&
+        !isEpisodeSeasonMismatch(name, tmdbMeta) &&
+        matchEpisodeRef(name, idx, byOrder, tmdbMeta) === null,
     );
     if (pending.length === 0) return null;
     return {
@@ -1431,9 +1448,14 @@ export function PlayPage() {
     (target: StoredResolvedSource, targetFlagIdx: number) => {
       const targetEps = target.vodInfo.sources[targetFlagIdx]?.episodes ?? [];
       let nextEpIdx = -1;
-      if (currentCanonical && tmdbMeta) {
+      if (tmdbMeta) {
         const targetGrouping = groupEpisodesByTmdb(targetEps, tmdbMeta);
-        nextEpIdx = targetGrouping.byRef.get(currentCanonical.ref)?.primary?.idx ?? -1;
+        if (currentCanonical) {
+          nextEpIdx = targetGrouping.byRef.get(currentCanonical.ref)?.primary?.idx ?? -1;
+        }
+        if (nextEpIdx < 0 && targetGrouping.isTmdbCanonical) {
+          nextEpIdx = targetGrouping.playableItems[0]?.primary?.idx ?? -1;
+        }
       }
       if (nextEpIdx < 0 && currentEpisodeName) {
         nextEpIdx = targetEps.findIndex(e => e.name === currentEpisodeName);

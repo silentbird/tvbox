@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { VodMetadata } from '../types.js';
 import { store } from './store.js';
+import { isEpisodeSeasonMismatch } from './tmdb.js';
 
 interface CacheEntry {
   results: Record<string, string>;
@@ -120,6 +121,10 @@ class EpisodeAIMatcherService {
     const pending: string[] = [];
 
     for (const name of input.names) {
+      if (isEpisodeSeasonMismatch(name, input.metadata)) {
+        known[name] = 'none';
+        continue;
+      }
       const hit = cached?.results[name];
       if (hit && (hit !== 'none' || !staleUnmatched)) {
         known[name] = hit;
@@ -155,6 +160,7 @@ class EpisodeAIMatcherService {
     const prompt = [
       `请把下面网盘/站点的视频文件名与《${input.title}》第 ${input.metadata.season ?? 1} 季的 TMDB 分集列表一一对应。`,
       '只返回严格的 JSON 对象：键为原始文件名，值为对应的编号（如 "E1"、"S0E12"），无法对应的填 "none"。不要输出任何解释或代码块标记。',
+      '注意：如果文件名或路径中明确标注了其他季数（例如当前匹配第 2 季，但文件标注了 S01 / 第一季），必须填 "none"，切勿跨季归并。',
       '',
       'TMDB 分集列表：',
       ...tmdbList.slice(0, 120),

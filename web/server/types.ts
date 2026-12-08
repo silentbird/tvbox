@@ -450,10 +450,150 @@ export interface ParseBean {
   ext?: Record<string, unknown>;
 }
 
+export interface SiteSearchPolicy {
+  /** 启用分层精选搜索（总可搜站点超过 curatedLimit 时优先搜精选池） */
+  curatedFirst: boolean;
+  /** 第一层精选池大小（默认 120） */
+  curatedLimit: number;
+  /** 连续失败/超时多少次自动熔断冷却（默认 3，0 表示关闭） */
+  circuitBreakerThreshold: number;
+  /** 熔断冷却时长（小时，默认 72） */
+  circuitBreakerCooldownHours: number;
+  /** 开启后台定期自动健康体检 */
+  autoProbeEnabled: boolean;
+  /** 定期体检间隔小时（24 / 72 / 168 / 336） */
+  autoProbeIntervalHours: number;
+  /** 定期体检偏好触发小时（0 ~ 23，默认凌晨 4 点） */
+  autoProbeHour: number;
+  /** 定期体检模式 */
+  autoProbeMode: SiteProbeMode;
+  /** 定期体检范围 */
+  autoProbeScope: SiteProbeScope;
+  /** 定期体检结束后是否自动禁用异常/失效的非置顶站 */
+  autoProbeAutoDisableFailed: boolean;
+}
+
 export interface SitePrefs {
   disabledKeys: string[];
   pinnedKeys: string[];
+  searchPolicy?: SiteSearchPolicy;
 }
+
+export interface SiteHealthRecord {
+  key: string;
+  searchAttempts: number;
+  searchSuccesses: number;
+  searchHits: number;
+  consecutiveFailures: number;
+  avgLatencyMs: number | null;
+  lastSearchOk: boolean | null;
+  lastSearchError?: string;
+  lastSearchAt: number | null;
+  lastProbeAt: number | null;
+  lastProbeHomeOk: boolean | null;
+  lastProbeHomeLatencyMs: number | null;
+  lastProbeHomeCount: number;
+  lastProbeSearchOk: boolean | null;
+  lastProbeSearchLatencyMs: number | null;
+  lastProbeSearchCount: number;
+  lastProbeError?: string;
+  cooldownUntil: number | null;
+
+  // 资源品质维度
+  qualityTierAvg: number | null;
+  bestQualityLabel?: string;
+  hasPan: boolean;
+  panLabels?: string[];
+  hasOriginalStream: boolean;
+  hasAdWarning: boolean;
+  isNonVideo: boolean;
+  detailSamples: number;
+  playAttempts: number;
+  playSuccesses: number;
+
+  // 资源全不全（覆盖度）维度
+  probeKeywordsTested: number;
+  probeKeywordsHit: number;
+  avgSourceFlags: number | null;
+  avgEpisodes: number | null;
+  homeCategoryCount: number;
+
+  // 更新快不快（新鲜度）维度
+  recentYearRatio: number | null;
+  newestYear: number | null;
+  ongoingUpdateRatio: number | null;
+  freshKeywordHit: boolean | null;
+
+  // 综合总分 & 四维分项（动态计算）
+  score: number;
+  qualityScore: number;
+  coverageScore: number;
+  freshnessScore: number;
+  stabilityScore: number;
+  staleSite: boolean;
+  lowQuality: boolean;
+}
+
+export interface SiteHealthOverview {
+  totalExecutable: number;
+  enabledCount: number;
+  healthyCount: number;
+  slowCount: number;
+  emptySearchCount: number;
+  lowQualityCount: number;
+  staleCount: number;
+  failedCount: number;
+  cooldownCount: number;
+  untestedCount: number;
+  lastProbeFinishedAt: number | null;
+  lastProbeKeyword: string | null;
+}
+
+export type SiteProbeMode = 'deep' | 'quick' | 'home';
+export type SiteProbeScope = 'enabled' | 'all' | 'jar';
+export type SiteProbeState = 'idle' | 'running' | 'done' | 'cancelled' | 'error';
+
+export interface SiteProbeJobSummary {
+  state: SiteProbeState;
+  mode: SiteProbeMode;
+  scope: SiteProbeScope;
+  trigger?: 'manual' | 'scheduled';
+  keyword: string;
+  keywords: string[];
+  finished: number;
+  total: number;
+  okCount: number;
+  failedCount: number;
+  emptySearchCount: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  error?: string;
+}
+
+export interface SiteProbeScheduleStatus {
+  enabled: boolean;
+  nextRunAt: number | null;
+  lastAutoRunAt: number | null;
+  lastAutoSummary: string | null;
+}
+
+export interface SiteScopeCounts {
+  webTotal: number;
+  webEnabled: number;
+  jarTotal: number;
+  jarEnabled: number;
+  jarReady: boolean;
+}
+
+export type SiteCleanAction =
+  | 'disable_failed'
+  | 'disable_slow'
+  | 'disable_empty_search'
+  | 'disable_low_quality'
+  | 'disable_cooldown'
+  | 'keep_top_n'
+  | 'clear_cooldown'
+  | 'reset_health';
 
 export interface JarBridgeSettings {
   enabled: boolean;
@@ -563,6 +703,7 @@ export interface ConfigSnapshot {
   parses: ParseBean[];
   disabledSiteKeys: string[];
   pinnedSiteKeys: string[];
+  siteSearchPolicy: SiteSearchPolicy;
   subscriptions: SubscriptionSource[];
   dedupRemovedCount: number;
   catNodeRunning: boolean;

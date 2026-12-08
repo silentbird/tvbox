@@ -17,6 +17,8 @@ import { catNodeRuntime } from './services/catnode.js';
 import { configService } from './services/config.js';
 import { jarBridgeService } from './services/jarBridge.js';
 import { liveDanmakuHub } from './services/live/danmakuHub.js';
+import { siteHealthService } from './services/siteHealth.js';
+import { siteProbeJobService } from './services/siteProbeJob.js';
 import { store } from './services/store.js';
 import { transcodeService } from './services/transcode.js';
 
@@ -193,9 +195,12 @@ async function main(): Promise<void> {
   void configService.initFromSaved();
   // Docker / Redroid 模式下自动通过 ADB 安装 APK 并拉起 SpiderBridgeService
   jarBridgeService.initAutoBootstrap();
+  // 启动站点定期健康体检调度器（仅在用户开启定时体检时触发）
+  siteProbeJobService.initScheduler();
 
   const shutdown = () => {
     store.flushSync();
+    siteHealthService.saveNow();
     liveDanmakuHub.shutdownAll();
     transcodeService.shutdownAll();
     catNodeRuntime.shutdown();

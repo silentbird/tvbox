@@ -15,7 +15,13 @@ function formatStatusLine(snap: TmdbScanSnapshot): string {
     return `后台 JAR 补搜 ${snap.jarProgress.finished}/${snap.jarProgress.total || '…'}`;
   }
   if (snap.searchingSites) {
-    return `后台检索站点 ${snap.searchProgress.finished}/${snap.searchProgress.total || '…'}`;
+    const prefix =
+      snap.searchTier === 'curated'
+        ? '后台精选检索'
+        : snap.searchTier === 'rest'
+          ? '后台扩展检索'
+          : '后台检索站点';
+    return `${prefix} ${snap.searchProgress.finished}/${snap.searchProgress.total || '…'}`;
   }
   if (snap.loadingDetailBatches > 0) {
     return `后台拉取线路并缓存… (${snap.resolvedCount})`;

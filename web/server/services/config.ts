@@ -537,6 +537,7 @@ class ConfigService {
       parses: this.parses,
       disabledSiteKeys: prefs.disabledKeys,
       pinnedSiteKeys: prefs.pinnedKeys,
+      siteSearchPolicy: store.getSiteSearchPolicy(),
       subscriptions: store.getSubscriptions(),
       dedupRemovedCount: this.dedupRemovedCount,
       catNodeRunning: catNodeRuntime.isRunning,

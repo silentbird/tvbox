@@ -19,6 +19,7 @@ import { jarBridgeService } from './jarBridge.js';
 import { jsSpiderManager, runJsSpider } from './jsSpider.js';
 import { runPythonSpider } from './pythonSpider.js';
 import { parseQuarkSharePayload, quarkPanService } from './quarkPan.js';
+import { siteHealthService } from './siteHealth.js';
 import { store } from './store.js';
 import { tryParseLooseJson } from './tvboxDecode.js';
 import { xbpqCategory, xbpqDetail, xbpqHome, xbpqPlay, xbpqSearch } from './xbpq.js';
@@ -657,34 +658,55 @@ class SpiderService {
   }
 
   async aggregateSearch(keyword: string, limitPerSite = 12): Promise<Array<{ siteKey: string; siteName: string; items: MovieItem[]; error?: string }>> {
-    const searchable = this.getSearchableSites();
+    const searchable = siteHealthService.selectSearchSites(this.getSearchableSites()).sites;
+    if (searchable.length === 0) return [];
 
-    const results = await Promise.all(
-      searchable.map(async site => {
+    const results: Array<{ siteKey: string; siteName: string; items: MovieItem[]; error?: string }> = [];
+    let cursor = 0;
+    const concurrency = Math.min(20, searchable.length);
+
+    const worker = async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= searchable.length) return;
+        const site = searchable[idx];
+        const startedAt = Date.now();
         try {
           const items = await Promise.race([
             this.search(site.key, keyword, true, 1),
             new Promise<MovieItem[]>((_, reject) =>
-              setTimeout(() => reject(new Error('搜索超时')), 12_000),
+              setTimeout(() => reject(new Error('搜索超时')), 6_000),
             ),
           ]);
-          return {
-            siteKey: site.key,
+          siteHealthService.recordSearchResult(site.key, {
+            ok: true,
+            latencyMs: Date.now() - startedAt,
+            hitCount: items.length,
+            items,
             siteName: site.name,
-            items: items.slice(0, limitPerSite),
-          };
+          });
+          if (items.length > 0) {
+            results.push({
+              siteKey: site.key,
+              siteName: site.name,
+              items: items.slice(0, limitPerSite),
+            });
+          }
         } catch (err) {
-          return {
-            siteKey: site.key,
+          const msg = err instanceof Error ? err.message : String(err);
+          siteHealthService.recordSearchResult(site.key, {
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            hitCount: 0,
             siteName: site.name,
-            items: [],
-            error: err instanceof Error ? err.message : String(err),
-          };
+            error: msg,
+          });
         }
-      }),
-    );
+      }
+    };
 
-    return results.filter(r => r.items.length > 0);
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    return results;
   }
 
   async play(siteKey: string, flag: string, id: string): Promise<PlayerContent> {

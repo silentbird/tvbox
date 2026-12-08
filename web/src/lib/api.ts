@@ -18,7 +18,16 @@ import type {
   PlayResolveResponse,
   RatingsSettingsResponse,
   SearchGroup,
+  SiteCleanAction,
+  SiteHealthOverview,
+  SiteHealthRecord,
   SitePrefs,
+  SiteProbeJobSummary,
+  SiteProbeMode,
+  SiteProbeScheduleStatus,
+  SiteProbeScope,
+  SiteScopeCounts,
+  SiteSearchPolicy,
   SkipConfig,
   SourceStoreEntry,
   SystemInfo,
@@ -600,11 +609,51 @@ export const api = {
     return request<DanmakuAutoMatchResponse>(`/api/danmaku/auto?${params.toString()}`);
   },
 
-  // Site Management
+  // Site Management & Health
   updateSitePrefs: (patch: Partial<SitePrefs>) =>
     request<SitePrefs & { snapshot: ConfigResponse }>('/api/sites/prefs', {
       method: 'POST',
       body: JSON.stringify(patch),
+    }),
+  getSiteHealth: (slowMs?: number) =>
+    request<{
+      overview: SiteHealthOverview;
+      records: Record<string, SiteHealthRecord>;
+      probeJob: SiteProbeJobSummary;
+      searchPolicy: SiteSearchPolicy;
+      schedule: SiteProbeScheduleStatus;
+      scopeCounts: SiteScopeCounts;
+    }>(slowMs ? `/api/sites/health?slowMs=${slowMs}` : '/api/sites/health'),
+  startSiteProbe: (params?: {
+    mode?: SiteProbeMode;
+    scope?: SiteProbeScope;
+    keyword?: string;
+  }) =>
+    request<{ job: SiteProbeJobSummary }>('/api/sites/probe/start', {
+      method: 'POST',
+      body: JSON.stringify(params ?? {}),
+    }),
+  cancelSiteProbe: () =>
+    request<{ job: SiteProbeJobSummary }>('/api/sites/probe/cancel', {
+      method: 'POST',
+      body: '{}',
+    }),
+  cleanSites: (payload: {
+    action: SiteCleanAction;
+    maxLatencyMs?: number;
+    topN?: number;
+    keys?: string[];
+  }) =>
+    request<{
+      affectedCount: number;
+      message: string;
+      prefs: SitePrefs;
+      snapshot: ConfigResponse;
+      overview: SiteHealthOverview;
+      records: Record<string, SiteHealthRecord>;
+    }>('/api/sites/clean', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   // Backup & Restore
@@ -663,6 +712,7 @@ export const api = {
     title: string;
     keyword: string;
     mode: 'full' | 'jar';
+    tier?: 'curated' | 'rest' | 'full';
     force?: boolean;
   }) =>
     request<{ job: TmdbScanJobSummary }>('/api/tmdb/scan/start', {
@@ -705,8 +755,17 @@ export const api = {
   },
 };
 
+export type SiteSearchTier = 'curated' | 'rest' | 'full';
+
 export type SiteSearchStreamEvent =
-  | { type: 'start'; total: number }
+  | {
+      type: 'start';
+      total: number;
+      tier?: SiteSearchTier;
+      totalEligible?: number;
+      remainingCount?: number;
+      skippedCooldownCount?: number;
+    }
   | {
       type: 'site';
       finished: number;
@@ -716,16 +775,25 @@ export type SiteSearchStreamEvent =
       items: MovieItem[];
       error?: string;
     }
-  | { type: 'done'; finished: number; total: number };
+  | {
+      type: 'done';
+      finished: number;
+      total: number;
+      tier?: SiteSearchTier;
+      totalEligible?: number;
+      remainingCount?: number;
+      skippedCooldownCount?: number;
+    };
 
 export function subscribeSiteSearch(
   keyword: string,
   onEvent: (event: SiteSearchStreamEvent) => void,
   onError?: () => void,
-  options?: { onlyJar?: boolean },
+  options?: { onlyJar?: boolean; tier?: SiteSearchTier },
 ): () => void {
   const params = new URLSearchParams({ keyword });
   if (options?.onlyJar) params.set('onlyJar', '1');
+  if (options?.tier) params.set('tier', options.tier);
   const es = new EventSource(`/api/spider/search/stream?${params.toString()}`, {
     withCredentials: true,
   });
@@ -757,9 +825,13 @@ export interface TmdbScanJobSummary {
   title: string;
   keyword: string;
   mode: 'full' | 'jar';
+  tier?: SiteSearchTier;
   state: 'starting' | 'searching' | 'done' | 'error' | 'cancelled';
   finished: number;
   total: number;
+  totalEligible?: number;
+  remainingCount?: number;
+  skippedCooldownCount?: number;
   startedAt: number;
   finishedAt: number | null;
   error?: string;
@@ -820,9 +892,11 @@ export function subscribeTmdbScanJob(
 }
 
 export type SiteProbeStreamEvent =
-  | { type: 'start'; total: number }
+  | { type: 'snapshot'; job: SiteProbeJobSummary }
+  | { type: 'start'; job: SiteProbeJobSummary; total: number }
   | {
       type: 'site';
+      job: SiteProbeJobSummary;
       finished: number;
       total: number;
       key: string;
@@ -830,9 +904,15 @@ export type SiteProbeStreamEvent =
       ok: boolean;
       latencyMs: number;
       count: number;
+      searchOk: boolean | null;
+      searchCount: number;
+      searchLatencyMs: number | null;
       error?: string;
+      record: SiteHealthRecord;
     }
-  | { type: 'done'; finished: number; total: number };
+  | { type: 'done'; job: SiteProbeJobSummary; finished: number; total: number }
+  | { type: 'cancelled'; job: SiteProbeJobSummary; finished: number; total: number }
+  | { type: 'error'; job: SiteProbeJobSummary; error: string };
 
 export function subscribeSiteProbe(
   onEvent: (event: SiteProbeStreamEvent) => void,
@@ -843,7 +923,12 @@ export function subscribeSiteProbe(
     try {
       const data = JSON.parse(evt.data) as SiteProbeStreamEvent;
       onEvent(data);
-      if (data.type === 'done') {
+      if (
+        data.type === 'done' ||
+        data.type === 'cancelled' ||
+        data.type === 'error' ||
+        (data.type === 'snapshot' && data.job.state !== 'running')
+      ) {
         es.close();
       }
     } catch {
