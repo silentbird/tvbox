@@ -1,7 +1,12 @@
+import {
+  heightToQualityTier,
+  makeRouteProbeKey,
+  type HlsProbeResult,
+} from './clientHlsProbe';
 import { isEpisodeSeasonMismatch, matchEpisodeRef, shouldNumberByOrder } from './tmdbMatcher';
-import type { TMDBMediaType, VodInfo, VodMetadata, VodPlaySource } from './types';
+import type { SiteHealthRecord, TMDBMediaType, VodInfo, VodMetadata, VodPlaySource } from './types';
 
-export type SourceSortMode = 'balanced' | 'pan' | 'quality' | 'episodes';
+export type SourceSortMode = 'balanced' | 'direct' | 'pan' | 'quality' | 'episodes';
 
 export type PanProvider =
   | 'quark'
@@ -27,14 +32,20 @@ export interface PanInfo {
 }
 
 export interface QualityInfo {
-  /** 4K(60) > 2K(50) > 1080P/蓝光(40) > HD(30) > 720P(25) > 未知(20) > 标清(15) > TC/枪版(5) */
+  /** 4K(60) > 2K(50) > 1080P(40) > 720P(30) > 未知(20) > 标清(15) > 低清(10) > TC/枪版(5) > 失效(0) */
   tier: number;
-  /** 同档位加分（如 REMUX/原盘、HDR/DV、明确 1080p 文件名） */
+  /** 同档位加分（如 256KB 实测码率/原盘体积） */
   bonus: number;
   label: string | null;
+  /** 是否经 256KB 真实媒体头探测验证 */
+  verified?: boolean;
+  /** 画质来源：probe=256KB媒体头实测，size=网盘单集体积推算，none=未测/未知 */
+  source: 'probe' | 'size' | 'none';
   /** 文件平均/单集体积（GB），无法解析时为 0 */
   sizeGB: number;
   sizeLabel: string | null;
+  /** MP4 实测码率（kbps），可选 */
+  bitrateKbps?: number;
 }
 
 export interface CompletenessInfo {
@@ -56,6 +67,14 @@ export interface RankedFlag {
   pan: PanInfo | null;
   quality: QualityInfo;
   completeness: CompletenessInfo;
+  /** 是否为可直接由播放器直连的公网媒体流（.m3u8/.mp4 等，区别于 /share/ 网页播放页） */
+  isDirectStream: boolean;
+  /** 是否经 256KB 探测或起播确认失效（404 / 非有效流） */
+  isDead: boolean;
+  /** 256KB 实测响应耗时（ms），未测或失败时为 null */
+  probeMs: number | null;
+  /** 256KB 实测结果（如有） */
+  probe: HlsProbeResult | null;
   hasAdWarning: boolean;
   isExtraFlag: boolean;
   rawCount: number;
@@ -63,10 +82,21 @@ export interface RankedFlag {
 
 export interface SourceRankMeta {
   isNonVideo: boolean;
+  isPinned: boolean;
+  healthScore: number;
+  healthLatencyMs: number | null;
   rankedFlags: RankedFlag[];
   bestFlag: RankedFlag | null;
   /** 该站点拥有的全部去重网盘标签（按优先级排序） */
   panLabels: string[];
+  /** 已完成 256KB 探测的非网盘线路数 */
+  probedCount: number;
+  /** 非网盘线路总数 */
+  totalNonPanCount: number;
+  /** 经 256KB 探测确认失效的线路数 */
+  deadCount: number;
+  /** 是否全部非网盘线路均已失效（无网盘线路时整站降权） */
+  allDead: boolean;
 }
 
 export interface RankContext {
@@ -74,6 +104,12 @@ export interface RankContext {
   metadata: VodMetadata | null;
   /** 预计算好的预期集数（剧集为已播或总集数，电影为 1） */
   expectedEpisodes: number | null;
+  /** 用户置顶站点集合 */
+  pinnedKeys?: ReadonlySet<string>;
+  /** 服务端站点健康记录（综合分与延迟） */
+  healthRecords?: Record<string, SiteHealthRecord>;
+  /** 浏览器端 128KB HLS 实测结果映射（按首集 M3U8 URL 索引） */
+  hlsProbes?: ReadonlyMap<string, HlsProbeResult>;
 }
 
 const PAN_META: Record<PanProvider, { label: string; priority: number }> = {
@@ -137,12 +173,36 @@ export function computeExpectedEpisodes(
 export function buildRankContext(
   mediaType: TMDBMediaType,
   metadata: VodMetadata | null,
+  extra?: {
+    pinnedKeys?: ReadonlySet<string>;
+    healthRecords?: Record<string, SiteHealthRecord>;
+    hlsProbes?: ReadonlyMap<string, HlsProbeResult>;
+  },
 ): RankContext {
   return {
     mediaType,
     metadata,
     expectedEpisodes: computeExpectedEpisodes(mediaType, metadata),
+    pinnedKeys: extra?.pinnedKeys,
+    healthRecords: extra?.healthRecords,
+    hlsProbes: extra?.hlsProbes,
   };
+}
+
+export function isDirectMediaUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  const cleanPath = trimmed.split('?')[0].toLowerCase();
+  return (
+    cleanPath.endsWith('.m3u8') ||
+    cleanPath.endsWith('.mp4') ||
+    cleanPath.endsWith('.flv') ||
+    cleanPath.endsWith('.mkv') ||
+    cleanPath.endsWith('.webm') ||
+    cleanPath.endsWith('.ts') ||
+    /[?&](?:type|format)=m3u8/i.test(trimmed)
+  );
 }
 
 function tryDecodeBase64Snippet(raw: string): string {
@@ -220,8 +280,10 @@ function detectPanInfo(
     provider = detectPanProviderFromUrlOrToken(urlCorpus);
   }
 
-  // 3) 兜底检查站点名/key（排除秒播/采集/动漫/云播等非网盘站）
-  if (!provider && !/云播|秒播|采集|动漫|哔哩/.test(siteName)) {
+  // 3) 兜底检查站点名/key（排除秒播/采集/动漫/云播及已是直链 m3u8 的普通资源站，防止“百度(dbm3u8)”等被误判为网盘）
+  const firstUrl = source.episodes[0]?.url ?? '';
+  const looksLikeCmsM3u8 = /m3u8$/i.test(flagName.trim()) || isDirectMediaUrl(firstUrl);
+  if (!provider && !looksLikeCmsM3u8 && !/云播|秒播|采集|动漫|哔哩/.test(siteName)) {
     const siteCorpus = `${siteName} ${siteKey}`;
     provider = detectPanProviderFromFlag(siteCorpus);
     if (!provider && /pansoo/i.test(siteKey)) {
@@ -283,116 +345,168 @@ function formatSizeGB(sizeGB: number): string | null {
   return `${Math.round(sizeGB * 1024)}MB`;
 }
 
-interface ParsedResolution {
-  tier: number;
-  bonus: number;
-  label: string | null;
+const CAM_WARNING_RE =
+  /(?<![a-z0-9])(tc|ts|cam|hdcam|hdts|hdtc)(?![a-z0-9])|枪版|抢先版?|尝鲜版?/i;
+
+function estimateEpisodeDurationMinutes(ctx: RankContext): number {
+  if (ctx.mediaType === 'movie') {
+    const rt = ctx.metadata?.runtime;
+    if (rt && rt >= 30 && rt <= 300) return rt;
+    return 110;
+  }
+  const eps = ctx.metadata?.episodes ?? [];
+  const validRuntimes = eps
+    .map(ep => ep.runtime ?? 0)
+    .filter(rt => rt >= 10 && rt <= 180);
+  if (validRuntimes.length > 0) {
+    const avg = validRuntimes.reduce((sum, v) => sum + v, 0) / validRuntimes.length;
+    return Math.min(240, Math.max(15, Math.round(avg)));
+  }
+  if (ctx.metadata?.runtime && ctx.metadata.runtime >= 15 && ctx.metadata.runtime <= 180) {
+    return ctx.metadata.runtime;
+  }
+  return 45;
 }
 
-function parseResolutionFromText(text: string, isFromFlagOnly: boolean): ParsedResolution {
-  if (!text) return { tier: 20, bonus: 0, label: null };
-
-  const hasRemux = /remux|原盘|bdmv|\.iso\b/i.test(text);
-  const hasHdr = /(?<![a-z0-9])(dv|dovi|hdr10\+?|hdr)(?![a-z0-9])|杜比视界/i.test(text);
-  const hasHighFps = /60fps|60帧|高帧|高码/i.test(text);
-  const mediaBonus = (hasRemux ? 3 : 0) + (hasHdr ? 2 : 0) + (hasHighFps ? 1 : 0);
-
-  if (/(?<![a-z0-9])(4k|2160p?|uhd)(?![a-z0-9])|超高清|原盘|remux/i.test(text)) {
-    const label = hasRemux ? '4K原盘' : hasHdr ? '4K HDR' : '4K';
-    // 线路名写“4K线路”但文件名没写时，比明确带 4K 文件名的网盘略低 1 分
-    return { tier: 60, bonus: mediaBonus + (isFromFlagOnly ? 0 : 2), label };
+/** 网盘画质严格按单集体积与片长（GB/小时）推算，不采信标题/线路名虚标 */
+function estimatePanQualityFromSize(
+  avgSizeGB: number,
+  durationMin: number,
+): { tier: number; bonus: number; label: string } {
+  const gbPerHour = (avgSizeGB / Math.max(15, durationMin)) * 60;
+  if (gbPerHour >= 15.0) {
+    return { tier: 60, bonus: 4, label: '4K原盘' };
   }
-  if (/(?<![a-z0-9])(2k|1440p?)(?![a-z0-9])/i.test(text)) {
-    return { tier: 50, bonus: mediaBonus + (isFromFlagOnly ? 0 : 2), label: '2K' };
+  if (gbPerHour >= 5.0) {
+    return { tier: 60, bonus: 2, label: '4K' };
   }
-  if (/(?<![a-z0-9])(1080[pi]?|fhd)(?![a-z0-9])|1080zyk|bluray|blu-ray|bdrip/i.test(text)) {
-    return { tier: 40, bonus: mediaBonus + (isFromFlagOnly ? 1 : 3), label: '1080P' };
+  if (gbPerHour >= 1.1) {
+    return { tier: 40, bonus: Math.min(3, Math.floor(gbPerHour)), label: '1080P' };
   }
-  if (/蓝光/i.test(text)) {
-    return { tier: 40, bonus: mediaBonus + (isFromFlagOnly ? 0 : 2), label: '蓝光' };
+  if (gbPerHour >= 0.45) {
+    return { tier: 30, bonus: 1, label: '720P' };
   }
-  if (/(?<![a-z0-9])hd(?![a-z0-9])|高清|超清/i.test(text)) {
-    return { tier: 30, bonus: mediaBonus, label: 'HD' };
-  }
-  if (/(?<![a-z0-9])720p?(?![a-z0-9])/i.test(text)) {
-    return { tier: 25, bonus: mediaBonus, label: '720P' };
-  }
-  if (/(?<![a-z0-9])(576p?|540p?|480p?|360p?|sd)(?![a-z0-9])|标清|普画|流畅/i.test(text)) {
-    const m = text.match(/(?<![a-z0-9])(576|540|480|360)p?(?![a-z0-9])/i);
-    return { tier: 15, bonus: 0, label: m ? `${m[1]}P` : '标清' };
-  }
-  if (/(?<![a-z0-9])(tc|ts|cam|hdcam|hdts|hdtc)(?![a-z0-9])|枪版|抢先版?|尝鲜版?/i.test(text)) {
-    return { tier: 5, bonus: 0, label: '枪版/TC' };
-  }
-  return { tier: 20, bonus: 0, label: null };
+  return { tier: 15, bonus: 0, label: '标清' };
 }
 
-function detectQualityInfo(source: VodPlaySource, vodInfo: VodInfo, pan: PanInfo | null): QualityInfo {
+function detectQualityInfo(
+  source: VodPlaySource,
+  vodInfo: VodInfo,
+  pan: PanInfo | null,
+  ctx: RankContext,
+  probe?: HlsProbeResult | null,
+): QualityInfo {
   const eps = source.episodes;
   // 采样前 5 集 + 末 2 集，避免超长剧集循环开销过大
   const sampled =
     eps.length <= 7 ? eps : [...eps.slice(0, 5), ...eps.slice(eps.length - 2)];
 
-  let best: ParsedResolution = { tier: 20, bonus: 0, label: null };
-  let sawAnyNonLowQualityEp = false;
-  let sawLowQualityEp = false;
-
   const sizes: number[] = [];
-
+  let camEpCount = 0;
   for (const ep of sampled) {
-    const parsed = parseResolutionFromText(ep.name, false);
-    if (parsed.tier <= 15) {
-      sawLowQualityEp = true;
-    } else {
-      sawAnyNonLowQualityEp = true;
-    }
-    if (
-      parsed.tier > best.tier ||
-      (parsed.tier === best.tier && parsed.bonus > best.bonus) ||
-      (parsed.tier === best.tier && !best.label && parsed.label)
-    ) {
-      best = parsed;
-    }
+    if (CAM_WARNING_RE.test(ep.name)) camEpCount += 1;
     const sz = parseFileSizeGB(ep.name);
     if (sz > 0) sizes.push(sz);
   }
 
-  // 如果所有采样分集都是 TC/枪版，降低档位；如果有 HD+TC 混合（如 dbm3u8 同时含 TC 和 HD），保留 HD
-  if (sawLowQualityEp && !sawAnyNonLowQualityEp && best.tier === 20) {
-    best = parseResolutionFromText(sampled[0]?.name ?? '', false);
-  }
+  // 仅保留枪版/TC 负面降权（正向高画质绝不信任标题/线路名虚标）
+  const isAllCam =
+    (sampled.length > 0 && camEpCount === sampled.length) ||
+    CAM_WARNING_RE.test(`${vodInfo.vod_remarks ?? ''} ${source.flag}`);
 
-  // 合并 flag / vod_remarks / vod_name 的清晰度线索
-  const flagParsed = parseResolutionFromText(source.flag, true);
-  const metaParsed = parseResolutionFromText(
-    `${vodInfo.vod_remarks ?? ''} ${vodInfo.vod_name ?? ''}`,
-    false,
-  );
-
-  for (const candidate of [metaParsed, flagParsed]) {
-    if (
-      (best.tier === 20 && candidate.tier !== 20) ||
-      candidate.tier > best.tier ||
-      (candidate.tier === best.tier && candidate.bonus > best.bonus)
-    ) {
-      best = candidate;
-    }
-  }
-
-  // 网盘原画但未标注具体分辨率时，至少高于“未知”，给到 HD/原画档
-  if (best.tier === 20 && pan?.streamTier === 2) {
-    best = { tier: 32, bonus: 1, label: '原画' };
-  }
-
-  const avgSizeGB =
+  const epAvgSizeGB =
     sizes.length > 0 ? sizes.reduce((sum, v) => sum + v, 0) / sizes.length : 0;
 
+  // 1) 网盘线路：严格按单集文件体积推算清晰度
+  if (pan) {
+    if (isAllCam) {
+      return {
+        tier: 5,
+        bonus: 0,
+        label: '枪版/TC',
+        verified: false,
+        source: 'none',
+        sizeGB: epAvgSizeGB,
+        sizeLabel: formatSizeGB(epAvgSizeGB),
+      };
+    }
+    if (epAvgSizeGB > 0) {
+      const durationMin = estimateEpisodeDurationMinutes(ctx);
+      const est = estimatePanQualityFromSize(epAvgSizeGB, durationMin);
+      return {
+        tier: est.tier,
+        bonus: est.bonus,
+        label: est.label,
+        verified: false,
+        source: 'size',
+        sizeGB: epAvgSizeGB,
+        sizeLabel: formatSizeGB(epAvgSizeGB),
+      };
+    }
+    return {
+      tier: 20,
+      bonus: 0,
+      label: null,
+      verified: false,
+      source: 'none',
+      sizeGB: 0,
+      sizeLabel: null,
+    };
+  }
+
+  // 2) 非网盘线路：严格按 256KB 媒体头实测结果判别（绝不依标题“超高清/蓝光/4K”打高分）
+  if (probe?.dead) {
+    return {
+      tier: 0,
+      bonus: 0,
+      label: null,
+      verified: false,
+      source: 'none',
+      sizeGB: 0,
+      sizeLabel: null,
+    };
+  }
+
+  const probedSizeGB = probe?.sizeBytes && probe.sizeBytes > 0 ? probe.sizeBytes / 1073741824 : 0;
+  const effectiveSizeGB = probedSizeGB > 0 ? probedSizeGB : epAvgSizeGB;
+
+  if (probe?.ok && probe.height > 0 && probe.label) {
+    const verifiedTier = heightToQualityTier(probe.height);
+    const bitrateBonus = probe.bitrateKbps ? Math.min(3, Math.floor(probe.bitrateKbps / 1500)) : 0;
+    return {
+      tier: isAllCam ? 5 : verifiedTier,
+      bonus: isAllCam ? 0 : 4 + bitrateBonus,
+      label: isAllCam ? '枪版/TC' : probe.label,
+      verified: !isAllCam,
+      source: 'probe',
+      sizeGB: effectiveSizeGB,
+      sizeLabel: formatSizeGB(effectiveSizeGB),
+      bitrateKbps: probe.bitrateKbps,
+    };
+  }
+
+  if (isAllCam) {
+    return {
+      tier: 5,
+      bonus: 0,
+      label: '枪版/TC',
+      verified: false,
+      source: 'none',
+      sizeGB: effectiveSizeGB,
+      sizeLabel: formatSizeGB(effectiveSizeGB),
+    };
+  }
+
+  // 未完成 256KB 探测或暂未解析出分辨率：保持未知档（不按标题虚标清晰度）
   return {
-    tier: best.tier,
-    bonus: best.bonus,
-    label: best.label,
-    sizeGB: avgSizeGB,
-    sizeLabel: formatSizeGB(avgSizeGB),
+    tier: 20,
+    bonus: 0,
+    label: null,
+    verified: false,
+    source: 'none',
+    sizeGB: effectiveSizeGB,
+    sizeLabel: formatSizeGB(effectiveSizeGB),
+    bitrateKbps: probe?.bitrateKbps,
   };
 }
 
@@ -486,6 +600,10 @@ export function compareRankedFlags(
   b: RankedFlag,
   mode: SourceSortMode = 'balanced',
 ): number {
+  // 确认失效的线路（404 / 非有效媒体流）绝对沉底
+  if (a.isDead !== b.isDead) {
+    return a.isDead ? 1 : -1;
+  }
   if (a.isExtraFlag !== b.isExtraFlag) {
     return a.isExtraFlag ? 1 : -1;
   }
@@ -520,6 +638,24 @@ export function compareRankedFlags(
     return 0;
   };
 
+  const cmpDirect = () => {
+    if (a.isDirectStream !== b.isDirectStream) return a.isDirectStream ? -1 : 1;
+    return 0;
+  };
+
+  const cmpProbeSpeed = () => {
+    const aOk = a.probe?.ok === true;
+    const bOk = b.probe?.ok === true;
+    if (aOk !== bOk) return aOk ? -1 : 1;
+    if (a.probeMs !== null && b.probeMs !== null) {
+      // 耗时差超过 120ms 才作为明显速度优劣区分，避免微小抖动导致列表跳动
+      if (Math.abs(a.probeMs - b.probeMs) >= 120) {
+        return a.probeMs - b.probeMs;
+      }
+    }
+    return 0;
+  };
+
   const cmpCleanAndCount = () => {
     if (a.hasAdWarning !== b.hasAdWarning) return a.hasAdWarning ? 1 : -1;
     if (a.rawCount !== b.rawCount) return b.rawCount - a.rawCount;
@@ -527,20 +663,41 @@ export function compareRankedFlags(
   };
 
   let diff = 0;
-  if (mode === 'pan') {
-    diff = cmpPan() || cmpCompleteness() || cmpQuality() || cmpCleanAndCount();
+  if (mode === 'direct') {
+    // 直链秒播优先：非网盘直链(.m3u8/.mp4) › 集数完整 › 真实清晰度 › 实测响应耗时 › 无广告
+    diff =
+      cmpDirect() ||
+      cmpCompleteness() ||
+      cmpQuality() ||
+      cmpProbeSpeed() ||
+      cmpCleanAndCount();
+  } else if (mode === 'pan') {
+    diff = cmpPan() || cmpCompleteness() || cmpQuality() || cmpDirect() || cmpCleanAndCount();
   } else if (mode === 'quality') {
-    diff = cmpQuality() || cmpCompleteness() || cmpPan() || cmpCleanAndCount();
+    diff =
+      cmpQuality() ||
+      cmpCompleteness() ||
+      cmpPan() ||
+      cmpDirect() ||
+      cmpProbeSpeed() ||
+      cmpCleanAndCount();
   } else if (mode === 'episodes') {
     diff =
       cmpCompleteness() ||
       (b.rawCount - a.rawCount) ||
       cmpPan() ||
+      cmpDirect() ||
       cmpQuality() ||
       cmpCleanAndCount();
   } else {
-    // 默认综合排序：集数完整优先于网盘，网盘优先夸克 > 百度 > UC，再按清晰度/体积
-    diff = cmpCompleteness() || cmpPan() || cmpQuality() || cmpCleanAndCount();
+    // 默认综合排序：集数完整 › 网盘(夸克/百度/UC) › 清晰度(实测优先) › 直链优先于网页解析 › 实测速度 › 广告/条数
+    diff =
+      cmpCompleteness() ||
+      cmpPan() ||
+      cmpQuality() ||
+      cmpDirect() ||
+      cmpProbeSpeed() ||
+      cmpCleanAndCount();
   }
 
   return diff;
@@ -554,9 +711,30 @@ export function evaluateSourceRank(
   mode: SourceSortMode = 'balanced',
 ): SourceRankMeta {
   const nonVideo = isNonVideoSite(siteKey, siteName);
+  const isPinned = Boolean(ctx.pinnedKeys?.has(siteKey));
+  const healthRec = ctx.healthRecords?.[siteKey];
+  const healthScore = healthRec ? healthRec.score : 50;
+  const healthLatencyMs =
+    healthRec?.avgLatencyMs ??
+    healthRec?.lastProbeSearchLatencyMs ??
+    healthRec?.lastProbeHomeLatencyMs ??
+    null;
+
   const rankedFlags: RankedFlag[] = vodInfo.sources.map((source, flagIdx) => {
     const pan = detectPanInfo(source.flag, siteKey, siteName, vodInfo, source);
-    const quality = detectQualityInfo(source, vodInfo, pan);
+    const firstUrl = source.episodes[0]?.url?.trim() ?? '';
+    const probe =
+      !pan && firstUrl
+        ? (ctx.hlsProbes?.get(makeRouteProbeKey(siteKey, source.flag, firstUrl)) ??
+            ctx.hlsProbes?.get(firstUrl) ??
+            null)
+        : null;
+    const isDirectStream =
+      !pan &&
+      (isDirectMediaUrl(firstUrl) ||
+        /m3u8$/i.test(source.flag.trim()) ||
+        Boolean(probe?.ok && (probe.container === 'hls' || probe.container === 'mp4')));
+    const quality = detectQualityInfo(source, vodInfo, pan, ctx, probe);
     const completeness = detectCompleteness(source, ctx);
     const hasAdWarning = AD_WARNING_RE.test(source.flag);
     const isExtraFlag = EXTRA_FLAG_RE.test(source.flag);
@@ -566,6 +744,10 @@ export function evaluateSourceRank(
       pan,
       quality,
       completeness,
+      isDirectStream,
+      isDead: Boolean(probe?.dead),
+      probeMs: probe?.ok && probe.latencyMs > 0 ? probe.latencyMs : null,
+      probe,
       hasAdWarning,
       isExtraFlag,
       rawCount: source.episodes.length,
@@ -575,20 +757,38 @@ export function evaluateSourceRank(
   rankedFlags.sort((a, b) => compareRankedFlags(a, b, mode));
 
   const panMap = new Map<PanProvider, PanInfo>();
+  let totalNonPanCount = 0;
+  let probedCount = 0;
+  let deadCount = 0;
   for (const rf of rankedFlags) {
-    if (rf.pan && !panMap.has(rf.pan.provider)) {
-      panMap.set(rf.pan.provider, rf.pan);
+    if (rf.pan) {
+      if (!panMap.has(rf.pan.provider)) {
+        panMap.set(rf.pan.provider, rf.pan);
+      }
+    } else {
+      totalNonPanCount += 1;
+      if (rf.probe) probedCount += 1;
+      if (rf.isDead) deadCount += 1;
     }
   }
   const panLabels = [...panMap.values()]
     .sort((a, b) => b.priority - a.priority)
     .map(p => p.label);
+  const allDead =
+    panLabels.length === 0 && totalNonPanCount > 0 && deadCount === totalNonPanCount;
 
   return {
     isNonVideo: nonVideo,
+    isPinned,
+    healthScore,
+    healthLatencyMs,
     rankedFlags,
     bestFlag: rankedFlags[0] ?? null,
     panLabels,
+    probedCount,
+    totalNonPanCount,
+    deadCount,
+    allDead,
   };
 }
 
@@ -603,8 +803,32 @@ export function compareRankedSources(
   if (a.rank.isNonVideo !== b.rank.isNonVideo) {
     return a.rank.isNonVideo ? 1 : -1;
   }
+  // 用户置顶站点优先展示
+  if (a.rank.isPinned !== b.rank.isPinned) {
+    return a.rank.isPinned ? -1 : 1;
+  }
   if (!a.rank.bestFlag && !b.rank.bestFlag) return 0;
   if (!a.rank.bestFlag) return 1;
   if (!b.rank.bestFlag) return -1;
-  return compareRankedFlags(a.rank.bestFlag, b.rank.bestFlag, mode);
+
+  // 对比两站点最优线路（注意：不让 flagIdx 提前打破平局，把站点健康分/延迟纳入跨站排序）
+  const flagDiff = compareRankedFlags(
+    { ...a.rank.bestFlag, flagIdx: 0 },
+    { ...b.rank.bestFlag, flagIdx: 0 },
+    mode,
+  );
+  if (flagDiff !== 0) return flagDiff;
+
+  // 同梯队站点按健康分与实测响应延迟排序（替代原有的随机返回顺序）
+  if (a.rank.healthScore !== b.rank.healthScore) {
+    return b.rank.healthScore - a.rank.healthScore;
+  }
+  const latA = a.rank.bestFlag.probeMs ?? a.rank.healthLatencyMs;
+  const latB = b.rank.bestFlag.probeMs ?? b.rank.healthLatencyMs;
+  if (latA !== null && latB !== null && Math.abs(latA - latB) >= 50) {
+    return latA - latB;
+  }
+  if (latA !== null && latB === null) return -1;
+  if (latA === null && latB !== null) return 1;
+  return 0;
 }

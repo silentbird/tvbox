@@ -142,9 +142,83 @@ async function ensureBridgeApkPath(): Promise<string> {
   throw new Error(`自动下载 SpiderBridge APK 失败: ${lastErr}`);
 }
 
+function resolveAvdDir(avdName: string): string {
+  const avdRoot = path.join(os.homedir(), '.android', 'avd');
+  const iniPath = path.join(avdRoot, `${avdName}.ini`);
+  if (fs.existsSync(iniPath)) {
+    try {
+      const text = fs.readFileSync(iniPath, 'utf8');
+      const m = text.match(/^\s*path\s*=\s*(.+)\s*$/m);
+      if (m?.[1]) return m[1].trim();
+    } catch {
+      // ignore
+    }
+  }
+  return path.join(avdRoot, `${avdName}.avd`);
+}
+
 function checkAvdExists(avdName: string): boolean {
   const iniPath = path.join(os.homedir(), '.android', 'avd', `${avdName}.ini`);
   return fs.existsSync(iniPath);
+}
+
+async function isAvdEmulatorRunning(avdName: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('ps', ['-ax', '-o', 'pid=,command='], { timeout: 5_000 });
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line.includes(avdName)) continue;
+      if (line.includes('qemu-system') || line.includes('/emulator/')) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+async function cleanupStaleAvdLocks(avdName: string): Promise<void> {
+  const avdDir = resolveAvdDir(avdName);
+  if (!fs.existsSync(avdDir)) return;
+  if (await isAvdEmulatorRunning(avdName)) return;
+
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(avdDir);
+  } catch {
+    return;
+  }
+
+  const removed: string[] = [];
+  for (const name of entries) {
+    if (!name.endsWith('.lock')) continue;
+    try {
+      fs.rmSync(path.join(avdDir, name), { recursive: true, force: true });
+      removed.push(name);
+    } catch {
+      // ignore
+    }
+  }
+  if (removed.length > 0) {
+    console.log(`[jar-bridge] 已清理残留 AVD 锁文件 (${avdName}): ${removed.join(', ')}`);
+  }
+}
+
+async function waitForChildExit(proc: ChildProcess | null, timeoutMs: number): Promise<boolean> {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return true;
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      proc.removeListener('exit', onExit);
+      resolve(ok);
+    };
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    proc.once('exit', onExit);
+  });
 }
 
 class JarBridgeService {
@@ -667,8 +741,25 @@ class JarBridgeService {
 
     try {
       let serial = await this.findBootedEmulatorSerial(adbBin);
+      let procExited = false;
+      let exitedDetail = '';
+      const emuLogs: string[] = [];
+      const appendEmuLog = (chunk: Buffer | string) => {
+        const lines = String(chunk)
+          .split(/\r?\n/)
+          .map(s => s.trim())
+          .filter(Boolean);
+        for (const line of lines) {
+          emuLogs.push(line);
+          if (emuLogs.length > 30) emuLogs.shift();
+          if (/\b(ERROR|FATAL)\b/i.test(line)) {
+            console.warn(`[jar-bridge][emu] ${line}`);
+          }
+        }
+      };
 
       if (!serial) {
+        await cleanupStaleAvdLocks(cfg.avdName);
         const sdkRoot = resolveSdkRoot();
         const emuArgs = [
           '-avd',
@@ -693,9 +784,17 @@ class JarBridgeService {
             ANDROID_SDK_ROOT: sdkRoot,
           },
         });
+        child.stdout?.on('data', appendEmuLog);
+        child.stderr?.on('data', appendEmuLog);
         this.child = child;
-        child.on('exit', code => {
-          console.log(`[jar-bridge] 无头安卓模拟器已退出 (code=${code})`);
+        child.on('error', err => {
+          procExited = true;
+          exitedDetail = err instanceof Error ? err.message : String(err);
+        });
+        child.on('exit', (code, signal) => {
+          console.log(`[jar-bridge] 无头安卓模拟器已退出 (code=${code}${signal ? `, signal=${signal}` : ''})`);
+          procExited = true;
+          exitedDetail = `code=${code ?? 'null'}${signal ? `, signal=${signal}` : ''}`;
           if (this.child === child) {
             this.child = null;
             this.activeSerial = null;
@@ -715,6 +814,10 @@ class JarBridgeService {
       const deadline = Date.now() + 150_000;
       let booted = false;
       while (Date.now() < deadline) {
+        if (procExited) {
+          const tail = emuLogs.slice(-3).join(' | ');
+          throw new Error(`无头安卓模拟器启动后异常退出 (${exitedDetail})${tail ? `: ${tail}` : ''}`);
+        }
         try {
           const prop = await this.runAdb(adbBin, ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'], 5_000);
           if (prop.trim() === '1') {
@@ -806,26 +909,31 @@ class JarBridgeService {
     }
 
     const adbBin = resolveAdbBin();
+    const proc = this.child;
     const serial = this.activeSerial || (adbBin ? await this.findBootedEmulatorSerial(adbBin) : null);
 
     if (adbBin && serial) {
-      try {
-        await this.runAdb(adbBin, ['-s', serial, 'emu', 'kill'], 8_000);
-      } catch {
-        // ignore
-      }
       try {
         await this.runAdb(adbBin, ['-s', serial, 'forward', '--remove', `tcp:${LOCAL_FORWARD_PORT}`], 5_000);
       } catch {
         // ignore
       }
-    }
-
-    if (this.child && !this.child.killed) {
       try {
-        this.child.kill('SIGTERM');
+        await this.runAdb(adbBin, ['-s', serial, 'emu', 'kill'], 8_000);
       } catch {
         // ignore
+      }
+    }
+
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      const exitedCleanly = await waitForChildExit(proc, 12_000);
+      if (!exitedCleanly && !proc.killed) {
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        await waitForChildExit(proc, 4_000);
       }
     }
 

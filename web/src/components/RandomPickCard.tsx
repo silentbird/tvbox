@@ -5,7 +5,8 @@ import type { MovieItem, TMDBSearchItem } from '../lib/types';
 
 export type RandomPickTarget =
   | { source: 'tmdb'; item: TMDBSearchItem }
-  | { source: 'douban'; item: MovieItem };
+  | { source: 'douban'; item: MovieItem }
+  | { source: 'short'; item: MovieItem };
 
 interface RandomPickCardProps {
   pick: RandomPickTarget;
@@ -23,6 +24,7 @@ export function RandomPickCard({
   onClose,
 }: RandomPickCardProps) {
   const isTmdb = pick.source === 'tmdb';
+  const isShort = pick.source === 'short';
   const title = isTmdb ? pick.item.title : pick.item.vod_name;
   const originalTitle =
     isTmdb && pick.item.originalTitle && pick.item.originalTitle !== pick.item.title
@@ -161,12 +163,12 @@ export function RandomPickCard({
                   onClick={onOpen}
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98]"
                 >
-                  {isTmdb ? (
+                  {isTmdb || isShort ? (
                     <Play className="h-3.5 w-3.5 fill-current" />
                   ) : (
                     <Search className="h-3.5 w-3.5" strokeWidth={1.75} />
                   )}
-                  {isTmdb ? '查看详情 · 自动找源' : '聚合搜索找源'}
+                  {isTmdb ? '查看详情 · 自动找源' : isShort ? '直连选集 · 立即观看' : '聚合搜索找源'}
                 </button>
 
                 <button
@@ -202,12 +204,12 @@ export function RandomPickCard({
               onClick={onOpen}
               className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 transition-colors active:scale-[0.98]"
             >
-              {isTmdb ? (
+              {isTmdb || isShort ? (
                 <Play className="h-3.5 w-3.5 fill-current" />
               ) : (
                 <Search className="h-3.5 w-3.5" strokeWidth={1.75} />
               )}
-              {isTmdb ? '查看详情' : '聚合搜索'}
+              {isTmdb ? '查看详情' : isShort ? '立即选集' : '聚合搜索'}
             </button>
             <button
               type="button"

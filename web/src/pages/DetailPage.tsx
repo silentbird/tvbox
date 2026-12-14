@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -25,11 +25,16 @@ import type { TMDBSearchItem, WatchStatus } from '../lib/types';
  */
 export function DetailPage() {
   const { siteKey = '', vodId = '' } = useParams();
+  const [searchParams] = useSearchParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const decodedSiteKey = decodeURIComponent(siteKey);
   const decodedVodId = decodeURIComponent(vodId);
+  const routeState = (location.state ?? null) as { siteName?: string; shortDrama?: boolean } | null;
+  const isDirectMode = searchParams.get('direct') === '1' || Boolean(routeState?.shortDrama);
+  const isShortDrama = searchParams.get('kind') === 'short' || Boolean(routeState?.shortDrama);
 
   const [selectedSourceIdx, setSelectedSourceIdx] = useState<number | null>(null);
   const [showMatchModal, setShowMatchModal] = useState(false);
@@ -45,6 +50,7 @@ export function DetailPage() {
   const { data: config } = useQuery({
     queryKey: ['config'],
     queryFn: api.getConfig,
+    enabled: !routeState?.siteName,
   });
 
   const { data: favData } = useQuery({
@@ -54,7 +60,10 @@ export function DetailPage() {
 
   const info = data?.info;
   const history = data?.history ?? null;
-  const siteName = config?.sites.find(s => s.key === decodedSiteKey)?.name || decodedSiteKey;
+  const siteName =
+    routeState?.siteName ||
+    config?.sites.find(s => s.key === decodedSiteKey)?.name ||
+    decodedSiteKey;
 
   const sourceIdx =
     selectedSourceIdx ?? Math.min(history?.sourceIndex ?? 0, Math.max(0, (info?.sources.length ?? 1) - 1));
@@ -91,16 +100,16 @@ export function DetailPage() {
         episodeCount: maxEpisodeCount,
         episodeNames,
       }),
-    enabled: Boolean(info?.vod_name),
+    enabled: Boolean(info?.vod_name) && !isDirectMode,
     staleTime: 10 * 60_000,
   });
 
-  const meta = tmdbData?.metadata ?? null;
+  const meta = isDirectMode ? null : (tmdbData?.metadata ?? null);
   useDocumentTitle(meta?.title || info?.vod_name || undefined);
 
   // 命中 TMDB 时自动平滑重定向到统一 TMDB 详情页，并携带当前站点作为首选片源
   useEffect(() => {
-    if (!info || !meta) return;
+    if (isDirectMode || !info || !meta) return;
     const sp = new URLSearchParams();
     if (meta.mediaType === 'tv' && meta.season) {
       sp.set('season', String(meta.season));
@@ -125,6 +134,24 @@ export function DetailPage() {
     return hit ?? data?.favorite ?? null;
   }, [favData?.items, decodedSiteKey, info?.vod_id, data?.favorite]);
 
+  // 无 TMDB 跳转、停留在原站详情页时，延迟 350ms 静默预热首播集（网盘提前转存 + CDN 预连接）
+  useEffect(() => {
+    if (!info || meta || tmdbLoading) return;
+    const sIdx = data?.history?.sourceIndex ?? 0;
+    const src = info.sources[sIdx] ?? info.sources[0];
+    if (!src || src.episodes.length === 0) return;
+    const eIdx = Math.min(
+      Math.max(0, data?.history?.episodeIndex ?? 0),
+      Math.max(0, src.episodes.length - 1),
+    );
+    const ep = src.episodes[eIdx];
+    if (!ep?.url) return;
+    const timer = window.setTimeout(() => {
+      void api.prefetchPlay(decodedSiteKey, src.flag, ep.url);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [info, meta, tmdbLoading, data?.history?.sourceIndex, data?.history?.episodeIndex, decodedSiteKey]);
+
   const handleGoBack = () => {
     const historyIdx =
       window.history.state && typeof window.history.state.idx === 'number'
@@ -137,7 +164,7 @@ export function DetailPage() {
     }
   };
 
-  if (isLoading || (info && (tmdbLoading || Boolean(meta)))) {
+  if (isLoading || (!isDirectMode && info && (tmdbLoading || Boolean(meta)))) {
     return (
       <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 text-zinc-400">
         <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
@@ -179,7 +206,7 @@ export function DetailPage() {
     if (flag) q.set('flag', flag);
     navigate(
       `/play/${encodeURIComponent(decodedSiteKey)}/${encodeURIComponent(decodedVodId)}?${q.toString()}`,
-      { state: { fromDetail: true } },
+      { state: { fromDetail: true, preloadedInfo: info } },
     );
   };
 
@@ -314,9 +341,15 @@ export function DetailPage() {
             {/* 手机端海报右侧核心标题与徽标 */}
             <div className="min-w-0 flex-1 md:hidden">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[11px] font-medium text-rose-300">
-                  兜底模式
-                </span>
+                {isShortDrama ? (
+                  <span className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
+                    短剧直连
+                  </span>
+                ) : (
+                  <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[11px] font-medium text-rose-300">
+                    兜底模式
+                  </span>
+                )}
                 <span className="rounded bg-amber-400/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
                   {siteName}
                 </span>
@@ -338,20 +371,28 @@ export function DetailPage() {
           <div className="flex min-w-0 flex-1 flex-col justify-between">
             <div>
               {/* 手机端评分全宽展示，避免窄列折行把播放按钮推下首屏 */}
-              <div className="mb-3 md:hidden">
-                <MultiRatingBar
-                  meta={null}
-                  fallbackTitle={info.vod_name}
-                  fallbackYear={info.vod_year}
-                  fallbackRating={info.vod_score}
-                />
-              </div>
+              {!isShortDrama && (
+                <div className="mb-3 md:hidden">
+                  <MultiRatingBar
+                    meta={null}
+                    fallbackTitle={info.vod_name}
+                    fallbackYear={info.vod_year}
+                    fallbackRating={info.vod_score}
+                  />
+                </div>
+              )}
 
               <div className="hidden md:block">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded bg-rose-500/15 px-2 py-0.5 text-xs font-medium text-rose-300 ring-1 ring-rose-400/25">
-                    未收录于 TMDB · 兜底模式
-                  </span>
+                  {isShortDrama ? (
+                    <span className="rounded bg-amber-400/20 px-2 py-0.5 text-xs font-medium text-amber-300 ring-1 ring-amber-400/35">
+                      短剧频道 · 源站直连秒播
+                    </span>
+                  ) : (
+                    <span className="rounded bg-rose-500/15 px-2 py-0.5 text-xs font-medium text-rose-300 ring-1 ring-rose-400/25">
+                      未收录于 TMDB · 兜底模式
+                    </span>
+                  )}
                   <span className="rounded bg-amber-400/15 px-2 py-0.5 text-xs font-medium text-amber-300 ring-1 ring-amber-400/25">
                     来源：{siteName}
                   </span>
@@ -367,17 +408,21 @@ export function DetailPage() {
                     {displayTitle}
                   </h1>
                   <p className="mt-1.5 text-xs text-zinc-400">
-                    TMDB 暂未匹配到此条目，可点击右上角「关联 TMDB」并入全站多源聚合页
+                    {isShortDrama
+                      ? '短剧直连模式 · 已跳过 TMDB 匹配直接加载选集；如需切换其他站片源，可在播放页点击「换站」'
+                      : 'TMDB 暂未匹配到此条目，可点击右上角「关联 TMDB」并入全站多源聚合页'}
                   </p>
                 </div>
 
-                <MultiRatingBar
-                  meta={null}
-                  fallbackTitle={info.vod_name}
-                  fallbackYear={info.vod_year}
-                  fallbackRating={info.vod_score}
-                  className="mt-3"
-                />
+                {!isShortDrama && (
+                  <MultiRatingBar
+                    meta={null}
+                    fallbackTitle={info.vod_name}
+                    fallbackYear={info.vod_year}
+                    fallbackRating={info.vod_score}
+                    className="mt-3"
+                  />
+                )}
 
                 {info.vod_remarks && (
                   <div className="mt-3 flex flex-wrap items-center gap-2">

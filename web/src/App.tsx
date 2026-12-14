@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-route
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, RefreshCw, WifiOff } from 'lucide-react';
 import { api } from './lib/api';
+import { readSwrCache, wrapSwrQuery } from './lib/swrCache';
 import { lazyWithRetry } from './lib/chunkReload';
 import { useOnlineStatus } from './lib/mobile';
 import { AppUpdateManager } from './components/AppUpdateModal';
@@ -104,6 +105,11 @@ function AppShell() {
 
 export function App() {
   const queryClient = useQueryClient();
+  const cachedAuth = readSwrCache<{
+    passwordEnabled: boolean;
+    authenticated: boolean;
+    siteName: string;
+  }>('auth:status', 7 * 24 * 3600_000);
   const {
     data: auth,
     isLoading,
@@ -112,8 +118,16 @@ export function App() {
     isFetching,
   } = useQuery({
     queryKey: ['auth', 'status'],
-    queryFn: api.authStatus,
+    queryFn: wrapSwrQuery('auth:status', api.authStatus),
     staleTime: 60_000,
+    initialData:
+      cachedAuth && (!cachedAuth.data.passwordEnabled || cachedAuth.data.authenticated)
+        ? cachedAuth.data
+        : undefined,
+    initialDataUpdatedAt:
+      cachedAuth && (!cachedAuth.data.passwordEnabled || cachedAuth.data.authenticated)
+        ? cachedAuth.savedAt
+        : undefined,
   });
 
   if (isLoading) {

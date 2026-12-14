@@ -332,6 +332,7 @@ export interface VodMetadata {
   mediaType: TMDBMediaType;
   title: string;
   originalTitle?: string;
+  alternativeTitles?: string[];
   overview?: string;
   backdropPath?: string;
   posterPath?: string;
@@ -502,6 +503,14 @@ export interface SiteHealthRecord {
   // 资源品质维度
   qualityTierAvg: number | null;
   bestQualityLabel?: string;
+  /** 画质判定来源：probe=256KB媒体头实测，size=网盘单集体积推算，legacy=历史标题估算 */
+  qualitySource?: 'probe' | 'size' | 'legacy';
+  /** 最近一次多节点 256KB 探测统计 */
+  probedRoutesTested?: number;
+  probedRoutesAlive?: number;
+  probedRoutesDead?: number;
+  bestProbedFlag?: string;
+  probeStreamLatencyMs?: number | null;
   hasPan: boolean;
   panLabels?: string[];
   hasOriginalStream: boolean;
@@ -545,6 +554,12 @@ export interface SiteHealthOverview {
   failedCount: number;
   cooldownCount: number;
   untestedCount: number;
+  /** 当前已启用站点中，可通过「同站择优去重」精简掉的重复马甲数 */
+  enabledDuplicateCount?: number;
+  /** 存在重复马甲的同站分组数 */
+  enabledDuplicateGroupCount?: number;
+  /** 当前已启用站点中，可一键禁用的非影视杂项数（课堂/音乐/听书/直播/推送等） */
+  enabledNonVodCount?: number;
   lastProbeFinishedAt: number | null;
   lastProbeKeyword: string | null;
 }
@@ -590,7 +605,10 @@ export type SiteCleanAction =
   | 'disable_slow'
   | 'disable_empty_search'
   | 'disable_low_quality'
+  | 'disable_duplicates'
+  | 'disable_non_vod'
   | 'disable_cooldown'
+  | 'keep_healthy'
   | 'keep_top_n'
   | 'clear_cooldown'
   | 'reset_health';
@@ -696,6 +714,19 @@ export interface StoredState {
   iptvSettings: IptvSettings;
 }
 
+export interface ConfigSummary {
+  apiUrl: string;
+  currentSiteKey: string | null;
+  totalSiteCount: number;
+  executableSiteCount: number;
+  enabledSiteCount: number;
+  pinnedSiteKeys: string[];
+  catNodeRunning: boolean;
+  catNodeConfigCenterPath: string | null;
+  loadedAt: number | null;
+  sourceType: 'none' | 'catnode' | 'json' | 'config-center' | 'unified';
+}
+
 export interface ConfigSnapshot {
   apiUrl: string;
   currentSiteKey: string | null;
@@ -710,4 +741,34 @@ export interface ConfigSnapshot {
   catNodeConfigCenterPath: string | null;
   loadedAt: number | null;
   sourceType: 'none' | 'catnode' | 'json' | 'config-center' | 'unified';
+}
+
+export interface ShortDramaTab {
+  id: string;
+  title: string;
+  siteKey: string;
+  siteName: string;
+  typeId: string;
+  isLatest?: boolean;
+}
+
+export interface ShortDramaSection extends ShortDramaTab {
+  items: MovieItem[];
+}
+
+export interface ShortsOverviewResponse {
+  updatedAt: number;
+  tabs: ShortDramaTab[];
+  sections: ShortDramaSection[];
+}
+
+export interface ShortsListResponse {
+  items: MovieItem[];
+  page: number;
+  pageCount: number;
+  total: number;
+  hasMore: boolean;
+  siteKey: string;
+  siteName: string;
+  typeId: string;
 }

@@ -5,6 +5,11 @@
   :root {
     color-scheme: dark;
     --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --cb-ease: cubic-bezier(0.2, 0, 0, 1);
+    --cb-ease-spring: cubic-bezier(0.22, 1.15, 0.36, 1);
+    --cb-in: 200ms;
+    --cb-out: 150ms;
+    --cb-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 .05 0 0 0 -.01'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
   }
 
   html,
@@ -199,5 +204,236 @@
 @media (min-width: 640px) {
   .pb-mobile-nav {
     padding-bottom: 0;
+  }
+}
+
+/* ============================================================
+   CineBox 影院动效升级包（全 GPU transform/opacity，支持减少动效降级）
+   ============================================================ */
+
+/* 极淡影院胶片颗粒质感（内嵌透明原生播放器激活时自动隐藏） */
+html:not([data-cinebox-embedded-native="true"]):not([data-cinebox-mpv-active="true"]) body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 90;
+  background-image: var(--cb-grain);
+  opacity: 0.55;
+  mix-blend-mode: overlay;
+}
+
+@keyframes cb-sweep {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+@keyframes cb-fade-in {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes cb-pill-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes cb-sheet-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 32px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes cb-play-flash {
+  0% {
+    opacity: 0.96;
+    transform: scale(0.92);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.36);
+  }
+}
+
+@keyframes cb-spin-back {
+  0% {
+    transform: rotate(0deg);
+  }
+  40% {
+    transform: rotate(-32deg) scale(0.92);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes cb-spin-fwd {
+  0% {
+    transform: rotate(0deg);
+  }
+  40% {
+    transform: rotate(32deg) scale(0.92);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes cb-eq-bar {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+/* #3 骨架与图片加载扫光 */
+.cb-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.085) 50%, transparent 100%);
+  animation: cb-sweep 1.35s var(--cb-ease) infinite;
+}
+
+.cb-fade-in {
+  animation: cb-fade-in 220ms var(--cb-ease) both;
+}
+
+/* #8 256KB 实测徽标渐进浮现 */
+.cb-pill-in {
+  animation: cb-pill-in 220ms var(--cb-ease) both;
+}
+
+/* #9 底部抽屉入场 */
+.cb-backdrop-in {
+  animation: cb-fade-in 180ms var(--cb-ease) both;
+}
+
+.cb-sheet-in {
+  animation: cb-sheet-in 240ms var(--cb-ease) both;
+}
+
+/* #1 卡片快启慢刹抬升 + 鼠标跟随微光 + 播放键弹出 */
+.cb-card {
+  transition: transform var(--cb-in) var(--cb-ease);
+}
+@media (hover: hover) {
+  .cb-card:hover {
+    transform: translate3d(0, -4px, 0) scale(1.03);
+    z-index: 2;
+  }
+}
+.cb-card:active {
+  transform: scale(0.98);
+}
+
+.cb-card-frame {
+  transition:
+    border-color var(--cb-in) var(--cb-ease),
+    box-shadow var(--cb-in) var(--cb-ease);
+}
+@media (hover: hover) {
+  .cb-card:hover .cb-card-frame {
+    box-shadow:
+      0 16px 34px rgba(0, 0, 0, 0.6),
+      0 0 0 1px rgba(251, 191, 36, 0.35);
+  }
+}
+
+.cb-play-pop {
+  opacity: 0;
+  transform: scale(0.75) translate3d(0, 6px, 0);
+  transition:
+    opacity var(--cb-in) var(--cb-ease),
+    transform 220ms var(--cb-ease-spring);
+}
+@media (hover: hover) {
+  .cb-card:hover .cb-play-pop {
+    opacity: 1;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+/* #7 播放器微反馈 */
+.cb-play-flash {
+  animation: cb-play-flash 420ms var(--cb-ease) forwards;
+}
+.cb-spin-back {
+  animation: cb-spin-back 320ms var(--cb-ease);
+}
+.cb-spin-fwd {
+  animation: cb-spin-fwd 320ms var(--cb-ease);
+}
+
+.cb-eq-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+}
+.cb-eq-bars > i {
+  display: block;
+  width: 2px;
+  height: 100%;
+  border-radius: 9999px;
+  background: #fbbf24;
+  transform-origin: bottom;
+  animation: cb-eq-bar 780ms ease-in-out infinite;
+}
+.cb-eq-bars > i:nth-child(2) {
+  animation-delay: 160ms;
+}
+.cb-eq-bars > i:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+/* #4 原生 View Transitions 共享海报飞行转场 */
+::view-transition-old(cb-poster),
+::view-transition-new(cb-poster) {
+  animation-duration: 320ms;
+  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  border-radius: 0.75rem;
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cb-sweep::after,
+  .cb-fade-in,
+  .cb-pill-in,
+  .cb-backdrop-in,
+  .cb-sheet-in,
+  .cb-play-flash,
+  .cb-spin-back,
+  .cb-spin-fwd,
+  .cb-eq-bars > i {
+    animation: none !important;
+  }
+  .cb-card,
+  .cb-card-frame,
+  .cb-play-pop {
+    transition: none !important;
   }
 }

@@ -1,8 +1,10 @@
+import { setCachedRouteProbe, type HlsProbeResult } from './clientHlsProbe';
 import type {
   AIMatchSettings,
   BackupImportResult,
   CategoryContent,
   ConfigResponse,
+  ConfigSummary,
   DanmakuAutoMatchResponse,
   DanmakuItem,
   DanmakuSearchAnime,
@@ -18,6 +20,8 @@ import type {
   PlayResolveResponse,
   RatingsSettingsResponse,
   SearchGroup,
+  ShortsListResponse,
+  ShortsOverviewResponse,
   SiteCleanAction,
   SiteHealthOverview,
   SiteHealthRecord,
@@ -101,6 +105,47 @@ export function tmdbImageUrl(
   return proxyImageUrl(`${base}/t/p/${size}${imgPath}`);
 }
 
+export function reportSiteQualitySample(_sample: {
+  siteKey: string;
+  siteName?: string;
+  tier: number;
+  label: string | null;
+  latencyMs?: number;
+}): void {
+  // 站点健康度仅由设置页健康体检更新，日常看片/选源筛选不再回写站点健康度
+}
+
+const preconnectedOrigins = new Set<string>();
+const prefetchedPlayKeys = new Map<string, number>();
+const PLAY_PREFETCH_CLIENT_TTL_MS = 4 * 60_000;
+
+export function preconnectOrigin(rawUrlOrOrigin: string | undefined): void {
+  if (!rawUrlOrOrigin || typeof document === 'undefined') return;
+  try {
+    const u = new URL(rawUrlOrOrigin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+    if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') return;
+    const origin = u.origin;
+    if (preconnectedOrigins.has(origin) || preconnectedOrigins.size >= 24) return;
+    preconnectedOrigins.add(origin);
+
+    const head = document.head;
+    if (!head) return;
+    const pre = document.createElement('link');
+    pre.rel = 'preconnect';
+    pre.href = origin;
+    pre.crossOrigin = 'anonymous';
+    head.appendChild(pre);
+
+    const dns = document.createElement('link');
+    dns.rel = 'dns-prefetch';
+    dns.href = origin;
+    head.appendChild(dns);
+  } catch {
+    // ignore invalid url
+  }
+}
+
 export interface ShellReleaseAsset {
   platform: 'android' | 'ios' | 'windows';
   version: string;
@@ -140,6 +185,7 @@ export const api = {
 
   // System & Config
   systemInfo: () => request<SystemInfo>('/api/system/info'),
+  getConfigSummary: () => request<ConfigSummary>('/api/config/summary'),
   getConfig: () => request<ConfigResponse>('/api/config'),
   loadConfig: (url: string, mode: 'replace' | 'merge' = 'replace') =>
     request<ConfigResponse>('/api/config/load', {
@@ -213,6 +259,10 @@ export const api = {
     request<{ apiHistory: string[] }>(`/api/config/history?url=${encodeURIComponent(url)}`, {
       method: 'DELETE',
     }),
+  clearApiHistory: () =>
+    request<{ apiHistory: string[] }>('/api/config/history?all=1', {
+      method: 'DELETE',
+    }),
 
   // Douban
   doubanCategories: () => request<{ categories: Array<{ id: string; name: string }> }>('/api/douban/categories'),
@@ -232,6 +282,20 @@ export const api = {
     return request<{ items: MovieItem[]; page: number; hasMore: boolean }>(
       `/api/douban/filter?${sp.toString()}`,
     );
+  },
+
+  // 短剧预聚合与题材分页
+  getShortsOverview: (refresh = false) =>
+    request<ShortsOverviewResponse>(
+      refresh ? '/api/shorts/overview?refresh=1' : '/api/shorts/overview',
+    ),
+  getShortsList: (siteKey: string, typeId: string, page = 1) => {
+    const sp = new URLSearchParams({
+      siteKey,
+      typeId,
+      page: String(page),
+    });
+    return request<ShortsListResponse>(`/api/shorts/list?${sp.toString()}`);
   },
 
   // Spider
@@ -280,10 +344,77 @@ export const api = {
   clearSearchHistory: () => request<{ items: string[] }>('/api/search/history', { method: 'DELETE' }),
 
   // Play & Transcode
-  resolvePlay: (siteKey: string, flag: string, id: string, probe = false, parseName?: string) =>
+  resolvePlay: (
+    siteKey: string,
+    flag: string,
+    id: string,
+    probe = false,
+    parseName?: string,
+    forceRefresh = false,
+  ) =>
     request<PlayResolveResponse>('/api/spider/play', {
       method: 'POST',
-      body: JSON.stringify({ siteKey, flag, id, probe, ...(parseName ? { parseName } : {}) }),
+      body: JSON.stringify({
+        siteKey,
+        flag,
+        id,
+        probe,
+        ...(parseName ? { parseName } : {}),
+        ...(forceRefresh ? { forceRefresh: true } : {}),
+      }),
+    }),
+  prefetchPlay: (siteKey: string, flag: string, id: string, parseName?: string) => {
+    if (!siteKey || !id) return Promise.resolve({ ok: false, origin: '' });
+    const key = `${siteKey}\u0000${flag}\u0000${id}\u0000${parseName ?? ''}`;
+    const prevAt = prefetchedPlayKeys.get(key);
+    const now = Date.now();
+    if (prevAt && now - prevAt < PLAY_PREFETCH_CLIENT_TTL_MS) {
+      return Promise.resolve({ ok: true, origin: '' });
+    }
+    if (prefetchedPlayKeys.size >= 120) {
+      const oldest = prefetchedPlayKeys.keys().next().value;
+      if (oldest) prefetchedPlayKeys.delete(oldest);
+    }
+    prefetchedPlayKeys.set(key, now);
+    return request<{ ok: boolean; origin: string }>('/api/spider/play/prefetch', {
+      method: 'POST',
+      body: JSON.stringify({ siteKey, flag, id, ...(parseName ? { parseName } : {}) }),
+    })
+      .then(res => {
+        if (res.ok && res.origin) {
+          preconnectOrigin(res.origin);
+        } else if (!res.ok) {
+          prefetchedPlayKeys.delete(key);
+        }
+        return res;
+      })
+      .catch(() => {
+        prefetchedPlayKeys.delete(key);
+        return { ok: false, origin: '' };
+      });
+  },
+  probeSpiderRoutes: (
+    targets: Array<{
+      siteKey: string;
+      siteName?: string;
+      routes: Array<{ flag: string; url: string }>;
+    }>,
+  ) =>
+    request<{
+      results: Array<{
+        siteKey: string;
+        flag: string;
+        url: string;
+        probe: HlsProbeResult;
+      }>;
+    }>('/api/spider/probe-routes', {
+      method: 'POST',
+      body: JSON.stringify({ targets }),
+    }).then(res => {
+      for (const item of res.results ?? []) {
+        setCachedRouteProbe(item.siteKey, item.flag, item.url, item.probe);
+      }
+      return res;
     }),
   probePlay: (sessionId: string) =>
     request<MediaProbeInfo>(`/api/play/${encodeURIComponent(sessionId)}/probe`),

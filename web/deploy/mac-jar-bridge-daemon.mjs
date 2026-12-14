@@ -358,8 +358,66 @@ function resolveAdbBin() {
   return null;
 }
 
+function resolveAvdDir(avdName) {
+  const avdRoot = path.join(os.homedir(), '.android', 'avd');
+  const iniPath = path.join(avdRoot, `${avdName}.ini`);
+  if (fs.existsSync(iniPath)) {
+    try {
+      const text = fs.readFileSync(iniPath, 'utf8');
+      const m = text.match(/^\s*path\s*=\s*(.+)\s*$/m);
+      if (m && m[1]) return m[1].trim();
+    } catch {
+      // ignore
+    }
+  }
+  return path.join(avdRoot, `${avdName}.avd`);
+}
+
 function checkAvdExists(avdName) {
   return fs.existsSync(path.join(os.homedir(), '.android', 'avd', `${avdName}.ini`));
+}
+
+async function isAvdEmulatorRunning(avdName) {
+  try {
+    const { stdout } = await execFileAsync('ps', ['-ax', '-o', 'pid=,command='], { timeout: 5_000 });
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line.includes(avdName)) continue;
+      if (line.includes('qemu-system') || line.includes('/emulator/')) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+async function cleanupStaleAvdLocks(avdName) {
+  const avdDir = resolveAvdDir(avdName);
+  if (!fs.existsSync(avdDir)) return;
+  if (await isAvdEmulatorRunning(avdName)) return;
+
+  let entries = [];
+  try {
+    entries = fs.readdirSync(avdDir);
+  } catch {
+    return;
+  }
+
+  const removed = [];
+  for (const name of entries) {
+    if (!name.endsWith('.lock')) continue;
+    const fullPath = path.join(avdDir, name);
+    try {
+      fs.rmSync(fullPath, { recursive: true, force: true });
+      removed.push(name);
+    } catch {
+      // ignore
+    }
+  }
+  if (removed.length > 0) {
+    console.log(`[mac-jar-daemon] 已清理残留 AVD 锁文件 (${avdName}): ${removed.join(', ')}`);
+  }
 }
 
 function resolveBridgeApkPath() {
@@ -531,7 +589,25 @@ async function doStartEmulator() {
 
   try {
     let serial = await findBootedEmulatorSerial(adbBin);
+    let procExited = false;
+    let exitedDetail = '';
+    const emuLogs = [];
+    const appendEmuLog = chunk => {
+      const lines = String(chunk)
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      for (const line of lines) {
+        emuLogs.push(line);
+        if (emuLogs.length > 30) emuLogs.shift();
+        if (/\b(ERROR|FATAL)\b/i.test(line)) {
+          console.warn(`[mac-jar-daemon][emu] ${line}`);
+        }
+      }
+    };
+
     if (!serial) {
+      await cleanupStaleAvdLocks(settings.avdName);
       const sdkRoot = resolveSdkRoot();
       const args = [
         '-avd',
@@ -548,12 +624,20 @@ async function doStartEmulator() {
         String(settings.memoryMb),
       ];
       const proc = spawn(emulatorBin, args, {
-        stdio: ['ignore', 'ignore', 'ignore'],
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, ANDROID_HOME: sdkRoot, ANDROID_SDK_ROOT: sdkRoot },
       });
+      proc.stdout?.on('data', appendEmuLog);
+      proc.stderr?.on('data', appendEmuLog);
       child = proc;
-      proc.on('exit', code => {
-        console.log(`[mac-jar-daemon] 无头模拟器已退出 (code=${code})`);
+      proc.on('error', err => {
+        procExited = true;
+        exitedDetail = err instanceof Error ? err.message : String(err);
+      });
+      proc.on('exit', (code, signal) => {
+        console.log(`[mac-jar-daemon] 无头模拟器已退出 (code=${code}${signal ? `, signal=${signal}` : ''})`);
+        procExited = true;
+        exitedDetail = `code=${code ?? 'null'}${signal ? `, signal=${signal}` : ''}`;
         if (child === proc) {
           child = null;
           activeSerial = null;
@@ -572,6 +656,10 @@ async function doStartEmulator() {
     const deadline = Date.now() + 150_000;
     let booted = false;
     while (Date.now() < deadline) {
+      if (procExited) {
+        const tail = emuLogs.slice(-3).join(' | ');
+        throw new Error(`无头模拟器启动后异常退出 (${exitedDetail})${tail ? `: ${tail}` : ''}`);
+      }
       try {
         const prop = await runAdb(adbBin, ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'], 5_000);
         if (prop.trim() === '1') {
@@ -637,26 +725,49 @@ async function doStartEmulator() {
   }
 }
 
+async function waitForChildExit(proc, timeoutMs) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return true;
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = ok => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      proc.removeListener('exit', onExit);
+      resolve(ok);
+    };
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    proc.once('exit', onExit);
+  });
+}
+
 async function stopEmulator() {
   const adbBin = resolveAdbBin();
+  const proc = child;
   const serial = activeSerial || (adbBin ? await findBootedEmulatorSerial(adbBin) : null);
   if (adbBin && serial) {
-    try {
-      await runAdb(adbBin, ['-s', serial, 'emu', 'kill'], 8_000);
-    } catch {
-      // ignore
-    }
     try {
       await runAdb(adbBin, ['-s', serial, 'forward', '--remove', `tcp:${LOCAL_FORWARD_PORT}`], 5_000);
     } catch {
       // ignore
     }
-  }
-  if (child && !child.killed) {
     try {
-      child.kill('SIGTERM');
+      await runAdb(adbBin, ['-s', serial, 'emu', 'kill'], 8_000);
     } catch {
       // ignore
+    }
+  }
+  if (proc && proc.exitCode === null && proc.signalCode === null) {
+    // 等待模拟器自然完成快照保存并释放锁文件，避免立刻 SIGTERM 留下残留 .lock
+    const exitedCleanly = await waitForChildExit(proc, 12_000);
+    if (!exitedCleanly && !proc.killed) {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      await waitForChildExit(proc, 4_000);
     }
   }
   child = null;

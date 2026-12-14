@@ -50,6 +50,19 @@ export interface ParseBean {
   ext?: Record<string, unknown>;
 }
 
+export interface ConfigSummary {
+  apiUrl: string;
+  currentSiteKey: string | null;
+  totalSiteCount: number;
+  executableSiteCount: number;
+  enabledSiteCount: number;
+  pinnedSiteKeys: string[];
+  catNodeRunning: boolean;
+  catNodeConfigCenterPath: string | null;
+  loadedAt: number | null;
+  sourceType: 'none' | 'catnode' | 'json' | 'config-center' | 'unified';
+}
+
 export interface ConfigResponse {
   apiUrl: string;
   currentSiteKey: string | null;
@@ -416,6 +429,7 @@ export interface VodMetadata {
   mediaType: TMDBMediaType;
   title: string;
   originalTitle?: string;
+  alternativeTitles?: string[];
   overview?: string;
   backdropPath?: string;
   posterPath?: string;
@@ -661,6 +675,12 @@ export interface SiteHealthRecord {
 
   qualityTierAvg: number | null;
   bestQualityLabel?: string;
+  qualitySource?: 'probe' | 'size' | 'legacy';
+  probedRoutesTested?: number;
+  probedRoutesAlive?: number;
+  probedRoutesDead?: number;
+  bestProbedFlag?: string;
+  probeStreamLatencyMs?: number | null;
   hasPan: boolean;
   panLabels?: string[];
   hasOriginalStream: boolean;
@@ -701,6 +721,9 @@ export interface SiteHealthOverview {
   failedCount: number;
   cooldownCount: number;
   untestedCount: number;
+  enabledDuplicateCount?: number;
+  enabledDuplicateGroupCount?: number;
+  enabledNonVodCount?: number;
   lastProbeFinishedAt: number | null;
   lastProbeKeyword: string | null;
 }
@@ -746,7 +769,10 @@ export type SiteCleanAction =
   | 'disable_slow'
   | 'disable_empty_search'
   | 'disable_low_quality'
+  | 'disable_duplicates'
+  | 'disable_non_vod'
   | 'disable_cooldown'
+  | 'keep_healthy'
   | 'keep_top_n'
   | 'clear_cooldown'
   | 'reset_health';
@@ -818,4 +844,34 @@ export interface SourceStoreEntry {
   hits: StoredSourceHit[];
   seasons: Record<string, StoredResolvedSource[]>;
   selectedBySeason?: Record<string, { sourceId: string; flagIdx: number }>;
+}
+
+export interface ShortDramaTab {
+  id: string;
+  title: string;
+  siteKey: string;
+  siteName: string;
+  typeId: string;
+  isLatest?: boolean;
+}
+
+export interface ShortDramaSection extends ShortDramaTab {
+  items: MovieItem[];
+}
+
+export interface ShortsOverviewResponse {
+  updatedAt: number;
+  tabs: ShortDramaTab[];
+  sections: ShortDramaSection[];
+}
+
+export interface ShortsListResponse {
+  items: MovieItem[];
+  page: number;
+  pageCount: number;
+  total: number;
+  hasMore: boolean;
+  siteKey: string;
+  siteName: string;
+  typeId: string;
 }

@@ -20,6 +20,10 @@ export interface BaiduSharePayload {
 const TEMP_DIR = '/TVBox_Temp';
 const MAX_TEMP_FILES = 15;
 const KEEP_TEMP_FILES = 10;
+const PLAY_URL_CACHE_TTL_MS = 12 * 60_000;
+const TRANSFERRED_FAST_TTL_MS = 25 * 60_000;
+const TEMP_DIR_SNAPSHOT_TTL_MS = 90_000;
+const MAX_PLAY_URL_CACHE_SIZE = 200;
 const NETDISK_UA =
   'netdisk;13.35.7;24031PN0DC;android-android;12;JSbridge4.4.0;jointBridge;1.1.0;';
 const PLAYER_UA =
@@ -221,7 +225,24 @@ export function parseBaiduSharePayload(rawId: string, flag?: string): BaiduShare
 
 class BaiduPanService {
   private bdstokenCache: { cookieHash: string; token: string; expiresAt: number } | null = null;
+  private tempDirSnapshot = new Map<string, { items: BaiduListItem[]; fetchedAt: number }>();
   private transferredCache = new Map<string, { remotePath: string; fsId?: number; cachedAt: number }>();
+  private playUrlCache = new Map<
+    string,
+    { url: string; headers: Record<string, string>; format?: string; expiresAt: number }
+  >();
+  private inFlightResolves = new Map<string, Promise<PlayerContent>>();
+
+  private setPlayUrlCache(
+    key: string,
+    entry: { url: string; headers: Record<string, string>; format?: string; expiresAt: number },
+  ): void {
+    if (this.playUrlCache.size >= MAX_PLAY_URL_CACHE_SIZE) {
+      const oldestKey = this.playUrlCache.keys().next().value;
+      if (oldestKey) this.playUrlCache.delete(oldestKey);
+    }
+    this.playUrlCache.set(key, entry);
+  }
 
   readCookie(): string {
     const cfgPath = path.join(store.dataDir, 'catnode', 'wexfnwconfig.json');
@@ -291,9 +312,24 @@ class BaiduPanService {
     return { exists: true, items: Array.isArray(data.list) ? data.list : [] };
   }
 
-  private async ensureTempDir(cookie: string, bdstoken: string): Promise<BaiduListItem[]> {
+  private async ensureTempDir(
+    cookie: string,
+    bdstoken: string,
+    cookieHash: string,
+    forceRefresh = false,
+  ): Promise<BaiduListItem[]> {
+    if (!forceRefresh) {
+      const snap = this.tempDirSnapshot.get(cookieHash);
+      if (snap && Date.now() - snap.fetchedAt < TEMP_DIR_SNAPSHOT_TTL_MS) {
+        return snap.items;
+      }
+    }
+
     const { exists, items } = await this.listTempDir(cookie);
-    if (exists) return items;
+    if (exists) {
+      this.tempDirSnapshot.set(cookieHash, { items, fetchedAt: Date.now() });
+      return items;
+    }
 
     await fetch(
       `https://pan.baidu.com/api/create?a=commit&bdstoken=${encodeURIComponent(bdstoken)}`,
@@ -308,6 +344,7 @@ class BaiduPanService {
         signal: AbortSignal.timeout(12_000),
       },
     );
+    this.tempDirSnapshot.set(cookieHash, { items: [], fetchedAt: Date.now() });
     return [];
   }
 
@@ -416,24 +453,31 @@ class BaiduPanService {
     const rawDlink = data.info?.dlink?.trim();
     if (!rawDlink) return null;
 
-    // 预解析 302 拿到最终 CDN 地址（与 CatNode 百度播流一致，支持开放式 Range 与 FFmpeg 直连）
+    // 仅跟随 302 Location 拿到最终 CDN 地址（redirect: manual，零目标 CDN 建连与零媒体字节消耗）
     let finalUrl = rawDlink;
     try {
-      const probeRes = await fetch(rawDlink, {
-        method: 'GET',
-        headers: {
-          'User-Agent': PLAYER_UA,
-          Range: 'bytes=0-1',
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (probeRes.ok && probeRes.url) {
-        finalUrl = probeRes.url;
+      let current = rawDlink;
+      for (let hop = 0; hop < 3; hop += 1) {
+        const probeRes = await fetch(current, {
+          method: 'GET',
+          headers: {
+            'User-Agent': PLAYER_UA,
+            Range: 'bytes=0-0',
+          },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(6_000),
+        });
+        const loc = probeRes.headers.get('location');
+        await probeRes.body?.cancel().catch(() => {});
+        if (probeRes.status >= 300 && probeRes.status < 400 && loc) {
+          current = new URL(loc, current).toString();
+          finalUrl = current;
+          continue;
+        }
+        break;
       }
-      await probeRes.body?.cancel().catch(() => {});
     } catch {
-      // 预跟随失败时仍返回 rawDlink，交由代理层处理重定向
+      // 预跟随失败时仍返回 rawDlink，交由播放器直接跟随重定向
     }
 
     return {
@@ -553,7 +597,11 @@ class BaiduPanService {
     });
   }
 
-  async resolveShareToPlay(payload: BaiduSharePayload, flag: string): Promise<PlayerContent> {
+  async resolveShareToPlay(
+    payload: BaiduSharePayload,
+    flag: string,
+    options?: { forceRefresh?: boolean },
+  ): Promise<PlayerContent> {
     const cookie = this.readCookie();
     if (!cookie || !/BDUSS=/i.test(cookie)) {
       return {
@@ -565,24 +613,100 @@ class BaiduPanService {
       };
     }
 
-    const bdstoken = await this.getBdsToken(cookie);
-    const cacheKey = `${this.cookieHash(cookie)}|${payload.shareId}|${payload.fsId}`;
+    const cookieHash = this.cookieHash(cookie);
+    const cacheKey = `${cookieHash}|${payload.shareId}|${payload.fsId}`;
 
-    // 1. 检查本地缓存 + 远端 /TVBox_Temp 是否已转存过同文件，避免重复转存
-    const tempItems = await this.ensureTempDir(cookie, bdstoken);
-    let remotePath: string | undefined;
-    let savedFsId: number | undefined;
+    // 0. 命中直链短缓存时直接秒出（0 次远端请求）
+    if (!options?.forceRefresh) {
+      const hitPlay = this.playUrlCache.get(cacheKey);
+      if (hitPlay && hitPlay.expiresAt > Date.now()) {
+        return {
+          url: hitPlay.url,
+          parse: 0,
+          flag,
+          format: hitPlay.format || guessVideoFormat(payload.serverFilename),
+          header: hitPlay.headers,
+          subs: [],
+        };
+      }
+    } else {
+      this.playUrlCache.delete(cacheKey);
+    }
 
+    // 并发去重：若后台预热或同集并发请求正在进行，直接复用同一 Promise
+    const existingFlight = this.inFlightResolves.get(cacheKey);
+    if (existingFlight && !options?.forceRefresh) {
+      return existingFlight;
+    }
+
+    const work = this.resolveShareToPlayUncached(
+      cookie,
+      cookieHash,
+      cacheKey,
+      payload,
+      flag,
+      Boolean(options?.forceRefresh),
+    ).finally(() => {
+      if (this.inFlightResolves.get(cacheKey) === work) {
+        this.inFlightResolves.delete(cacheKey);
+      }
+    });
+
+    this.inFlightResolves.set(cacheKey, work);
+    return work;
+  }
+
+  private async resolveShareToPlayUncached(
+    cookie: string,
+    cookieHash: string,
+    cacheKey: string,
+    payload: BaiduSharePayload,
+    flag: string,
+    forceRefresh: boolean,
+  ): Promise<PlayerContent> {
+    const buildResult = (
+      url: string,
+      headers: Record<string, string>,
+      remotePath: string,
+    ): PlayerContent => {
+      const format = guessVideoFormat(payload.serverFilename || remotePath);
+      this.setPlayUrlCache(cacheKey, {
+        url,
+        headers,
+        format,
+        expiresAt: Date.now() + PLAY_URL_CACHE_TTL_MS,
+      });
+      return {
+        url,
+        parse: 0,
+        flag,
+        format,
+        header: headers,
+        subs: [],
+      };
+    };
+
+    // 快速通道：已缓存转存路径时跳过 bdstoken 与 listTempDir，直接取直链
     const cached = this.transferredCache.get(cacheKey);
-    if (cached) {
-      const hit = tempItems.find(it => it.path === cached.remotePath);
-      if (hit?.path) {
-        remotePath = hit.path;
-        savedFsId = hit.fs_id ?? cached.fsId;
+    if (cached && Date.now() - cached.cachedAt < TRANSFERRED_FAST_TTL_MS) {
+      try {
+        const { url, headers } = await this.locateDownloadUrl(cookie, cached.remotePath, cached.fsId);
+        console.log(`[baidu-pan] 极速复用路径取链成功 (${flag}): ${path.posix.basename(cached.remotePath)}`);
+        return buildResult(url, headers, cached.remotePath);
+      } catch (err) {
+        if (err instanceof Error && /授权已失效/.test(err.message)) throw err;
+        this.transferredCache.delete(cacheKey);
       }
     }
 
-    if (!remotePath && ((payload.size && payload.size > 0) || payload.serverFilename)) {
+    const bdstoken = await this.getBdsToken(cookie);
+
+    // 1. 检查 /TVBox_Temp 目录快照是否已转存过同文件，避免重复转存
+    const tempItems = await this.ensureTempDir(cookie, bdstoken, cookieHash, forceRefresh);
+    let remotePath: string | undefined;
+    let savedFsId: number | undefined;
+
+    if ((payload.size && payload.size > 0) || payload.serverFilename) {
       const wantNorm = payload.serverFilename ? normalizeCompareName(payload.serverFilename) : '';
       const matched = tempItems.find(it => {
         if (it.isdir === 1 || !it.path) return false;
@@ -619,6 +743,10 @@ class BaiduPanService {
         savedFsId = tr.savedFsId;
       } else if (tr.errno === 0 || tr.errno === 12) {
         const afterList = await this.listTempDir(cookie);
+        this.tempDirSnapshot.set(cookieHash, {
+          items: afterList.items,
+          fetchedAt: Date.now(),
+        });
         const wantNorm = payload.serverFilename ? normalizeCompareName(payload.serverFilename) : '';
         const matched = afterList.items.find(it => {
           if (it.isdir === 1 || !it.path) return false;
@@ -643,21 +771,26 @@ class BaiduPanService {
       cachedAt: Date.now(),
     });
 
+    // 增量更新目录快照，便于紧随其后的下一集预热复用
+    const snap = this.tempDirSnapshot.get(cookieHash);
+    if (snap && !snap.items.some(it => it.path === remotePath)) {
+      snap.items.unshift({
+        path: remotePath,
+        fs_id: savedFsId,
+        server_filename: payload.serverFilename || path.posix.basename(remotePath),
+        size: payload.size,
+        isdir: 0,
+        server_mtime: Math.floor(Date.now() / 1000),
+      });
+    }
+
     // 3. 异步清理 /TVBox_Temp 旧缓存文件，防止占满网盘空间
-    this.scheduleTempCleanup(cookie, bdstoken, tempItems);
+    this.scheduleTempCleanup(cookie, bdstoken, snap?.items ?? tempItems);
 
     // 4. 获取高速直链
     const { url, headers } = await this.locateDownloadUrl(cookie, remotePath, savedFsId);
     console.log(`[baidu-pan] 直连解析成功 (${flag}): ${path.posix.basename(remotePath)}`);
-
-    return {
-      url,
-      parse: 0,
-      flag,
-      format: guessVideoFormat(payload.serverFilename || remotePath),
-      header: headers,
-      subs: [],
-    };
+    return buildResult(url, headers, remotePath);
   }
 }
 

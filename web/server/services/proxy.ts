@@ -1,11 +1,15 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import net from 'node:net';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { SubtitleInfo } from '../types.js';
 import { catNodeRuntime } from './catnode.js';
 import { jarBridgeService } from './jarBridge.js';
+import { store } from './store.js';
 
 export type StreamKindHint = 'auto' | 'hls' | 'flv' | 'dash';
 
@@ -676,6 +680,77 @@ class ProxyService {
     }
   }
 
+  private imageMemCache = new Map<string, { buf: Buffer; ct: string; etag: string }>();
+  private imageMemBytes = 0;
+  private imageInFlight = new Map<
+    string,
+    Promise<{ ok: true; buf: Buffer; ct: string; etag: string } | { ok: false; status: number; error?: string }>
+  >();
+  private imageCacheDirReady = false;
+  private lastImagePruneAt = 0;
+
+  private getImageCacheDir(): string {
+    return path.join(store.dataDir, 'image-cache');
+  }
+
+  private putImageMemCache(hash: string, entry: { buf: Buffer; ct: string; etag: string }): void {
+    const MAX_MEM_BYTES = 16 * 1024 * 1024;
+    const MAX_MEM_ITEMS = 160;
+    if (entry.buf.byteLength > 2 * 1024 * 1024) return;
+    const prev = this.imageMemCache.get(hash);
+    if (prev) {
+      this.imageMemBytes -= prev.buf.byteLength;
+      this.imageMemCache.delete(hash);
+    }
+    while (
+      this.imageMemCache.size >= MAX_MEM_ITEMS ||
+      this.imageMemBytes + entry.buf.byteLength > MAX_MEM_BYTES
+    ) {
+      const oldestKey = this.imageMemCache.keys().next().value;
+      if (!oldestKey) break;
+      const old = this.imageMemCache.get(oldestKey);
+      this.imageMemCache.delete(oldestKey);
+      if (old) this.imageMemBytes -= old.buf.byteLength;
+    }
+    this.imageMemCache.set(hash, entry);
+    this.imageMemBytes += entry.buf.byteLength;
+  }
+
+  private scheduleImageDiskPrune(): void {
+    const now = Date.now();
+    if (now - this.lastImagePruneAt < 10 * 60_000) return;
+    this.lastImagePruneAt = now;
+    const dir = this.getImageCacheDir();
+    void (async () => {
+      try {
+        const names = await fsp.readdir(dir);
+        const binNames = names.filter(n => n.endsWith('.bin'));
+        const MAX_FILES = 1500;
+        if (binNames.length <= MAX_FILES) return;
+        const stats = await Promise.all(
+          binNames.map(async name => {
+            try {
+              const st = await fsp.stat(path.join(dir, name));
+              return { name, mtimeMs: st.mtimeMs };
+            } catch {
+              return null;
+            }
+          }),
+        );
+        const valid = stats.filter((s): s is { name: string; mtimeMs: number } => s !== null);
+        valid.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const removeCount = Math.max(100, valid.length - Math.floor(MAX_FILES * 0.8));
+        for (const item of valid.slice(0, removeCount)) {
+          const base = item.name.slice(0, -4);
+          await fsp.unlink(path.join(dir, item.name)).catch(() => {});
+          await fsp.unlink(path.join(dir, `${base}.ct`)).catch(() => {});
+        }
+      } catch {
+        // ignore prune error
+      }
+    })();
+  }
+
   async proxyImage(
     req: FastifyRequest<{ Querystring: { url?: string } }>,
     reply: FastifyReply,
@@ -686,45 +761,139 @@ class ProxyService {
       return;
     }
 
-    const headers: Record<string, string> = { 'User-Agent': DEFAULT_UA };
-    if (rawUrl.includes('doubanio.com') || rawUrl.includes('douban.com')) {
-      headers.Referer = 'https://movie.douban.com/';
-    } else if (rawUrl.includes('douyinpic.com')) {
-      headers.Referer = 'https://live.douyin.com/';
+    const hash = crypto.createHash('sha1').update(rawUrl).digest('hex');
+    const etag = `"img-${hash.slice(0, 16)}"`;
+    const cacheHeaders = 'public, max-age=604800, immutable';
+
+    if (req.headers['if-none-match'] === etag) {
+      reply
+        .code(304)
+        .header('ETag', etag)
+        .header('Cache-Control', cacheHeaders)
+        .send();
+      return;
     }
 
-    try {
-      const { response: upstream } = await fetchWithSafeRedirects(rawUrl, {
-        method: 'GET',
-        headers,
-        timeoutMs: 15_000,
-        allowCatNodeLocal: false,
-      });
-      if (!upstream.ok) {
-        reply.code(upstream.status).send();
-        return;
-      }
-      const ct = upstream.headers.get('content-type') || 'image/jpeg';
-      if (!ct.toLowerCase().startsWith('image/')) {
-        reply.code(415).send();
-        return;
-      }
-      const buf = await readResponseWithLimit(upstream, MAX_IMAGE_BYTES);
-      if (!buf) {
-        reply.code(413).send({ error: '图片体积超过限制' });
-        return;
-      }
+    // 1) 热内存缓存（<1ms 响应）
+    const memHit = this.imageMemCache.get(hash);
+    if (memHit) {
+      // 刷新 LRU 顺序
+      this.imageMemCache.delete(hash);
+      this.imageMemCache.set(hash, memHit);
       reply
-        .header('Content-Type', ct)
-        .header('Cache-Control', 'public, max-age=86400')
-        .send(buf);
-    } catch (err) {
-      if (err instanceof SsrfBlockedError) {
-        reply.code(403).send({ error: err.message });
+        .header('Content-Type', memHit.ct)
+        .header('ETag', memHit.etag)
+        .header('Cache-Control', cacheHeaders)
+        .send(memHit.buf);
+      return;
+    }
+
+    // 2) 本地磁盘缓存（7 天 TTL，重启后仍秒出海报，免回源 DNS/HTTPS）
+    const dir = this.getImageCacheDir();
+    const binPath = path.join(dir, `${hash}.bin`);
+    const ctPath = path.join(dir, `${hash}.ct`);
+    const DISK_TTL_MS = 7 * 24 * 3600_000;
+    try {
+      const st = await fsp.stat(binPath);
+      if (Date.now() - st.mtimeMs < DISK_TTL_MS && st.size > 0) {
+        const [buf, ctRaw] = await Promise.all([
+          fsp.readFile(binPath),
+          fsp.readFile(ctPath, 'utf8').catch(() => 'image/jpeg'),
+        ]);
+        const ct = ctRaw.trim() || 'image/jpeg';
+        const entry = { buf, ct, etag };
+        this.putImageMemCache(hash, entry);
+        reply
+          .header('Content-Type', ct)
+          .header('ETag', etag)
+          .header('Cache-Control', cacheHeaders)
+          .send(buf);
         return;
       }
-      reply.code(502).send();
+    } catch {
+      // cache miss
     }
+
+    // 3) 并发去重回源拉取 + 异步落盘
+    let task = this.imageInFlight.get(hash);
+    if (!task) {
+      task = (async () => {
+        const headers: Record<string, string> = { 'User-Agent': DEFAULT_UA };
+        if (rawUrl.includes('doubanio.com') || rawUrl.includes('douban.com')) {
+          headers.Referer = 'https://movie.douban.com/';
+        } else if (rawUrl.includes('douyinpic.com')) {
+          headers.Referer = 'https://live.douyin.com/';
+        }
+
+        try {
+          const { response: upstream } = await fetchWithSafeRedirects(rawUrl, {
+            method: 'GET',
+            headers,
+            timeoutMs: 15_000,
+            allowCatNodeLocal: false,
+          });
+          if (!upstream.ok) {
+            return { ok: false as const, status: upstream.status };
+          }
+          const ct = upstream.headers.get('content-type') || 'image/jpeg';
+          if (!ct.toLowerCase().startsWith('image/')) {
+            return { ok: false as const, status: 415 };
+          }
+          const buf = await readResponseWithLimit(upstream, MAX_IMAGE_BYTES);
+          if (!buf) {
+            return { ok: false as const, status: 413, error: '图片体积超过限制' };
+          }
+
+          const entry = { buf, ct, etag };
+          this.putImageMemCache(hash, entry);
+
+          // 异步落盘（不阻塞当前图片响应）
+          void (async () => {
+            try {
+              if (!this.imageCacheDirReady) {
+                fs.mkdirSync(dir, { recursive: true });
+                this.imageCacheDirReady = true;
+              }
+              await Promise.all([
+                fsp.writeFile(binPath, buf),
+                fsp.writeFile(ctPath, ct, 'utf8'),
+              ]);
+              this.scheduleImageDiskPrune();
+            } catch {
+              // ignore disk cache write error
+            }
+          })();
+
+          return { ok: true as const, buf, ct, etag };
+        } catch (err) {
+          if (err instanceof SsrfBlockedError) {
+            return { ok: false as const, status: 403, error: err.message };
+          }
+          return { ok: false as const, status: 502 };
+        }
+      })().finally(() => {
+        if (this.imageInFlight.get(hash) === task) {
+          this.imageInFlight.delete(hash);
+        }
+      });
+      this.imageInFlight.set(hash, task);
+    }
+
+    const result = await task;
+    if (!result.ok) {
+      if (result.error) {
+        reply.code(result.status).send({ error: result.error });
+      } else {
+        reply.code(result.status).send();
+      }
+      return;
+    }
+
+    reply
+      .header('Content-Type', result.ct)
+      .header('ETag', result.etag)
+      .header('Cache-Control', cacheHeaders)
+      .send(result.buf);
   }
 }
 

@@ -1,5 +1,4 @@
 import type { MovieItem, SiteBean } from '../types.js';
-import { siteHealthService } from './siteHealth.js';
 import { spiderService } from './spider.js';
 
 export interface SiteSearchOutcome {
@@ -99,16 +98,8 @@ export async function runSitePoolSearch(options: SitePoolSearchOptions): Promise
         }
 
         const latencyMs = Math.max(1, Date.now() - startedAt);
-        if (recordHealth) {
-          siteHealthService.recordSearchResult(site.key, {
-            ok: !error,
-            latencyMs,
-            hitCount: items.length,
-            items,
-            siteName: site.name,
-            error,
-          });
-        }
+        // 站点健康度仅通过设置页体检更新，日常搜索不回写健康度
+        void recordHealth;
 
         if (isCancelled?.()) return;
         onSiteDone({ site, items, latencyMs, error });

@@ -40,6 +40,7 @@ ENV NODE_ENV=production
 ENV PORT=7979
 ENV HOST=0.0.0.0
 ENV TVBOX_DATA_DIR=/app/data
+ENV UV_THREADPOOL_SIZE=32
 
 COPY package.json package-lock.json ./
 RUN npm config set registry "${NPM_REGISTRY}" && npm ci --omit=dev && npm cache clean --force

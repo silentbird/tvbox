@@ -326,21 +326,43 @@ export function EpisodeShelf({
           {metadata && metadata.mediaType === 'tv' && (
             <span className="tabular-nums">
               {tmdbGrouping.isTmdbCanonical ? (
-                <>
-                  TMDB 正片{' '}
-                  <strong className="font-medium text-zinc-200">
-                    {tmdbGrouping.regularCount}/{tmdbGrouping.totalRegularCount}
-                  </strong>
-                  {tmdbGrouping.totalSpecialCount > 0 && (
-                    <>
-                      {' '}
-                      · 特别篇{' '}
-                      <strong className="font-medium text-zinc-200">
-                        {tmdbGrouping.specialCount}/{tmdbGrouping.totalSpecialCount}
-                      </strong>
-                    </>
-                  )}
-                </>
+                tmdbGrouping.overflowCount > 0 ? (
+                  <>
+                    可播{' '}
+                    <strong className="font-medium text-zinc-200">
+                      {tmdbGrouping.regularCount}
+                    </strong>{' '}
+                    集
+                    <span className="ml-1 text-zinc-500">
+                      （TMDB 仅收录 {tmdbGrouping.totalRegularCount} 集，已自动补全源站后续分集）
+                    </span>
+                    {tmdbGrouping.totalSpecialCount > 0 && (
+                      <>
+                        {' '}
+                        · 特别篇{' '}
+                        <strong className="font-medium text-zinc-200">
+                          {tmdbGrouping.specialCount}/{tmdbGrouping.totalSpecialCount}
+                        </strong>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    TMDB 正片{' '}
+                    <strong className="font-medium text-zinc-200">
+                      {tmdbGrouping.regularCount}/{tmdbGrouping.totalRegularCount}
+                    </strong>
+                    {tmdbGrouping.totalSpecialCount > 0 && (
+                      <>
+                        {' '}
+                        · 特别篇{' '}
+                        <strong className="font-medium text-zinc-200">
+                          {tmdbGrouping.specialCount}/{tmdbGrouping.totalSpecialCount}
+                        </strong>
+                      </>
+                    )}
+                  </>
+                )
               ) : (
                 <>
                   共 <strong className="font-medium text-zinc-200">{episodes.length}</strong> 集

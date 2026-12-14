@@ -56,7 +56,7 @@ const DEFAULT_RATINGS_SETTINGS: RatingsSettings = {
 };
 
 export const DEFAULT_SITE_SEARCH_POLICY: SiteSearchPolicy = {
-  curatedFirst: true,
+  curatedFirst: false,
   curatedLimit: 120,
   circuitBreakerThreshold: 3,
   circuitBreakerCooldownHours: 72,
@@ -569,6 +569,24 @@ function sanitizeSkipConfigs(raw: unknown): Record<string, SkipConfig> {
   return out;
 }
 
+const MAX_DISABLED_SITE_KEYS = 20_000;
+const MAX_PINNED_SITE_KEYS = 5_000;
+
+/** 站点 key 可能带有原始订阅里的前导/尾随空格（如 " 在线┃直播2"），清洗时仅剔除纯空白串，不能 trim 改写原值 */
+function sanitizeExactKeyList(raw: unknown, max: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim().length === 0) continue;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
 function sanitizeStringList(raw: unknown, max = 500): string[] {
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
@@ -826,8 +844,8 @@ class StoreService {
           model: typeof rawAi.model === 'string' ? rawAi.model : '',
         },
         sitePrefs: {
-          disabledKeys: sanitizeStringList(rawSitePrefs.disabledKeys),
-          pinnedKeys: sanitizeStringList(rawSitePrefs.pinnedKeys),
+          disabledKeys: sanitizeExactKeyList(rawSitePrefs.disabledKeys, MAX_DISABLED_SITE_KEYS),
+          pinnedKeys: sanitizeExactKeyList(rawSitePrefs.pinnedKeys, MAX_PINNED_SITE_KEYS),
           searchPolicy: normalizeSiteSearchPolicy(rawSitePrefs.searchPolicy),
         },
         jarBridge: normalizeJarBridgeSettings(parsed.jarBridge),
@@ -929,6 +947,11 @@ class StoreService {
 
   removeApiHistory(url: string): void {
     this.state.apiHistory = this.state.apiHistory.filter(u => u !== url);
+    this.save();
+  }
+
+  clearApiHistory(): void {
+    this.state.apiHistory = [];
     this.save();
   }
 
@@ -1339,10 +1362,16 @@ class StoreService {
 
   updateSitePrefs(patch: Partial<SitePrefs>): SitePrefs {
     if (patch.disabledKeys !== undefined) {
-      this.state.sitePrefs.disabledKeys = sanitizeStringList(patch.disabledKeys);
+      this.state.sitePrefs.disabledKeys = sanitizeExactKeyList(
+        patch.disabledKeys,
+        MAX_DISABLED_SITE_KEYS,
+      );
     }
     if (patch.pinnedKeys !== undefined) {
-      this.state.sitePrefs.pinnedKeys = sanitizeStringList(patch.pinnedKeys);
+      this.state.sitePrefs.pinnedKeys = sanitizeExactKeyList(
+        patch.pinnedKeys,
+        MAX_PINNED_SITE_KEYS,
+      );
     }
     if (patch.searchPolicy !== undefined) {
       this.state.sitePrefs.searchPolicy = normalizeSiteSearchPolicy({
@@ -1517,8 +1546,8 @@ class StoreService {
           model: typeof rawAi.model === 'string' ? rawAi.model.trim() : '',
         },
         sitePrefs: {
-          disabledKeys: sanitizeStringList(rawSitePrefs.disabledKeys),
-          pinnedKeys: sanitizeStringList(rawSitePrefs.pinnedKeys),
+          disabledKeys: sanitizeExactKeyList(rawSitePrefs.disabledKeys, MAX_DISABLED_SITE_KEYS),
+          pinnedKeys: sanitizeExactKeyList(rawSitePrefs.pinnedKeys, MAX_PINNED_SITE_KEYS),
           searchPolicy: normalizeSiteSearchPolicy(rawSitePrefs.searchPolicy),
         },
         jarBridge: normalizeJarBridgeSettings(incomingRaw.jarBridge),
@@ -1604,14 +1633,20 @@ class StoreService {
       }
       if (incomingRaw.sitePrefs) {
         this.state.sitePrefs = {
-          disabledKeys: sanitizeStringList([
-            ...this.state.sitePrefs.disabledKeys,
-            ...(incomingRaw.sitePrefs.disabledKeys ?? []),
-          ]),
-          pinnedKeys: sanitizeStringList([
-            ...this.state.sitePrefs.pinnedKeys,
-            ...(incomingRaw.sitePrefs.pinnedKeys ?? []),
-          ]),
+          disabledKeys: sanitizeExactKeyList(
+            [
+              ...this.state.sitePrefs.disabledKeys,
+              ...(incomingRaw.sitePrefs.disabledKeys ?? []),
+            ],
+            MAX_DISABLED_SITE_KEYS,
+          ),
+          pinnedKeys: sanitizeExactKeyList(
+            [
+              ...this.state.sitePrefs.pinnedKeys,
+              ...(incomingRaw.sitePrefs.pinnedKeys ?? []),
+            ],
+            MAX_PINNED_SITE_KEYS,
+          ),
           searchPolicy: normalizeSiteSearchPolicy({
             ...this.state.sitePrefs.searchPolicy,
             ...(incomingRaw.sitePrefs.searchPolicy ?? {}),

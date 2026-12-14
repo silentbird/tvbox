@@ -296,15 +296,21 @@ function parseRequestHeaders(raw: string | undefined, baseUrl?: string): Record<
   return headers;
 }
 
-async function fetchHtml(url: string, rule: XbpqRule, extraHeaders?: Record<string, string>): Promise<string> {
+async function fetchHtml(
+  url: string,
+  rule: XbpqRule,
+  extraHeaders?: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<string> {
   const headers = {
     ...parseRequestHeaders(str(rule, '请求头', 'ua'), url),
     ...(extraHeaders ?? {}),
   };
+  const timeoutSig = AbortSignal.timeout(18_000);
   const res = await fetch(url, {
     headers,
     redirect: 'follow',
-    signal: AbortSignal.timeout(18_000),
+    signal: signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig,
   });
   if (!res.ok) {
     throw new Error(`XBPQ 页面请求失败 (HTTP ${res.status})`);
@@ -517,13 +523,13 @@ function tryExtractMacCmsPlayerUrl(html: string): { url: string; parse: number }
   }
 }
 
-export async function xbpqHome(site: SiteBean): Promise<HomeContent> {
+export async function xbpqHome(site: SiteBean, signal?: AbortSignal): Promise<HomeContent> {
   const rule = await loadRule(site);
   const homeUrl = str(rule, '主页url', '主页URL');
   if (!homeUrl) {
     throw new Error(`XBPQ 站点 "${site.name}" 缺少主页url`);
   }
-  const html = await fetchHtml(homeUrl, rule);
+  const html = await fetchHtml(homeUrl, rule, undefined, signal);
   const categories = parseCategories(html, rule);
   const videos = parseCardsFromHtml(html, rule, site, homeUrl, false);
   return { categories, videos, filters: {} };
@@ -550,11 +556,15 @@ export async function xbpqCategory(
   };
 }
 
-export async function xbpqDetail(site: SiteBean, id: string): Promise<VodInfo> {
+export async function xbpqDetail(
+  site: SiteBean,
+  id: string,
+  signal?: AbortSignal,
+): Promise<VodInfo> {
   const rule = await loadRule(site);
   const homeUrl = str(rule, '主页url', '主页URL');
   const detailUrl = resolveUrlMaybe(id, '', '', homeUrl || id);
-  const html = await fetchHtml(detailUrl, rule);
+  const html = await fetchHtml(detailUrl, rule, undefined, signal);
 
   // 线路标题列表
   const lineArrRule = str(rule, '线路数组');
@@ -634,7 +644,12 @@ export async function xbpqDetail(site: SiteBean, id: string): Promise<VodInfo> {
   };
 }
 
-export async function xbpqSearch(site: SiteBean, keyword: string, page = 1): Promise<MovieItem[]> {
+export async function xbpqSearch(
+  site: SiteBean,
+  keyword: string,
+  page = 1,
+  signal?: AbortSignal,
+): Promise<MovieItem[]> {
   const rule = await loadRule(site);
   const homeUrl = str(rule, '主页url', '主页URL');
   const searchMode = str(rule, '搜索模式');
@@ -652,7 +667,7 @@ export async function xbpqSearch(site: SiteBean, keyword: string, page = 1): Pro
     .replaceAll('{wd}', encodeURIComponent(keyword))
     .replaceAll('{pg}', String(page));
 
-  const html = await fetchHtml(targetUrl, rule);
+  const html = await fetchHtml(targetUrl, rule, undefined, signal);
 
   // 自动识别 JSON suggest 响应
   const trimmed = html.trim();

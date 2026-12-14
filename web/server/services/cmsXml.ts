@@ -104,16 +104,21 @@ function parseXmlPlaySources(block: string): VodPlaySource[] {
   return sources;
 }
 
-async function fetchXmlText(baseUrl: string, params?: Record<string, string>): Promise<string> {
+async function fetchXmlText(
+  baseUrl: string,
+  params?: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<string> {
   const url = new URL(baseUrl);
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       url.searchParams.set(k, v);
     }
   }
+  const timeoutSig = AbortSignal.timeout(20_000);
   const res = await fetch(url, {
     headers: { 'User-Agent': BROWSER_UA },
-    signal: AbortSignal.timeout(20_000),
+    signal: signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig,
   });
   if (!res.ok) {
     throw new Error(`XML 站点请求失败 (HTTP ${res.status})`);
@@ -121,8 +126,8 @@ async function fetchXmlText(baseUrl: string, params?: Record<string, string>): P
   return res.text();
 }
 
-export async function cmsXmlHome(site: SiteBean): Promise<HomeContent> {
-  const xml = await fetchXmlText(site.api);
+export async function cmsXmlHome(site: SiteBean, signal?: AbortSignal): Promise<HomeContent> {
+  const xml = await fetchXmlText(site.api, undefined, signal);
   const categories = parseXmlCategories(xml);
   const videos = parseXmlVideos(xml, site);
   return { categories, videos, filters: {} };
@@ -151,8 +156,12 @@ export async function cmsXmlCategory(
   };
 }
 
-export async function cmsXmlDetail(site: SiteBean, id: string): Promise<VodInfo> {
-  const xml = await fetchXmlText(site.api, { ac: 'videolist', ids: id });
+export async function cmsXmlDetail(
+  site: SiteBean,
+  id: string,
+  signal?: AbortSignal,
+): Promise<VodInfo> {
+  const xml = await fetchXmlText(site.api, { ac: 'videolist', ids: id }, signal);
   const m = xml.match(/<video\b[^>]*>([\s\S]*?)<\/video>/i);
   if (!m) {
     throw new Error('XML 站点未找到该影片详情');
@@ -174,7 +183,12 @@ export async function cmsXmlDetail(site: SiteBean, id: string): Promise<VodInfo>
   };
 }
 
-export async function cmsXmlSearch(site: SiteBean, keyword: string, page = 1): Promise<MovieItem[]> {
-  const xml = await fetchXmlText(site.api, { wd: keyword, pg: String(page) });
+export async function cmsXmlSearch(
+  site: SiteBean,
+  keyword: string,
+  page = 1,
+  signal?: AbortSignal,
+): Promise<MovieItem[]> {
+  const xml = await fetchXmlText(site.api, { wd: keyword, pg: String(page) }, signal);
   return parseXmlVideos(xml, site);
 }

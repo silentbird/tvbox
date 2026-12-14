@@ -1,4 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { DoubanFilterParams, DoubanSortBy, MovieItem } from '../types.js';
+import { store } from './store.js';
 
 export interface DoubanCategoryDef {
   id: string;
@@ -12,18 +15,77 @@ const DOUBAN_UA =
 interface CacheEntry {
   items: MovieItem[];
   expiresAt: number;
+  staleUntil: number;
 }
 
 const cache = new Map<string, CacheEntry>();
+const inFlight = new Map<string, Promise<MovieItem[]>>();
 const CACHE_TTL_MS = 15 * 60 * 1000;
+const STALE_TTL_MS = 24 * 3600 * 1000;
 const MAX_CACHE_ENTRIES = 160;
+let diskLoaded = false;
+let saveTimer: NodeJS.Timeout | null = null;
+
+function getDoubanDiskCacheFile(): string {
+  return path.join(store.dataDir, 'douban-discover-cache.json');
+}
+
+function ensureDoubanDiskLoaded(): void {
+  if (diskLoaded) return;
+  diskLoaded = true;
+  try {
+    const file = getDoubanDiskCacheFile();
+    if (!fs.existsSync(file)) return;
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, CacheEntry>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(raw)) {
+      if (!v || !Array.isArray(v.items) || v.items.length === 0) continue;
+      if (typeof v.staleUntil === 'number' && v.staleUntil > now) {
+        cache.set(k, v);
+      }
+    }
+  } catch {
+    // ignore corrupted cache
+  }
+}
+
+function scheduleDoubanDiskSave(): void {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      const now = Date.now();
+      const persisted: Record<string, CacheEntry> = {};
+      let count = 0;
+      for (const [k, v] of cache.entries()) {
+        if (!k.startsWith('cat:') || !k.endsWith(':0')) continue;
+        if (v.staleUntil <= now) continue;
+        persisted[k] = v;
+        count += 1;
+        if (count >= 16) break;
+      }
+      fs.mkdirSync(store.dataDir, { recursive: true });
+      const file = getDoubanDiskCacheFile();
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(persisted), 'utf8');
+      fs.renameSync(tmp, file);
+    } catch {
+      // ignore save error
+    }
+  }, 1500);
+  saveTimer.unref();
+}
 
 function setDoubanCache(key: string, items: MovieItem[]): void {
   if (cache.size >= MAX_CACHE_ENTRIES) {
     const oldestKey = cache.keys().next().value;
     if (oldestKey) cache.delete(oldestKey);
   }
-  cache.set(key, { items, expiresAt: Date.now() + CACHE_TTL_MS });
+  const now = Date.now();
+  cache.set(key, { items, expiresAt: now + CACHE_TTL_MS, staleUntil: now + STALE_TTL_MS });
+  if (key.startsWith('cat:') && key.endsWith(':0')) {
+    scheduleDoubanDiskSave();
+  }
 }
 
 function parseDoubanItems(rawList: Array<Record<string, unknown>>): MovieItem[] {
@@ -112,26 +174,47 @@ export function getDoubanCategories(): DoubanCategoryDef[] {
 }
 
 export async function fetchDoubanCategory(categoryId: string, page = 1): Promise<MovieItem[]> {
+  ensureDoubanDiskLoaded();
   const categories = getDoubanCategories();
   const def = categories.find(c => c.id === categoryId) ?? categories[0];
   const pageSize = 20;
   const start = Math.max(0, (page - 1) * pageSize);
   const cacheKey = `cat:${def.id}:${start}`;
+  const now = Date.now();
   const hit = cache.get(cacheKey);
-  if (hit && hit.expiresAt > Date.now()) {
+  if (hit && hit.expiresAt > now) {
     return hit.items;
   }
 
-  const url = new URL(def.apiUrl);
-  if (url.searchParams.has('page_start')) {
-    url.searchParams.set('page_start', String(start));
-  } else if (url.searchParams.has('start')) {
-    url.searchParams.set('start', String(start));
+  const fetchFresh = () => {
+    const existing = inFlight.get(cacheKey);
+    if (existing) return existing;
+    const url = new URL(def.apiUrl);
+    if (url.searchParams.has('page_start')) {
+      url.searchParams.set('page_start', String(start));
+    } else if (url.searchParams.has('start')) {
+      url.searchParams.set('start', String(start));
+    }
+    const work = fetchDoubanJson(url)
+      .then(items => {
+        setDoubanCache(cacheKey, items);
+        return items;
+      })
+      .finally(() => {
+        if (inFlight.get(cacheKey) === work) {
+          inFlight.delete(cacheKey);
+        }
+      });
+    inFlight.set(cacheKey, work);
+    return work;
+  };
+
+  if (hit && hit.staleUntil > now) {
+    void fetchFresh().catch(() => {});
+    return hit.items;
   }
 
-  const items = await fetchDoubanJson(url);
-  setDoubanCache(cacheKey, items);
-  return items;
+  return fetchFresh();
 }
 
 const ALLOWED_DOUBAN_SORTS: DoubanSortBy[] = ['U', 'T', 'S', 'R'];

@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookmarkCheck,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Cpu,
   Download,
@@ -15,6 +17,7 @@ import {
   MessageSquareText,
   Plus,
   RefreshCw,
+  Search,
   Server,
   Sparkles,
   Star,
@@ -99,6 +102,50 @@ export function SettingsPage() {
   const [loading, setLoading] = useState(false);
   const [subBusyId, setSubBusyId] = useState<string | null>(null);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  // 订阅源列表 & 历史配置地址折叠/搜索/筛选状态（防止几十条源撑满整个设置页）
+  const [subsExpanded, setSubsExpanded] = useState(false);
+  const [subsSearch, setSubsSearch] = useState('');
+  const [subsFilter, setSubsFilter] = useState<'all' | 'enabled' | 'disabled' | 'error'>('all');
+  const [historyExpanded, setHistoryExpanded] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyHideSubscribed, setHistoryHideSubscribed] = useState(true);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+
+  const subSummary = useMemo(() => {
+    const all = config?.subscriptions ?? [];
+    let enabledCount = 0;
+    let disabledCount = 0;
+    let errorCount = 0;
+    const urlSet = new Set<string>();
+    for (const s of all) {
+      if (s.enabled) enabledCount += 1;
+      else disabledCount += 1;
+      if (s.lastError) errorCount += 1;
+      urlSet.add(s.url.trim().toLowerCase());
+    }
+    const q = subsSearch.trim().toLowerCase();
+    const filtered = all.filter(s => {
+      if (subsFilter === 'enabled' && !s.enabled) return false;
+      if (subsFilter === 'disabled' && s.enabled) return false;
+      if (subsFilter === 'error' && !s.lastError) return false;
+      if (q && !s.name.toLowerCase().includes(q) && !s.url.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    // 折叠态仅展示前 4 条（优先展示有异常的订阅以便第一时间发现故障）
+    const preview = [...all]
+      .sort((a, b) => (b.lastError ? 1 : 0) - (a.lastError ? 1 : 0))
+      .slice(0, 4);
+    return { all, enabledCount, disabledCount, errorCount, urlSet, filtered, preview };
+  }, [config?.subscriptions, subsSearch, subsFilter]);
+
+  const historySummary = useMemo(() => {
+    const all = config?.apiHistory ?? [];
+    const unadded = all.filter(u => !subSummary.urlSet.has(u.trim().toLowerCase()));
+    const q = historySearch.trim().toLowerCase();
+    const base = historyHideSubscribed && unadded.length > 0 ? unadded : all;
+    const filtered = q ? base.filter(u => u.toLowerCase().includes(q)) : base;
+    return { all, unaddedCount: unadded.length, filtered };
+  }, [config?.apiHistory, subSummary.urlSet, historySearch, historyHideSubscribed]);
 
   // TMDB 表单状态
   const [tmdbEnabled, setTmdbEnabled] = useState(true);
@@ -846,82 +893,188 @@ export function SettingsPage() {
           </div>
         )}
 
-        {/* 已订阅源列表 */}
-        {(config?.subscriptions?.length ?? 0) > 0 && (
-          <div className="mt-5">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-medium text-zinc-400">
-                已接入订阅源 ({config!.subscriptions!.length})
-                {config?.dedupRemovedCount ? ` · 跨源已自动去重 ${config.dedupRemovedCount} 站` : ''}
-              </h3>
+        {/* 已订阅源列表（默认紧凑预览 4 条，支持搜索/状态筛选与定高双列滚动） */}
+        {subSummary.all.length > 0 && (
+          <div className="mt-5 rounded-xl border border-white/8 bg-black/20 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
-                disabled={loading}
-                onClick={() => void handleSyncAllSubscriptions()}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-50"
+                onClick={() => setSubsExpanded(v => !v)}
+                className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-left"
               >
-                <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-                全部刷新同步
+                <span className="inline-flex items-center gap-1 text-xs font-medium text-zinc-200">
+                  {subsExpanded || subSummary.all.length <= 4 ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                  )}
+                  已接入订阅源 ({subSummary.all.length})
+                </span>
+                <span className="text-[11px] text-emerald-300/90 tabular-nums">
+                  启用 {subSummary.enabledCount}
+                </span>
+                {subSummary.disabledCount > 0 && (
+                  <span className="text-[11px] text-zinc-500 tabular-nums">
+                    停用 {subSummary.disabledCount}
+                  </span>
+                )}
+                {subSummary.errorCount > 0 && (
+                  <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300 tabular-nums">
+                    异常 {subSummary.errorCount}
+                  </span>
+                )}
+                {Boolean(config?.dedupRemovedCount) && (
+                  <span className="text-[11px] text-zinc-500 tabular-nums">
+                    · 已去重 {config!.dedupRemovedCount} 站
+                  </span>
+                )}
               </button>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {subSummary.errorCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubsExpanded(true);
+                      setSubsFilter(cur => (cur === 'error' ? 'all' : 'error'));
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
+                      subsFilter === 'error' && subsExpanded
+                        ? 'border-rose-400/45 bg-rose-500/20 text-rose-200'
+                        : 'border-rose-400/25 bg-rose-500/10 text-rose-300 hover:bg-rose-500/15'
+                    }`}
+                  >
+                    仅看异常 ({subSummary.errorCount})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleSyncAllSubscriptions()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+                  全部刷新同步
+                </button>
+                {subSummary.all.length > 4 && (
+                  <button
+                    type="button"
+                    onClick={() => setSubsExpanded(v => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-400/25 bg-amber-400/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-400/18"
+                  >
+                    {subsExpanded ? '收起列表' : `展开全部 (${subSummary.all.length})`}
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="space-y-1.5">
-              {config!.subscriptions!.map(sub => {
+
+            {/* 展开态：搜索框 + 状态筛选胶囊 */}
+            {(subsExpanded || subSummary.all.length <= 4) && subSummary.all.length > 4 && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <div className="relative min-w-[180px] flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={subsSearch}
+                    onChange={e => setSubsSearch(e.target.value)}
+                    placeholder="过滤订阅名称或链接…"
+                    className="w-full rounded-lg border border-white/10 bg-black/35 py-1.5 pl-8 pr-2.5 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  {(
+                    [
+                      ['all', `全部 ${subSummary.all.length}`],
+                      ['enabled', `启用 ${subSummary.enabledCount}`],
+                      ['disabled', `停用 ${subSummary.disabledCount}`],
+                      ['error', `异常 ${subSummary.errorCount}`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setSubsFilter(key)}
+                      className={`rounded-lg px-2 py-1 transition tabular-nums ${
+                        subsFilter === key
+                          ? 'bg-white/14 font-medium text-white'
+                          : 'bg-white/[0.03] text-zinc-400 hover:bg-white/8 hover:text-zinc-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 紧凑双列定高滚动网格 */}
+            <div
+              className={`mt-2.5 grid grid-cols-1 gap-1.5 lg:grid-cols-2 ${
+                subsExpanded ? 'max-h-[400px] overflow-y-auto pr-1' : ''
+              }`}
+            >
+              {(subsExpanded || subSummary.all.length <= 4
+                ? subSummary.filtered
+                : subSummary.preview
+              ).map(sub => {
                 const busy = subBusyId === sub.id;
                 return (
                   <div
                     key={sub.id}
-                    className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/6 bg-black/25 px-3 py-2.5 text-xs transition ${
+                    className={`flex items-center justify-between gap-2 rounded-lg border border-white/6 bg-black/30 px-2.5 py-2 text-xs transition ${
                       sub.enabled ? '' : 'opacity-55'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate font-medium text-zinc-100">{sub.name}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium text-zinc-100" title={sub.name}>
+                          {sub.name}
+                        </span>
                         {sub.sourceType && sub.sourceType !== 'unknown' && (
-                          <span className="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                          <span className="shrink-0 rounded bg-white/8 px-1 py-0.5 text-[10px] text-zinc-300">
                             {sub.sourceType}
                           </span>
                         )}
                         {typeof sub.siteCount === 'number' && (
-                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                            可执行 {sub.executableCount ?? 0} / {sub.siteCount} 站
+                          <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300 tabular-nums">
+                            {sub.executableCount ?? 0}/{sub.siteCount}站
                           </span>
                         )}
                         {sub.lastError && (
                           <span
                             title={sub.lastError}
-                            className="break-words rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300"
+                            className="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300"
                           >
-                            异常: {sub.lastError}
+                            异常
                           </span>
                         )}
                       </div>
-                      <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-500" title={sub.url}>
+                      <p className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500" title={sub.url}>
                         {sub.url}
                       </p>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
                         disabled={busy || loading}
                         onClick={() => void handleSyncSubscription(sub.id)}
                         title="重新拉取同步"
                         aria-label="重新拉取同步"
-                        className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-amber-300 disabled:opacity-40 sm:h-8 sm:w-8"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-white/10 hover:text-amber-300 disabled:opacity-40"
                       >
-                        <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                        <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} />
                       </button>
                       <button
                         type="button"
                         disabled={busy || loading}
                         onClick={() => void handleToggleSubscription(sub.id, !sub.enabled)}
-                        className={`h-9 rounded-lg px-2.5 text-[11px] font-medium transition sm:h-8 ${
+                        className={`h-7 rounded-md px-2 text-[11px] font-medium transition ${
                           sub.enabled
                             ? 'bg-emerald-500/15 text-emerald-300 hover:bg-rose-500/20 hover:text-rose-200'
                             : 'border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white'
                         }`}
                       >
-                        {sub.enabled ? '已启用' : '已停用'}
+                        {sub.enabled ? '启用' : '停用'}
                       </button>
                       <button
                         type="button"
@@ -936,55 +1089,159 @@ export function SettingsPage() {
                         }}
                         title={confirmRemoveSubId === sub.id ? '再次点击确认移除订阅' : '移除订阅'}
                         aria-label={confirmRemoveSubId === sub.id ? '确认移除订阅' : '移除订阅'}
-                        className={`inline-flex h-9 items-center justify-center rounded-lg transition disabled:opacity-40 sm:h-8 ${
+                        className={`inline-flex h-7 items-center justify-center rounded-md transition disabled:opacity-40 ${
                           confirmRemoveSubId === sub.id
-                            ? 'bg-rose-500/20 px-2 text-[11px] font-medium text-rose-200'
-                            : 'w-9 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300 sm:w-8'
+                            ? 'bg-rose-500/20 px-1.5 text-[10.5px] font-medium text-rose-200'
+                            : 'w-7 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300'
                         }`}
                       >
-                        {confirmRemoveSubId === sub.id ? '确认删' : <Trash2 className="h-3.5 w-3.5" />}
+                        {confirmRemoveSubId === sub.id ? '确认' : <Trash2 className="h-3 w-3" />}
                       </button>
                     </div>
                   </div>
                 );
               })}
             </div>
+
+            {subsExpanded && subSummary.filtered.length === 0 && (
+              <p className="py-4 text-center text-xs text-zinc-500">没有匹配的订阅源</p>
+            )}
+
+            {!subsExpanded && subSummary.all.length > 4 && (
+              <button
+                type="button"
+                onClick={() => setSubsExpanded(true)}
+                className="mt-2 flex w-full items-center justify-center gap-1 rounded-lg border border-white/6 bg-white/[0.02] py-1.5 text-[11px] text-zinc-400 transition hover:border-amber-400/30 hover:bg-white/[0.05] hover:text-amber-200"
+              >
+                展开查看其余 {subSummary.all.length - 4} 个订阅源（支持搜索与按状态筛选）
+                <ChevronDown className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         )}
 
-        {/* 配置历史 */}
-        {(config?.apiHistory.length ?? 0) > 0 && (
-          <div className="mt-5">
-            <h3 className="mb-2 text-xs font-medium text-zinc-500">历史配置地址</h3>
-            <div className="space-y-1.5">
-              {config!.apiHistory.map(histUrl => (
-                <div
-                  key={histUrl}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-white/6 bg-black/20 px-3 py-1.5 text-xs"
+        {/* 配置历史（默认收起单行条，自动区分已接入/未接入，支持一键清空） */}
+        {historySummary.all.length > 0 && (
+          <div className="mt-3 rounded-xl border border-white/6 bg-black/15 px-3 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setHistoryExpanded(v => !v)}
+                className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+              >
+                {historyExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-zinc-500" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-zinc-500" />
+                )}
+                <span className="font-medium">历史配置地址</span>
+                <span className="text-[11px] text-zinc-500 tabular-nums">
+                  ({historySummary.all.length} 条
+                  {historySummary.unaddedCount < historySummary.all.length
+                    ? ` · ${historySummary.unaddedCount} 条未接入`
+                    : ''}
+                  )
+                </span>
+              </button>
+
+              <div className="flex items-center gap-1.5">
+                {historyExpanded && historySummary.unaddedCount < historySummary.all.length && (
+                  <button
+                    type="button"
+                    onClick={() => setHistoryHideSubscribed(v => !v)}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${
+                      historyHideSubscribed
+                        ? 'bg-amber-400/15 text-amber-200'
+                        : 'bg-white/[0.04] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {historyHideSubscribed ? '仅看未接入' : '显示全部'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!confirmClearHistory) {
+                      setConfirmClearHistory(true);
+                      return;
+                    }
+                    setConfirmClearHistory(false);
+                    await api.clearApiHistory();
+                    await queryClient.invalidateQueries({ queryKey: ['config'] });
+                  }}
+                  onBlur={() => setConfirmClearHistory(false)}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] transition ${
+                    confirmClearHistory
+                      ? 'bg-rose-500/20 font-medium text-rose-200'
+                      : 'text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300'
+                  }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => void handleLoad(undefined, histUrl, 'merge')}
-                    className="min-w-0 flex-1 truncate py-1.5 text-left text-zinc-300 hover:text-amber-300"
-                    title={`${histUrl}（点击并入多源池）`}
-                  >
-                    {histUrl}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await api.removeApiHistory(histUrl);
-                      await queryClient.invalidateQueries({ queryKey: ['config'] });
-                    }}
-                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300 sm:h-7 sm:w-7"
-                    title="移除"
-                    aria-label="移除历史地址"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
+                  <Trash2 className="h-3 w-3" />
+                  {confirmClearHistory ? '确认清空' : '清空历史'}
+                </button>
+              </div>
             </div>
+
+            {historyExpanded && (
+              <div className="mt-2.5">
+                {historySummary.all.length > 6 && (
+                  <div className="relative mb-2">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                    <input
+                      type="text"
+                      value={historySearch}
+                      onChange={e => setHistorySearch(e.target.value)}
+                      placeholder="搜索历史地址…"
+                      className="w-full rounded-lg border border-white/10 bg-black/35 py-1.5 pl-8 pr-2.5 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                {historySummary.filtered.length === 0 ? (
+                  <p className="py-3 text-center text-xs text-zinc-500">
+                    {historySearch ? '没有匹配的历史地址' : '所有历史地址均已接入订阅池'}
+                  </p>
+                ) : (
+                  <div className="grid max-h-[240px] grid-cols-1 gap-1.5 overflow-y-auto pr-1 lg:grid-cols-2">
+                    {historySummary.filtered.map(histUrl => {
+                      const alreadyIn = subSummary.urlSet.has(histUrl.trim().toLowerCase());
+                      return (
+                        <div
+                          key={histUrl}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-white/6 bg-black/25 px-2.5 py-1 text-xs"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void handleLoad(undefined, histUrl, 'merge')}
+                            className="min-w-0 flex-1 truncate py-1 text-left font-mono text-[11px] text-zinc-300 hover:text-amber-300"
+                            title={`${histUrl}（点击并入多源池）`}
+                          >
+                            {histUrl}
+                          </button>
+                          {alreadyIn && (
+                            <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                              已接入
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.removeApiHistory(histUrl);
+                              await queryClient.invalidateQueries({ queryKey: ['config'] });
+                            }}
+                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300"
+                            title="移除"
+                            aria-label="移除历史地址"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </section>

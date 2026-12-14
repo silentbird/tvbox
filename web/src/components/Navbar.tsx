@@ -13,7 +13,9 @@ import {
 } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
+import { readSwrCache, removeSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { useSiteName } from '../lib/useDocumentTitle';
+import type { ConfigSummary } from '../lib/types';
 import { BrandLogo } from './BrandLogo';
 
 export function Navbar() {
@@ -37,14 +39,17 @@ export function Navbar() {
     return () => window.clearTimeout(t);
   }, [confirmLogout]);
 
+  const cachedConfigSummary = readSwrCache<ConfigSummary>('config:summary');
   const { data: config } = useQuery({
-    queryKey: ['config'],
-    queryFn: api.getConfig,
+    queryKey: ['config', 'summary'],
+    queryFn: wrapSwrQuery('config:summary', api.getConfigSummary),
     staleTime: 30_000,
+    initialData: cachedConfigSummary?.data,
+    initialDataUpdatedAt: cachedConfigSummary?.savedAt,
   });
   const { data: auth } = useQuery({
     queryKey: ['auth', 'status'],
-    queryFn: api.authStatus,
+    queryFn: wrapSwrQuery('auth:status', api.authStatus),
     staleTime: 60_000,
   });
   const siteName = useSiteName();
@@ -169,6 +174,7 @@ export function Navbar() {
                   return;
                 }
                 setConfirmLogout(false);
+                removeSwrCache('auth:status');
                 await api.logout();
                 await queryClient.invalidateQueries({ queryKey: ['auth', 'status'] });
               }}

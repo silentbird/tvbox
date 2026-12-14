@@ -161,13 +161,40 @@ function extractCatNodeErrorMessage(err: unknown): string | null {
   return null;
 }
 
+const DETAIL_CACHE_TTL_MS = 3 * 60_000;
+const DETAIL_CACHE_MAX_SIZE = 250;
+const PLAY_CACHE_TTL_MS = 8 * 60_000;
+const PLAY_CACHE_MAX_SIZE = 300;
+
 class SpiderService {
   private initializedCatSites = new Set<string>();
+  private detailCache = new Map<string, { info: VodInfo; expiresAt: number }>();
+  private detailInFlight = new Map<string, Promise<VodInfo>>();
+  private playCache = new Map<string, { content: PlayerContent; expiresAt: number }>();
+  private playInFlight = new Map<string, Promise<PlayerContent>>();
 
   constructor() {
     catNodeRuntime.onRecovered(() => {
       this.initializedCatSites.clear();
+      this.detailCache.clear();
+      this.playCache.clear();
     });
+  }
+
+  private setDetailCache(key: string, info: VodInfo): void {
+    if (this.detailCache.size >= DETAIL_CACHE_MAX_SIZE) {
+      const oldestKey = this.detailCache.keys().next().value;
+      if (oldestKey) this.detailCache.delete(oldestKey);
+    }
+    this.detailCache.set(key, { info, expiresAt: Date.now() + DETAIL_CACHE_TTL_MS });
+  }
+
+  private setPlayCache(key: string, content: PlayerContent): void {
+    if (this.playCache.size >= PLAY_CACHE_MAX_SIZE) {
+      const oldestKey = this.playCache.keys().next().value;
+      if (oldestKey) this.playCache.delete(oldestKey);
+    }
+    this.playCache.set(key, { content, expiresAt: Date.now() + PLAY_CACHE_TTL_MS });
   }
 
   private requireSite(siteKey: string): SiteBean {
@@ -180,6 +207,8 @@ class SpiderService {
 
   resetCache(): void {
     this.initializedCatSites.clear();
+    this.detailCache.clear();
+    this.playCache.clear();
     jsSpiderManager.resetCache();
   }
 
@@ -212,16 +241,21 @@ class SpiderService {
     }
   }
 
-  private async fetchJsonApi(baseUrl: string, params?: Record<string, string>): Promise<Record<string, unknown>> {
+  private async fetchJsonApi(
+    baseUrl: string,
+    params?: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
     const url = new URL(baseUrl);
     if (params) {
       for (const [k, v] of Object.entries(params)) {
         url.searchParams.set(k, v);
       }
     }
+    const timeoutSig = AbortSignal.timeout(20_000);
     const res = await fetch(url, {
       headers: { 'User-Agent': DEFAULT_UA },
-      signal: AbortSignal.timeout(20_000),
+      signal: signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig,
     });
     if (!res.ok) {
       throw new Error(`站点接口请求失败 (HTTP ${res.status})`);
@@ -239,6 +273,7 @@ class SpiderService {
   private async fetchRemoteSpider(
     baseUrl: string,
     params?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const url = new URL(baseUrl);
     if (params) {
@@ -246,9 +281,10 @@ class SpiderService {
         if (v !== '') url.searchParams.set(k, v);
       }
     }
+    const timeoutSig = AbortSignal.timeout(20_000);
     const res = await fetch(url, {
       headers: { 'User-Agent': DEFAULT_UA },
-      signal: AbortSignal.timeout(20_000),
+      signal: signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig,
     });
     if (!res.ok) {
       throw new Error(`远程爬虫接口请求失败 (HTTP ${res.status})`);
@@ -342,7 +378,7 @@ class SpiderService {
     };
   }
 
-  async home(siteKey: string, filter = true): Promise<HomeContent> {
+  async home(siteKey: string, filter = true, signal?: AbortSignal): Promise<HomeContent> {
     const site = this.requireSite(siteKey);
 
     if (site.type === 8 && site.catNodeApi) {
@@ -357,7 +393,7 @@ class SpiderService {
     }
 
     if (site.type === 1) {
-      const data = await this.fetchJsonApi(site.api);
+      const data = await this.fetchJsonApi(site.api, undefined, signal);
       return {
         categories: normalizeCategories(data.class),
         videos: Array.isArray(data.list)
@@ -368,13 +404,13 @@ class SpiderService {
     }
 
     if (site.type === 0 || site.runtime === 'cms-xml') {
-      return cmsXmlHome(site);
+      return cmsXmlHome(site, signal);
     }
 
     if (site.type === 4 || site.runtime === 'remote-http') {
       const params: Record<string, string> = { filter: filter ? 'true' : 'false' };
       if (site.ext) params.ext = site.ext;
-      const data = await this.fetchRemoteSpider(site.api, params);
+      const data = await this.fetchRemoteSpider(site.api, params, signal);
       return {
         categories: normalizeCategories(data.class),
         videos: Array.isArray(data.list)
@@ -385,7 +421,7 @@ class SpiderService {
     }
 
     if (site.runtime === 'xbpq') {
-      return xbpqHome(site);
+      return xbpqHome(site, signal);
     }
 
     if (site.runtime === 'python') {
@@ -538,15 +574,53 @@ class SpiderService {
     throw new Error(site.unavailableReason || `站点 "${site.name}" (type=${site.type}) 暂不支持分类查询`);
   }
 
-  async detail(siteKey: string, id: string): Promise<VodInfo> {
+  async detail(
+    siteKey: string,
+    id: string,
+    options?: { forceRefresh?: boolean; signal?: AbortSignal },
+  ): Promise<VodInfo> {
+    const cacheKey = `${siteKey}\u0000${id}`;
+    if (!options?.forceRefresh) {
+      const hit = this.detailCache.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now()) {
+        return hit.info;
+      }
+      if (!options?.signal) {
+        const inFlight = this.detailInFlight.get(cacheKey);
+        if (inFlight) return inFlight;
+      }
+    } else {
+      this.detailCache.delete(cacheKey);
+    }
+
+    const work = this.detailUncached(siteKey, id, options?.signal)
+      .then(info => {
+        if (info.sources && info.sources.length > 0) {
+          this.setDetailCache(cacheKey, info);
+        }
+        return info;
+      })
+      .finally(() => {
+        if (this.detailInFlight.get(cacheKey) === work) {
+          this.detailInFlight.delete(cacheKey);
+        }
+      });
+
+    if (!options?.signal) {
+      this.detailInFlight.set(cacheKey, work);
+    }
+    return work;
+  }
+
+  private async detailUncached(siteKey: string, id: string, signal?: AbortSignal): Promise<VodInfo> {
     const site = this.requireSite(siteKey);
 
     if (site.type === 0 || site.runtime === 'cms-xml') {
-      return cmsXmlDetail(site, id);
+      return cmsXmlDetail(site, id, signal);
     }
 
     if (site.runtime === 'xbpq') {
-      return xbpqDetail(site, id);
+      return xbpqDetail(site, id, signal);
     }
 
     let list: Array<Record<string, unknown>> = [];
@@ -554,10 +628,10 @@ class SpiderService {
       const data = await this.callCatNode(site, 'detail', { id });
       list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
     } else if (site.type === 1) {
-      const data = await this.fetchJsonApi(site.api, { ac: 'detail', ids: id });
+      const data = await this.fetchJsonApi(site.api, { ac: 'detail', ids: id }, signal);
       list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
     } else if (site.type === 4 || site.runtime === 'remote-http') {
-      const data = await this.fetchRemoteSpider(site.api, { ac: 'detail', ids: id });
+      const data = await this.fetchRemoteSpider(site.api, { ac: 'detail', ids: id }, signal);
       list = Array.isArray(data.list) ? (data.list as Array<Record<string, unknown>>) : [];
     } else if (site.runtime === 'python') {
       const data = await runPythonSpider(site, 'detail', { id });
@@ -578,7 +652,13 @@ class SpiderService {
     return normalizeVodInfo(list[0], site.key);
   }
 
-  async search(siteKey: string, keyword: string, quick = false, page = 1): Promise<MovieItem[]> {
+  async search(
+    siteKey: string,
+    keyword: string,
+    quick = false,
+    page = 1,
+    signal?: AbortSignal,
+  ): Promise<MovieItem[]> {
     const site = this.requireSite(siteKey);
 
     if (site.type === 8 && site.catNodeApi) {
@@ -589,29 +669,37 @@ class SpiderService {
     }
 
     if (site.type === 1) {
-      const data = await this.fetchJsonApi(site.api, { ac: 'videolist', wd: keyword, pg: String(page) });
+      const data = await this.fetchJsonApi(
+        site.api,
+        { ac: 'videolist', wd: keyword, pg: String(page) },
+        signal,
+      );
       return Array.isArray(data.list)
         ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
         : [];
     }
 
     if (site.type === 0 || site.runtime === 'cms-xml') {
-      return cmsXmlSearch(site, keyword, page);
+      return cmsXmlSearch(site, keyword, page, signal);
     }
 
     if (site.type === 4 || site.runtime === 'remote-http') {
-      const data = await this.fetchRemoteSpider(site.api, {
-        wd: keyword,
-        quick: quick ? 'true' : 'false',
-        pg: String(page),
-      });
+      const data = await this.fetchRemoteSpider(
+        site.api,
+        {
+          wd: keyword,
+          quick: quick ? 'true' : 'false',
+          pg: String(page),
+        },
+        signal,
+      );
       return Array.isArray(data.list)
         ? (data.list as Array<Record<string, unknown>>).map(v => normalizeMovieItem(v, site))
         : [];
     }
 
     if (site.runtime === 'xbpq') {
-      return xbpqSearch(site, keyword, page);
+      return xbpqSearch(site, keyword, page, signal);
     }
 
     if (site.runtime === 'python') {
@@ -670,7 +758,6 @@ class SpiderService {
         const idx = cursor++;
         if (idx >= searchable.length) return;
         const site = searchable[idx];
-        const startedAt = Date.now();
         try {
           const items = await Promise.race([
             this.search(site.key, keyword, true, 1),
@@ -678,13 +765,6 @@ class SpiderService {
               setTimeout(() => reject(new Error('搜索超时')), 6_000),
             ),
           ]);
-          siteHealthService.recordSearchResult(site.key, {
-            ok: true,
-            latencyMs: Date.now() - startedAt,
-            hitCount: items.length,
-            items,
-            siteName: site.name,
-          });
           if (items.length > 0) {
             results.push({
               siteKey: site.key,
@@ -692,15 +772,8 @@ class SpiderService {
               items: items.slice(0, limitPerSite),
             });
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          siteHealthService.recordSearchResult(site.key, {
-            ok: false,
-            latencyMs: Date.now() - startedAt,
-            hitCount: 0,
-            siteName: site.name,
-            error: msg,
-          });
+        } catch {
+          // 日常聚合搜索不修改站点健康度
         }
       }
     };
@@ -709,15 +782,15 @@ class SpiderService {
     return results;
   }
 
-  async play(siteKey: string, flag: string, id: string): Promise<PlayerContent> {
+  async play(
+    siteKey: string,
+    flag: string,
+    id: string,
+    options?: { forceRefresh?: boolean },
+  ): Promise<PlayerContent> {
     const site = this.requireSite(siteKey);
 
-    if (site.type === 8 && site.catNodeApi) {
-      const data = await this.callCatNode(site, 'play', { flag, id });
-      const baseURL = catNodeRuntime.baseURL ?? '';
-      return this.normalizePlayResult(data, flag, u => u.replaceAll(DYNAMIC_HOST_PREFIX, baseURL));
-    }
-
+    // 苹果 CMS 直链本身 0 网络耗时，直接返回
     if (site.type === 1 || site.type === 0 || site.runtime === 'cms-xml') {
       return {
         url: id,
@@ -726,6 +799,47 @@ class SpiderService {
         flag,
         subs: [],
       };
+    }
+
+    const cacheKey = `${siteKey}\u0000${flag}\u0000${id}`;
+    if (!options?.forceRefresh) {
+      const hit = this.playCache.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now()) {
+        return hit.content;
+      }
+      const inFlight = this.playInFlight.get(cacheKey);
+      if (inFlight) return inFlight;
+    } else {
+      this.playCache.delete(cacheKey);
+    }
+
+    const work = this.playUncached(site, flag, id, Boolean(options?.forceRefresh))
+      .then(content => {
+        if (content.url && /^https?:\/\//i.test(content.url)) {
+          this.setPlayCache(cacheKey, content);
+        }
+        return content;
+      })
+      .finally(() => {
+        if (this.playInFlight.get(cacheKey) === work) {
+          this.playInFlight.delete(cacheKey);
+        }
+      });
+
+    this.playInFlight.set(cacheKey, work);
+    return work;
+  }
+
+  private async playUncached(
+    site: SiteBean,
+    flag: string,
+    id: string,
+    forceRefresh: boolean,
+  ): Promise<PlayerContent> {
+    if (site.type === 8 && site.catNodeApi) {
+      const data = await this.callCatNode(site, 'play', { flag, id });
+      const baseURL = catNodeRuntime.baseURL ?? '';
+      return this.normalizePlayResult(data, flag, u => u.replaceAll(DYNAMIC_HOST_PREFIX, baseURL));
     }
 
     if (site.type === 4 || site.runtime === 'remote-http') {
@@ -774,7 +888,7 @@ class SpiderService {
           };
         }
         try {
-          return await quarkPanService.resolveShareToPlay(quarkPayload, flag);
+          return await quarkPanService.resolveShareToPlay(quarkPayload, flag, { forceRefresh });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           console.warn(`[spider] 夸克网盘直连解析失败 (${site.name}/${flag}): ${msg}`);
@@ -805,7 +919,7 @@ class SpiderService {
           };
         }
         try {
-          return await baiduPanService.resolveShareToPlay(baiduPayload, flag);
+          return await baiduPanService.resolveShareToPlay(baiduPayload, flag, { forceRefresh });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           console.warn(`[spider] 百度网盘直连解析失败 (${site.name}/${flag}): ${msg}`);
@@ -822,19 +936,54 @@ class SpiderService {
         }
       }
 
-      const { data, bridgeUrl, proxyPort } = await jarBridgeService.callSpider(site, 'play', { flag, id });
-      const localOrigin = `http://127.0.0.1:${proxyPort}`;
-      const localhostOrigin = `http://localhost:${proxyPort}`;
-      return this.normalizePlayResult(data, flag, u =>
-        u
-          .replaceAll(localOrigin, bridgeUrl)
-          .replaceAll(localhostOrigin, bridgeUrl)
-          .replace(/^http:\/\/(?:127\.0\.0\.1|localhost):(\d+)(\/.*)?$/i, (_m, p: string, rest?: string) =>
-            Number(p) === proxyPort
-              ? `${bridgeUrl}${rest ?? ''}`
-              : `${bridgeUrl}/emu-proxy/${p}${rest ?? '/'}`,
-          ),
-      );
+      const callJarPlay = async () => {
+        const { data, bridgeUrl, proxyPort } = await jarBridgeService.callSpider(site, 'play', { flag, id });
+        const localOrigin = `http://127.0.0.1:${proxyPort}`;
+        const localhostOrigin = `http://localhost:${proxyPort}`;
+        return this.normalizePlayResult(data, flag, u =>
+          u
+            .replaceAll(localOrigin, bridgeUrl)
+            .replaceAll(localhostOrigin, bridgeUrl)
+            .replace(/^http:\/\/(?:127\.0\.0\.1|localhost):(\d+)(\/.*)?$/i, (_m, p: string, rest?: string) =>
+              Number(p) === proxyPort
+                ? `${bridgeUrl}${rest ?? ''}`
+                : `${bridgeUrl}/emu-proxy/${p}${rest ?? '/'}`,
+            ),
+        );
+      };
+
+      let result = await callJarPlay();
+      if (
+        !result.url &&
+        (!result.message || !/授权已失效|未配置|分享链接已失效|容量不足|需要登录/.test(result.message))
+      ) {
+        // JAR 爬虫冷启动时（GoProxy 预热、站点 CDN 校验 Cookie 等），并发的 detail 与 play 可能竞态导致首调返回空地址，
+        // 等同站正在进行的 detail 完成后自动重试一次，避免用户手动点「重试」。
+        const pendingSiteDetails: Array<Promise<unknown>> = [];
+        const prefix = `${site.key}\u0000`;
+        for (const [k, p] of this.detailInFlight.entries()) {
+          if (k.startsWith(prefix)) pendingSiteDetails.push(p.catch(() => {}));
+        }
+        if (pendingSiteDetails.length > 0) {
+          await Promise.race([
+            Promise.allSettled(pendingSiteDetails),
+            new Promise(r => setTimeout(r, 8_000)),
+          ]);
+        } else {
+          await new Promise(r => setTimeout(r, 800));
+        }
+        console.warn(
+          `[spider] JAR 播放解析首次未返回地址 (${site.name}/${flag}: ${result.message || '空地址'})，自动重试一次`,
+        );
+        try {
+          result = await callJarPlay();
+        } catch (retryErr) {
+          console.warn(
+            `[spider] JAR 播放解析重试失败 (${site.name}/${flag}): ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
+          );
+        }
+      }
+      return result;
     }
 
     throw new Error(site.unavailableReason || `站点 "${site.name}" (type=${site.type}) 暂不支持解析播放地址`);

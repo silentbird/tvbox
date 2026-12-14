@@ -15,6 +15,7 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  RotateCcw,
   RotateCw,
   SkipForward,
   Tv,
@@ -127,6 +128,12 @@ export interface UnifiedPlayerViewProps {
   onNextEpisode?: () => void;
   onPrevEpisode?: () => void;
   onFatalError?: (reason: string) => void;
+  /** 竖屏短剧模式：移动端全屏保持正向竖屏不强转横屏 */
+  portraitMode?: boolean;
+  /** 撑满父级高度（用于红果同款全视口高度竖屏剧场，不强制 16:9） */
+  fillHeight?: boolean;
+  /** 竖屏剧场两侧开启柔和海报氛围背光（默认纯黑） */
+  ambientBackdrop?: boolean;
 }
 
 interface InternalAudioTrack {
@@ -288,6 +295,216 @@ function normalizeHlsCodec(raw?: string): string | undefined {
   if (low.startsWith('opus')) return 'Opus';
   if (low.startsWith('flac')) return 'FLAC';
   return undefined;
+}
+
+/**
+ * 轻量级 HLS M3U8 插播广告切片过滤：
+ * 仅在存在 #EXT-X-DISCONTINUITY 且正片主导明显时，剔除短时长（<=45s）且域名/目录前缀异构的广告段，
+ * 同时保留各正片段的 #EXT-X-KEY 密钥声明，避免误伤正片或破坏 AES-128 解密。
+ */
+function stripHlsAds(m3u8Text: string, baseUrl: string): { text: string; removedSeconds: number } {
+  if (
+    !m3u8Text ||
+    /#EXT-X-STREAM-INF/i.test(m3u8Text) ||
+    !/#EXT-X-DISCONTINUITY\b/i.test(m3u8Text) ||
+    !/#EXTINF:/i.test(m3u8Text)
+  ) {
+    return { text: m3u8Text, removedSeconds: 0 };
+  }
+
+  const lines = m3u8Text.split(/\r?\n/);
+  const headerLines: string[] = [];
+  const footerLines: string[] = [];
+
+  interface HlsSeg {
+    tags: string[];
+    uri: string;
+    duration: number;
+    sig: string;
+  }
+  interface HlsBlock {
+    keyLine: string;
+    segs: HlsSeg[];
+    duration: number;
+    dominantSig: string;
+  }
+
+  const getUrlSig = (rawUri: string): string => {
+    try {
+      const u = new URL(rawUri, baseUrl);
+      const dir = u.pathname.replace(/\/[^/]*$/, '');
+      return `${u.host}${dir}`;
+    } catch {
+      return rawUri.replace(/\/[^/]*$/, '');
+    }
+  };
+
+  const blocks: HlsBlock[] = [];
+  let currentBlock: HlsBlock | null = null;
+  let pendingTags: string[] = [];
+  let currentKeyLine = '';
+  let seenSegment = false;
+  let pendingDuration = 0;
+
+  const ensureBlock = (): HlsBlock => {
+    if (!currentBlock) {
+      currentBlock = { keyLine: currentKeyLine, segs: [], duration: 0, dominantSig: '' };
+      blocks.push(currentBlock);
+    }
+    return currentBlock;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (/^#EXT-X-ENDLIST$/i.test(line)) {
+      footerLines.push(rawLine);
+      continue;
+    }
+
+    if (/^#EXT-X-KEY:/i.test(line)) {
+      currentKeyLine = rawLine;
+      if (!seenSegment) {
+        headerLines.push(rawLine);
+      } else {
+        pendingTags.push(rawLine);
+      }
+      continue;
+    }
+
+    if (/^#EXT-X-DISCONTINUITY$/i.test(line)) {
+      if (blocks.length > 0 && blocks[blocks.length - 1].segs.length > 0) {
+        currentBlock = null;
+      }
+      pendingTags = [];
+      pendingDuration = 0;
+      continue;
+    }
+
+    if (line.startsWith('#')) {
+      if (/^#EXTINF:\s*([0-9.]+)/i.test(line)) {
+        const m = /^#EXTINF:\s*([0-9.]+)/i.exec(line);
+        pendingDuration = m ? Number.parseFloat(m[1]) || 0 : 0;
+        seenSegment = true;
+        pendingTags.push(rawLine);
+      } else if (!seenSegment) {
+        headerLines.push(rawLine);
+      } else {
+        pendingTags.push(rawLine);
+      }
+      continue;
+    }
+
+    // 分片 URI 行
+    seenSegment = true;
+    const blk = ensureBlock();
+    if (blk.segs.length === 0) {
+      blk.keyLine = currentKeyLine;
+    }
+    const sig = getUrlSig(line);
+    blk.segs.push({
+      tags: pendingTags,
+      uri: rawLine,
+      duration: pendingDuration,
+      sig,
+    });
+    blk.duration += pendingDuration;
+    pendingTags = [];
+    pendingDuration = 0;
+  }
+
+  if (blocks.length < 2) {
+    return { text: m3u8Text, removedSeconds: 0 };
+  }
+
+  // 计算每块的主要域名/路径签名与总时长
+  const sigDuration = new Map<string, number>();
+  let totalDuration = 0;
+  for (const blk of blocks) {
+    const counts = new Map<string, number>();
+    for (const s of blk.segs) {
+      counts.set(s.sig, (counts.get(s.sig) ?? 0) + s.duration);
+    }
+    let bestSig = '';
+    let bestDur = -1;
+    for (const [sig, d] of counts.entries()) {
+      if (d > bestDur) {
+        bestDur = d;
+        bestSig = sig;
+      }
+    }
+    blk.dominantSig = bestSig;
+    sigDuration.set(bestSig, (sigDuration.get(bestSig) ?? 0) + blk.duration);
+    totalDuration += blk.duration;
+  }
+
+  let mainSig = '';
+  let mainDur = 0;
+  for (const [sig, d] of sigDuration.entries()) {
+    if (d > mainDur) {
+      mainDur = d;
+      mainSig = sig;
+    }
+  }
+
+  // 主体正片必须占绝对优势，否则不贸然裁剪
+  if (!mainSig || mainDur < 120 || mainDur < totalDuration * 0.7) {
+    return { text: m3u8Text, removedSeconds: 0 };
+  }
+
+  const mainKeyLine =
+    blocks.find(b => b.dominantSig === mainSig && b.duration >= 60)?.keyLine ?? '';
+
+  const keptBlocks: HlsBlock[] = [];
+  let removedSeconds = 0;
+  for (const blk of blocks) {
+    const isForeignSig = blk.dominantSig !== mainSig;
+    const isUnencryptedInEncryptedMain =
+      Boolean(mainKeyLine && !/METHOD=NONE/i.test(mainKeyLine)) &&
+      (!blk.keyLine || /METHOD=NONE/i.test(blk.keyLine));
+    const isShortAdBlock = blk.duration > 0 && blk.duration <= 45 && (isForeignSig || isUnencryptedInEncryptedMain);
+    if (isShortAdBlock) {
+      removedSeconds += blk.duration;
+    } else {
+      keptBlocks.push(blk);
+    }
+  }
+
+  if (removedSeconds <= 0 || keptBlocks.length === 0) {
+    return { text: m3u8Text, removedSeconds: 0 };
+  }
+
+  const out: string[] = [...headerLines];
+  let emittedKey = headerLines.some(l => /^#EXT-X-KEY:/i.test(l.trim()))
+    ? [...headerLines].reverse().find(l => /^#EXT-X-KEY:/i.test(l.trim())) ?? ''
+    : '';
+
+  keptBlocks.forEach((blk, idx) => {
+    if (idx > 0) {
+      out.push('#EXT-X-DISCONTINUITY');
+    }
+    if (blk.keyLine && blk.keyLine !== emittedKey) {
+      out.push(blk.keyLine);
+      emittedKey = blk.keyLine;
+    }
+    for (const seg of blk.segs) {
+      for (const tag of seg.tags) {
+        if (/^#EXT-X-KEY:/i.test(tag.trim())) {
+          if (tag !== emittedKey) {
+            out.push(tag);
+            emittedKey = tag;
+          }
+        } else {
+          out.push(tag);
+        }
+      }
+      out.push(seg.uri);
+    }
+  });
+  out.push(...footerLines);
+
+  return { text: out.join('\n'), removedSeconds };
 }
 
 function guessExtFromUrlOrHint(url: string, hint?: string): string | undefined {
@@ -582,6 +799,9 @@ export function UnifiedPlayerView({
   onNextEpisode,
   onPrevEpisode,
   onFatalError,
+  portraitMode = false,
+  fillHeight = false,
+  ambientBackdrop = false,
 }: UnifiedPlayerViewProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const mediaSlotRef = useRef<HTMLDivElement | null>(null);
@@ -622,11 +842,40 @@ export function UnifiedPlayerView({
   const [hoverTime, setHoverTime] = useState<{ ratio: number; sec: number } | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [gestureSeek, setGestureSeek] = useState<{ targetSec: number; deltaSec: number } | null>(null);
+  const [portraitSwipeHint, setPortraitSwipeHint] = useState<{
+    dir: 'next' | 'prev';
+    dy: number;
+    ready: boolean;
+    available: boolean;
+  } | null>(null);
+  const portraitModeRef = useRef(portraitMode);
+  portraitModeRef.current = portraitMode;
   const [openMenu, setOpenMenu] = useState<'none' | 'fit' | 'speed' | 'audio' | 'sub' | 'more'>('none');
   const [toastText, setToastText] = useState<string | null>(null);
   const [longPress2x, setLongPress2x] = useState(false);
   const [internalStatsOpen, setInternalStatsOpen] = useState(false);
   const [telemetry, setTelemetry] = useState<PlayerTelemetrySnapshot | null>(null);
+  // #7 播放器微反馈：中心播停脉冲 + ±10s 图标回弹
+  const [centerFlash, setCenterFlash] = useState<{
+    kind: 'play' | 'pause' | 'back' | 'fwd';
+    seq: number;
+  } | null>(null);
+  const [spinBtn, setSpinBtn] = useState<{ dir: 'back' | 'fwd'; seq: number } | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const triggerCenterFlash = useCallback((kind: 'play' | 'pause' | 'back' | 'fwd') => {
+    setCenterFlash(prev => ({ kind, seq: (prev?.seq ?? 0) + 1 }));
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      setCenterFlash(null);
+      flashTimerRef.current = null;
+    }, 460);
+  }, []);
+  useEffect(
+    () => () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    },
+    [],
+  );
   const danmakuStateRef = useRef<{
     nextIdx: number;
     lastTimeSec: number;
@@ -637,8 +886,10 @@ export function UnifiedPlayerView({
     pointerId: number | null;
     startX: number;
     startY: number;
+    startAt: number;
+    lastDy: number;
     startTimeSec: number;
-    mode: 'none' | 'pending' | 'seek' | 'longpress';
+    mode: 'none' | 'pending' | 'seek' | 'vswipe' | 'longpress';
     longPressTimer: number | null;
     savedRate: number;
     lastTapAt: number;
@@ -652,6 +903,8 @@ export function UnifiedPlayerView({
     pointerId: null,
     startX: 0,
     startY: 0,
+    startAt: 0,
+    lastDy: 0,
     startTimeSec: 0,
     mode: 'none',
     longPressTimer: null,
@@ -842,6 +1095,7 @@ export function UnifiedPlayerView({
   const webFs = useMobileLandscapeFullscreen({
     onEnter: bumpControls,
     onExit: bumpControls,
+    preferPortrait: portraitMode,
   });
   const isWebFullscreen = webFs.active;
   const simRotationDegRef = useRef<LandscapeRotationDeg>(0);
@@ -1008,9 +1262,13 @@ export function UnifiedPlayerView({
       if (!soughtInitialRef.current) {
         soughtInitialRef.current = true;
         if (resumeTimeRef.current > 3 && (dur === 0 || resumeTimeRef.current < dur - 5)) {
-          video.currentTime = resumeTimeRef.current;
+          if (Math.abs((video.currentTime || 0) - resumeTimeRef.current) > 1.5) {
+            video.currentTime = resumeTimeRef.current;
+          }
         } else if (introSkipSec > 3 && (dur === 0 || introSkipSec < dur - 10)) {
-          video.currentTime = introSkipSec;
+          if (Math.abs((video.currentTime || 0) - introSkipSec) > 1.5) {
+            video.currentTime = introSkipSec;
+          }
           showToast(`已自动跳过片头 (${formatDuration(introSkipSec)})`, 2600);
         }
       }
@@ -1184,18 +1442,59 @@ export function UnifiedPlayerView({
         if (Hls.isSupported()) {
           let netRetries = 0;
           let mediaRetries = 0;
+          let adToastShown = false;
           const mobile = isMobileDevice();
+          const hlsStartPosition =
+            !soughtInitialRef.current && resumeTimeRef.current > 3
+              ? resumeTimeRef.current
+              : !soughtInitialRef.current && introSkipSec > 3
+                ? introSkipSec
+                : -1;
+
+          const BaseLoader = Hls.DefaultConfig.loader;
+          class AdFilterPlaylistLoader extends BaseLoader {
+            override load(
+              context: Parameters<InstanceType<typeof BaseLoader>['load']>[0],
+              config: Parameters<InstanceType<typeof BaseLoader>['load']>[1],
+              callbacks: Parameters<InstanceType<typeof BaseLoader>['load']>[2],
+            ) {
+              const origOnSuccess = callbacks.onSuccess;
+              callbacks.onSuccess = (response, stats, ctx, networkDetails) => {
+                if (typeof response.data === 'string') {
+                  const cleaned = stripHlsAds(response.data, response.url || ctx.url || url);
+                  if (cleaned.removedSeconds > 0) {
+                    response.data = cleaned.text;
+                    if (!adToastShown && !disposed) {
+                      adToastShown = true;
+                      showToast(`已跳过 ${Math.round(cleaned.removedSeconds)}s 插播广告`, 2200);
+                    }
+                  }
+                }
+                origOnSuccess(response, stats, ctx, networkDetails);
+              };
+              super.load(context, config, callbacks);
+            }
+          }
+
           const hls = new Hls({
             enableWorker: true,
             lowLatencyMode: false,
+            startPosition: hlsStartPosition,
+            startFragPrefetch: true,
             backBufferLength: mobile ? 20 : 60,
             maxBufferLength: mobile ? 30 : 60,
-            manifestLoadingMaxRetry: 1,
-            levelLoadingMaxRetry: 1,
+            manifestLoadingMaxRetry: 2,
+            levelLoadingMaxRetry: 2,
+            fragLoadingMaxRetry: 4,
+            pLoader: AdFilterPlaylistLoader as unknown as typeof Hls.DefaultConfig.pLoader,
           });
           hlsRef.current = hls;
           hls.loadSource(url);
           hls.attachMedia(video);
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (disposed) return;
+            void video.play().catch(() => {});
+          });
           hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
             if (disposed) return;
             const lvl = hls.levels[data.level];
@@ -2731,9 +3030,11 @@ export function UnifiedPlayerView({
       if (pausedRef.current) {
         void nativeApi.play().catch(() => {});
         setPaused(false);
+        triggerCenterFlash('play');
       } else {
         void nativeApi.pause().catch(() => {});
         setPaused(true);
+        triggerCenterFlash('pause');
       }
       return;
     }
@@ -2744,9 +3045,11 @@ export function UnifiedPlayerView({
         void p.resume().catch(() => {});
         void p.play({ audio: true, video: true, subtitle: selectedSubId >= 0 }).catch(() => {});
         setPaused(false);
+        triggerCenterFlash('play');
       } else {
         void p.pause().catch(() => {});
         setPaused(true);
+        triggerCenterFlash('pause');
       }
       return;
     }
@@ -2754,10 +3057,12 @@ export function UnifiedPlayerView({
     if (!v) return;
     if (v.paused) {
       void v.play().catch(() => {});
+      triggerCenterFlash('play');
     } else {
       v.pause();
+      triggerCenterFlash('pause');
     }
-  }, [bumpControls, selectedSubId]);
+  }, [bumpControls, selectedSubId, triggerCenterFlash]);
 
   const seekTo = useCallback(
     (targetSec: number) => {
@@ -2868,13 +3173,28 @@ export function UnifiedPlayerView({
       return;
     }
 
-    // 移动端统一走网页模拟横屏全屏（带动画、弹幕、外挂字幕与水平重力感应旋转），绝不调起丑陋的系统原生播放器
+    // 移动端全屏：竖屏短剧优先原生竖屏全屏（不转横屏，安卓可隐藏地址栏）并平滑回退正向 100dvh 模拟全屏；横屏剧走模拟横屏全屏
     if (isMobileDevice()) {
       if (webFs.active) {
         webFs.exit();
-      } else {
-        webFs.enter();
+        return;
       }
+      if (portraitMode && typeof el.requestFullscreen === 'function') {
+        void el
+          .requestFullscreen()
+          .then(() => {
+            try {
+              void orientation?.lock?.('portrait')?.catch?.(() => {});
+            } catch {
+              // ignore
+            }
+          })
+          .catch(() => {
+            webFs.enter();
+          });
+        return;
+      }
+      webFs.enter();
       return;
     }
 
@@ -2892,7 +3212,7 @@ export function UnifiedPlayerView({
       return;
     }
     webFs.enter();
-  }, [webFs]);
+  }, [webFs, portraitMode]);
 
   useEffect(() => {
     const orientation = (
@@ -3057,6 +3377,9 @@ export function UnifiedPlayerView({
     if (prevMode === 'seek') {
       setGestureSeek(null);
     }
+    if (prevMode === 'vswipe') {
+      setPortraitSwipeHint(null);
+    }
   }, [applyRate]);
 
   // 触控舞台手势：轻触显隐控制栏（不误暂停）、双击左右±10s/中间播停、长按2x倍速、左右滑寻址
@@ -3081,6 +3404,8 @@ export function UnifiedPlayerView({
       g.pointerId = e.pointerId;
       g.startX = e.clientX;
       g.startY = e.clientY;
+      g.startAt = Date.now();
+      g.lastDy = 0;
       g.startTimeSec = currentTimeRef.current;
       g.targetSec = currentTimeRef.current;
       g.mode = 'pending';
@@ -3105,8 +3430,28 @@ export function UnifiedPlayerView({
               window.clearTimeout(g.longPressTimer);
               g.longPressTimer = null;
             }
-            g.mode = 'none';
+            if (
+              portraitModeRef.current &&
+              rot === 0 &&
+              Math.abs(dy) > Math.abs(dx) * 1.25 &&
+              (callbacksRef.current.onNextEpisode || callbacksRef.current.onPrevEpisode)
+            ) {
+              g.mode = 'vswipe';
+            } else {
+              g.mode = 'none';
+            }
           }
+        }
+        if (g.mode === 'vswipe') {
+          g.lastDy = dy;
+          const dir: 'next' | 'prev' = dy < 0 ? 'next' : 'prev';
+          const available =
+            dir === 'next'
+              ? Boolean(callbacksRef.current.onNextEpisode)
+              : Boolean(callbacksRef.current.onPrevEpisode);
+          const ready = Math.abs(dy) >= 60;
+          setPortraitSwipeHint({ dir, dy, ready, available });
+          return;
         }
         if (g.mode === 'seek' && durationRef.current > 0) {
           const rect = stageRef.current?.getBoundingClientRect();
@@ -3152,6 +3497,27 @@ export function UnifiedPlayerView({
           setGestureSeek(null);
           seekTo(g.targetSec);
           bumpControls();
+          return;
+        }
+        if (mode === 'vswipe') {
+          setPortraitSwipeHint(null);
+          const elapsed = Math.max(1, Date.now() - g.startAt);
+          const velocity = Math.abs(g.lastDy) / elapsed;
+          const triggered =
+            Math.abs(g.lastDy) >= 60 || (Math.abs(g.lastDy) >= 32 && velocity >= 0.42);
+          if (triggered) {
+            if (g.lastDy < 0) {
+              if (callbacksRef.current.onNextEpisode) {
+                callbacksRef.current.onNextEpisode();
+              } else {
+                showToast('已是最后一集', 1100);
+              }
+            } else if (callbacksRef.current.onPrevEpisode) {
+              callbacksRef.current.onPrevEpisode();
+            } else {
+              showToast('已是第 1 集', 1100);
+            }
+          }
           return;
         }
         if (mode !== 'pending') return;
@@ -3634,9 +4000,24 @@ export function UnifiedPlayerView({
         className={
           isWebFullscreen && !isFullscreen
             ? `overflow-hidden ${isEmbeddedNative ? 'bg-transparent' : 'bg-[#07080a]'} select-none`
-            : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${isEmbeddedNative ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[calc(100dvh-14.5rem)] sm:rounded-xl sm:border sm:border-white/8`
+            : fillHeight
+              ? `relative h-full w-full overflow-hidden ${isEmbeddedNative ? 'bg-transparent' : 'bg-black'} select-none`
+              : `relative aspect-video max-h-[calc(100dvh-3.5rem)] w-full overflow-hidden ${isEmbeddedNative ? 'bg-transparent' : 'bg-[#07080a]'} select-none sm:max-h-[calc(100dvh-14.5rem)] sm:rounded-xl sm:border sm:border-white/8`
         }
       >
+      {/* 竖屏剧场可选柔和氛围背光（默认纯黑，不遮挡视频、不触发跨域 Canvas 污染） */}
+      {portraitMode && ambientBackdrop && poster && !isEmbeddedNative && (
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+          <img
+            src={poster}
+            alt=""
+            decoding="async"
+            referrerPolicy="no-referrer"
+            className="h-full w-full scale-125 object-cover opacity-35 blur-[56px] saturate-125"
+          />
+          <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,transparent_28%,rgba(0,0,0,0.82)_100%)]" />
+        </div>
+      )}
       {/* 持久化媒体层容器（供 Document PiP 零断流物理搬移至置顶小窗，包含视频与弹幕 Canvas） */}
       <div
         ref={mediaSlotRef}
@@ -3650,6 +4031,7 @@ export function UnifiedPlayerView({
           <video
             ref={videoRef}
             poster={poster}
+            preload="auto"
             playsInline
             {...x5VideoAttrs}
             className={`pointer-events-none h-full w-full ${videoFitClass} ${engine === 'native' ? 'block' : 'hidden'}`}
@@ -3678,8 +4060,8 @@ export function UnifiedPlayerView({
         onPointerDown={handleStagePointerDown}
         onTouchStart={markTouchInteraction}
         onTouchEnd={markTouchInteraction}
-        className={`absolute inset-0 z-[5] cursor-pointer bg-transparent ${
-          isExpandedStage ? 'touch-none' : 'touch-pan-y'
+        className={`absolute inset-0 z-[5] cursor-pointer overscroll-none bg-transparent ${
+          isExpandedStage || (portraitMode && fillHeight) ? 'touch-none' : 'touch-pan-y'
         }`}
       />
 
@@ -3818,6 +4200,30 @@ export function UnifiedPlayerView({
                       : '原生直解（未转码）'}
             </p>
           </div>
+        </div>
+      )}
+
+      {centerFlash && (
+        <div
+          key={centerFlash.seq}
+          aria-hidden="true"
+          className="cb-play-flash pointer-events-none absolute left-1/2 top-1/2 z-25 -ml-8 -mt-8 flex h-16 w-16 items-center justify-center rounded-full bg-black/62 text-white backdrop-blur-md"
+        >
+          {centerFlash.kind === 'play' ? (
+            <Play className="ml-0.5 h-7 w-7 fill-current" />
+          ) : centerFlash.kind === 'pause' ? (
+            <Pause className="h-7 w-7 fill-current" />
+          ) : centerFlash.kind === 'back' ? (
+            <span className="inline-flex items-center gap-0.5 text-xs font-semibold tabular-nums">
+              <RotateCcw className="h-4 w-4" />
+              10s
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-0.5 text-xs font-semibold tabular-nums">
+              10s
+              <RotateCw className="h-4 w-4" />
+            </span>
+          )}
         </div>
       )}
 
@@ -4027,6 +4433,31 @@ export function UnifiedPlayerView({
         </div>
       )}
 
+      {/* 竖屏短剧上下滑动切换上下集反馈胶囊 */}
+      {portraitSwipeHint && (
+        <div
+          className={`pointer-events-none absolute left-1/2 z-[26] -translate-x-1/2 rounded-full border px-4 py-1.5 text-xs font-medium backdrop-blur-md transition-colors ${
+            portraitSwipeHint.dir === 'next' ? 'bottom-28' : 'top-24'
+          } ${
+            portraitSwipeHint.ready && portraitSwipeHint.available
+              ? 'border-amber-400/55 bg-amber-400/22 text-amber-100 shadow-lg shadow-black/50'
+              : 'border-white/15 bg-black/70 text-zinc-200'
+          }`}
+        >
+          {portraitSwipeHint.dir === 'next'
+            ? !portraitSwipeHint.available
+              ? '已是最后一集'
+              : portraitSwipeHint.ready
+                ? '↑ 松手切换下一集'
+                : '↑ 上滑切换下一集'
+            : !portraitSwipeHint.available
+              ? '已是第 1 集'
+              : portraitSwipeHint.ready
+                ? '↓ 松手切换上一集'
+                : '↓ 下滑切换上一集'}
+        </div>
+      )}
+
       {/* 暂停时居中的克制播放图标（层级高于底部渐变遮罩，避免竖屏小窗下被底栏遮挡） */}
       {paused && !loading && (
         <button
@@ -4055,7 +4486,9 @@ export function UnifiedPlayerView({
               ? isWebFullscreen && !isFullscreen
                 ? ''
                 : 'pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[max(0.75rem,env(safe-area-inset-top))]'
-              : 'px-4 pt-3'
+              : portraitMode && fillHeight
+                ? 'pl-24 pr-24 pt-[max(1rem,calc(env(safe-area-inset-top)+0.25rem))] lg:px-4 lg:pt-3'
+                : 'px-4 pt-3'
           } ${controlsVisible || paused ? 'opacity-100' : 'opacity-0'}`}
         >
           <div className="flex min-w-0 items-center gap-1.5">
@@ -4362,7 +4795,9 @@ export function UnifiedPlayerView({
             ? isWebFullscreen && !isFullscreen
               ? ''
               : 'pl-[max(0.875rem,env(safe-area-inset-left))] pr-[max(0.875rem,env(safe-area-inset-right))] pb-[max(0.625rem,env(safe-area-inset-bottom))]'
-            : 'px-3 pb-2 sm:px-3.5 sm:pb-2.5'
+            : portraitMode && fillHeight
+              ? 'px-3 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:px-3.5 sm:pb-2.5'
+              : 'px-3 pb-2 sm:px-3.5 sm:pb-2.5'
         } ${controlsVisible || paused || isScrubbing ? 'opacity-100' : 'opacity-0'}`}
       >
         {/* 可触控拖拽大热区进度条 */}
@@ -4387,14 +4822,23 @@ export function UnifiedPlayerView({
             </span>
           )}
           <div
-            className={`relative w-full overflow-hidden rounded-full bg-white/22 transition-[height] ${
-              isScrubbing ? 'h-[5px]' : 'h-[3.5px] group-hover:h-[5px]'
+            className={`relative w-full overflow-hidden rounded-full bg-white/22 transition-[height] duration-150 ${
+              isScrubbing ? 'h-[6px]' : 'h-[3.5px] group-hover:h-[6px]'
             }`}
           >
             <div
               className="absolute inset-y-0 left-0 bg-white/28"
               style={{ width: `${bufferedPct}%` }}
             />
+            {hoverTime && !isScrubbing && (
+              <div
+                className="pointer-events-none absolute inset-y-0 bg-amber-400/45"
+                style={{
+                  left: `${Math.min(displayProgressPct, hoverTime.ratio * 100)}%`,
+                  width: `${Math.abs(hoverTime.ratio * 100 - displayProgressPct)}%`,
+                }}
+              />
+            )}
             <div
               className="absolute inset-y-0 left-0 bg-[#e5a93c]"
               style={{ width: `${displayProgressPct}%` }}
@@ -4431,6 +4875,44 @@ export function UnifiedPlayerView({
               ) : (
                 <Pause className="h-4 w-4 fill-current" strokeWidth={1.5} />
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                seekTo(currentTimeRef.current - 10);
+                setSpinBtn(prev => ({ dir: 'back', seq: (prev?.seq ?? 0) + 1 }));
+                triggerCenterFlash('back');
+              }}
+              title="快退 10 秒"
+              aria-label="快退 10 秒"
+              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-300 transition-colors hover:bg-white/10 hover:text-white sm:inline-flex"
+            >
+              <span
+                key={spinBtn?.dir === 'back' ? spinBtn.seq : 0}
+                className={spinBtn?.dir === 'back' ? 'cb-spin-back inline-flex' : 'inline-flex'}
+              >
+                <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                seekTo(currentTimeRef.current + 10);
+                setSpinBtn(prev => ({ dir: 'fwd', seq: (prev?.seq ?? 0) + 1 }));
+                triggerCenterFlash('fwd');
+              }}
+              title="快进 10 秒"
+              aria-label="快进 10 秒"
+              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-300 transition-colors hover:bg-white/10 hover:text-white sm:inline-flex"
+            >
+              <span
+                key={spinBtn?.dir === 'fwd' ? spinBtn.seq : 0}
+                className={spinBtn?.dir === 'fwd' ? 'cb-spin-fwd inline-flex' : 'inline-flex'}
+              >
+                <RotateCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </span>
             </button>
 
             {onNextEpisode && (

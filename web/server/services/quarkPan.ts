@@ -18,6 +18,12 @@ export interface QuarkSharePayload {
 const TEMP_DIR_NAME = 'TVBox_Temp';
 const MAX_TEMP_FILES = 15;
 const KEEP_TEMP_FILES = 10;
+const PLAY_URL_CACHE_TTL_MS = 10 * 60_000;
+const TRANSCODE_URL_CACHE_TTL_MS = 6 * 60_000;
+const TRANSFERRED_FAST_TTL_MS = 25 * 60_000;
+const TEMP_DIR_SNAPSHOT_TTL_MS = 90_000;
+const STOKEN_CACHE_TTL_MS = 15 * 60_000;
+const MAX_PLAY_URL_CACHE_SIZE = 200;
 
 const QUARK_API_BASE = 'https://drive-pc.quark.cn/1/clouddrive';
 const QUARK_COMMON_QUERY = 'pr=ucpro&fr=pc&uc_param_str=';
@@ -282,11 +288,32 @@ export function parseQuarkSharePayload(rawId: string, flag?: string): QuarkShare
 
 class QuarkPanService {
   private tempDirFidCache = new Map<string, string>();
+  private tempDirSnapshot = new Map<
+    string,
+    { dirFid: string; items: QuarkFileItem[]; fetchedAt: number }
+  >();
+  private stokenCache = new Map<string, { stoken: string; expiresAt: number }>();
   private transferredCache = new Map<
     string,
     { fid: string; fileName?: string; cachedAt: number }
   >();
+  private playUrlCache = new Map<
+    string,
+    { url: string; format?: string; cookie: string; expiresAt: number }
+  >();
+  private inFlightResolves = new Map<string, Promise<PlayerContent>>();
   private refreshedCookies = new Map<string, string>();
+
+  private setPlayUrlCache(
+    key: string,
+    entry: { url: string; format?: string; cookie: string; expiresAt: number },
+  ): void {
+    if (this.playUrlCache.size >= MAX_PLAY_URL_CACHE_SIZE) {
+      const oldestKey = this.playUrlCache.keys().next().value;
+      if (oldestKey) this.playUrlCache.delete(oldestKey);
+    }
+    this.playUrlCache.set(key, entry);
+  }
 
   private readRawCookie(): string {
     const cfgPath = path.join(store.dataDir, 'catnode', 'wexfnwconfig.json');
@@ -411,15 +438,29 @@ class QuarkPanService {
 
   private async ensureTempDir(
     cookieState: { cookie: string; baseHash: string },
+    forceRefresh = false,
   ): Promise<{ dirFid: string; items: QuarkFileItem[] }> {
+    if (!forceRefresh) {
+      const snap = this.tempDirSnapshot.get(cookieState.baseHash);
+      if (snap && Date.now() - snap.fetchedAt < TEMP_DIR_SNAPSHOT_TTL_MS) {
+        return { dirFid: snap.dirFid, items: snap.items };
+      }
+    }
+
     const cachedFid = this.tempDirFidCache.get(cookieState.baseHash);
     if (cachedFid) {
       try {
         const items = await this.listFolder(cookieState, cachedFid);
+        this.tempDirSnapshot.set(cookieState.baseHash, {
+          dirFid: cachedFid,
+          items,
+          fetchedAt: Date.now(),
+        });
         return { dirFid: cachedFid, items };
       } catch (err) {
         if (err instanceof Error && /授权已失效/.test(err.message)) throw err;
         this.tempDirFidCache.delete(cookieState.baseHash);
+        this.tempDirSnapshot.delete(cookieState.baseHash);
       }
     }
 
@@ -428,6 +469,11 @@ class QuarkPanService {
     if (existing?.fid) {
       this.tempDirFidCache.set(cookieState.baseHash, existing.fid);
       const items = await this.listFolder(cookieState, existing.fid);
+      this.tempDirSnapshot.set(cookieState.baseHash, {
+        dirFid: existing.fid,
+        items,
+        fetchedAt: Date.now(),
+      });
       return { dirFid: existing.fid, items };
     }
 
@@ -445,6 +491,11 @@ class QuarkPanService {
       throw new Error(data.message || '创建夸克临时目录失败');
     }
     this.tempDirFidCache.set(cookieState.baseHash, createdFid);
+    this.tempDirSnapshot.set(cookieState.baseHash, {
+      dirFid: createdFid,
+      items: [],
+      fetchedAt: Date.now(),
+    });
     return { dirFid: createdFid, items: [] };
   }
 
@@ -452,7 +503,15 @@ class QuarkPanService {
     cookieState: { cookie: string; baseHash: string },
     pwdId: string,
     passcode?: string,
+    forceRefresh = false,
   ): Promise<string> {
+    const stokenKey = `${cookieState.baseHash}|${pwdId}`;
+    if (!forceRefresh) {
+      const cached = this.stokenCache.get(stokenKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.stoken;
+      }
+    }
     const { data } = await this.quarkFetch<{ data?: { stoken?: string } }>(
       '/share/sharepage/token',
       cookieState,
@@ -470,7 +529,14 @@ class QuarkPanService {
       }
       throw new Error(data.message || `获取夸克分享令牌失败 (code=${data.code})`);
     }
-    return data.data?.stoken?.trim() || '';
+    const token = data.data?.stoken?.trim() || '';
+    if (token) {
+      this.stokenCache.set(stokenKey, {
+        stoken: token,
+        expiresAt: Date.now() + STOKEN_CACHE_TTL_MS,
+      });
+    }
+    return token;
   }
 
   private async saveFromShare(
@@ -507,7 +573,7 @@ class QuarkPanService {
     if (res.data.code && res.data.code !== 0) {
       // stoken 过期或校验失败时尝试重新拉取 stoken 再转存一次
       if (res.data.code === 41004 || res.data.code === 41008 || res.data.code === 41010 || res.data.code === 41028) {
-        const fresh = await this.fetchFreshStoken(cookieState, payload.pwdId, payload.passcode);
+        const fresh = await this.fetchFreshStoken(cookieState, payload.pwdId, payload.passcode, true);
         if (fresh && fresh !== stoken) {
           stoken = fresh;
           res = await attemptSave(stoken);
@@ -539,9 +605,10 @@ class QuarkPanService {
       return {};
     }
 
-    // 轮询异步转存任务结果
+    // 轮询异步转存任务结果（前几次采用更短间隔以加快秒播）
     for (let i = 0; i < 16; i += 1) {
-      await new Promise(r => setTimeout(r, i < 3 ? 250 : 450));
+      const waitMs = i === 0 ? 80 : i === 1 ? 140 : i < 4 ? 220 : 380;
+      await new Promise(r => setTimeout(r, waitMs));
       const { data: taskRes } = await this.quarkFetch<{
         data?: {
           status?: number;
@@ -677,7 +744,11 @@ class QuarkPanService {
     });
   }
 
-  async resolveShareToPlay(payload: QuarkSharePayload, flag: string): Promise<PlayerContent> {
+  async resolveShareToPlay(
+    payload: QuarkSharePayload,
+    flag: string,
+    options?: { forceRefresh?: boolean },
+  ): Promise<PlayerContent> {
     const cookieState = this.getActiveCookie();
     if (!cookieState.cookie || !/__pus=|__puus=/i.test(cookieState.cookie)) {
       return {
@@ -689,24 +760,108 @@ class QuarkPanService {
       };
     }
 
+    const preferTranscode = payload.mode === 'transcode' || /极速|流畅|普清/.test(flag);
     const cacheKey = `${cookieState.baseHash}|${payload.pwdId}|${payload.fid}`;
-    const { dirFid, items: tempItems } = await this.ensureTempDir(cookieState);
+    const playCacheKey = `${cacheKey}|${preferTranscode ? 'tc' : 'orig'}`;
+
+    // 0. 命中直链短缓存时直接秒出（0 次远端请求）
+    if (!options?.forceRefresh) {
+      const hitPlay = this.playUrlCache.get(playCacheKey);
+      if (hitPlay && hitPlay.expiresAt > Date.now()) {
+        return {
+          url: hitPlay.url,
+          parse: 0,
+          flag,
+          format: hitPlay.format || guessVideoFormat(payload.fileName),
+          header: {
+            Cookie: cookieState.cookie || hitPlay.cookie,
+            'User-Agent': QUARK_UA,
+            Referer: QUARK_REFERER,
+          },
+          subs: [],
+        };
+      }
+    } else {
+      this.playUrlCache.delete(playCacheKey);
+    }
+
+    // 并发去重：若后台预热或同集并发请求正在进行，直接复用同一 Promise
+    const existingFlight = this.inFlightResolves.get(playCacheKey);
+    if (existingFlight && !options?.forceRefresh) {
+      return existingFlight;
+    }
+
+    const work = this.resolveShareToPlayUncached(
+      cookieState,
+      payload,
+      flag,
+      cacheKey,
+      playCacheKey,
+      preferTranscode,
+      Boolean(options?.forceRefresh),
+    ).finally(() => {
+      if (this.inFlightResolves.get(playCacheKey) === work) {
+        this.inFlightResolves.delete(playCacheKey);
+      }
+    });
+
+    this.inFlightResolves.set(playCacheKey, work);
+    return work;
+  }
+
+  private async resolveShareToPlayUncached(
+    cookieState: { cookie: string; baseHash: string },
+    payload: QuarkSharePayload,
+    flag: string,
+    cacheKey: string,
+    playCacheKey: string,
+    preferTranscode: boolean,
+    forceRefresh: boolean,
+  ): Promise<PlayerContent> {
+    const buildResult = (url: string, format: string | undefined, fileName?: string): PlayerContent => {
+      const resolvedFormat = format || guessVideoFormat(fileName || payload.fileName);
+      this.setPlayUrlCache(playCacheKey, {
+        url,
+        format: resolvedFormat,
+        cookie: cookieState.cookie,
+        expiresAt:
+          Date.now() + (preferTranscode ? TRANSCODE_URL_CACHE_TTL_MS : PLAY_URL_CACHE_TTL_MS),
+      });
+      return {
+        url,
+        parse: 0,
+        flag,
+        format: resolvedFormat,
+        header: {
+          Cookie: cookieState.cookie,
+          'User-Agent': QUARK_UA,
+          Referer: QUARK_REFERER,
+        },
+        subs: [],
+      };
+    };
+
+    // 快速通道：已缓存转存 fid 时跳过 listFolder，直接取直链（仅 1 个 RTT）
+    const cached = this.transferredCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < TRANSFERRED_FAST_TTL_MS) {
+      try {
+        const { url, format } = await this.fetchDownloadUrl(cookieState, cached.fid, preferTranscode);
+        console.log(`[quark-pan] 极速复用 fid 取链成功 (${flag}): ${cached.fileName || cached.fid}`);
+        return buildResult(url, format, cached.fileName);
+      } catch (err) {
+        if (err instanceof Error && /授权已失效/.test(err.message)) throw err;
+        // 若文件被外部清理或失效，清空缓存后走完整兜底流程
+        this.transferredCache.delete(cacheKey);
+      }
+    }
+
+    const { dirFid, items: tempItems } = await this.ensureTempDir(cookieState, forceRefresh);
 
     let savedFid: string | undefined;
     let savedFileName: string | undefined;
 
-    // 1. 命中本地缓存且临时目录仍存在该文件时，直接复用避免重复转存
-    const cached = this.transferredCache.get(cacheKey);
-    if (cached) {
-      const hit = tempItems.find(it => !it.dir && it.fid === cached.fid);
-      if (hit?.fid) {
-        savedFid = hit.fid;
-        savedFileName = hit.file_name || cached.fileName;
-      }
-    }
-
-    // 2. 按文件名匹配已存在的转存文件
-    if (!savedFid && payload.fileName) {
+    // 1. 按文件名匹配临时目录中已存在的转存文件
+    if (payload.fileName) {
       const wantNorm = normalizeCompareName(payload.fileName);
       const matched = tempItems.find(
         it => !it.dir && it.fid && normalizeCompareName(it.file_name ?? '') === wantNorm,
@@ -717,7 +872,7 @@ class QuarkPanService {
       }
     }
 
-    // 3. 未命中则从分享链接转存到 /TVBox_Temp
+    // 2. 未命中则从分享链接转存到 /TVBox_Temp
     if (!savedFid) {
       const saved = await this.saveFromShare(cookieState, dirFid, payload);
       if (saved.savedFid) {
@@ -725,6 +880,11 @@ class QuarkPanService {
         savedFileName = payload.fileName;
       } else {
         const afterItems = await this.listFolder(cookieState, dirFid);
+        this.tempDirSnapshot.set(cookieState.baseHash, {
+          dirFid,
+          items: afterItems,
+          fetchedAt: Date.now(),
+        });
         const wantNorm = payload.fileName ? normalizeCompareName(payload.fileName) : '';
         const matched =
           afterItems.find(
@@ -747,26 +907,24 @@ class QuarkPanService {
       cachedAt: Date.now(),
     });
 
-    // 4. 异步清理旧临时文件
-    this.scheduleTempCleanup(cookieState, tempItems, savedFid);
+    // 增量更新目录快照，供紧随其后的下一集预热复用
+    const snap = this.tempDirSnapshot.get(cookieState.baseHash);
+    if (snap && !snap.items.some(it => it.fid === savedFid)) {
+      snap.items.unshift({
+        fid: savedFid,
+        file_name: savedFileName || payload.fileName,
+        dir: false,
+        updated_at: Date.now(),
+      });
+    }
 
-    // 5. 获取公网高速直链
-    const preferTranscode = payload.mode === 'transcode' || /极速|流畅|普清/.test(flag);
+    // 3. 异步清理旧临时文件
+    this.scheduleTempCleanup(cookieState, snap?.items ?? tempItems, savedFid);
+
+    // 4. 获取公网高速直链
     const { url, format } = await this.fetchDownloadUrl(cookieState, savedFid, preferTranscode);
     console.log(`[quark-pan] 直连解析成功 (${flag}): ${savedFileName || savedFid}`);
-
-    return {
-      url,
-      parse: 0,
-      flag,
-      format: format || guessVideoFormat(savedFileName || payload.fileName),
-      header: {
-        Cookie: cookieState.cookie,
-        'User-Agent': QUARK_UA,
-        Referer: QUARK_REFERER,
-      },
-      subs: [],
-    };
+    return buildResult(url, format, savedFileName);
   }
 }
 

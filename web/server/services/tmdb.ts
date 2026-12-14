@@ -602,8 +602,15 @@ class TMDBService {
       totalPages: number;
       totalResults: number;
       expiresAt: number;
+      staleUntil: number;
     }
   >();
+  private discoverInFlight = new Map<
+    string,
+    Promise<{ items: TMDBSearchItem[]; page: number; totalPages: number; totalResults: number }>
+  >();
+  private discoverDiskLoaded = false;
+  private discoverSaveTimer: NodeJS.Timeout | null = null;
   private personCache = new Map<
     string,
     {
@@ -747,6 +754,64 @@ class TMDBService {
     return { ok: true, imageBase: this.getEffectiveSettings().imageBase };
   }
 
+  private get discoverCacheFile(): string {
+    return path.join(store.dataDir, 'tmdb-discover-cache.json');
+  }
+
+  private ensureDiscoverDiskLoaded(): void {
+    if (this.discoverDiskLoaded) return;
+    this.discoverDiskLoaded = true;
+    try {
+      if (!fs.existsSync(this.discoverCacheFile)) return;
+      const raw = JSON.parse(fs.readFileSync(this.discoverCacheFile, 'utf8')) as Record<
+        string,
+        {
+          items: TMDBSearchItem[];
+          page: number;
+          totalPages: number;
+          totalResults: number;
+          expiresAt: number;
+          staleUntil: number;
+        }
+      >;
+      const now = Date.now();
+      for (const [k, v] of Object.entries(raw)) {
+        if (!v || !Array.isArray(v.items) || v.items.length === 0) continue;
+        if (typeof v.staleUntil === 'number' && v.staleUntil > now) {
+          this.discoverCache.set(k, v);
+        }
+      }
+    } catch {
+      // ignore corrupted disk cache
+    }
+  }
+
+  private scheduleDiscoverDiskSave(): void {
+    if (this.discoverSaveTimer) return;
+    this.discoverSaveTimer = setTimeout(() => {
+      this.discoverSaveTimer = null;
+      try {
+        const now = Date.now();
+        const persisted: Record<string, unknown> = {};
+        let count = 0;
+        for (const [k, v] of this.discoverCache.entries()) {
+          if (v.page !== 1 || k.startsWith('filter|')) continue;
+          if (v.staleUntil <= now) continue;
+          persisted[k] = v;
+          count += 1;
+          if (count >= 24) break;
+        }
+        fs.mkdirSync(store.dataDir, { recursive: true });
+        const tmp = `${this.discoverCacheFile}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(persisted), 'utf8');
+        fs.renameSync(tmp, this.discoverCacheFile);
+      } catch {
+        // ignore save error
+      }
+    }, 1500);
+    this.discoverSaveTimer.unref();
+  }
+
   private setDiscoverCache(
     key: string,
     value: { items: TMDBSearchItem[]; page: number; totalPages: number; totalResults: number },
@@ -755,10 +820,15 @@ class TMDBService {
       const oldestKey = this.discoverCache.keys().next().value;
       if (oldestKey) this.discoverCache.delete(oldestKey);
     }
+    const now = Date.now();
     this.discoverCache.set(key, {
       ...value,
-      expiresAt: Date.now() + 15 * 60 * 1000,
+      expiresAt: now + 15 * 60 * 1000,
+      staleUntil: now + 24 * 3600 * 1000,
     });
+    if (value.page === 1 && !key.startsWith('filter|')) {
+      this.scheduleDiscoverDiskSave();
+    }
   }
 
   private mapDiscoverResults(
@@ -811,58 +881,87 @@ class TMDBService {
     category: 'trending' | 'movie_popular' | 'tv_popular' | 'movie_top' | 'tv_top',
     page = 1,
   ): Promise<{ items: TMDBSearchItem[]; page: number; totalPages: number; totalResults: number }> {
+    this.ensureDiscoverDiskLoaded();
     const settings = this.getEffectiveSettings();
     const safePage = Math.max(1, Math.min(50, Math.floor(page)));
     const cacheKey = `${category}|${safePage}|${settings.language}`;
+    const now = Date.now();
     const hit = this.discoverCache.get(cacheKey);
-    if (hit && hit.expiresAt > Date.now()) {
-      return {
-        items: hit.items.map(i => ({ ...i, imageBase: settings.imageBase })),
-        page: hit.page,
-        totalPages: hit.totalPages,
-        totalResults: hit.totalResults,
-      };
+    const toResponse = (entry: {
+      items: TMDBSearchItem[];
+      page: number;
+      totalPages: number;
+      totalResults: number;
+    }) => ({
+      items: entry.items.map(i => ({ ...i, imageBase: settings.imageBase })),
+      page: entry.page,
+      totalPages: entry.totalPages,
+      totalResults: entry.totalResults,
+    });
+
+    if (hit && hit.expiresAt > now) {
+      return toResponse(hit);
     }
 
-    const endpointMap: Record<typeof category, { path: string; forcedType?: TMDBMediaType }> = {
-      trending: { path: '/trending/all/week' },
-      movie_popular: { path: '/movie/popular', forcedType: 'movie' },
-      tv_popular: { path: '/tv/popular', forcedType: 'tv' },
-      movie_top: { path: '/movie/top_rated', forcedType: 'movie' },
-      tv_top: { path: '/tv/top_rated', forcedType: 'tv' },
+    const fetchFresh = () => {
+      const existing = this.discoverInFlight.get(cacheKey);
+      if (existing) return existing;
+      const endpointMap: Record<typeof category, { path: string; forcedType?: TMDBMediaType }> = {
+        trending: { path: '/trending/all/week' },
+        movie_popular: { path: '/movie/popular', forcedType: 'movie' },
+        tv_popular: { path: '/tv/popular', forcedType: 'tv' },
+        movie_top: { path: '/movie/top_rated', forcedType: 'movie' },
+        tv_top: { path: '/tv/top_rated', forcedType: 'tv' },
+      };
+      const def = endpointMap[category] ?? endpointMap.trending;
+      const work = this.getJson<{
+        page?: number;
+        total_pages?: number;
+        total_results?: number;
+        results?: Array<{
+          id: number;
+          media_type?: string;
+          title?: string;
+          name?: string;
+          original_title?: string;
+          original_name?: string;
+          release_date?: string;
+          first_air_date?: string;
+          poster_path?: string | null;
+          backdrop_path?: string | null;
+          overview?: string;
+          vote_average?: number;
+          vote_count?: number;
+          genre_ids?: number[];
+        }>;
+      }>(def.path, { page: String(safePage) })
+        .then(res => {
+          const items = this.mapDiscoverResults(res.results ?? [], def.forcedType, settings.imageBase);
+          const result = {
+            items,
+            page: res.page ?? safePage,
+            totalPages: Math.min(50, res.total_pages ?? 1),
+            totalResults: res.total_results ?? items.length,
+          };
+          this.setDiscoverCache(cacheKey, result);
+          return result;
+        })
+        .finally(() => {
+          if (this.discoverInFlight.get(cacheKey) === work) {
+            this.discoverInFlight.delete(cacheKey);
+          }
+        });
+      this.discoverInFlight.set(cacheKey, work);
+      return work;
     };
-    const def = endpointMap[category] ?? endpointMap.trending;
-    const res = await this.getJson<{
-      page?: number;
-      total_pages?: number;
-      total_results?: number;
-      results?: Array<{
-        id: number;
-        media_type?: string;
-        title?: string;
-        name?: string;
-        original_title?: string;
-        original_name?: string;
-        release_date?: string;
-        first_air_date?: string;
-        poster_path?: string | null;
-        backdrop_path?: string | null;
-        overview?: string;
-        vote_average?: number;
-        vote_count?: number;
-        genre_ids?: number[];
-      }>;
-    }>(def.path, { page: String(safePage) });
 
-    const items = this.mapDiscoverResults(res.results ?? [], def.forcedType, settings.imageBase);
-    const result = {
-      items,
-      page: res.page ?? safePage,
-      totalPages: Math.min(50, res.total_pages ?? 1),
-      totalResults: res.total_results ?? items.length,
-    };
-    this.setDiscoverCache(cacheKey, result);
-    return result;
+    // SWR：若磁盘/内存中有 24 小时内的旧榜单，0 延迟先返回旧数据并在后台静默刷新
+    if (hit && hit.staleUntil > now) {
+      void fetchFresh().catch(() => {});
+      return toResponse(hit);
+    }
+
+    return fetchFresh();
   }
 
   async filterDiscover(
@@ -1743,8 +1842,11 @@ class TMDBService {
       images?: {
         logos?: Array<{ file_path: string; iso_639_1?: string | null }>;
       };
+      alternative_titles?: {
+        results?: Array<{ iso_3166_1?: string; title?: string }>;
+      };
     }>(`/tv/${id}`, {
-      append_to_response: 'aggregate_credits,content_ratings,images,external_ids',
+      append_to_response: 'aggregate_credits,content_ratings,images,external_ids,alternative_titles',
       include_image_language: imageLanguages,
     });
 
@@ -1857,11 +1959,18 @@ class TMDBService {
       detail.content_ratings?.results ?? []
     ).map(r => [r.iso_3166_1, r.rating]);
 
+    const alternativeTitles = this.extractAlternativeTitles(
+      detail.alternative_titles?.results,
+      detail.name,
+      detail.original_name,
+    );
+
     return {
       tmdbID: id,
       mediaType: 'tv',
       title: detail.name,
       originalTitle: detail.original_name || undefined,
+      alternativeTitles,
       overview: detail.overview?.trim() ? detail.overview : undefined,
       backdropPath: detail.backdrop_path || undefined,
       posterPath: detail.poster_path || undefined,
@@ -1935,8 +2044,11 @@ class TMDBService {
       images?: {
         logos?: Array<{ file_path: string; iso_639_1?: string | null }>;
       };
+      alternative_titles?: {
+        titles?: Array<{ iso_3166_1?: string; title?: string }>;
+      };
     }>(`/movie/${id}`, {
-      append_to_response: 'credits,release_dates,images,external_ids',
+      append_to_response: 'credits,release_dates,images,external_ids,alternative_titles',
       include_image_language: imageLanguages,
     });
 
@@ -1962,11 +2074,18 @@ class TMDBService {
       detail.release_dates?.results ?? []
     ).map(r => [r.iso_3166_1, r.release_dates?.find(x => x.certification?.trim())?.certification]);
 
+    const alternativeTitles = this.extractAlternativeTitles(
+      detail.alternative_titles?.titles,
+      detail.title,
+      detail.original_title,
+    );
+
     return {
       tmdbID: id,
       mediaType: 'movie',
       title: detail.title,
       originalTitle: detail.original_title || undefined,
+      alternativeTitles,
       overview: detail.overview?.trim() ? detail.overview : undefined,
       backdropPath: detail.backdrop_path || undefined,
       posterPath: detail.poster_path || undefined,
@@ -1990,6 +2109,43 @@ class TMDBService {
     };
   }
 
+  private extractAlternativeTitles(
+    rawList: Array<{ iso_3166_1?: string; title?: string }> | undefined,
+    primaryTitle?: string,
+    originalTitle?: string,
+  ): string[] {
+    if (!Array.isArray(rawList) || rawList.length === 0) return [];
+    const preferredRegions = new Set(['CN', 'HK', 'TW', 'SG', 'MO', 'KR', 'JP', 'US', 'GB']);
+    const seen = new Set<string>();
+    if (primaryTitle?.trim()) seen.add(primaryTitle.trim().toLowerCase());
+    if (originalTitle?.trim()) seen.add(originalTitle.trim().toLowerCase());
+
+    // 优先中文/CJK 译名与华语区别名，其次常见原产国/英文别名
+    const scored: Array<{ title: string; weight: number }> = [];
+    for (const item of rawList) {
+      const t = item?.title?.trim();
+      if (!t || t.length > 60) continue;
+      const lower = t.toLowerCase();
+      if (seen.has(lower)) continue;
+      const region = (item.iso_3166_1 || '').toUpperCase();
+      const hasHan = /[\u4e00-\u9fff]/.test(t);
+      if (!hasHan && !preferredRegions.has(region)) continue;
+      seen.add(lower);
+      const weight = hasHan
+        ? region === 'CN'
+          ? 100
+          : region === 'TW' || region === 'HK'
+            ? 90
+            : 80
+        : preferredRegions.has(region)
+          ? 40
+          : 10;
+      scored.push({ title: t, weight });
+    }
+    scored.sort((a, b) => b.weight - a.weight);
+    return scored.slice(0, 20).map(s => s.title);
+  }
+
   async getExternalImdbId(type: TMDBMediaType, id: number): Promise<string | undefined> {
     if (!this.isConfigured()) return undefined;
     try {
@@ -2004,7 +2160,7 @@ class TMDBService {
     if (!this.isConfigured()) return null;
     const key = `tmdb|${type}:${id}|${type === 'tv' ? season : 0}|${this.getEffectiveSettings().language}`;
     const cached = this.readCache(key);
-    if (cached?.metadata && this.isCacheFresh(cached)) {
+    if (cached?.metadata && this.isCacheFresh(cached) && cached.metadata.alternativeTitles !== undefined) {
       return { ...cached.metadata, imageBase: this.getEffectiveSettings().imageBase };
     }
     try {

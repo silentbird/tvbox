@@ -2,11 +2,19 @@ import dns from 'node:dns';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 
-// 解决 Node 22 在双栈/跨境网络下 Happy Eyeballs 默认 250ms 超时导致 api.tmdb.org / image.tmdb.org 报 ETIMEDOUT
+const brotliCompressAsync = promisify(zlib.brotliCompress);
+const gzipAsync = promisify(zlib.gzip);
+const COMPRESSIBLE_CT_RE =
+  /^(?:text\/|application\/(?:json|javascript|ecmascript|xml|wasm)|image\/svg\+xml)/i;
+
+// 解决 Node 22 在双栈/跨境网络下 Happy Eyeballs 切换过慢或过快问题：优先 IPv4，单 IP 1.5s 无响应即切换备用 IP
 dns.setDefaultResultOrder('ipv4first');
-net.setDefaultAutoSelectFamilyAttemptTimeout(5000);
+net.setDefaultAutoSelectFamilyAttemptTimeout(1500);
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
 import cors from '@fastify/cors';
@@ -15,11 +23,14 @@ import { registerApiRoutes } from './routes/api.js';
 import { isAuthenticated } from './services/auth.js';
 import { catNodeRuntime } from './services/catnode.js';
 import { configService } from './services/config.js';
+import { fetchDoubanCategory } from './services/douban.js';
+import { getShortsOverview } from './services/shorts.js';
 import { jarBridgeService } from './services/jarBridge.js';
 import { liveDanmakuHub } from './services/live/danmakuHub.js';
 import { siteHealthService } from './services/siteHealth.js';
 import { siteProbeJobService } from './services/siteProbeJob.js';
 import { store } from './services/store.js';
+import { tmdbService } from './services/tmdb.js';
 import { transcodeService } from './services/transcode.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -130,6 +141,69 @@ async function main(): Promise<void> {
   await app.register(cookie);
   await app.register(cors, { origin: true, credentials: true });
 
+  // 零依赖 HTTP Brotli/Gzip 响应压缩（覆盖前端 JS/CSS 静态资源与 /api/* JSON 接口，跳过音视频/图片代理与 SSE）
+  app.addHook('onSend', async (req, reply, payload) => {
+    if (
+      payload === null ||
+      payload === undefined ||
+      req.method === 'HEAD' ||
+      reply.statusCode < 200 ||
+      reply.statusCode === 204 ||
+      reply.statusCode === 304 ||
+      reply.getHeader('content-encoding')
+    ) {
+      return payload;
+    }
+    const url = req.url;
+    if (url.startsWith('/api/proxy/') || url.startsWith('/api/play/') || url.startsWith('/website')) {
+      return payload;
+    }
+    const ct = String(reply.getHeader('content-type') || '');
+    if (!COMPRESSIBLE_CT_RE.test(ct) || ct.toLowerCase().includes('text/event-stream')) {
+      return payload;
+    }
+    const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+    const useBr = acceptEnc.includes('br');
+    const useGzip = !useBr && acceptEnc.includes('gzip');
+    if (!useBr && !useGzip) {
+      return payload;
+    }
+
+    const encoding = useBr ? 'br' : 'gzip';
+    const existingVary = String(reply.getHeader('vary') || '');
+    if (!existingVary.toLowerCase().includes('accept-encoding')) {
+      reply.header('Vary', existingVary ? `${existingVary}, Accept-Encoding` : 'Accept-Encoding');
+    }
+
+    if (typeof payload === 'string' || Buffer.isBuffer(payload)) {
+      const rawBuf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
+      if (rawBuf.byteLength < 1024) {
+        return payload;
+      }
+      const compressed = useBr
+        ? await brotliCompressAsync(rawBuf, {
+            params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+          })
+        : await gzipAsync(rawBuf, { level: 6 });
+      reply.header('Content-Encoding', encoding);
+      reply.header('Content-Length', compressed.byteLength);
+      return compressed;
+    }
+
+    if (payload instanceof Readable) {
+      reply.removeHeader('content-length');
+      reply.header('Content-Encoding', encoding);
+      const compressor = useBr
+        ? zlib.createBrotliCompress({
+            params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+          })
+        : zlib.createGzip({ level: 6 });
+      return payload.pipe(compressor);
+    }
+
+    return payload;
+  });
+
   // 兼容经由 Cloudflare Tunnel / HTTP2 反代转发的无 body POST（可能携带 Transfer-Encoding: chunked 且无 Content-Type，或空 JSON body）
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
     const text = typeof body === 'string' ? body.trim() : '';
@@ -191,8 +265,16 @@ async function main(): Promise<void> {
     });
   }
 
-  // 启动时异步恢复上次配置（不阻塞 HTTP 监听）
-  void configService.initFromSaved();
+  // 启动时异步恢复上次配置（不阻塞 HTTP 监听），完成后顺带静默预热短剧总览
+  void configService
+    .initFromSaved()
+    .then(() => getShortsOverview())
+    .catch(() => {});
+  // 启动后静默预热首页默认 TMDB/豆瓣发现榜单（命中磁盘缓存则瞬出，过期则后台静默刷新）
+  void Promise.allSettled([
+    tmdbService.discover('trending', 1),
+    fetchDoubanCategory('hot', 1),
+  ]);
   // Docker / Redroid 模式下自动通过 ADB 安装 APK 并拉起 SpiderBridgeService
   jarBridgeService.initAutoBootstrap();
   // 启动站点定期健康体检调度器（仅在用户开启定时体检时触发）

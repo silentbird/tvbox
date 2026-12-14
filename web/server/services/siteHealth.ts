@@ -11,6 +11,7 @@ import type {
 import {
   analyzeMovieList,
   analyzeVodDetail,
+  computeCanonicalSiteGroup,
   isNonVideoSite,
   type DetailContentSignal,
   type ListContentSignal,
@@ -74,6 +75,12 @@ function createEmptyRecord(key: string): StoredSiteHealthRecord {
 
     qualityTierAvg: null,
     bestQualityLabel: undefined,
+    qualitySource: undefined,
+    probedRoutesTested: 0,
+    probedRoutesAlive: 0,
+    probedRoutesDead: 0,
+    bestProbedFlag: undefined,
+    probeStreamLatencyMs: null,
     hasPan: false,
     panLabels: undefined,
     hasOriginalStream: false,
@@ -168,25 +175,33 @@ export function evaluateSiteHealth(
 
   const currentYear = new Date(now).getFullYear();
 
-  // 1) 资源品质 (0 ~ 30)
-  let quality = 14; // 未采到画质时的中性基准
+  // 1) 资源品质 (0 ~ 30)：非网盘严格以 256KB 实测分辨率为准，网盘严格按单集体积推算（不给标题“原画/4K”虚标加分）
+  let quality = 12; // 未实测画质时的中性基准
   if (rec.qualityTierAvg !== null) {
     const t = rec.qualityTierAvg;
-    if (t >= 55) quality = 22;
-    else if (t >= 45) quality = 20;
-    else if (t >= 38) quality = 17;
-    else if (t >= 28) quality = 13;
-    else if (t >= 22) quality = 10;
-    else if (t >= 18) quality = 11; // 未知清晰度默认中性
-    else if (t >= 12) quality = 5;  // 标清
-    else quality = 2;               // 枪版 TC
+    if (t >= 55) quality = 25;       // 4K / 4K原盘
+    else if (t >= 45) quality = 22;  // 2K
+    else if (t >= 38) quality = 20;  // 1080P
+    else if (t >= 28) quality = 14;  // 720P
+    else if (t >= 22) quality = 12;
+    else if (t >= 18) quality = 11;  // 未测/未知
+    else if (t >= 12) quality = 5;   // 标清
+    else quality = 2;                // 枪版 TC
   }
-  if (rec.hasPan) quality += 3;
-  if (rec.hasOriginalStream) quality += 3;
+  if (rec.hasPan) quality += 2;
   if (rec.playAttempts > 0) {
     const playRate = (rec.playSuccesses + 0.5) / (rec.playAttempts + 1);
     // 播放成功率高加最多 +3，老播不出来扣最多 -7
     quality += playRate >= 0.6 ? (playRate - 0.6) * 7.5 : (playRate - 0.6) * 14;
+  }
+  const probedTested = rec.probedRoutesTested ?? 0;
+  const probedAlive = rec.probedRoutesAlive ?? 0;
+  const probedDead = rec.probedRoutesDead ?? 0;
+  const allStreamsDead = !rec.hasPan && probedTested > 0 && probedAlive === 0 && probedDead > 0;
+  if (allStreamsDead) {
+    quality = Math.min(quality, 4);
+  } else if (!rec.hasPan && probedTested >= 2 && probedDead / probedTested > 0.5) {
+    quality -= 3;
   }
   if (rec.hasAdWarning) quality -= 5;
   if (nonVideo) quality = Math.min(quality, 3);
@@ -305,6 +320,10 @@ export function evaluateSiteHealth(
   if (nonVideo) {
     total = Math.min(total, 15);
   }
+  if (allStreamsDead) {
+    // 搜索/详情虽通但抽测播放流全线 404/失效，封顶 28 分并归入低品质站
+    total = Math.min(total, 28);
+  }
 
   const score = Math.max(0, Math.min(100, Math.round(total)));
 
@@ -312,6 +331,7 @@ export function evaluateSiteHealth(
   const poorPlayRate = rec.playAttempts >= 3 && rec.playSuccesses / rec.playAttempts < 0.35;
   const lowQuality =
     nonVideo ||
+    allStreamsDead ||
     poorQualityTier ||
     poorPlayRate ||
     (rec.hasAdWarning && qualityScore <= 12) ||
@@ -429,8 +449,13 @@ class SiteHealthService {
           ? sig.ongoingUpdateRatio
           : Number((rec.ongoingUpdateRatio * 0.4 + sig.ongoingUpdateRatio * 0.6).toFixed(3));
     }
-    if (sig.avgQualityTier !== null && rec.detailSamples === 0) {
-      // 尚未采到详情样本时，先用列表 remarks 清晰度作为品质初值
+    if (
+      sig.avgQualityTier !== null &&
+      sig.avgQualityTier <= 15 &&
+      rec.qualitySource !== 'probe' &&
+      rec.qualitySource !== 'size'
+    ) {
+      // 列表仅保留 TC/枪版/标清 负向信号，绝不用列表标题吹高画质
       rec.qualityTierAvg = blendAvg(rec.qualityTierAvg, sig.avgQualityTier, 0.5);
       if (sig.bestQualityLabel && !rec.bestQualityLabel) {
         rec.bestQualityLabel = sig.bestQualityLabel;
@@ -443,13 +468,50 @@ class SiteHealthService {
 
   private mergeDetailSignal(rec: StoredSiteHealthRecord, sig: DetailContentSignal): void {
     rec.detailSamples += 1;
-    rec.qualityTierAvg = blendAvg(rec.qualityTierAvg, sig.bestQualityTier, rec.detailSamples <= 2 ? 0.65 : 0.35);
-    if (sig.bestQualityLabel) {
-      // 保留观察到的代表性高画质标签（如果本次明确识别出画质且比旧的高，或样本尚少则更新）
-      if (!rec.bestQualityLabel || sig.bestQualityTier >= (rec.qualityTierAvg ?? 0) - 5) {
+
+    // 仅在拥有 256KB 实测(probe) / 网盘体积推算(size) / 明确枪版标清(<=15) 时更新画质，
+    // 绝不让普通未实测详情(tier=20)去稀释已有实测分，并直接覆写历史标题党残留假 4K
+    if (sig.qualitySource === 'probe' || sig.qualitySource === 'size') {
+      const wasVerified = rec.qualitySource === 'probe' || rec.qualitySource === 'size';
+      rec.qualityTierAvg = wasVerified
+        ? blendAvg(rec.qualityTierAvg, sig.bestQualityTier, 0.75)
+        : sig.bestQualityTier;
+      rec.qualitySource = sig.qualitySource;
+      if (sig.bestQualityLabel) {
+        rec.bestQualityLabel = sig.bestQualityLabel;
+      }
+    } else if (sig.bestQualityTier <= 15) {
+      rec.qualityTierAvg = blendAvg(rec.qualityTierAvg, sig.bestQualityTier, 0.6);
+      if (sig.bestQualityLabel) {
         rec.bestQualityLabel = sig.bestQualityLabel;
       }
     }
+
+    if (sig.streamProbe && sig.streamProbe.tested > 0) {
+      rec.probedRoutesTested = sig.streamProbe.tested;
+      rec.probedRoutesAlive = sig.streamProbe.alive;
+      rec.probedRoutesDead = sig.streamProbe.dead;
+      rec.bestProbedFlag = sig.streamProbe.bestFlag;
+      if (
+        typeof sig.streamProbe.bestLatencyMs === 'number' &&
+        Number.isFinite(sig.streamProbe.bestLatencyMs) &&
+        sig.streamProbe.bestLatencyMs > 0
+      ) {
+        rec.probeStreamLatencyMs = Math.round(sig.streamProbe.bestLatencyMs);
+      } else if (sig.streamProbe.alive === 0) {
+        rec.probeStreamLatencyMs = null;
+      }
+      // 同步计入播放可用性统计
+      rec.playAttempts += 1;
+      if (sig.streamProbe.alive > 0) {
+        rec.playSuccesses += 1;
+      } else if (sig.streamProbe.dead > 0 && rec.qualitySource !== 'probe') {
+        // 抽测全线失效且之前没有可靠实测，清掉旧标题残留标签
+        rec.bestQualityLabel = undefined;
+        rec.qualityTierAvg = null;
+      }
+    }
+
     if (sig.hasPan) {
       rec.hasPan = true;
       const merged = Array.from(new Set([...(rec.panLabels ?? []), ...sig.panLabels])).slice(0, 4);
@@ -550,6 +612,73 @@ class SiteHealthService {
     }
     const sig = analyzeVodDetail(info, key, siteName);
     this.mergeDetailSignal(rec, sig);
+    this.records.set(key, rec);
+    this.scheduleSave();
+    return hydrateRecord(rec, { key, name: siteName }, now);
+  }
+
+  /** 256KB 真实媒体头实测画质、延迟与多节点存活率反哺（直接替换历史标题党虚标分） */
+  recordQualitySample(
+    key: string,
+    siteName: string | undefined,
+    sample: {
+      tier?: number;
+      label?: string | null;
+      latencyMs?: number;
+      qualitySource?: 'probe' | 'size';
+      tested?: number;
+      alive?: number;
+      dead?: number;
+      bestFlag?: string;
+    },
+  ): SiteHealthRecord {
+    const now = Date.now();
+    const rec = this.records.get(key) ?? createEmptyRecord(key);
+    if (siteName && isNonVideoSite(key, siteName)) {
+      rec.isNonVideo = true;
+    }
+    const source = sample.qualitySource ?? 'probe';
+    if (typeof sample.tier === 'number' && Number.isFinite(sample.tier) && sample.tier > 0) {
+      const clampedTier = Math.max(5, Math.min(60, Math.round(sample.tier)));
+      rec.detailSamples += 1;
+      const wasVerified = rec.qualitySource === 'probe' || rec.qualitySource === 'size';
+      // 首次从历史标题估算切换为实测时，直接覆写，立刻洗掉虚标 4K
+      rec.qualityTierAvg = wasVerified
+        ? blendAvg(rec.qualityTierAvg, clampedTier, 0.75)
+        : clampedTier;
+      rec.qualitySource = source;
+      if (sample.label && sample.label.trim()) {
+        rec.bestQualityLabel = sample.label.trim().slice(0, 16);
+      }
+    }
+    if (typeof sample.tested === 'number' && sample.tested > 0) {
+      rec.probedRoutesTested = sample.tested;
+      rec.probedRoutesAlive = Math.max(0, sample.alive ?? 0);
+      rec.probedRoutesDead = Math.max(0, sample.dead ?? 0);
+      if (sample.bestFlag) {
+        rec.bestProbedFlag = sample.bestFlag.slice(0, 32);
+      }
+      if (rec.probedRoutesAlive === 0 && rec.probedRoutesDead > 0) {
+        rec.probeStreamLatencyMs = null;
+        if (rec.qualitySource !== 'probe') {
+          rec.bestQualityLabel = undefined;
+          rec.qualityTierAvg = null;
+        }
+      }
+    }
+    if (
+      typeof sample.latencyMs === 'number' &&
+      Number.isFinite(sample.latencyMs) &&
+      sample.latencyMs > 0 &&
+      sample.latencyMs < 30_000
+    ) {
+      const clampedLat = Math.max(1, Math.round(sample.latencyMs));
+      rec.probeStreamLatencyMs = clampedLat;
+      rec.avgLatencyMs =
+        rec.avgLatencyMs === null
+          ? clampedLat
+          : Math.round(rec.avgLatencyMs * 0.7 + clampedLat * 0.3);
+    }
     this.records.set(key, rec);
     this.scheduleSave();
     return hydrateRecord(rec, { key, name: siteName }, now);
@@ -708,34 +837,19 @@ class SiteHealthService {
 
     const sorted = this.sortSitesByHealth(eligible, now);
     const totalEligible = sorted.length;
-    const pinnedEligibleCount = sorted.filter(s => pinnedSet.has(s.key)).length;
-    const curatedTarget = Math.max(pinnedEligibleCount, policy.curatedLimit);
 
-    const requestedTier = options?.tier ?? (policy.curatedFirst ? 'curated' : 'full');
-
-    if (requestedTier === 'rest') {
+    // 影视搜索统一仅检索所有已启用站点（按综合健康分与置顶优先排序并发返回，不再做 Top N 截断）
+    if (options?.tier === 'rest') {
       const exclude = options?.excludeKeys;
       const restSites = exclude && exclude.size > 0
         ? sorted.filter(s => !exclude.has(s.key))
-        : sorted.slice(curatedTarget);
+        : [];
       return {
         sites: restSites,
         effectiveTier: 'rest',
         totalEligible,
-        curatedCount: Math.min(curatedTarget, totalEligible),
+        curatedCount: totalEligible,
         remainingCount: 0,
-        skippedCooldownCount,
-      };
-    }
-
-    if (requestedTier === 'curated' && totalEligible > curatedTarget) {
-      const curatedSites = sorted.slice(0, curatedTarget);
-      return {
-        sites: curatedSites,
-        effectiveTier: 'curated',
-        totalEligible,
-        curatedCount: curatedSites.length,
-        remainingCount: totalEligible - curatedSites.length,
         skippedCooldownCount,
       };
     }
@@ -744,7 +858,7 @@ class SiteHealthService {
       sites: sorted,
       effectiveTier: 'full',
       totalEligible,
-      curatedCount: Math.min(curatedTarget, totalEligible),
+      curatedCount: totalEligible,
       remainingCount: 0,
       skippedCooldownCount,
     };
@@ -777,7 +891,7 @@ class SiteHealthService {
       if (isEnabled) enabledCount += 1;
 
       const rec = this.records.get(site.key);
-      const nonVideo = isNonVideoSite(site.key, site.name);
+      const nonVideo = isNonVideoSite(site.key, site.name, site.api);
       if (
         (!rec || (rec.searchAttempts === 0 && rec.lastProbeAt === null && rec.detailSamples === 0 && rec.playAttempts === 0)) &&
         !nonVideo
@@ -810,6 +924,16 @@ class SiteHealthService {
       }
     }
 
+    const pinnedSet = new Set(store.getSitePrefs().pinnedKeys);
+    const dupPlan = this.computeEnabledDuplicatePlan(executableSites, disabledSet, pinnedSet, now);
+    let enabledNonVodCount = 0;
+    for (const site of executableSites) {
+      if (disabledSet.has(site.key) || pinnedSet.has(site.key)) continue;
+      if (isNonVideoSite(site.key, site.name, site.api)) {
+        enabledNonVodCount += 1;
+      }
+    }
+
     return {
       overview: {
         totalExecutable: executableSites.length,
@@ -822,11 +946,94 @@ class SiteHealthService {
         failedCount,
         cooldownCount,
         untestedCount,
+        enabledDuplicateCount: dupPlan.toDisable.size,
+        enabledDuplicateGroupCount: dupPlan.groupCount,
+        enabledNonVodCount,
         lastProbeFinishedAt: this.lastProbeFinishedAt,
         lastProbeKeyword: this.lastProbeKeyword,
       },
       records: outRecords,
     };
+  }
+
+  /** Layer-2 同站择优去重计划：按归一化核心站名归组，结合健康度仅保留每组最优 1 条（置顶站始终保留） */
+  private computeEnabledDuplicatePlan(
+    executableSites: SiteBean[],
+    disabledSet: Set<string>,
+    pinnedSet: Set<string>,
+    now = Date.now(),
+  ): { toDisable: Set<string>; groupCount: number } {
+    const groups = new Map<string, SiteBean[]>();
+    for (const site of executableSites) {
+      if (disabledSet.has(site.key)) continue;
+      const gKey = computeCanonicalSiteGroup(site);
+      if (!gKey) continue;
+      const list = groups.get(gKey);
+      if (list) list.push(site);
+      else groups.set(gKey, [site]);
+    }
+
+    const runtimeRank = (rt: SiteBean['runtime']): number => {
+      switch (rt) {
+        case 'cms-json':
+          return 5;
+        case 'catnode':
+          return 4;
+        case 'drpy-js':
+        case 'python':
+          return 3;
+        case 'xbpq':
+        case 'cms-xml':
+        case 'remote-http':
+          return 2;
+        default:
+          return 1;
+      }
+    };
+
+    const toDisable = new Set<string>();
+    let groupCount = 0;
+
+    for (const members of groups.values()) {
+      if (members.length < 2) continue;
+      const ranked = [...members].sort((a, b) => {
+        const pinA = pinnedSet.has(a.key) ? 1 : 0;
+        const pinB = pinnedSet.has(b.key) ? 1 : 0;
+        if (pinA !== pinB) return pinB - pinA;
+
+        const recA = this.records.get(a.key);
+        const recB = this.records.get(b.key);
+        const failA = isRecordFailed(recA, now) ? 1 : 0;
+        const failB = isRecordFailed(recB, now) ? 1 : 0;
+        if (failA !== failB) return failA - failB;
+
+        const evA = evaluateSiteHealth(recA, { key: a.key, name: a.name }, now);
+        const evB = evaluateSiteHealth(recB, { key: b.key, name: b.name }, now);
+        const badA = evA.lowQuality || evA.staleSite ? 1 : 0;
+        const badB = evB.lowQuality || evB.staleSite ? 1 : 0;
+        if (badA !== badB) return badA - badB;
+
+        if (evA.score !== evB.score) return evB.score - evA.score;
+
+        const latA = getEffectiveLatencyMs(recA) ?? 999_999;
+        const latB = getEffectiveLatencyMs(recB) ?? 999_999;
+        if (latA !== latB) return latA - latB;
+
+        return runtimeRank(b.runtime) - runtimeRank(a.runtime);
+      });
+
+      const hasPinned = ranked.some(s => pinnedSet.has(s.key));
+      let droppedInGroup = 0;
+      ranked.forEach((site, idx) => {
+        if (pinnedSet.has(site.key)) return;
+        if (!hasPinned && idx === 0) return;
+        toDisable.add(site.key);
+        droppedInGroup += 1;
+      });
+      if (droppedInGroup > 0) groupCount += 1;
+    }
+
+    return { toDisable, groupCount };
   }
 
   clearCooldown(keys?: string[]): number {
@@ -967,6 +1174,39 @@ class SiteHealthService {
       };
     }
 
+    if (action === 'disable_duplicates') {
+      const plan = this.computeEnabledDuplicatePlan(executableSites, disabledSet, pinnedSet, now);
+      if (plan.toDisable.size > 0) {
+        store.updateSitePrefs({ disabledKeys: [...disabledSet, ...plan.toDisable] });
+      }
+      return {
+        affectedCount: plan.toDisable.size,
+        message:
+          plan.toDisable.size > 0
+            ? `同站择优去重完成：合并 ${plan.groupCount} 组重名/同源马甲，禁用 ${plan.toDisable.size} 个冗余站，每组均保留最高分可用线路`
+            : '当前已启用站点中没有可精简的同站重复马甲',
+      };
+    }
+
+    if (action === 'disable_non_vod') {
+      for (const site of executableSites) {
+        if (pinnedSet.has(site.key) || disabledSet.has(site.key)) continue;
+        if (isNonVideoSite(site.key, site.name, site.api)) {
+          toDisable.add(site.key);
+        }
+      }
+      if (toDisable.size > 0) {
+        store.updateSitePrefs({ disabledKeys: [...disabledSet, ...toDisable] });
+      }
+      return {
+        affectedCount: toDisable.size,
+        message:
+          toDisable.size > 0
+            ? `已一键禁用 ${toDisable.size} 个非影视杂项（课堂/教育/音乐/听书/戏曲/直播/推送等）`
+            : '当前已启用站点中没有非影视杂项',
+      };
+    }
+
     if (action === 'disable_cooldown') {
       for (const site of executableSites) {
         if (pinnedSet.has(site.key) || disabledSet.has(site.key)) continue;
@@ -983,6 +1223,71 @@ class SiteHealthService {
           toDisable.size > 0
             ? `已将 ${toDisable.size} 个熔断冷却站点转为永久禁用`
             : '当前没有可禁用的熔断站点',
+      };
+    }
+
+    if (action === 'keep_healthy') {
+      const slowThresholdMs = Math.max(500, Number(params?.maxLatencyMs) || SLOW_LATENCY_DEFAULT_MS);
+      const keep = new Set<string>();
+      let healthyCount = 0;
+
+      for (const site of executableSites) {
+        if (pinnedSet.has(site.key)) {
+          keep.add(site.key);
+        }
+        const rec = this.records.get(site.key);
+        const nonVideo = isNonVideoSite(site.key, site.name);
+        if (
+          (!rec || (rec.searchAttempts === 0 && rec.lastProbeAt === null && rec.detailSamples === 0 && rec.playAttempts === 0)) &&
+          !nonVideo
+        ) {
+          continue;
+        }
+        const baseRec = rec ?? { ...createEmptyRecord(site.key), isNonVideo: nonVideo };
+        const hydrated = hydrateRecord(baseRec, { key: site.key, name: site.name }, now);
+        const failed = isRecordFailed(baseRec, now);
+        const emptySearch = !failed && isRecordEmptySearch(baseRec);
+        const lat = getEffectiveLatencyMs(baseRec);
+        const slow = !failed && lat !== null && lat > slowThresholdMs;
+        if (
+          !failed &&
+          !emptySearch &&
+          !slow &&
+          !hydrated.lowQuality &&
+          !hydrated.staleSite &&
+          hydrated.score >= 60
+        ) {
+          keep.add(site.key);
+          healthyCount += 1;
+        }
+      }
+
+      if (keep.size === 0) {
+        return {
+          affectedCount: 0,
+          message: '当前暂无已评定的优质线路，请先运行一次健康体检',
+        };
+      }
+
+      const nextDisabled: string[] = [];
+      let changedCount = 0;
+      for (const site of executableSites) {
+        if (keep.has(site.key)) {
+          if (disabledSet.has(site.key)) changedCount += 1;
+        } else {
+          nextDisabled.push(site.key);
+          if (!disabledSet.has(site.key)) changedCount += 1;
+        }
+      }
+      const execSet = new Set(executableSites.map(s => s.key));
+      for (const oldKey of disabledSet) {
+        if (!execSet.has(oldKey)) nextDisabled.push(oldKey);
+      }
+      store.updateSitePrefs({ disabledKeys: nextDisabled });
+      const extraPinned = keep.size - healthyCount;
+      return {
+        affectedCount: changedCount,
+        message: `已启用全部 ${healthyCount} 个优质线路${extraPinned > 0 ? `（另保留 ${extraPinned} 个置顶站）` : ''}，禁用其余 ${executableSites.length - keep.size} 个站点`,
       };
     }
 

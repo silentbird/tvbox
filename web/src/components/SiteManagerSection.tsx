@@ -43,7 +43,7 @@ type SiteFilterTab =
 type SiteSortMode = 'default' | 'score' | 'quality' | 'coverage' | 'freshness' | 'latency' | 'failed';
 
 const DEFAULT_POLICY: SiteSearchPolicy = {
-  curatedFirst: true,
+  curatedFirst: false,
   curatedLimit: 120,
   circuitBreakerThreshold: 3,
   circuitBreakerCooldownHours: 72,
@@ -163,11 +163,46 @@ function formatRelativeTime(ts: number | null | undefined): string {
 
 function getQualityBadgeStyle(rec: SiteHealthRecord): string {
   const t = rec.qualityTierAvg ?? 20;
-  if (t >= 50) return 'bg-fuchsia-500/18 text-fuchsia-200 ring-1 ring-fuchsia-400/25';
-  if (t >= 38) return 'bg-sky-500/18 text-sky-200';
-  if (t >= 28) return 'bg-emerald-500/15 text-emerald-300';
+  if (rec.qualitySource === 'probe') {
+    if (t >= 50) return 'bg-fuchsia-500/20 text-fuchsia-200 ring-1 ring-fuchsia-400/30';
+    if (t >= 38) return 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/30';
+    if (t >= 28) return 'bg-teal-500/18 text-teal-200 ring-1 ring-teal-400/25';
+    return 'bg-rose-500/18 text-rose-200';
+  }
+  if (rec.qualitySource === 'size') {
+    if (t >= 50) return 'bg-fuchsia-500/18 text-fuchsia-200 ring-1 ring-fuchsia-400/25';
+    if (t >= 38) return 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/30';
+    if (t >= 28) return 'bg-cyan-500/15 text-cyan-200';
+    return 'bg-rose-500/18 text-rose-200';
+  }
   if (t <= 16) return 'bg-rose-500/18 text-rose-200';
-  return 'bg-white/8 text-zinc-300';
+  return 'bg-white/6 text-zinc-400';
+}
+
+function formatQualityBadgeLabel(rec: SiteHealthRecord): { text: string; title: string } | null {
+  if (!rec.bestQualityLabel) return null;
+  if (rec.qualitySource === 'probe') {
+    return {
+      text: `实测 ${rec.bestQualityLabel}`,
+      title: '经 256KB 媒体头实测真实像素分辨率',
+    };
+  }
+  if (rec.qualitySource === 'size') {
+    return {
+      text: `推算 ${rec.bestQualityLabel}`,
+      title: '按网盘单集文件体积与片长（GB/小时）推算清晰度',
+    };
+  }
+  if ((rec.qualityTierAvg ?? 20) <= 16) {
+    return {
+      text: rec.bestQualityLabel,
+      title: '低画质 / 枪版降权标记',
+    };
+  }
+  return {
+    text: `旧标 ${rec.bestQualityLabel}`,
+    title: '历史标题估算值，重跑深度体检后将替换为 256KB 实测或网盘体积推算结果',
+  };
 }
 
 export function SiteManagerSection({
@@ -199,7 +234,6 @@ export function SiteManagerSection({
   const [probeMode, setProbeMode] = useState<SiteProbeMode>('deep');
   const [probeScope, setProbeScope] = useState<SiteProbeScope>('enabled');
   const [probeKeyword, setProbeKeyword] = useState('');
-  const [keepTopN, setKeepTopN] = useState(120);
 
   const [probeJob, setProbeJob] = useState<SiteProbeJobSummary | null>(null);
   const [healthMap, setHealthMap] = useState<Record<string, SiteHealthRecord>>({});
@@ -585,37 +619,16 @@ export function SiteManagerSection({
         </div>
       </div>
 
-      {/* 智能检索策略卡片（分层精选 + 自动熔断） */}
+      {/* 智能检索策略卡片（仅搜已启用 + 自动熔断） */}
       <div className="mb-3.5 grid grid-cols-1 gap-2.5 rounded-xl border border-white/8 bg-black/25 p-3 text-xs lg:grid-cols-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <label className="inline-flex cursor-pointer items-center gap-2 text-zinc-200">
-            <input
-              type="checkbox"
-              disabled={saving}
-              checked={policy.curatedFirst}
-              onChange={e => updatePolicy({ curatedFirst: e.target.checked })}
-              className="h-3.5 w-3.5 accent-amber-400"
-            />
-            <span className="inline-flex items-center gap-1 font-medium">
-              <Zap className="h-3.5 w-3.5 text-amber-400" />
-              分层精选搜索
-            </span>
-          </label>
-          <div className="flex items-center gap-1.5 text-zinc-400">
-            <span>先搜置顶 + 四维最优前</span>
-            <select
-              disabled={saving || !policy.curatedFirst}
-              value={policy.curatedLimit}
-              onChange={e => updatePolicy({ curatedLimit: Number(e.target.value) })}
-              className="rounded-lg border border-white/10 bg-[#181b24] px-2 py-1 text-xs text-zinc-100 focus:border-amber-400/60 focus:outline-none disabled:opacity-45"
-            >
-              {[50, 80, 120, 200, 300, 500].map(n => (
-                <option key={n} value={n}>
-                  {n} 站
-                </option>
-              ))}
-            </select>
-          </div>
+          <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
+            <Zap className="h-3.5 w-3.5 text-amber-400" />
+            影视检索范围
+          </span>
+          <span className="text-zinc-400">
+            仅搜索全部已启用线路（当前 <span className="font-medium text-emerald-300 tabular-nums">{stats.enabled}</span> 站，按健康分优先并发）
+          </span>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-2.5 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-3">
@@ -758,7 +771,7 @@ export function SiteManagerSection({
               onChange={e => setProbeMode(e.target.value as SiteProbeMode)}
               className="rounded-lg border border-white/10 bg-[#181b24] px-2.5 py-1 text-xs text-zinc-200 focus:border-amber-400/60 focus:outline-none disabled:opacity-50"
             >
-              <option value="deep">综合深度体检（画质 + 多词覆盖 + 新片度 · 推荐）</option>
+              <option value="deep">综合深度体检（256KB多节点实测 + 网盘体积推算 + 豆瓣新片 · 推荐）</option>
               <option value="quick">标准体检（首页新片度 + 单词搜索）</option>
               <option value="home">极速体检（仅测首页连通与新片度）</option>
             </select>
@@ -801,7 +814,7 @@ export function SiteManagerSection({
             )}
           </div>
           <span className="text-[11px] text-zinc-500">
-            日常看片拉详情与起播也会自动持续修正站点评分
+            站点健康度仅通过本页健康体检更新，日常搜片、看片与播放测速均不会改动评分
           </span>
         </div>
 
@@ -811,7 +824,7 @@ export function SiteManagerSection({
               <span className="inline-flex items-center gap-1.5">
                 <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
                 {probeJob.mode === 'deep'
-                  ? `深度体检（${probeJob.keyword || '自动热词'} + 详情画质抽样）`
+                  ? `深度体检（${probeJob.keyword || '豆瓣热播新片'} + 256KB多节点画质实测）`
                   : probeJob.mode === 'quick'
                     ? `标准体检（${probeJob.keyword || '庆余年'}）`
                     : '首页连通与新片体检'}
@@ -842,30 +855,46 @@ export function SiteManagerSection({
 
       {/* 一键清洗操作栏 */}
       <div className="mb-3.5 flex flex-wrap items-center gap-2">
-        <div className="inline-flex items-center overflow-hidden rounded-xl border border-amber-400/30 bg-amber-400/10">
+        <button
+          type="button"
+          disabled={saving || stats.healthy === 0}
+          onClick={() => void runCleanAction('keep_healthy')}
+          title={
+            stats.healthy > 0
+              ? '启用全部优质线路（含置顶站），其余站点一键禁用'
+              : '暂无已评定的优质线路，请先运行一次健康体检'
+          }
+          className="inline-flex items-center gap-1 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-400/20 disabled:opacity-50"
+        >
+          <Sparkles className="h-3 w-3" />
+          启用所有优质线路 ({stats.healthy})
+        </button>
+
+        {(healthData?.overview?.enabledDuplicateCount ?? 0) > 0 && (
           <button
             type="button"
             disabled={saving}
-            onClick={() => void runCleanAction('keep_top_n', { topN: keepTopN })}
-            title="保留全部置顶站 + 按品质/覆盖/更新/稳速四维综合分最高的 Top N 站点，其余一键禁用"
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-400/20 disabled:opacity-50"
+            onClick={() => void runCleanAction('disable_duplicates')}
+            title={`将已启用的 ${healthData?.overview?.enabledDuplicateGroupCount ?? 0} 组同站马甲（如多个玩偶/多多/木偶/量子等跨协议或跨 JAR 重复）按健康分择优保留最强 1 条，禁用其余 ${healthData?.overview?.enabledDuplicateCount ?? 0} 个冗余站`}
+            className="inline-flex items-center gap-1 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
           >
             <Sparkles className="h-3 w-3" />
-            一键仅留最优 Top
+            同站择优去重 (-{healthData?.overview?.enabledDuplicateCount})
           </button>
-          <select
+        )}
+
+        {(healthData?.overview?.enabledNonVodCount ?? 0) > 0 && (
+          <button
+            type="button"
             disabled={saving}
-            value={keepTopN}
-            onChange={e => setKeepTopN(Number(e.target.value))}
-            className="border-l border-amber-400/25 bg-transparent px-2 py-1.5 text-xs font-medium text-amber-200 focus:outline-none"
+            onClick={() => void runCleanAction('disable_non_vod')}
+            title="一键禁用已启用的课堂/教育/儿童启蒙/音乐/听书/戏曲/体育直播/推送等非影视杂项（置顶站不受影响）"
+            className="inline-flex items-center gap-1 rounded-xl border border-indigo-400/30 bg-indigo-500/10 px-3 py-1.5 text-xs text-indigo-200 hover:bg-indigo-500/20 disabled:opacity-50"
           >
-            {[50, 80, 120, 200, 300].map(n => (
-              <option key={n} value={n} className="bg-[#181b24] text-zinc-100">
-                {n}
-              </option>
-            ))}
-          </select>
-        </div>
+            <Ban className="h-3 w-3" />
+            禁用非影视杂项 ({healthData?.overview?.enabledNonVodCount})
+          </button>
+        )}
 
         {stats.enabledFailed > 0 && (
           <button
@@ -1032,15 +1061,33 @@ export function SiteManagerSection({
                           置顶
                         </span>
                       )}
-                      {rec?.bestQualityLabel && (
-                        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${getQualityBadgeStyle(rec)}`}>
-                          {rec.bestQualityLabel}
-                        </span>
-                      )}
+                      {(() => {
+                        const qBadge = rec ? formatQualityBadgeLabel(rec) : null;
+                        if (!qBadge || !rec) return null;
+                        return (
+                          <span
+                            title={qBadge.title}
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${getQualityBadgeStyle(rec)}`}
+                          >
+                            {qBadge.text}
+                          </span>
+                        );
+                      })()}
+                      {rec &&
+                        !rec.hasPan &&
+                        (rec.probedRoutesTested ?? 0) > 0 &&
+                        (rec.probedRoutesAlive ?? 0) === 0 &&
+                        (rec.probedRoutesDead ?? 0) > 0 && (
+                          <span
+                            title="抽测该站点的播放流地址全部返回 404/不可播，已自动降权并归入低品质站"
+                            className="shrink-0 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-300"
+                          >
+                            流全失效 (0/{rec.probedRoutesTested})
+                          </span>
+                        )}
                       {rec?.hasPan && (
                         <span className="shrink-0 rounded bg-indigo-500/18 px-1.5 py-0.5 text-[10px] text-indigo-200">
-                          {(rec.panLabels && rec.panLabels.length > 0 ? rec.panLabels.slice(0, 2).join('/') : '网盘') +
-                            (rec.hasOriginalStream ? '·原画' : '')}
+                          {rec.panLabels && rec.panLabels.length > 0 ? rec.panLabels.slice(0, 2).join('/') : '网盘'}
                         </span>
                       )}
                       {rec?.freshKeywordHit === true && (
@@ -1114,6 +1161,19 @@ export function SiteManagerSection({
                       {rec && rec.avgSourceFlags !== null && rec.avgSourceFlags >= 1 && (
                         <span className="tabular-nums text-zinc-400">
                           约 {rec.avgSourceFlags.toFixed(1)} 线路
+                        </span>
+                      )}
+                      {rec && !rec.hasPan && (rec.probedRoutesTested ?? 0) > 0 && (
+                        <span
+                          className={`tabular-nums ${
+                            (rec.probedRoutesAlive ?? 0) === 0 && (rec.probedRoutesDead ?? 0) > 0
+                              ? 'text-rose-300'
+                              : 'text-emerald-300/90'
+                          }`}
+                        >
+                          节点 {rec.probedRoutesAlive ?? 0}/{rec.probedRoutesTested}可用
+                          {rec.bestProbedFlag ? ` · 最优 ${rec.bestProbedFlag}` : ''}
+                          {rec.probeStreamLatencyMs ? ` · 流 ${rec.probeStreamLatencyMs}ms` : ''}
                         </span>
                       )}
                       {rec && rec.playAttempts > 0 && (

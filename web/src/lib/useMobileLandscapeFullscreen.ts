@@ -10,6 +10,8 @@ export interface MobileLandscapeFullscreenOptions {
   onExit?: () => void;
   /** 进入回调 */
   onEnter?: () => void;
+  /** 竖屏视频全屏模式：保持 0° 正向竖屏全屏，不旋转为横屏 */
+  preferPortrait?: boolean;
 }
 
 export interface MobileLandscapeFullscreenResult {
@@ -96,9 +98,10 @@ export function useMobileLandscapeFullscreen(
   const callbacksRef = useRef(options);
   callbacksRef.current = options;
 
+  const preferPortrait = Boolean(options?.preferPortrait);
   const isPortraitViewport = viewport.height >= viewport.width;
   const rotationDeg: LandscapeRotationDeg =
-    active && isMobileDevice() && isPortraitViewport ? preferredSide : 0;
+    active && isMobileDevice() && isPortraitViewport && !preferPortrait ? preferredSide : 0;
   const isRotated = rotationDeg !== 0;
 
   // 实时跟踪视口尺寸变化（仅移动端旋转模拟横屏需要像素尺寸，桌面端直接走 100vw/100dvh，避免拖拽窗口时触发整棵播放器高频重渲染）
@@ -134,9 +137,9 @@ export function useMobileLandscapeFullscreen(
     };
   }, [active]);
 
-  // 水平重力感应旋转（在物理竖屏的 CSS 模拟横屏态下，左右横持手机自动 90° <-> -90° 平滑翻转）
+  // 水平重力感应旋转（在物理竖屏的 CSS 模拟横屏态下，左右横持手机自动 90° <-> -90° 平滑翻转；竖屏短剧模式禁用横转）
   useEffect(() => {
-    if (!active || !isMobileDevice() || typeof window === 'undefined') return;
+    if (!active || !isMobileDevice() || preferPortrait || typeof window === 'undefined') return;
 
     let pendingSide: PreferredLandscapeSide | null = null;
     let pendingSince = 0;
@@ -222,7 +225,7 @@ export function useMobileLandscapeFullscreen(
       window.removeEventListener('devicemotion', onDeviceMotion);
       window.removeEventListener('deviceorientation', onDeviceOrientation);
     };
-  }, [active, motionPermissionVersion]);
+  }, [active, preferPortrait, motionPermissionVersion]);
 
   // 清理动画定时器
   useEffect(() => {

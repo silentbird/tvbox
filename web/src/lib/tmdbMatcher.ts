@@ -75,6 +75,8 @@ export interface SourceMatchTarget {
   season: number | null;
   year: number | null;
   episodeCount: number | null;
+  /** 用户手动输入的自定义检索关键词（精确命中时放宽未标季数限制，避免独立译名续季被误杀） */
+  customKeyword?: string;
 }
 
 export interface SourceMatchResult {
@@ -108,6 +110,17 @@ export function matchSource(
     season = split.number;
   }
 
+  const customRaw = target.customKeyword?.trim() ?? '';
+  const customStripped = customRaw ? stripVersion(customRaw) : '';
+  const customKey = customStripped ? normalize(customStripped) : '';
+  const customParsedKey = customStripped ? normalize(parseTitle(customStripped).query) : '';
+  const matchedCustomKeyword = Boolean(
+    customKey &&
+      (strippedNorm === customKey ||
+        key === customKey ||
+        (customParsedKey && (strippedNorm === customParsedKey || key === customParsedKey))),
+  );
+
   const reasons: string[] = [];
   if (target.mediaType === 'movie') {
     if (season !== null) return null;
@@ -115,7 +128,7 @@ export function matchSource(
     if (target.season !== null) {
       if (season !== null) {
         if (season !== target.season) return null;
-      } else if (target.season > 1) {
+      } else if (target.season > 1 && !matchedCustomKeyword) {
         reasons.push('未标季数');
       }
     }
@@ -722,6 +735,35 @@ export function matchEpisodeRef(
   return matchEpisodeRefDetailed(episodeName, index, numberByOrder, metadata)?.ref ?? null;
 }
 
+/**
+ * 识别超出 TMDB 当季收录集数上限的常规连续编号正片集号（如 TMDB 仅收录 1~4 集，但源站实际有 1~143 集）。
+ * 严格排除明确标注其他季、特别篇（S00）、衍生花絮/加更/纯享、上/中/下分部及纯日期命名条目。
+ */
+export function extractOverflowEpisodeNumber(
+  episodeName: string,
+  index: number,
+  numberByOrder: boolean,
+  metadata: VodMetadata | null,
+): number | null {
+  if (!metadata || metadata.mediaType !== 'tv') return null;
+  if (isEpisodeSeasonMismatch(episodeName, metadata)) return null;
+  const episodeSeason = extractEpisodeSeason(episodeName);
+  if (episodeSeason === 0) return null;
+
+  const variety = varietyKey(episodeName);
+  if (variety.isExtra || variety.isPart || variety.airDate !== null) return null;
+
+  const parsedNumber = extractEpisodeNumber(episodeName);
+  const num = parsedNumber ?? (numberByOrder ? index + 1 : null);
+  if (num === null || num <= 0) return null;
+
+  let maxTmdbNum = 0;
+  for (const ep of metadata.episodes) {
+    if (ep.number > maxTmdbNum) maxTmdbNum = ep.number;
+  }
+  return num > maxTmdbNum ? num : null;
+}
+
 export function shouldNumberByOrder(episodeNames: string[]): boolean {
   return !episodeNames.some(n => /\d/.test(n));
 }
@@ -789,6 +831,8 @@ export interface CanonicalTmdbEpisode {
   ref: EpisodeRefString;
   tmdbEp: TMDBEpisode;
   isSpecial: boolean;
+  /** 是否为超出 TMDB 收录集数上限的源站扩展正片集 */
+  isOverflow?: boolean;
   sortBucket: 0 | 1;
   sortOrder: number;
   title: string;
@@ -799,29 +843,30 @@ export interface CanonicalTmdbEpisode {
 }
 
 export interface TmdbEpisodeGrouping {
-  /** 是否启用「TMDB 为主、原站填充」模式（TV 且 TMDB 有分集数据时始终启用） */
+  /** 是否启用「TMDB 为主、原站填充」模式（TV 且 TMDB 有分集数据时启用） */
   isTmdbCanonical: boolean;
-  /** 完整的 TMDB 规范分集列表（全部正片 + 当季特别篇，严格按 TMDB 集序，无源项 primary=null） */
+  /** 完整的分集列表（全部 TMDB 正片 + 超出 TMDB 上限的源站正片 + 当季特别篇，无源项 primary=null） */
   items: CanonicalTmdbEpisode[];
-  /** 当前线路实际可播放的 TMDB 分集子集（按 TMDB 集序） */
+  /** 当前线路实际可播放的分集子集 */
   playableItems: CanonicalTmdbEpisode[];
   regularCount: number;
   totalRegularCount: number;
+  /** 超出 TMDB 收录上限、由源站自动补齐的常规正片集数 */
+  overflowCount: number;
   specialCount: number;
   totalSpecialCount: number;
-  /** 原站分集索引 -> 所属 TMDB 分集 */
+  /** 原站分集索引 -> 所属分集 */
   byEpisodeIndex: Map<number, CanonicalTmdbEpisode>;
-  /** 规范化 ref (如 "E3" / "S0E1") -> 所属 TMDB 分集 */
+  /** 规范化 ref (如 "E3" / "S0E1") -> 所属分集 */
   byRef: Map<string, CanonicalTmdbEpisode>;
 }
 
 /**
  * 以 TMDB 分集为主轴，将原站线路的条目按匹配到的 TMDB ref 聚合填充：
  * - 完整保留 TMDB 正片与当季特别篇骨架（1 集 = 1 张卡片）；
+ * - 若源站存在超出 TMDB 收录上限的清晰连续正片集号（如 TMDB 仅录 4 集而源站有 143 集），自动扩展纳入正片列表，不再静默截断；
  * - 有原站匹配的条目按置信度排序填入 `candidates`，`primary` 为默认播放源；
- * - 同一个 TMDB 分集的多条原站匹配项全部留在 `candidates`，供播放页在该集的线路切换中切换；
- * - 当前线路无匹配资源的 TMDB 分集保留在列表中且 `primary = null`（展示为暂无资源、不可播放）；
- * - 原站未匹配到任何 TMDB 分集的杂项条目不进入规范分集列表。
+ * - 若源站大量常规正片均无法对齐 TMDB（如分集命名完全错位），自动回退为原站完整列表以防漏集。
  */
 export function groupEpisodesByTmdb(
   episodes: VodPlayItem[],
@@ -835,6 +880,7 @@ export function groupEpisodesByTmdb(
     playableItems: [],
     regularCount: 0,
     totalRegularCount: 0,
+    overflowCount: 0,
     specialCount: 0,
     totalSpecialCount: 0,
     byEpisodeIndex: new Map(),
@@ -850,6 +896,8 @@ export function groupEpisodesByTmdb(
 
   const byOrder = shouldNumberByOrder(episodes.map(e => e.name));
   const candidatesByRef = new Map<string, CanonicalEpisodeCandidate[]>();
+  const overflowByNum = new Map<number, CanonicalEpisodeCandidate[]>();
+  let unmatchedCleanCount = 0;
 
   episodes.forEach((ep, idx) => {
     const manualRef = episodeOverrides[ep.name];
@@ -857,13 +905,14 @@ export function groupEpisodesByTmdb(
     let confidence = 0;
     let specificity = 0;
     let isManual = false;
+    const seasonMismatch = manualRef === undefined && isEpisodeSeasonMismatch(ep.name, metadata);
 
     if (manualRef !== undefined) {
       rawRef = manualRef;
       confidence = 4;
       specificity = 100;
       isManual = true;
-    } else if (!isEpisodeSeasonMismatch(ep.name, metadata)) {
+    } else if (!seasonMismatch) {
       const ruleHit = matchEpisodeRefDetailed(ep.name, idx, byOrder, metadata);
       if (ruleHit) {
         rawRef = ruleHit.ref;
@@ -879,24 +928,44 @@ export function groupEpisodesByTmdb(
       }
     }
 
-    if (!rawRef) return;
-    const normalizedRef = rawRef.toUpperCase();
-    const tmdbEp = resolveEpisodeByRef(metadata, normalizedRef);
-    if (!tmdbEp) return;
+    if (rawRef) {
+      const normalizedRef = rawRef.toUpperCase();
+      const tmdbEp = resolveEpisodeByRef(metadata, normalizedRef);
+      if (tmdbEp) {
+        const candidate: CanonicalEpisodeCandidate = {
+          ep,
+          idx,
+          isManual,
+          confidence,
+          specificity,
+        };
+        const list = candidatesByRef.get(normalizedRef);
+        if (list) list.push(candidate);
+        else candidatesByRef.set(normalizedRef, [candidate]);
+        return;
+      }
+    }
 
-    const candidate: CanonicalEpisodeCandidate = {
-      ep,
-      idx,
-      isManual,
-      confidence,
-      specificity,
-    };
+    // 未命中 TMDB 现有集号：若为清晰超出上限的正片集号（如第 5~143 集），归入扩展正片，不丢失可播集数
+    if (manualRef === 'none' || seasonMismatch) return;
+    const overflowNum = extractOverflowEpisodeNumber(ep.name, idx, byOrder, metadata);
+    if (overflowNum !== null) {
+      const candidate: CanonicalEpisodeCandidate = {
+        ep,
+        idx,
+        isManual: false,
+        confidence: extractEpisodeNumber(ep.name) !== null ? 3 : 2,
+        specificity: 10,
+      };
+      const list = overflowByNum.get(overflowNum);
+      if (list) list.push(candidate);
+      else overflowByNum.set(overflowNum, [candidate]);
+      return;
+    }
 
-    const list = candidatesByRef.get(normalizedRef);
-    if (list) {
-      list.push(candidate);
-    } else {
-      candidatesByRef.set(normalizedRef, [candidate]);
+    const variety = varietyKey(ep.name);
+    if (!variety.isExtra && extractEpisodeSeason(ep.name) !== 0) {
+      unmatchedCleanCount += 1;
     }
   });
 
@@ -905,6 +974,7 @@ export function groupEpisodesByTmdb(
   const byEpisodeIndex = new Map<number, CanonicalTmdbEpisode>();
   const byRef = new Map<string, CanonicalTmdbEpisode>();
   let regularCount = 0;
+  let overflowCount = 0;
   let specialCount = 0;
 
   /** 同置信度下优先选择浏览器原生兼容性更好的视频文件（MP4/AAC > MKV > ISO/DTS/杜比） */
@@ -921,16 +991,19 @@ export function groupEpisodesByTmdb(
     return score;
   };
 
-  const pushCanonical = (tmdbEp: TMDBEpisode, isSpecial: boolean) => {
-    const ref = isSpecial ? `S0E${tmdbEp.number}` : `E${tmdbEp.number}`;
-    if (byRef.has(ref)) return;
-    const candidates = [...(candidatesByRef.get(ref) ?? [])].sort((a, b) => {
+  const sortCandidates = (raw: CanonicalEpisodeCandidate[]) =>
+    [...raw].sort((a, b) => {
       if (a.confidence !== b.confidence) return b.confidence - a.confidence;
       const compatDiff = scoreBrowserCompat(b.ep.name) - scoreBrowserCompat(a.ep.name);
       if (compatDiff !== 0) return compatDiff;
       if (a.specificity !== b.specificity) return b.specificity - a.specificity;
       return a.idx - b.idx;
     });
+
+  const pushCanonical = (tmdbEp: TMDBEpisode, isSpecial: boolean) => {
+    const ref = isSpecial ? `S0E${tmdbEp.number}` : `E${tmdbEp.number}`;
+    if (byRef.has(ref)) return;
+    const candidates = sortCandidates(candidatesByRef.get(ref) ?? []);
     const primary = candidates[0] ?? null;
     const canonical: CanonicalTmdbEpisode = {
       ref,
@@ -957,8 +1030,45 @@ export function groupEpisodesByTmdb(
   for (const ep of [...metadata.episodes].sort((a, b) => a.number - b.number)) {
     pushCanonical(ep, false);
   }
+
+  for (const num of [...overflowByNum.keys()].sort((a, b) => a - b)) {
+    const ref = `E${num}`;
+    if (byRef.has(ref)) continue;
+    const candidates = sortCandidates(overflowByNum.get(num) ?? []);
+    const primary = candidates[0] ?? null;
+    if (!primary) continue;
+    const synthEp: TMDBEpisode = { number: num, name: '' };
+    const canonical: CanonicalTmdbEpisode = {
+      ref,
+      tmdbEp: synthEp,
+      isSpecial: false,
+      isOverflow: true,
+      sortBucket: 0,
+      sortOrder: num,
+      title: `第 ${num} 集`,
+      candidates,
+      primary,
+    };
+    items.push(canonical);
+    byRef.set(ref, canonical);
+    playableItems.push(canonical);
+    regularCount += 1;
+    overflowCount += 1;
+    for (const cand of candidates) {
+      byEpisodeIndex.set(cand.idx, canonical);
+    }
+  }
+
   for (const ep of [...metadata.specials].sort((a, b) => a.number - b.number)) {
     pushCanonical(ep, true);
+  }
+
+  // 安全兜底：若源站存在大量常规正片集但无法与 TMDB 对齐（例如命名体系完全不同），回退为原站完整列表
+  if (
+    (playableItems.length === 0 && unmatchedCleanCount > 0) ||
+    (unmatchedCleanCount >= 4 && unmatchedCleanCount > playableItems.length)
+  ) {
+    return empty;
   }
 
   return {
@@ -967,6 +1077,7 @@ export function groupEpisodesByTmdb(
     playableItems,
     regularCount,
     totalRegularCount: metadata.episodes.length,
+    overflowCount,
     specialCount,
     totalSpecialCount: metadata.specials.length,
     byEpisodeIndex,

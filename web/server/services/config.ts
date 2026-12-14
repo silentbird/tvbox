@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   ConfigSnapshot,
+  ConfigSummary,
   ParseBean,
   SiteBean,
   SiteRuntime,
@@ -47,6 +48,191 @@ interface UnifiedPoolDiskFile {
 }
 
 const UNIFIED_FILE = path.join(store.dataDir, 'unified-sources.json');
+const UNIFIED_SCHEMA_VERSION = 2;
+
+const GITHUB_PROXY_PREFIX_RE =
+  /^https?:\/\/(?:gh-?proxy\.(?:com|net|org)|mirror\.ghproxy\.com|ghfast\.top|ghp\.ci|git\.yylx\.win|gh\.con\.sh|gh\.ddlc\.top|cors\.isteed\.cc)\//i;
+
+const GENERIC_DRPY_LOADER_RE = /(?:^|\/)drpy2?(?:\.min)?\.m?js(?:$|\?)/i;
+
+const JAR_EXT_NOISE_KEYS = new Set([
+  'token',
+  'alitoken',
+  'quarkcookie',
+  'uccookie',
+  'cookie',
+  'cookies',
+  'cloud-drive',
+  'clouddrive',
+  'filter',
+  'danmu',
+  'proxy',
+  'from',
+  'thread',
+  'timeout',
+  'ua',
+  'headers',
+  'searchable',
+  'changeable',
+  'box',
+]);
+
+/** 剥离 GitHub 加速镜像前缀，并将 jsdelivr/jsdmirror/raw.githubusercontent 归一化到同一 canonical 地址 */
+function stripMirrorUrl(raw: string): string {
+  let u = raw.trim();
+  if (!u) return '';
+  for (let i = 0; i < 3; i += 1) {
+    const stripped = u.replace(GITHUB_PROXY_PREFIX_RE, '');
+    if (stripped === u) break;
+    u = stripped;
+    if (!/^https?:\/\//i.test(u) && /^(?:raw\.|github\.|gist\.|gitlab\.|cdn\.)/i.test(u)) {
+      u = `https://${u}`;
+    }
+  }
+  const jsdMatch = u.match(
+    /^https?:\/\/(?:(?:cdn|fastly|gcore)\.jsdelivr\.net|cdn\.jsdmirror\.com)\/gh\/([^/]+)\/([^/@]+)(?:@[^/]+)?\/(.+)$/i,
+  );
+  if (jsdMatch) {
+    return `gh://${jsdMatch[1].toLowerCase()}/${jsdMatch[2].toLowerCase()}/${jsdMatch[3].replace(/\/+$/, '').toLowerCase()}`;
+  }
+  const rawGhMatch = u.match(
+    /^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?[^/]+\/(.+)$/i,
+  );
+  if (rawGhMatch) {
+    return `gh://${rawGhMatch[1].toLowerCase()}/${rawGhMatch[2].toLowerCase()}/${rawGhMatch[3].replace(/\/+$/, '').toLowerCase()}`;
+  }
+  try {
+    const parsed = new URL(u);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const p = decodeURIComponent(parsed.pathname).replace(/\/+$/, '').toLowerCase();
+    const qs = parsed.searchParams.toString();
+    return `${host}${p}${qs ? `?${qs}` : ''}`;
+  } catch {
+    return u.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+/** CMS JSON/XML 接口强归一化：忽略协议、www.、/from/xxx、/at/json、?ac=list 等纯过滤参数 */
+function normalizeCmsEndpoint(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const port = u.port && u.port !== '80' && u.port !== '443' ? `:${u.port}` : '';
+    const pathname = u.pathname
+      .toLowerCase()
+      .replace(/\/from\/[^/]+/g, '')
+      .replace(/\/at\/[^/]+/g, '')
+      .replace(/\/+$/, '');
+    // 移除常见无语义参数 ac=list / ac=videolist
+    const keepParams: string[] = [];
+    for (const [k, v] of u.searchParams.entries()) {
+      const kl = k.toLowerCase();
+      if (kl === 'ac' && (v === 'list' || v === 'videolist' || v === 'detail')) continue;
+      keepParams.push(`${kl}=${v}`);
+    }
+    keepParams.sort();
+    return `${host}${port}${pathname}${keepParams.length > 0 ? `?${keepParams.join('&')}` : ''}`;
+  } catch {
+    return normalizeEndpointKey(trimmed);
+  }
+}
+
+function tryDecodeBase64Json(raw: string): Record<string, unknown> | null {
+  const s = raw.trim();
+  if (!s || s.length > 16384 || !/^[A-Za-z0-9+/=_-]+$/.test(s)) return null;
+  if (!s.startsWith('eyJ') && !s.startsWith('ew')) return null;
+  try {
+    const decoded = Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    return tryParseLooseJson(decoded);
+  } catch {
+    return null;
+  }
+}
+
+function canonicalizeSemanticJson(obj: Record<string, unknown>): string {
+  const entries: Array<[string, unknown]> = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (JAR_EXT_NOISE_KEYS.has(k.toLowerCase())) continue;
+    if (v == null || v === '') continue;
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (!trimmed) continue;
+      entries.push([k.toLowerCase(), /^https?:\/\//i.test(trimmed) ? stripMirrorUrl(trimmed) : trimmed.toLowerCase()]);
+    } else if (Array.isArray(v)) {
+      const normArr = v
+        .map(item =>
+          typeof item === 'string' && /^https?:\/\//i.test(item.trim())
+            ? stripMirrorUrl(item)
+            : String(item ?? '').trim().toLowerCase(),
+        )
+        .filter(Boolean)
+        .sort();
+      if (normArr.length > 0) entries.push([k.toLowerCase(), normArr]);
+    } else if (typeof v === 'object') {
+      const nested = canonicalizeSemanticJson(v as Record<string, unknown>);
+      if (nested) entries.push([k.toLowerCase(), nested]);
+    } else {
+      entries.push([k.toLowerCase(), v]);
+    }
+  }
+  entries.sort((a, b) => a[0].localeCompare(b[0]));
+  return entries.length > 0 ? JSON.stringify(entries) : '';
+}
+
+function normalizeJarExt(ext: string | undefined): string {
+  const raw = (ext ?? '').trim();
+  if (!raw) return '';
+
+  // 1) Base64 编码的 JSON 或明文 JSON：剥离 token/filter/proxy/danmu 等噪音字段
+  const jsonObj = tryDecodeBase64Json(raw) ?? (raw.startsWith('{') ? tryParseLooseJson(raw) : null);
+  if (jsonObj) {
+    return canonicalizeSemanticJson(jsonObj);
+  }
+
+  // 2) $$$ 分隔的多段参数（常见于玩偶/网盘类：token$$$siteUrl$$$proxy$$$1$$$filter.json）
+  if (raw.includes('$$$')) {
+    const meaningful = raw
+      .split('$$$')
+      .map(seg => seg.trim())
+      .filter(seg => {
+        if (!seg) return false;
+        const low = seg.toLowerCase();
+        if (low === 'null' || low === '0' || low === '1' || low === 'proxy' || low === 'noproxy' || low === '弹') {
+          return false;
+        }
+        if (/token\.(?:txt|json)/i.test(low) || /127\.0\.0\.1:9978/i.test(low)) return false;
+        if (/^\.?\/[^/]*\.json$/i.test(low) || /\/(?:lib|conf|dm)\/[^/]+\.json$/i.test(low)) return false;
+        return true;
+      })
+      .map(seg => (/^https?:\/\//i.test(seg) ? stripMirrorUrl(seg) : seg.toLowerCase()));
+    return meaningful.join('|');
+  }
+
+  // 3) 单一 URL 或本机 token 路径
+  if (/127\.0\.0\.1:9978|token\.(?:txt|json)/i.test(raw)) return '';
+  if (/^https?:\/\//i.test(raw)) return stripMirrorUrl(raw);
+  return raw.toLowerCase();
+}
+
+function normalizeJarIdentity(jar: string | undefined): string {
+  if (!jar) return '';
+  const clean = jar.split(';')[0]?.trim() ?? '';
+  if (!clean) return '';
+  return stripMirrorUrl(clean);
+}
+
+function normalizeHostOnly(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl.trim());
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const port = u.port && u.port !== '80' && u.port !== '443' ? `:${u.port}` : '';
+    return `${host}${port}`;
+  } catch {
+    return normalizeEndpointKey(rawUrl);
+  }
+}
 
 export function normalizeConfigUrl(raw: string): string {
   let url = raw.trim();
@@ -176,32 +362,55 @@ function computeSiteFingerprint(site: SiteBean): string {
   if (runtime === 'catnode' && site.catNodeApi) {
     return `catnode:${site.catNodeApi.toLowerCase()}`;
   }
-  if (runtime === 'cms-json' || runtime === 'cms-xml' || runtime === 'remote-http') {
-    return `${runtime}:${normalizeEndpointKey(site.api)}`;
+  if (runtime === 'cms-json' || runtime === 'cms-xml') {
+    return `${runtime}:${normalizeCmsEndpoint(site.api)}`;
+  }
+  if (runtime === 'remote-http') {
+    return `remote-http:${stripMirrorUrl(site.api)}`;
   }
   if (runtime === 'xbpq') {
-    const home = extractXbpqHomeUrl(site.ext);
+    const extRaw = (site.ext ?? '').trim();
+    const home = extractXbpqHomeUrl(extRaw);
     if (home) {
-      return `xbpq:${normalizeEndpointKey(home)}`;
+      return `xbpq:host:${normalizeHostOnly(home)}`;
     }
-    const extHash = crypto.createHash('md5').update(site.ext ?? site.key).digest('hex').slice(0, 12);
+    if (/^https?:\/\//i.test(extRaw)) {
+      return `xbpq:url:${stripMirrorUrl(extRaw)}`;
+    }
+    const extHash = crypto.createHash('md5').update(extRaw || site.key).digest('hex').slice(0, 12);
     return `xbpq:${extHash}`;
   }
   if (runtime === 'python') {
-    return `python:${normalizeEndpointKey(site.api)}`;
+    const extNorm = normalizeJarExt(site.ext);
+    return `python:${stripMirrorUrl(site.api)}${extNorm ? `:${extNorm}` : ''}`;
   }
   if (runtime === 'drpy-js') {
+    const apiNorm = stripMirrorUrl(site.api);
     const extRaw = (site.ext ?? '').trim();
-    const extKey = /^https?:\/\//i.test(extRaw)
-      ? normalizeEndpointKey(extRaw)
-      : extRaw
-        ? crypto.createHash('md5').update(extRaw).digest('hex').slice(0, 12)
-        : '';
-    return `drpy-js:${normalizeEndpointKey(site.api)}:${extKey}`;
+    if (/^https?:\/\//i.test(extRaw)) {
+      const extNorm = stripMirrorUrl(extRaw);
+      // 通用 drpy2.min.js 壳子跨镜像加载同一份规则脚本时，忽略壳子地址差异直接去重
+      if (GENERIC_DRPY_LOADER_RE.test(site.api)) {
+        return `drpy-js:ext:${extNorm}`;
+      }
+      return `drpy-js:${apiNorm}:${extNorm}`;
+    }
+    const extClean = normalizeJarExt(extRaw);
+    const extKey = extClean
+      ? crypto.createHash('md5').update(extClean).digest('hex').slice(0, 12)
+      : '';
+    return `drpy-js:${apiNorm}:${extKey}`;
   }
   if (runtime === 'android-jar') {
-    const extNorm = (site.ext ?? '').trim().toLowerCase().slice(0, 200);
-    return `jar:${site.api.trim().toLowerCase()}:${extNorm}`;
+    const apiNorm = site.api.trim().toLowerCase();
+    const extNorm = normalizeJarExt(site.ext);
+    const jarNorm = normalizeJarIdentity(site.jar);
+    // 保留 jar 标识避免盲删不同 jar 包里唯一能用的实现；同 jar 包内不同 token/filter/代理变体直接硬去重
+    const extDigest =
+      extNorm.length > 160
+        ? crypto.createHash('md5').update(extNorm).digest('hex').slice(0, 16)
+        : extNorm;
+    return `jar:${apiNorm}:${jarNorm}:${extDigest}`;
   }
   return `other:${site.type}:${site.api.trim().toLowerCase()}:${site.key.toLowerCase()}`;
 }
@@ -326,6 +535,19 @@ function deduplicateAndMergeSites(
             fingerprint: fp,
             fromSubscriptions: mergedSubs,
           });
+        } else if (
+          existing.runtime === 'cms-json' &&
+          rawSite.runtime === 'cms-json' &&
+          /\/from\/[^/]+/i.test(existing.api) &&
+          !/\/from\/[^/]+/i.test(rawSite.api)
+        ) {
+          // 同一个 JSON 采集站优先保留不带 /from/ 单线路限制的全线路地址
+          byFingerprint.set(fp, {
+            ...rawSite,
+            key: existing.key,
+            fingerprint: fp,
+            fromSubscriptions: mergedSubs,
+          });
         } else {
           existing.fromSubscriptions = mergedSubs;
         }
@@ -384,13 +606,22 @@ class ConfigService {
       if (!fs.existsSync(UNIFIED_FILE)) return;
       const raw = fs.readFileSync(UNIFIED_FILE, 'utf8');
       const data = JSON.parse(raw) as Partial<UnifiedPoolDiskFile>;
-      let migrated = false;
+      const schemaVer = Number(data.schemaVersion ?? 1) || 1;
+      const needsFingerprintUpgrade = schemaVer < UNIFIED_SCHEMA_VERSION;
+      let migrated = needsFingerprintUpgrade;
       if (data.bySubscription && typeof data.bySubscription === 'object') {
         for (const [id, payload] of Object.entries(data.bySubscription)) {
           if (payload && Array.isArray(payload.sites)) {
             const sites = payload.sites.map(s => {
               const next = this.migrateCachedSite(s);
               if (next !== s) migrated = true;
+              if (needsFingerprintUpgrade) {
+                const nextFp = computeSiteFingerprint(next);
+                if (nextFp !== next.fingerprint) {
+                  migrated = true;
+                  return { ...next, fingerprint: nextFp };
+                }
+              }
               return next;
             });
             this.bySubscription.set(id, { ...payload, sites });
@@ -398,13 +629,52 @@ class ConfigService {
         }
       }
       if (Array.isArray(data.unifiedSites) && data.unifiedSites.length > 0) {
-        this.sites = data.unifiedSites.map(s => {
-          const next = this.migrateCachedSite(s);
-          if (next !== s) migrated = true;
-          return next;
-        });
+        if (needsFingerprintUpgrade) {
+          // Schema v2 升级：按新指纹无损重算去重，保留既有站点 key 避免历史与偏好失效
+          const beforeCount = data.unifiedSites.length;
+          const baseRemoved = Number(data.dedupRemovedCount ?? 0) || 0;
+          const byFp = new Map<string, SiteBean>();
+          for (const rawS of data.unifiedSites) {
+            const s = this.migrateCachedSite(rawS);
+            const fp = computeSiteFingerprint(s);
+            const prev = byFp.get(fp);
+            if (!prev) {
+              byFp.set(fp, { ...s, fingerprint: fp });
+            } else {
+              const mergedSubs = Array.from(
+                new Set([...(prev.fromSubscriptions ?? []), ...(s.fromSubscriptions ?? [])]),
+              );
+              const preferNew =
+                (!isSiteExecutable(prev) && isSiteExecutable(s)) ||
+                (prev.runtime === 'cms-json' &&
+                  s.runtime === 'cms-json' &&
+                  /\/from\/[^/]+/i.test(prev.api) &&
+                  !/\/from\/[^/]+/i.test(s.api));
+              byFp.set(
+                fp,
+                preferNew
+                  ? { ...s, key: prev.key, fingerprint: fp, fromSubscriptions: mergedSubs }
+                  : { ...prev, fromSubscriptions: mergedSubs },
+              );
+            }
+          }
+          this.sites = [...byFp.values()];
+          const extraRemoved = Math.max(0, beforeCount - this.sites.length);
+          this.dedupRemovedCount = baseRemoved + extraRemoved;
+          if (extraRemoved > 0) {
+            console.log(
+              `[config] 指纹 v2 升级去重：${beforeCount} -> ${this.sites.length} 站（新增合并 ${extraRemoved} 条重复）`,
+            );
+          }
+        } else {
+          this.sites = data.unifiedSites.map(s => {
+            const next = this.migrateCachedSite(s);
+            if (next !== s) migrated = true;
+            return next;
+          });
+          this.dedupRemovedCount = Number(data.dedupRemovedCount ?? 0) || 0;
+        }
         this.parses = Array.isArray(data.unifiedParses) ? data.unifiedParses : [];
-        this.dedupRemovedCount = Number(data.dedupRemovedCount ?? 0) || 0;
         this.loadedAt = typeof data.updatedAt === 'number' ? data.updatedAt : null;
         this.recomputeSourceType();
         if (migrated) {
@@ -420,7 +690,7 @@ class ConfigService {
     try {
       fs.mkdirSync(store.dataDir, { recursive: true });
       const payload: UnifiedPoolDiskFile = {
-        schemaVersion: 1,
+        schemaVersion: UNIFIED_SCHEMA_VERSION,
         updatedAt: this.loadedAt ?? Date.now(),
         bySubscription: Object.fromEntries(this.bySubscription.entries()),
         unifiedSites: this.sites,
@@ -527,13 +797,44 @@ class ConfigService {
     return this.sites.find(s => s.key === key);
   }
 
-  getSnapshot(): ConfigSnapshot {
+  /** 轻量配置摘要（<1KB，不含数千站明细），供首页 / 导航栏 / 详情页秒级加载 */
+  getSummary(): ConfigSummary {
     const state = store.getState();
     const prefs = store.getSitePrefs();
+    const disabled = new Set(prefs.disabledKeys);
+    let executableSiteCount = 0;
+    let enabledSiteCount = 0;
+    for (const s of this.sites) {
+      if (isSiteExecutable(s)) {
+        executableSiteCount += 1;
+        if (!disabled.has(s.key)) {
+          enabledSiteCount += 1;
+        }
+      }
+    }
     return {
       apiUrl: state.apiUrl,
       currentSiteKey: state.currentSiteKey,
-      sites: this.getSites(),
+      totalSiteCount: this.sites.length,
+      executableSiteCount,
+      enabledSiteCount,
+      pinnedSiteKeys: prefs.pinnedKeys,
+      catNodeRunning: catNodeRuntime.isRunning,
+      catNodeConfigCenterPath: catNodeRuntime.isRunning ? '/website' : null,
+      loadedAt: this.loadedAt,
+      sourceType: this.sourceType,
+    };
+  }
+
+  getSnapshot(): ConfigSnapshot {
+    const state = store.getState();
+    const prefs = store.getSitePrefs();
+    // 剔除前端永不使用的爬虫原始 ext 字段（3000+ 站约 1.6MB），大幅压缩 /api/config 传输与解析体积
+    const clientSites = this.getSites().map(({ ext: _ext, ...rest }) => rest);
+    return {
+      apiUrl: state.apiUrl,
+      currentSiteKey: state.currentSiteKey,
+      sites: clientSites,
       parses: this.parses,
       disabledSiteKeys: prefs.disabledKeys,
       pinnedSiteKeys: prefs.pinnedKeys,

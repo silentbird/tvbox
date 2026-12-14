@@ -168,10 +168,7 @@ class TmdbScanJobService {
       store.addSearchHistory(keyword);
     }
 
-    const defaultTier: SearchTier =
-      params.mode === 'jar'
-        ? 'full'
-        : requestedTier ?? (store.getSiteSearchPolicy().curatedFirst ? 'curated' : 'full');
+    const defaultTier: SearchTier = 'full';
 
     const job: ScanJobInternal = {
       workKey,
