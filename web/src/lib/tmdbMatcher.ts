@@ -1,4 +1,15 @@
 import type { TMDBEpisode, TMDBMediaType, VodMetadata, VodPlayItem } from './types';
+import {
+  formatTmdbEpisodeTitle,
+  isAmbiguousMixedVariety,
+  mixedVarietyRefs,
+  resolveEpisodeByRef,
+  type EpisodeRefString,
+} from '../../server/shared/episodes';
+
+export { isAmbiguousMixedVariety, mixedVarietyRefs };
+
+export { formatTmdbEpisodeTitle, resolveEpisodeByRef, type EpisodeRefString };
 
 const CN_DIGITS: Record<string, number> = {
   一: 1,
@@ -170,28 +181,8 @@ export function containsKeyword(vodName: string, query: string): boolean {
 
 // MARK: - EpisodeRef & EpisodeMatcher (完整对应 iOS EpisodeMatcher.swift + 强化网盘日期综艺匹配)
 
-export type EpisodeRefString = string; // "E5" | "S0E12" | "none"
-
-export function resolveEpisodeByRef(
-  metadata: VodMetadata | null,
-  ref: EpisodeRefString | null | undefined,
-): TMDBEpisode | null {
-  if (!metadata || !ref) return null;
-  const upper = ref.toUpperCase();
-  if (upper === 'NONE') return null;
-  if (upper.startsWith('S0E')) {
-    const n = Number.parseInt(upper.slice(3), 10);
-    return Number.isFinite(n) ? metadata.specials.find(e => e.number === n) ?? null : null;
-  }
-  if (upper.startsWith('E')) {
-    const n = Number.parseInt(upper.slice(1), 10);
-    return Number.isFinite(n) ? metadata.episodes.find(e => e.number === n) ?? null : null;
-  }
-  return null;
-}
-
 const EXTRA_KEYWORD_RE =
-  /还有加更|加更|彩蛋|先导|花絮|纯享|特辑|特别篇|超前|未播|衍生|陪看|抢先|抢鲜|番外|回顾|直播|母带|送机|首映|加码|沉浸|尝鲜|vlog/i;
+  /还有加更|加更|彩蛋|先导|花絮|纯享|特辑|特别篇|超前|未播|衍生|陪看|抢先|抢鲜|番外|回顾|直播|路透|母带|送机|首映|加码|沉浸|尝鲜|vlog/i;
 const SUB_PART_RE =
   /(?:^|[\s._·\-:：]|第\s*[0-9一二三四五六七八九十]+\s*[期集话話])([上中下])(?=$|[\s._·\-:：])/;
 const STRICT_EXTRA_TAGS = [
@@ -381,8 +372,12 @@ export function varietyKey(name: string): {
   let title = cleanEpisodeName(name);
   let airDate: string | null = null;
   const dateMatch =
-    title.match(/(?<![0-9])(20\d{2})[._/-](0?[1-9]|1[0-2])[._/-](0?[1-9]|[12]\d|3[01])(?!\d)/) ??
-    title.match(/(?<![0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)/);
+    title.match(
+      /(?:第\s*)?(?<![0-9])(20\d{2})[._/-](0?[1-9]|1[0-2])[._/-](0?[1-9]|[12]\d|3[01])(?!\d)(?:\s*期)?/,
+    ) ??
+    title.match(
+      /(?:第\s*)?(?<![0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)(?:\s*期)?/,
+    );
   if (dateMatch) {
     airDate = `${dateMatch[1]}-${dateMatch[2].padStart(2, '0')}-${dateMatch[3].padStart(2, '0')}`;
     title = title
@@ -773,6 +768,9 @@ export function matchEpisodesBatch(
   metadata: VodMetadata | null,
 ): Array<TMDBEpisode | null> {
   if (!metadata) return episodeNames.map(() => null);
+  const mixedRefs = mixedVarietyRefs(episodeNames, metadata);
+  if (mixedRefs) return mixedRefs.map(ref => resolveEpisodeByRef(metadata, ref));
+  if (isAmbiguousMixedVariety(episodeNames, metadata)) return episodeNames.map(() => null);
   const byOrder = shouldNumberByOrder(episodeNames);
   return episodeNames.map((name, idx) =>
     resolveEpisodeByRef(metadata, matchEpisodeRef(name, idx, byOrder, metadata)),
@@ -797,25 +795,6 @@ export function formatEpisodeCardTitle(
     }
   }
   return cleanedName;
-}
-
-/** 仅基于 TMDB 分集元数据格式化标题（不依赖原站集名，无源占位卡片也能一致展示） */
-export function formatTmdbEpisodeTitle(
-  tmdbEp: TMDBEpisode,
-  isSpecial: boolean,
-): string {
-  const raw = (tmdbEp.name ?? '').replace(/^第\s*\d+\s*季\s*/, '').trim();
-  if (isSpecial) {
-    return raw || `特别篇 ${tmdbEp.number}`;
-  }
-  if (!raw) {
-    return `第 ${tmdbEp.number} 集`;
-  }
-  // 综艺/自带「第X期/集/话」或「E01」前缀的标题直接展示
-  if (/^(?:第\s*\d+\s*[期集话話]|E\d{1,3}\b)/i.test(raw)) {
-    return raw;
-  }
-  return `E${String(tmdbEp.number).padStart(2, '0')} · ${raw}`;
 }
 
 export interface CanonicalEpisodeCandidate {
@@ -894,7 +873,12 @@ export function groupEpisodesByTmdb(
     return empty;
   }
 
-  const byOrder = shouldNumberByOrder(episodes.map(e => e.name));
+  const names = episodes.map(e => e.name);
+  const byOrder = shouldNumberByOrder(names);
+  const mixedRefs = mixedVarietyRefs(names, metadata);
+  if (!mixedRefs && isAmbiguousMixedVariety(names, metadata)) {
+    return empty;
+  }
   const candidatesByRef = new Map<string, CanonicalEpisodeCandidate[]>();
   const overflowByNum = new Map<number, CanonicalEpisodeCandidate[]>();
   let unmatchedCleanCount = 0;
@@ -912,6 +896,9 @@ export function groupEpisodesByTmdb(
       confidence = 4;
       specificity = 100;
       isManual = true;
+    } else if (mixedRefs) {
+      rawRef = mixedRefs[idx];
+      confidence = 2;
     } else if (!seasonMismatch) {
       const ruleHit = matchEpisodeRefDetailed(ep.name, idx, byOrder, metadata);
       if (ruleHit) {

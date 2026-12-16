@@ -68,8 +68,10 @@ import {
   extractEpisodeNumber,
   extractOverflowEpisodeNumber,
   groupEpisodesByTmdb,
+  isAmbiguousMixedVariety,
   isEpisodeSeasonMismatch,
   matchEpisodeRef,
+  mixedVarietyRefs,
   shouldNumberByOrder,
 } from '../lib/tmdbMatcher';
 import { computeTvSeasonSchedule, getEpisodeUpcomingMeta } from '../lib/tvSchedule';
@@ -77,6 +79,7 @@ import {
   buildRankContext,
   compareRankedSources,
   evaluateSourceRank,
+  findMgtvVideo,
   type RankedFlag,
   type SourceRankMeta,
 } from '../lib/sourceRanking';
@@ -845,49 +848,6 @@ export function PlayPage() {
     }
   }, [detailData?.history, sourceIdx, epIdx, currentSourceFlag, currentEpisodeName]);
 
-  useEffect(() => {
-    const flushOnLeave = () => {
-      if (info && currentSourceFlag && currentEpisodeName && currentProgressRef.current > 3) {
-        const payload = {
-          siteKey: decodedSiteKey,
-          siteName,
-          vodId: info.vod_id,
-          vodName: tmdbMeta?.title || info.vod_name,
-          vodPic: tmdbMeta?.posterPath
-            ? `${(tmdbMeta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${tmdbMeta.posterPath}`
-            : info.vod_pic,
-          sourceIndex: sourceIdx,
-          episodeIndex: epIdx,
-          playFlag: currentSourceFlag,
-          episodeName: currentEpisodeName,
-          progress: currentProgressRef.current,
-          duration: knownDurationRef.current,
-          ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
-        };
-        navigator.sendBeacon?.(
-          '/api/history',
-          new Blob([JSON.stringify(payload)], { type: 'application/json' }),
-        );
-      }
-    };
-    window.addEventListener('pagehide', flushOnLeave);
-    return () => {
-      window.removeEventListener('pagehide', flushOnLeave);
-    };
-  }, [
-    info,
-    tmdbMeta,
-    tmdbType,
-    tmdbId,
-    tmdbSeason,
-    decodedSiteKey,
-    siteName,
-    sourceIdx,
-    epIdx,
-    currentSourceFlag,
-    currentEpisodeName,
-  ]);
-
   // 解析当前剧集的直链地址（纯前端直连播放，严禁服务端拉流代理、转码与探测）
   useEffect(() => {
     if (!currentSourceFlag || !currentEpisodeUrl) {
@@ -1160,57 +1120,6 @@ export function PlayPage() {
     ],
   );
 
-  const handleProgress = useCallback(
-    (time: number, duration: number) => {
-      const effectiveTime = time;
-      const effectiveDuration = Math.max(duration > 0 ? duration : 0, knownDurationRef.current);
-
-      currentProgressRef.current = effectiveTime;
-      if (effectiveDuration > 0) {
-        knownDurationRef.current = effectiveDuration;
-      }
-
-      if (!info || !currentSourceFlag || !currentEpisodeName) return;
-      void api
-        .saveHistory({
-          siteKey: decodedSiteKey,
-          siteName,
-          vodId: info.vod_id,
-          vodName: tmdbMeta?.title || info.vod_name,
-          vodPic: tmdbMeta?.posterPath
-            ? `${(tmdbMeta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${tmdbMeta.posterPath}`
-            : info.vod_pic,
-          sourceIndex: sourceIdx,
-          episodeIndex: epIdx,
-          playFlag: currentSourceFlag,
-          episodeName: currentEpisodeName,
-          progress: effectiveTime,
-          duration: effectiveDuration,
-          ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
-        })
-        .then(() => {
-          void queryClient.invalidateQueries({ queryKey: ['history'] });
-        })
-        .catch(() => {
-          // ignore
-        });
-    },
-    [
-      info,
-      tmdbMeta,
-      tmdbType,
-      tmdbId,
-      tmdbSeason,
-      currentSourceFlag,
-      currentEpisodeName,
-      decodedSiteKey,
-      siteName,
-      sourceIdx,
-      epIdx,
-      queryClient,
-    ],
-  );
-
   // TMDB 分集匹配与规范分组（TMDB 为主，原站填充；同一集多条源收入本集线路切换）
   const episodeGroupKey =
     info && tmdbMeta
@@ -1236,6 +1145,7 @@ export function PlayPage() {
     if (!tmdbMeta || tmdbMeta.mediaType !== 'tv' || !currentSource || !episodeGroupKey) return null;
     const names = currentSource.episodes.map(e => e.name);
     if (names.length <= 1) return null;
+    if (mixedVarietyRefs(names, tmdbMeta) || isAmbiguousMixedVariety(names, tmdbMeta)) return null;
     const overrides = epOverridesRes?.overrides ?? {};
     const byOrder = shouldNumberByOrder(names);
     const pending = names.filter(
@@ -1318,6 +1228,86 @@ export function PlayPage() {
   const currentCanonical = tmdbGrouping.isTmdbCanonical
     ? (tmdbGrouping.byEpisodeIndex.get(epIdx) ?? null)
     : null;
+
+  const historyEpisode = useMemo(() => {
+    if (!info || !currentSourceFlag || !currentEpisodeName) return null;
+    return {
+      siteKey: decodedSiteKey,
+      siteName,
+      vodId: info.vod_id,
+      vodName: tmdbMeta?.title || info.vod_name,
+      vodPic: tmdbMeta?.posterPath
+        ? `${(tmdbMeta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${tmdbMeta.posterPath}`
+        : info.vod_pic,
+      sourceIndex: sourceIdx,
+      episodeIndex: epIdx,
+      playFlag: currentSourceFlag,
+      episodeName: currentEpisodeName,
+      episodeTitle: currentCanonical?.title,
+      ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
+    };
+  }, [
+    info,
+    tmdbMeta,
+    tmdbType,
+    tmdbId,
+    tmdbSeason,
+    decodedSiteKey,
+    siteName,
+    sourceIdx,
+    epIdx,
+    currentSourceFlag,
+    currentEpisodeName,
+    currentCanonical?.title,
+  ]);
+
+  useEffect(() => {
+    const flushOnLeave = () => {
+      if (historyEpisode && currentProgressRef.current > 3) {
+        const payload = {
+          ...historyEpisode,
+          progress: currentProgressRef.current,
+          duration: knownDurationRef.current,
+        };
+        navigator.sendBeacon?.(
+          '/api/history',
+          new Blob([JSON.stringify(payload)], { type: 'application/json' }),
+        );
+      }
+    };
+    window.addEventListener('pagehide', flushOnLeave);
+    return () => {
+      window.removeEventListener('pagehide', flushOnLeave);
+    };
+  }, [historyEpisode]);
+
+  const handleProgress = useCallback(
+    (time: number, duration: number) => {
+      const effectiveTime = time;
+      const effectiveDuration = Math.max(duration > 0 ? duration : 0, knownDurationRef.current);
+
+      currentProgressRef.current = effectiveTime;
+      if (effectiveDuration > 0) {
+        knownDurationRef.current = effectiveDuration;
+      }
+
+      if (!historyEpisode) return;
+      void api
+        .saveHistory({
+          ...historyEpisode,
+          progress: effectiveTime,
+          duration: effectiveDuration,
+        })
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: ['history'] });
+        })
+        .catch(() => {
+          // ignore
+        });
+    },
+    [historyEpisode, queryClient],
+  );
+
   const activePlayableIdx = currentCanonical
     ? tmdbGrouping.playableItems.findIndex(item => item.ref === currentCanonical.ref)
     : -1;
@@ -1965,6 +1955,9 @@ export function PlayPage() {
       : '正在播放',
   );
   const currentMatchedTmdbEp = currentCanonical?.tmdbEp ?? null;
+  const mgtvVideo = info && currentSource && currentMatchedTmdbEp?.name?.includes('期')
+    ? findMgtvVideo(info.sources, currentSource, epIdx)
+    : undefined;
   const currentDanmakuBinding = danmakuSettings.bindings?.[skipKey] ?? null;
 
   const runAutoDanmaku = useCallback(
@@ -1994,6 +1987,7 @@ export function PlayPage() {
           title: info.vod_name,
           episode: currentEpisodeName,
           episodeTitle: currentMatchedTmdbEp?.name,
+          mgtvVideo,
           tmdbTitle: tmdbMeta?.title,
           originalTitle: tmdbMeta?.originalTitle,
           year: tmdbMeta?.releaseDate?.slice(0, 4) || info.vod_year,
@@ -2037,6 +2031,7 @@ export function PlayPage() {
       tmdbType,
       tmdbSeason,
       currentMatchedTmdbEp?.name,
+      mgtvVideo,
       currentMatchedTmdbEp?.number,
       currentSource?.episodes.length,
       skipKey,
@@ -2065,7 +2060,7 @@ export function PlayPage() {
       setDanmakuSourceLabel(`${cand.animeTitle} · ${cand.episodeTitle}（${cand.providerLabel}）`);
       setActiveDanmakuCandidateId(cand.id);
       setDanmakuNotice(null);
-      if (lockShow && skipKey) {
+      if (lockShow && skipKey && cand.animeId) {
         await api.setDanmakuBinding(skipKey, {
           providerId: cand.providerId,
           providerLabel: cand.providerLabel,

@@ -50,6 +50,7 @@ export interface DanmakuCandidate {
 
 export interface DanmakuAutoMatchInput {
   title: string;
+  mgtvVideo?: string;
   episode?: string;
   episodeTitle?: string;
   tmdbTitle?: string;
@@ -1208,6 +1209,33 @@ class DanmakuService {
     }
   }
 
+  // CatNode 可按芒果单集页面检索。核对完整前缀，区分正片和同一期的衍生节目。
+  private async matchMgtvPage(
+    provider: ResolvedProvider,
+    target: ParsedTarget,
+    video?: string,
+  ): Promise<DanmakuCandidate[]> {
+    if (provider.id !== 'catnode' || !video || !/^\d{1,12}\/\d{1,12}$/.test(video)) return [];
+    const label = getEpisodeMetaSegment(target.episodeTitle).replace(/^第\s*\d+\s*季\s*/, '');
+    if (!/第\s*\d+\s*期/.test(label)) return [];
+    const page = `https://www.mgtv.com/b/${video}.html`;
+    const results = await this.searchOnProvider(provider, page);
+    for (const anime of results) {
+      if (anime.animeTitle !== page) continue;
+      for (const ep of anime.episodes) {
+        const head = getEpisodeMetaSegment(ep.episodeTitle.replace(/^【imgo】\s*/i, ''));
+        const title = target.searchKeywords.find(t => normalizeForMatch(t + label) === normalizeForMatch(head));
+        if (!title) continue;
+        // 单集页面没有可跨集绑定的作品 ID。
+        return [scoreCandidate(
+          { ...anime, animeId: '', animeTitle: title, typeDescription: '综艺' },
+          ep, target, 300, ['芒果TV单集页面'],
+        )];
+      }
+    }
+    return [];
+  }
+
   private async tryStructuredMatchOnProvider(
     provider: ResolvedProvider,
     target: ParsedTarget,
@@ -1463,8 +1491,15 @@ class DanmakuService {
     }
 
     const candidateMap = new Map<string, DanmakuCandidate>();
+    const hasIssueNumber = /第\s*\d+\s*期/.test(target.episodeTitle || target.rawEpisode);
     const addCandidates = (list: DanmakuCandidate[]) => {
       for (const c of list) {
+        // 期号相同不能抵消作品类型或年份冲突。用户手动绑定的作品仍优先沿用。
+        if (hasIssueNumber && !c.fromBinding) {
+          if (/电视剧|電視劇|电影|電影/.test(`${c.typeDescription ?? ''} ${c.animeTitle}`)) continue;
+          const year = extractYear(c.animeTitle);
+          if (target.year && year && Math.abs(target.year - year) >= 2) continue;
+        }
         const prev = candidateMap.get(c.id);
         if (!prev || c.rawScore > prev.rawScore) {
           candidateMap.set(c.id, c);
@@ -1509,10 +1544,12 @@ class DanmakuService {
 
       try {
         // 并行调用结构化 match + 主关键词 search/episodes
-        const [matchCands, primaryAnimes] = await Promise.all([
+        const [matchCands, primaryAnimes, pageCands] = await Promise.all([
           this.tryStructuredMatchOnProvider(provider, target),
           this.searchOnProvider(provider, target.searchKeywords[0]).catch(() => [] as DanmakuSearchAnime[]),
+          hasStrongBindingHit ? [] : this.matchMgtvPage(provider, target, input.mgtvVideo).catch(() => []),
         ]);
+        addCandidates(pageCands);
         addCandidates(matchCands);
 
         let animes = primaryAnimes;

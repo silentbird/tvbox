@@ -3,7 +3,13 @@ import {
   makeRouteProbeKey,
   type HlsProbeResult,
 } from './clientHlsProbe';
-import { isEpisodeSeasonMismatch, matchEpisodeRef, shouldNumberByOrder } from './tmdbMatcher';
+import {
+  isAmbiguousMixedVariety,
+  isEpisodeSeasonMismatch,
+  matchEpisodeRef,
+  mixedVarietyRefs,
+  shouldNumberByOrder,
+} from './tmdbMatcher';
 import type { SiteHealthRecord, TMDBMediaType, VodInfo, VodMetadata, VodPlaySource } from './types';
 
 export type SourceSortMode = 'balanced' | 'direct' | 'pan' | 'quality' | 'episodes';
@@ -59,6 +65,8 @@ export interface CompletenessInfo {
   isComplete: boolean;
   /** 简短展示标签，例如 "全12集" / "10/12集" */
   label: string | null;
+  /** 是否确实命中了 TMDB 正片编号（区别于未对齐仅按条数兜底的路透/杂项线路） */
+  tmdbMatched?: boolean;
 }
 
 export interface RankedFlag {
@@ -133,7 +141,7 @@ const NON_VIDEO_SITE_KEY_RE =
 
 const AD_WARNING_RE = /有广|勿信广告|不要信广告|切勿相信|澳门|博彩/;
 const EXTRA_FLAG_RE = /花絮|预告|彩蛋|特辑|片花/;
-const TRAILER_ONLY_RE = /预告片?|花絮|彩蛋|纯享|先导片?|特辑|幕后|vlog|陪看|抢先看|片花|宣传片|解说|主题曲|片尾曲|插曲|\b(pv|mv|cm|ncop|nced)\b/i;
+const TRAILER_ONLY_RE = /预告片?|花絮|彩蛋|纯享|先导片?|特辑|幕后|路透|直播回放|vlog|陪看|抢先看|片花|宣传片|解说|主题曲|片尾曲|插曲|\b(pv|mv|cm|ncop|nced)\b/i;
 
 export function isNonVideoSite(siteKey: string, siteName: string): boolean {
   return NON_VIDEO_SITE_NAME_RE.test(siteName) || NON_VIDEO_SITE_KEY_RE.test(siteKey);
@@ -215,6 +223,27 @@ function tryDecodeBase64Snippet(raw: string): string {
     return decoded.slice(0, 512);
   } catch {
     return '';
+  }
+}
+
+// 同一片源的直连线路可能只有播放 ID，芒果线路则保留了对应的节目页。
+export function findMgtvVideo(sources: VodPlaySource[], current: VodPlaySource, idx: number): string | undefined {
+  for (const source of sources) {
+    const ep = source.episodes[idx];
+    if (!ep || ep.name !== current.episodes[idx]?.name) continue;
+    let url = ep.url;
+    const decoded = tryDecodeBase64Snippet(url);
+    if (decoded) {
+      try {
+        const data = JSON.parse(decoded);
+        if (data.vodPlayFrom !== 'mgtv') continue;
+        url = data.playUrl;
+      } catch {
+        continue;
+      }
+    }
+    const match = /^https?:\/\/www\.mgtv\.com\/b\/(\d+\/\d+)\.html(?:[?#]|$)/i.exec(url);
+    if (match) return match[1];
   }
 }
 
@@ -536,18 +565,37 @@ function detectCompleteness(source: VodPlaySource, ctx: RankContext): Completene
   let matchedRegularCount = 0;
   let seasonMismatchCount = 0;
   if (ctx.metadata && (ctx.metadata.episodes.length > 0 || ctx.metadata.specials.length > 0)) {
-    const regularSet = new Set<string>();
-    for (let i = 0; i < names.length; i += 1) {
-      if (isEpisodeSeasonMismatch(names[i], ctx.metadata)) {
-        seasonMismatchCount += 1;
-        continue;
+    const mixedRefs = mixedVarietyRefs(names, ctx.metadata);
+    if (mixedRefs) {
+      const regularSet = new Set<string>();
+      for (const ref of mixedRefs) {
+        if (ref.startsWith('E')) {
+          regularSet.add(ref);
+        }
       }
-      const ref = matchEpisodeRef(names[i], i, byOrder, ctx.metadata);
-      if (ref && ref.startsWith('E')) {
-        regularSet.add(ref);
+      matchedRegularCount = regularSet.size;
+    } else if (isAmbiguousMixedVariety(names, ctx.metadata)) {
+      return {
+        score: 0,
+        covered: 0,
+        expected: expected && expected > 0 ? expected : null,
+        isComplete: false,
+        label: `纯数字混排 · ${rawCount}条`,
+      };
+    } else {
+      const regularSet = new Set<string>();
+      for (let i = 0; i < names.length; i += 1) {
+        if (isEpisodeSeasonMismatch(names[i], ctx.metadata)) {
+          seasonMismatchCount += 1;
+          continue;
+        }
+        const ref = matchEpisodeRef(names[i], i, byOrder, ctx.metadata);
+        if (ref && ref.startsWith('E')) {
+          regularSet.add(ref);
+        }
       }
+      matchedRegularCount = regularSet.size;
     }
-    matchedRegularCount = regularSet.size;
   }
 
   const nonExtraCount = eps.filter(
@@ -573,6 +621,7 @@ function detectCompleteness(source: VodPlaySource, ctx: RankContext): Completene
           ? nonExtraCount
           : rawCount;
 
+  const tmdbMatched = matchedRegularCount > 0;
   if (expected && expected > 0) {
     const capped = Math.min(covered, expected);
     const isComplete = capped >= expected;
@@ -583,6 +632,7 @@ function detectCompleteness(source: VodPlaySource, ctx: RankContext): Completene
       expected,
       isComplete,
       label,
+      tmdbMatched,
     };
   }
 
@@ -592,6 +642,7 @@ function detectCompleteness(source: VodPlaySource, ctx: RankContext): Completene
     expected: null,
     isComplete: covered > 0,
     label: covered > 0 ? `${covered}集` : null,
+    tmdbMatched,
   };
 }
 
@@ -614,6 +665,11 @@ export function compareRankedFlags(
   const streamB = b.pan?.streamTier ?? -1;
 
   const cmpCompleteness = () => {
+    const aMatched = Boolean(a.completeness.tmdbMatched);
+    const bMatched = Boolean(b.completeness.tmdbMatched);
+    if (aMatched !== bMatched) {
+      return aMatched ? -1 : 1;
+    }
     if (a.completeness.isComplete !== b.completeness.isComplete) {
       return a.completeness.isComplete ? -1 : 1;
     }

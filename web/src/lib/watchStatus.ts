@@ -119,6 +119,8 @@ export function estimateWatchedEpisodeNumber(history: WatchHistoryItem | null): 
   if (!history) return 0;
   const name = history.episodeName || '';
   const m =
+    history.episodeTitle?.match(/^第\s*(\d{1,4})\s*[集话話期]/) ||
+    history.episodeTitle?.match(/^E(\d{1,4})\b/i) ||
     name.match(/第?\s*(\d{1,4})\s*[集话話期]/) ||
     name.match(/(?:^|[^a-z])(?:s\d{1,2}\s*)?ep?\s*(\d{1,4})(?!\d)/i);
   if (m && m[1]) {

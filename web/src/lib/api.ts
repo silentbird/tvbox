@@ -711,6 +711,7 @@ export const api = {
   },
   autoDanmaku: (opts: {
     title: string;
+    mgtvVideo?: string;
     episode?: string;
     episodeTitle?: string;
     tmdbTitle?: string;
@@ -727,6 +728,7 @@ export const api = {
     const params = new URLSearchParams({ title: opts.title });
     if (opts.episode) params.set('episode', opts.episode);
     if (opts.episodeTitle) params.set('episodeTitle', opts.episodeTitle);
+    if (opts.mgtvVideo) params.set('mgtvVideo', opts.mgtvVideo);
     if (opts.tmdbTitle) params.set('tmdbTitle', opts.tmdbTitle);
     if (opts.originalTitle) params.set('originalTitle', opts.originalTitle);
     if (opts.year) params.set('year', opts.year);

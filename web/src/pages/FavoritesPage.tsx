@@ -443,13 +443,15 @@ export function FavoritesPage() {
                     {matchedHistory && (
                       <div className="mt-2 rounded-lg border border-white/6 bg-black/25 px-2.5 py-1.5">
                         <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="truncate text-zinc-300 tabular-nums">
-                            看到 {matchedHistory.episodeName || `第 ${matchedHistory.episodeIndex + 1} 集`}
-                            {matchedHistory.duration > 0
-                              ? progressPct >= 95
-                                ? ' · 已看完'
-                                : ` · ${formatDuration(matchedHistory.progress)}`
-                              : ''}
+                          <span className="flex min-w-0 text-zinc-300 tabular-nums">
+                            <span className="truncate">
+                              看到 {matchedHistory.episodeTitle || matchedHistory.episodeName || `第 ${matchedHistory.episodeIndex + 1} 集`}
+                            </span>
+                            {matchedHistory.duration > 0 && (
+                              <span className="shrink-0 whitespace-pre">
+                                {progressPct >= 95 ? ' · 已看完' : ` · ${formatDuration(matchedHistory.progress)}`}
+                              </span>
+                            )}
                           </span>
                           <button
                             type="button"

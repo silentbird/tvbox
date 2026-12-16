@@ -45,6 +45,7 @@ import { spiderService } from '../services/spider.js';
 import { tmdbScanJobService, type ScanJobMode } from '../services/tmdbScanJob.js';
 import { store } from '../services/store.js';
 import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
+import { formatTmdbEpisodeTitle, mixedVarietyRefs, resolveEpisodeByRef } from '../shared/episodes.js';
 import { registerLiveRoutes } from './liveApi.js';
 import { getShellLatestRelease } from '../services/shellRelease.js';
 import { transcodeService, type TranscodeMode } from '../services/transcode.js';
@@ -59,6 +60,7 @@ import type {
   StoredState,
   TMDBDiscoverSortBy,
   TMDBMediaType,
+  WatchHistoryItem,
   WatchStatus,
   WatchStatusSettings,
 } from '../types.js';
@@ -235,6 +237,29 @@ function requiresProxyHeaders(headers?: Record<string, string>): boolean {
     return true;
   }
   return false;
+}
+
+// 旧记录只保存了源站编号。只读本地缓存，避免历史页逐条请求站点或改写续播进度。
+function withHistoryTitle(item: WatchHistoryItem): WatchHistoryItem {
+  if (item.episodeTitle || item.tmdbType !== 'tv' || !item.tmdbId || !item.episodeName || !/^\d+$/.test(item.episodeName)) {
+    return item;
+  }
+  const season = item.tmdbSeason ?? 1;
+  const meta = tmdbService.getCachedTvSeason(item.tmdbId, season);
+  if (!meta?.genreIds?.includes(10764) || !meta.specials?.length) return item;
+  const info = sourceStore.get('tv', item.tmdbId)?.seasons?.[String(season)]?.find(
+    src => src.siteKey === item.siteKey && src.vodInfo.vod_id === item.vodId,
+  )?.vodInfo;
+  if (!info) return item;
+  const source = item.playFlag
+    ? info.sources.find(s => s.flag === item.playFlag)
+    : info.sources[item.sourceIndex];
+  if (!source || source.episodes[item.episodeIndex]?.name !== item.episodeName) return item;
+  const key = `${item.siteKey}|${info.vod_name}|${item.tmdbId}|S${season}`;
+  const manual = store.getEpisodeOverrides(key)[item.episodeName];
+  const ref = manual ?? mixedVarietyRefs(source.episodes.map(e => e.name), meta)?.[item.episodeIndex];
+  const ep = resolveEpisodeByRef(meta, ref);
+  return ep && ref ? { ...item, episodeTitle: formatTmdbEpisodeTitle(ep, ref.startsWith('S0E')) } : item;
 }
 
 export async function registerApiRoutes(app: FastifyInstance, port: number): Promise<void> {
@@ -1278,7 +1303,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   // 观看历史
   app.get('/api/history', async () => ({
-    items: store.getWatchHistory(),
+    items: store.getWatchHistory().map(withHistoryTitle),
   }));
 
   app.post('/api/history', async (req, reply) => {
@@ -1292,6 +1317,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       episodeIndex?: number;
       playFlag?: string;
       episodeName?: string;
+      episodeTitle?: string;
       progress?: number;
       duration?: number;
       tmdbType?: TMDBMediaType;
@@ -1315,6 +1341,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       episodeIndex: Number(body.episodeIndex ?? 0),
       playFlag: body.playFlag,
       episodeName: body.episodeName,
+      episodeTitle: typeof body.episodeTitle === 'string' ? body.episodeTitle : undefined,
       progress: Number(body.progress ?? 0),
       duration: Number(body.duration ?? 0),
       ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
@@ -2202,6 +2229,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   app.get('/api/danmaku/auto', async req => {
     const query = req.query as {
       title?: string;
+      mgtvVideo?: string;
       episode?: string;
       episodeTitle?: string;
       tmdbTitle?: string;
@@ -2238,6 +2266,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     try {
       const res = await danmakuService.autoMatch({
         title,
+        mgtvVideo: query.mgtvVideo,
         episode: query.episode,
         episodeTitle: query.episodeTitle,
         tmdbTitle: query.tmdbTitle,

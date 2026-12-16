@@ -15,6 +15,11 @@ import type {
   TMDBSeason,
   VodMetadata,
 } from '../types.js';
+import {
+  isAmbiguousMixedVariety,
+  mixedVarietyRefs,
+  resolveEpisodeByRef,
+} from '../shared/episodes.js';
 import { searchDoubanPersonAliases } from './douban.js';
 import { store } from './store.js';
 
@@ -111,7 +116,7 @@ function parseOverride(value: string): { type: TMDBMediaType; id: number } | nul
 // MARK: - EpisodeMatcher (对应 iOS EpisodeMatcher.swift)
 
 const EXTRA_KEYWORD_RE =
-  /还有加更|加更|彩蛋|先导|花絮|纯享|特辑|特别篇|超前|未播|衍生|陪看|抢先|抢鲜|番外|回顾|直播|母带|送机|首映|加码|沉浸|尝鲜|vlog/i;
+  /还有加更|加更|彩蛋|先导|花絮|纯享|特辑|特别篇|超前|未播|衍生|陪看|抢先|抢鲜|番外|回顾|直播|路透|母带|送机|首映|加码|沉浸|尝鲜|vlog/i;
 const SUB_PART_RE =
   /(?:^|[\s._·\-:：]|第\s*[0-9一二三四五六七八九十]+\s*[期集话話])([上中下])(?=$|[\s._·\-:：])/;
 const STRICT_EXTRA_TAGS = [
@@ -291,8 +296,12 @@ function varietyKey(name: string): {
   let title = cleanEpisodeName(name);
   let airDate: string | null = null;
   const dateMatch =
-    title.match(/(?<![0-9])(20\d{2})[._/-](0?[1-9]|1[0-2])[._/-](0?[1-9]|[12]\d|3[01])(?!\d)/) ??
-    title.match(/(?<![0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)/);
+    title.match(
+      /(?:第\s*)?(?<![0-9])(20\d{2})[._/-](0?[1-9]|1[0-2])[._/-](0?[1-9]|[12]\d|3[01])(?!\d)(?:\s*期)?/,
+    ) ??
+    title.match(
+      /(?:第\s*)?(?<![0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)(?:\s*期)?/,
+    );
   if (dateMatch) {
     airDate = `${dateMatch[1]}-${dateMatch[2].padStart(2, '0')}-${dateMatch[3].padStart(2, '0')}`;
     title = title
@@ -586,6 +595,13 @@ export function matchEpisodesBatch(
   episodeNames: string[],
   metadata: VodMetadata,
 ): Array<TMDBEpisode | null> {
+  const mixedRefs = mixedVarietyRefs(episodeNames, metadata);
+  if (mixedRefs) {
+    return mixedRefs.map(ref => resolveEpisodeByRef(metadata, ref));
+  }
+  if (isAmbiguousMixedVariety(episodeNames, metadata)) {
+    return episodeNames.map(() => null);
+  }
   const numberByOrder = !episodeNames.some(n => /\d/.test(n));
   return episodeNames.map((name, idx) => matchEpisodeForSite(name, idx, numberByOrder, metadata));
 }
@@ -2156,9 +2172,17 @@ class TMDBService {
     }
   }
 
+  private detailKey(type: TMDBMediaType, id: number, season: number): string {
+    return `tmdb|${type}:${id}|${type === 'tv' ? season : 0}|${this.getEffectiveSettings().language}`;
+  }
+
+  getCachedTvSeason(id: number, season: number): VodMetadata | null {
+    return this.readCache(this.detailKey('tv', id, season))?.metadata ?? null;
+  }
+
   async loadById(type: TMDBMediaType, id: number, season = 1): Promise<VodMetadata | null> {
     if (!this.isConfigured()) return null;
-    const key = `tmdb|${type}:${id}|${type === 'tv' ? season : 0}|${this.getEffectiveSettings().language}`;
+    const key = this.detailKey(type, id, season);
     const cached = this.readCache(key);
     if (cached?.metadata && this.isCacheFresh(cached) && cached.metadata.alternativeTitles !== undefined) {
       return { ...cached.metadata, imageBase: this.getEffectiveSettings().imageBase };

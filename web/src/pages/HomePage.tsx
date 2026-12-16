@@ -96,10 +96,10 @@ export function HomePage() {
     initialDataUpdatedAt: cachedConfig?.savedAt,
   });
 
-  const cachedHistory = readSwrCache<{ items: WatchHistoryItem[] }>('home:history');
+  const cachedHistory = readSwrCache<{ items: WatchHistoryItem[] }>('home:history:v2');
   const { data: historyData } = useQuery({
     queryKey: ['history'],
-    queryFn: wrapSwrQuery('home:history', api.getHistory),
+    queryFn: wrapSwrQuery('home:history:v2', api.getHistory),
     staleTime: 15_000,
     initialData: cachedHistory?.data,
     initialDataUpdatedAt: cachedHistory?.savedAt,
@@ -774,7 +774,7 @@ export function HomePage() {
                         {item.vodName}
                       </p>
                       <p className="mt-0.5 truncate text-[11px] text-zinc-400">
-                        {item.episodeName || `第 ${item.episodeIndex + 1} 集`}
+                        {item.episodeTitle || item.episodeName || `第 ${item.episodeIndex + 1} 集`}
                         {isSpot && item.siteName ? ` · ${item.siteName}` : ''}
                       </p>
                     </div>

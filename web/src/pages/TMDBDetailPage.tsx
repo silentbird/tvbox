@@ -522,7 +522,7 @@ export function TMDBDetailPage() {
   const isFindingSources = !cacheHydrated || searchingSites || loadingDetails;
 
   // 自动选用最佳片源（跳过非影视站点，优先取排序最佳线路）
-  const activeVodSource = useMemo(() => {
+  const cachedSource = useMemo(() => {
     if (selectedSourceId) {
       const hit = resolvedSources.find(s => s.id === selectedSourceId);
       if (hit) return hit;
@@ -537,6 +537,36 @@ export function TMDBDetailPage() {
     }
     return null;
   }, [selectedSourceId, preferSiteParam, resolvedSources, sureSources, isFindingSources]);
+
+  // 综艺的片源快照可能比 TMDB 少最新的特别篇，与播放页共用当前站点的实时详情。
+  const siteKey = cachedSource?.siteKey;
+  const vodId = cachedSource?.vodInfo.vod_id;
+  const refreshVariety = Boolean(
+    siteKey && vodId && mediaType === 'tv' && meta?.genreIds?.includes(10764) &&
+    meta.specials.length && cachedSource.vodInfo.sources.some(
+      s => s.episodes.length < meta.episodes.length + meta.specials.length,
+    ),
+  );
+  const { data: liveDetail } = useQuery({
+    queryKey: ['spider', 'detail', siteKey, vodId, mediaType, tmdbId, season],
+    queryFn: () => api.spiderDetail(siteKey!, vodId!, { tmdbType: mediaType, tmdbId, season }),
+    enabled: refreshVariety,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const activeVodSource = useMemo(() => {
+    if (!refreshVariety || !cachedSource || !liveDetail?.info.sources.length) return cachedSource;
+    const vodInfo = liveDetail.info;
+    // 线路索引用于续播，避免换成顺序不同或缺失线路的详情。
+    if (!cachedSource.vodInfo.sources.every((s, i) =>
+      vodInfo.sources[i]?.flag === s.flag && vodInfo.sources[i].episodes.length >= s.episodes.length
+    )) return cachedSource;
+    return {
+      ...cachedSource,
+      vodInfo,
+      rank: evaluateSourceRank(cachedSource.siteKey, cachedSource.siteName, vodInfo, rankContext, sourceSortMode),
+    };
+  }, [cachedSource, refreshVariety, liveDetail, rankContext, sourceSortMode]);
 
   const mergeRouteProbes = useCallback(
     (items: Array<{ siteKey: string; flag: string; url: string; probe: HlsProbeResult }>) => {

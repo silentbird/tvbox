@@ -154,7 +154,7 @@ export function HistoryPage() {
                     <p className="mt-0.5 truncate text-xs text-zinc-400">
                       {[
                         item.tmdbType === 'tv' && item.tmdbSeason ? `第 ${item.tmdbSeason} 季` : null,
-                        item.episodeName || `第 ${item.episodeIndex + 1} 集`,
+                        item.episodeTitle || item.episodeName || `第 ${item.episodeIndex + 1} 集`,
                         item.siteName || item.siteKey,
                       ]
                         .filter(Boolean)

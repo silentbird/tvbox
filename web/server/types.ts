@@ -165,6 +165,7 @@ export interface WatchHistoryItem {
   episodeIndex: number;
   playFlag?: string;
   episodeName?: string;
+  episodeTitle?: string;
   progress: number;
   duration: number;
   updatedAt: number;
