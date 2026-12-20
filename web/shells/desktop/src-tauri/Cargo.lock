@@ -355,6 +355,7 @@ name = "cinebox-desktop"
 version = "1.0.0"
 dependencies = [
  "bytes",
+ "cc",
  "futures-util",
  "http-body-util",
  "hyper",

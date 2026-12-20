@@ -67,16 +67,18 @@
               <span>硬件解码模式 (hwdec)</span>
               <select id="mpv-hwdec">
                 <option value="d3d11va">d3d11va（推荐 · 零拷贝硬解）</option>
+                <option value="videotoolbox">videotoolbox（macOS 硬解）</option>
                 <option value="auto-safe">auto-safe（自动兼容回退）</option>
                 <option value="no">no（纯 CPU 软解）</option>
               </select>
             </label>
 
-            <label class="field">
+            <label id="field-gpu-api" class="field">
               <span>图形渲染 API (gpu-api)</span>
               <select id="mpv-gpu-api">
                 <option value="d3d11">D3D11（Windows 最稳）</option>
                 <option value="vulkan">Vulkan（实验性高阶）</option>
+                <option value="auto">自动（macOS VideoToolbox / OpenGL）</option>
               </select>
             </label>
 
@@ -103,15 +105,15 @@
             <label class="toggle">
               <input id="mpv-hdr" type="checkbox" />
               <div>
-                <div class="toggle-title">Windows HDR 真直通 (target-colorspace-hint)</div>
-                <div class="toggle-desc">开启系统 HDR 显示器时启用；关闭则自动使用 bt.2446a 动态色调映射至 SDR</div>
+                <div id="hdr-toggle-title" class="toggle-title">HDR 真直通 (target-colorspace-hint)</div>
+                <div class="toggle-desc">开启系统 HDR / EDR 显示器时启用；关闭则自动使用 bt.2446a 动态色调映射至 SDR</div>
               </div>
             </label>
 
             <label class="toggle">
               <input id="mpv-audio-spdif" type="checkbox" />
               <div>
-                <div class="toggle-title">音频源码直通 (WASAPI / HDMI SPDIF)</div>
+                <div id="audio-toggle-title" class="toggle-title">音频源码直通 (WASAPI / CoreAudio SPDIF)</div>
                 <div class="toggle-desc">直通 AC-3 / E-AC-3 / DTS-HD / TrueHD 给外接功放或回音壁</div>
               </div>
             </label>
@@ -177,7 +179,7 @@
             </div>
             <div class="diag-row">
               <span class="diag-key">随时返回设置</span>
-              <span class="diag-val"><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>,</kbd> 或 <kbd>F9</kbd></span>
+              <span id="diag-shortcut" class="diag-val"><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>,</kbd> 或 <kbd>F9</kbd></span>
             </div>
           </div>
 

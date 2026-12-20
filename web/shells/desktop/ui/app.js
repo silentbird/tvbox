@@ -7,12 +7,16 @@
     return fn(cmd, args || {});
   }
 
+  const isMac =
+    (window.__CINEBOX_DESKTOP__ && window.__CINEBOX_DESKTOP__.platform === 'macos') ||
+    /Mac/i.test(navigator.platform || navigator.userAgent || '');
+
   let appConfig = {
     endpoints: [],
     activeEndpointId: null,
     mpv: {
-      hwdec: 'd3d11va',
-      gpuApi: 'd3d11',
+      hwdec: isMac ? 'videotoolbox' : 'd3d11va',
+      gpuApi: isMac ? 'auto' : 'd3d11',
       hdrPassthrough: false,
       audioPassthrough: false,
       deband: false,
@@ -140,9 +144,49 @@
     });
   }
 
+  function applyPlatformUi(platform) {
+    const mac = platform === 'macos';
+    const hwdecSelect = $('mpv-hwdec');
+    if (hwdecSelect) {
+      hwdecSelect.innerHTML = mac
+        ? '<option value="videotoolbox">videotoolbox（推荐 · Apple Silicon / Intel 硬解）</option>' +
+          '<option value="auto-safe">auto-safe（自动兼容回退）</option>' +
+          '<option value="no">no（纯 CPU 软解）</option>'
+        : '<option value="d3d11va">d3d11va（推荐 · 零拷贝硬解）</option>' +
+          '<option value="auto-safe">auto-safe（自动兼容回退）</option>' +
+          '<option value="no">no（纯 CPU 软解）</option>';
+    }
+    const gpuField = $('field-gpu-api');
+    if (gpuField) {
+      gpuField.style.display = mac ? 'none' : '';
+    }
+    const hdrTitle = $('hdr-toggle-title');
+    if (hdrTitle) {
+      hdrTitle.textContent = mac
+        ? 'macOS EDR / HDR 直通 (target-colorspace-hint)'
+        : 'Windows HDR 真直通 (target-colorspace-hint)';
+    }
+    const audioTitle = $('audio-toggle-title');
+    if (audioTitle) {
+      audioTitle.textContent = mac
+        ? '音频源码直通 (CoreAudio / HDMI SPDIF)'
+        : '音频源码直通 (WASAPI / HDMI SPDIF)';
+    }
+    const shortcutEl = $('diag-shortcut');
+    if (shortcutEl) {
+      shortcutEl.innerHTML = mac
+        ? '<kbd>⌘</kbd> + <kbd>,</kbd> 或 <kbd>F9</kbd>'
+        : '<kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>,</kbd> 或 <kbd>F9</kbd>';
+    }
+  }
+
   function renderSettings() {
-    $('mpv-hwdec').value = appConfig.mpv.hwdec || 'd3d11va';
-    $('mpv-gpu-api').value = appConfig.mpv.gpuApi || 'd3d11';
+    const defaultHwdec = isMac ? 'videotoolbox' : 'd3d11va';
+    const defaultGpu = isMac ? 'auto' : 'd3d11';
+    $('mpv-hwdec').value = appConfig.mpv.hwdec || defaultHwdec;
+    if (!$('mpv-hwdec').value) $('mpv-hwdec').value = defaultHwdec;
+    $('mpv-gpu-api').value = appConfig.mpv.gpuApi || defaultGpu;
+    if (!$('mpv-gpu-api').value) $('mpv-gpu-api').value = defaultGpu;
     $('mpv-shader').value = appConfig.mpv.shaderPreset || 'none';
     $('mpv-cache').value = String(appConfig.mpv.cacheMb || 256);
     $('mpv-hdr').checked = Boolean(appConfig.mpv.hdrPassthrough);
@@ -286,7 +330,8 @@
         $('diag-mpv').style.color = '#86efac';
       } else {
         $('diag-mpv').textContent =
-          (diag.mpv && diag.mpv.error) || '未检测到 libmpv-2.dll（仅回退模式）';
+          (diag.mpv && diag.mpv.error) ||
+          (isMac ? '未检测到 libmpv.2.dylib（仅回退模式）' : '未检测到 libmpv-2.dll（仅回退模式）');
         $('diag-mpv').style.color = '#fca5a5';
       }
     } catch (err) {
@@ -334,6 +379,7 @@
   });
 
   async function init() {
+    applyPlatformUi(isMac ? 'macos' : 'windows');
     try {
       appConfig = await invoke('get_app_config');
     } catch (err) {

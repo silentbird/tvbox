@@ -39,9 +39,33 @@ pub struct AppState {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopDiagnostics {
+    pub platform: String,
+    pub arch: String,
     pub local_proxy_base_url: String,
     pub mpv: MpvEngineStatus,
     pub config_path: String,
+}
+
+fn current_platform_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "windows"
+    }
+}
+
+fn current_arch_name() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "arm64"
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        "x64"
+    }
 }
 
 // =========================================================================
@@ -363,6 +387,8 @@ fn navigate_to_server_url(
 #[tauri::command]
 fn get_diagnostics(state: State<'_, AppState>) -> DesktopDiagnostics {
     DesktopDiagnostics {
+        platform: current_platform_name().to_string(),
+        arch: current_arch_name().to_string(),
         local_proxy_base_url: state.bridge.base_url().to_string(),
         mpv: state.mpv.status(),
         config_path: state.config_path.display().to_string(),
@@ -373,11 +399,22 @@ fn collect_libmpv_search_dirs(app: &AppHandle) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
+            // macOS .app bundle: Contents/MacOS/cinebox-desktop -> Contents/Frameworks/
+            #[cfg(target_os = "macos")]
+            if let Some(contents) = parent.parent() {
+                dirs.push(contents.join("Frameworks"));
+                dirs.push(contents.join("Resources"));
+            }
             dirs.push(parent.to_path_buf());
         }
     }
     if let Ok(res_dir) = app.path().resource_dir() {
         dirs.push(res_dir);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/lib"));
+        dirs.push(PathBuf::from("/usr/local/lib"));
     }
     if let Ok(cwd) = std::env::current_dir() {
         dirs.push(cwd);
@@ -396,6 +433,17 @@ fn attach_overlay_handle(win: &tauri::WebviewWindow, overlay: &WindowOverlay) ->
                 Ok(child_hwnd) => Some(child_hwnd as i64),
                 Err(e) => {
                     tracing::warn!("Failed to attach Win32 libmpv overlay: {}", e);
+                    None
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(h) => {
+            let parent_ns_view = h.ns_view.as_ptr() as isize;
+            match overlay.attach_to_parent(parent_ns_view) {
+                Ok(child_view) => Some(child_view as i64),
+                Err(e) => {
+                    tracing::warn!("Failed to attach macOS libmpv overlay: {}", e);
                     None
                 }
             }
@@ -432,9 +480,16 @@ pub fn run() {
             let mini_window = Arc::new(MiniWindowController::new());
             let updater = Arc::new(DesktopUpdater::new());
 
+            #[cfg(target_os = "macos")]
+            if let Ok(menu) = tauri::menu::Menu::default(app.handle()) {
+                let _ = app.set_menu(menu);
+            }
+
             let init_script = BRIDGE_INIT_SCRIPT_TEMPLATE
                 .replace("__LOCAL_PROXY_BASE_URL__", bridge.base_url())
-                .replace("__APP_VERSION__", env!("CARGO_PKG_VERSION"));
+                .replace("__APP_VERSION__", env!("CARGO_PKG_VERSION"))
+                .replace("__APP_PLATFORM__", current_platform_name())
+                .replace("__APP_ARCH__", current_arch_name());
 
             let builder = WebviewWindowBuilder::new(
                 app,
@@ -447,7 +502,7 @@ pub fn run() {
             .center()
             .initialization_script(&init_script);
 
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             let builder = builder.transparent(true);
 
             let win = builder.build()?;
@@ -457,6 +512,8 @@ pub fn run() {
 
             let wid = attach_overlay_handle(&win, &overlay);
             mpv.set_wid(wid);
+            #[cfg(target_os = "macos")]
+            mpv.set_macos_overlay(Arc::clone(&overlay));
 
             // Keep the Win32 libmpv underlay locked in screen coordinates & Z-order directly behind
             // the main transparent WebView2 window across drags, resizes, minimize/restore, focus

@@ -1,13 +1,18 @@
-# CineBox Desktop (Windows x64)
+# CineBox Desktop (Windows x64 & macOS Apple Silicon / Intel)
 
-CineBox Windows 桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + 顶层透明 WebView2** 架构（详见 [docs/windows-desktop-plan.md](../../../docs/windows-desktop-plan.md)）。
+CineBox 跨平台桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + 顶层透明 WebView** 架构（详见 [docs/windows-desktop-plan.md](../../../docs/windows-desktop-plan.md)）。
 
 ## 核心特性
 
 - **零浏览器插件 · 0 VPS 媒体流量**：通过 `libmpv` 原生 `user-agent` / `referrer` / `http-header-fields` 与本机 `127.0.0.1` 轻量直连桥直连上游网盘/直播 CDN，彻底无需安装 Chrome/Edge 扩展，不消耗任何 VPS 媒体带宽。
-- **极致 4K / HDR / 杜比视界解码**：内置调优基线（`vo=gpu-next` + `gpu-api=d3d11` + `hwdec=d3d11va` + `tone-mapping=bt.2446a` + `ewa_lanczossharp` + 256MiB 环形预读缓存 + WASAPI / HDMI 源码直通）。
-- **100% 复用现有 CineBox Web 界面**：透明 WebView2 顶层保留全部 React OSD、快捷键、Canvas 弹幕与选集页面，服务端更新客户端自动同步。
-- **多服务器容灾 & DoH**：支持同时配置主域名（Cloudflare）、备用 IPv6 DDNS、Tailscale / 局域网地址与 Cloudflare 优选 IP，启动时并发测速并自动选择最快线路。在任意远程页面按 `Ctrl + Shift + ,` 或 `F9` 可随时呼出桌面设置面板。
+- **极致 4K / HDR / 杜比视界解码**：
+  - **Windows**：`vo=gpu-next` + `gpu-api=d3d11` + `hwdec=d3d11va` + `tone-mapping=bt.2446a` + `ewa_lanczossharp` + 256MiB 环形预读缓存 + WASAPI / HDMI 源码直通。
+  - **macOS**：`vo=libmpv` 原生 `CAOpenGLLayer` 内嵌视图（严格锁在透明 `WKWebView` 下层，完整支持窗口拖动、画中画小窗与原生全屏）+ `hwdec=videotoolbox`（Apple Silicon / Intel 硬解）+ EDR / HDR 直通 + CoreAudio。
+- **100% 复用现有 CineBox Web 界面**：透明 WebView 顶层保留全部 React OSD、快捷键、Canvas 弹幕、直播聚合与选集页面，服务端更新客户端自动同步。
+- **多服务器容灾 & DoH**：支持同时配置主域名（Cloudflare）、备用 IPv6 DDNS、Tailscale / 局域网地址与 Cloudflare 优选 IP，启动时并发测速并自动选择最快线路。
+  - Windows：任意页面按 `Ctrl + Shift + ,` 或 `F9` 呼出桌面设置；
+  - macOS：任意页面按 `⌘ + ,`（或 `⌘ + Shift + ,` / `F9`）呼出桌面设置。
+- **应用内一键静默更新**：自动检测 GitHub Release 最新版本，Windows 自动静默运行 NSIS 并重启，macOS 自动挂载 DMG 静默替换 `.app` 并重启。
 
 ---
 
@@ -15,17 +20,57 @@ CineBox Windows 桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + 顶
 
 仓库已提供 [`.github/workflows/build-desktop.yml`](../../../.github/workflows/build-desktop.yml)：
 
-1. 在 GitHub 仓库打开 **Actions → Build CineBox Windows Desktop → Run workflow**（或向 `web/shells/desktop/` 推送代码自动触发）。
-2. 工作流会在 `windows-latest` 上自动：
-   - 从 `shinchiro/mpv-winbuild-cmake` 下载官方 x64 `libmpv-2.dll`；
-   - 运行 Rust 单元测试并编译 Tauri 2 Windows 安装包与便携版；
-3. 构建完成后在 Artifacts 中下载：
-   - **`CineBox-Desktop-Windows-x64-NSIS`**：标准 Windows NSIS 安装包（`.exe`）。
-   - **`CineBox-Desktop-Windows-x64-Portable`**：解压即用的绿色便携版（内含 `cinebox-desktop.exe` + `libmpv-2.dll`）。
+1. 在 GitHub 仓库打开 **Actions → Build CineBox Desktop (Windows & macOS) → Run workflow**（或向 `web/shells/desktop/` 推送代码自动触发）。
+2. 构建完成后可在 GitHub Release (`latest`) 或 Artifacts 中直接下载：
+   - **macOS Apple Silicon (M1–M4)**：`CineBox-Desktop-v*-macOS-arm64.dmg`（已内置完整 `libmpv.2.dylib` 与全部依赖，拖入「应用程序」即用，无需本机安装 Homebrew / mpv）
+   - **macOS Intel**：`CineBox-Desktop-v*-macOS-x64.dmg`
+   - **Windows x64 安装版**：`CineBox-Desktop-v*-Windows-x64-Setup.exe`
+   - **Windows x64 便携版**：`CineBox-Desktop-v*-Windows-x64-Portable.zip`
+
+> **macOS 首次打开提示「已损坏」或「无法验证开发者」**：由于安装包为开源自签名（ad-hoc），首次拖入 `/Applications` 后在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/CineBox Desktop.app"
+> ```
+> 即可正常打开（后续应用内一键更新会自动清理隔离属性）。
 
 ---
 
-## 方式二：在 Windows 本机编译
+## 方式二：在 macOS 本机编译
+
+### 前置依赖
+
+1. **Xcode Command Line Tools**：`xcode-select --install`
+2. **Rust 工具链**：<https://rustup.rs/>
+3. **Tauri CLI v2**：
+   ```bash
+   cargo install tauri-cli --version "^2" --locked
+   ```
+4. **Homebrew `mpv`**（提供 `libmpv.2.dylib`）：
+   ```bash
+   brew install mpv
+   ```
+
+### 开发运行 & 打包自包含 DMG
+
+```bash
+cd web/shells/desktop/src-tauri
+
+# 开发调试（会自动加载 /opt/homebrew/lib/libmpv.2.dylib 或 /usr/local/lib/libmpv.2.dylib）
+mkdir -p resources && touch resources/.keep
+cargo tauri dev
+
+# 构建 Release .app
+cargo tauri build --bundles app
+
+# 将 libmpv 与全部依赖打进 .app/Contents/Frameworks 并生成自包含 .dmg
+../scripts/bundle-macos-libmpv.sh \
+  "target/release/bundle/macos/CineBox Desktop.app" \
+  "target/release/bundle/macos/CineBox-Desktop-macOS.dmg"
+```
+
+---
+
+## 方式三：在 Windows 本机编译
 
 ### 前置依赖
 
@@ -43,21 +88,13 @@ CineBox Windows 桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + 顶
 
 ```powershell
 cd web/shells/desktop/src-tauri
-
-# 开发调试运行
 cargo tauri dev
-
-# 构建 Release NSIS 安装包
 cargo tauri build --bundles nsis
 ```
 
-编译产物位于 `web/shells/desktop/src-tauri/target/release/bundle/nsis/`；也可将 `web/shells/desktop/src-tauri/target/release/cinebox-desktop.exe` 与 `libmpv-2.dll` 放在同一目录直接作为绿色版运行。
-
 ---
 
-## macOS / Linux 开发自检
-
-Rust 工程通过 `libloading` 动态加载 `libmpv-2.dll`，且 Win32 叠层模块具备跨平台 stub，因此可在 macOS / Linux 上直接验证编译与单元测试：
+## 单元测试自检
 
 ```bash
 cd web/shells/desktop/src-tauri

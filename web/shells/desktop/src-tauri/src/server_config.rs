@@ -77,10 +77,24 @@ fn default_true() -> bool {
     true
 }
 fn default_hwdec() -> String {
-    "d3d11va".to_string()
+    #[cfg(target_os = "macos")]
+    {
+        "videotoolbox".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "d3d11va".to_string()
+    }
 }
 fn default_gpu_api() -> String {
-    "d3d11".to_string()
+    #[cfg(target_os = "macos")]
+    {
+        "auto".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "d3d11".to_string()
+    }
 }
 fn default_shader_preset() -> String {
     "none".to_string()

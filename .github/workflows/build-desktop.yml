@@ -1,4 +1,4 @@
-name: Build CineBox Windows Desktop
+name: Build CineBox Desktop (Windows & macOS)
 
 on:
   workflow_dispatch:
@@ -172,7 +172,7 @@ jobs:
                 --target $env:GITHUB_SHA `
                 --latest `
                 --title 'CineBox Latest Builds' `
-                --notes '自动构建的最新客户端安装包（可直接下载 .apk / .exe，无需解压）。'
+                --notes '自动构建的最新客户端安装包（可直接下载 .apk / .ipa / .exe / .dmg，无需解压）。'
             } else {
               gh release create $tag `
                 --target $env:GITHUB_SHA `
@@ -185,7 +185,7 @@ jobs:
             $existing = gh release view $tag --json assets --jq '.assets[].name'
             if ($LASTEXITCODE -eq 0 -and $existing) {
               foreach ($name in $existing) {
-                if ($name -match '^CineBox-Desktop-.*\.(exe|zip)$') {
+                if ($name -match '^CineBox-Desktop-.*Windows.*\.(exe|zip)$' -or $name -match '^CineBox-Desktop-v[0-9.]+-Setup\.exe$') {
                   gh release delete-asset $tag $name --yes
                 }
               }
@@ -196,3 +196,149 @@ jobs:
           $assetPaths = $assets | ForEach-Object { $_.FullName }
           gh release upload $tag @assetPaths --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build-macos:
+    name: Build macOS ${{ matrix.arch_label }} (DMG + libmpv)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch_slug: arm64
+            arch_label: Apple Silicon (arm64)
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch_slug: x64
+            arch_label: Intel (x64)
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web/shells/desktop/src-tauri -> target
+          key: macos-${{ matrix.arch_slug }}
+
+      - name: Install Tauri CLI v2
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+
+      - name: Install Homebrew mpv (provides libmpv.2.dylib)
+        run: |
+          brew update
+          brew install mpv
+          ls -lh "$(brew --prefix mpv)/lib/libmpv.2.dylib"
+
+      - name: Stamp auto-incrementing build version
+        run: |
+          set -euo pipefail
+          TAURI_PATH="web/shells/desktop/src-tauri/tauri.conf.json"
+          CARGO_PATH="web/shells/desktop/src-tauri/Cargo.toml"
+          BASE_VER="$(python3 -c 'import json; v=json.load(open("web/shells/desktop/src-tauri/tauri.conf.json"))["version"].split("."); print(".".join(v[:2]) if len(v)>=2 else "1.0")')"
+          NEXT_VER="${BASE_VER}.${{ github.run_number }}"
+          echo "Resolved macOS Desktop version: v${NEXT_VER}"
+          echo "APP_VERSION=${NEXT_VER}" >> "$GITHUB_ENV"
+
+          python3 - "$TAURI_PATH" "$CARGO_PATH" "$NEXT_VER" <<'PY'
+          import re, sys
+          tauri_path, cargo_path, ver = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(tauri_path, "r", encoding="utf-8") as f:
+              raw = f.read()
+          raw = re.sub(r'("version"\s*:\s*")[^"]+(")', rf'\g<1>{ver}\g<2>', raw, count=1)
+          with open(tauri_path, "w", encoding="utf-8") as f:
+              f.write(raw)
+          with open(cargo_path, "r", encoding="utf-8") as f:
+              raw = f.read()
+          raw = re.sub(r'(?m)^(version\s*=\s*")[^"]+(")', rf'\g<1>{ver}\g<2>', raw, count=1)
+          with open(cargo_path, "w", encoding="utf-8") as f:
+              f.write(raw)
+          PY
+
+      - name: Ensure resources directory placeholder exists
+        run: |
+          mkdir -p web/shells/desktop/src-tauri/resources
+          touch web/shells/desktop/src-tauri/resources/.keep
+
+      - name: Run Rust unit tests
+        working-directory: web/shells/desktop/src-tauri
+        run: cargo test --target ${{ matrix.target }}
+
+      - name: Build Tauri macOS .app bundle
+        working-directory: web/shells/desktop/src-tauri
+        run: cargo tauri build --target ${{ matrix.target }} --bundles app
+
+      - name: Bundle self-contained libmpv & package DMG
+        run: |
+          set -euo pipefail
+          chmod +x web/shells/desktop/scripts/bundle-macos-libmpv.sh
+          APP_PATH="$(find "web/shells/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: .app bundle not found" >&2
+            exit 1
+          fi
+          DIST_DIR="${RUNNER_TEMP}/cinebox-desktop-macos-dist"
+          mkdir -p "$DIST_DIR"
+          DMG_PATH="${DIST_DIR}/CineBox-Desktop-v${APP_VERSION}-macOS-${{ matrix.arch_slug }}.dmg"
+          web/shells/desktop/scripts/bundle-macos-libmpv.sh "$APP_PATH" "$DMG_PATH"
+          ls -lh "$DIST_DIR"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineBox-Desktop-macOS-${{ matrix.arch_slug }}-DMG
+          path: ${{ runner.temp }}/cinebox-desktop-macos-dist/CineBox-Desktop-*-macOS-${{ matrix.arch_slug }}.dmg
+          if-no-files-found: error
+
+      - name: Publish macOS DMG to GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'latest' }}
+          ARCH_SLUG: ${{ matrix.arch_slug }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          DIST_DIR="${RUNNER_TEMP}/cinebox-desktop-macos-dist"
+          DMG_FILE="$(find "$DIST_DIR" -maxdepth 1 -name '*.dmg' -type f | head -n 1)"
+          if [ -z "$DMG_FILE" ]; then
+            echo "No macOS DMG found in $DIST_DIR" >&2
+            exit 1
+          fi
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$TAG" = "latest" ]; then
+              gh release create "$TAG" \
+                --target "$GITHUB_SHA" \
+                --latest \
+                --title 'CineBox Latest Builds' \
+                --notes '自动构建的最新客户端安装包（可直接下载 .apk / .ipa / .exe / .dmg，无需解压）。' || true
+            else
+              gh release create "$TAG" \
+                --target "$GITHUB_SHA" \
+                --title "CineBox $TAG" \
+                --generate-notes || true
+            fi
+          fi
+
+          if [ "$TAG" = "latest" ]; then
+            EXISTING="$(gh release view "$TAG" --json assets --jq '.assets[].name' || true)"
+            while IFS= read -r NAME; do
+              [ -z "$NAME" ] && continue
+              if echo "$NAME" | grep -Eq "^CineBox-Desktop-.*-macOS-${ARCH_SLUG}\.dmg$"; then
+                gh release delete-asset "$TAG" "$NAME" --yes || true
+              fi
+            done <<< "$EXISTING"
+            gh release edit "$TAG" --target "$GITHUB_SHA" --prerelease=false --latest >/dev/null 2>&1 || true
+          fi
+
+          gh release upload "$TAG" "$DMG_FILE" --clobber

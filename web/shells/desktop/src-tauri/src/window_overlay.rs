@@ -468,7 +468,186 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct MacosMpvRenderFns {
+    pub create: *const std::os::raw::c_void,
+    pub free: *const std::os::raw::c_void,
+    pub set_update_callback: *const std::os::raw::c_void,
+    pub render: *const std::os::raw::c_void,
+    pub update: *const std::os::raw::c_void,
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::{AtomicBool, AtomicIsize, MacosMpvRenderFns, Ordering, OverlayRect};
+    use std::os::raw::c_void;
+    use std::sync::Mutex;
+
+    extern "C" {
+        fn cinebox_macos_mpv_create_view(parent_ns_view: *mut c_void) -> *mut c_void;
+        fn cinebox_macos_mpv_set_bounds(
+            mpv_view_ptr: *mut c_void,
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+            visible: bool,
+        );
+        fn cinebox_macos_mpv_hide(mpv_view_ptr: *mut c_void);
+        fn cinebox_macos_mpv_set_edr(mpv_view_ptr: *mut c_void, enabled: bool);
+        fn cinebox_macos_mpv_attach(
+            mpv_view_ptr: *mut c_void,
+            mpv_handle: *mut c_void,
+            fns: MacosMpvRenderFns,
+        );
+        fn cinebox_macos_mpv_detach(mpv_view_ptr: *mut c_void);
+        fn cinebox_macos_mpv_destroy_view(mpv_view_ptr: *mut c_void);
+    }
+
+    pub struct WindowOverlay {
+        mpv_view: AtomicIsize,
+        topmost: AtomicBool,
+        last_rect: Mutex<Option<OverlayRect>>,
+    }
+
+    impl WindowOverlay {
+        pub fn new() -> Self {
+            Self {
+                mpv_view: AtomicIsize::new(0),
+                topmost: AtomicBool::new(false),
+                last_rect: Mutex::new(None),
+            }
+        }
+
+        pub fn attach_to_parent(&self, parent_ns_view: isize) -> Result<isize, String> {
+            if parent_ns_view == 0 {
+                return Err("Invalid parent NSView (0)".to_string());
+            }
+            let existing = self.mpv_view.load(Ordering::SeqCst);
+            if existing != 0 {
+                return Ok(existing);
+            }
+            let created = unsafe { cinebox_macos_mpv_create_view(parent_ns_view as *mut c_void) };
+            if created.is_null() {
+                return Err("Failed to create macOS CineBoxMpvView underlay".to_string());
+            }
+            let ptr_val = created as isize;
+            self.mpv_view.store(ptr_val, Ordering::SeqCst);
+            Ok(ptr_val)
+        }
+
+        pub fn wid(&self) -> Option<i64> {
+            let v = self.mpv_view.load(Ordering::SeqCst);
+            if v != 0 {
+                Some(v as i64)
+            } else {
+                None
+            }
+        }
+
+        pub fn attach_mpv_render(&self, mpv_handle: *mut c_void, fns: MacosMpvRenderFns) {
+            let v = self.mpv_view.load(Ordering::SeqCst);
+            if v != 0 && !mpv_handle.is_null() {
+                unsafe {
+                    cinebox_macos_mpv_attach(v as *mut c_void, mpv_handle, fns);
+                }
+            }
+        }
+
+        pub fn detach_mpv_render(&self) {
+            let v = self.mpv_view.load(Ordering::SeqCst);
+            if v != 0 {
+                unsafe {
+                    cinebox_macos_mpv_detach(v as *mut c_void);
+                }
+            }
+        }
+
+        pub fn set_edr(&self, enabled: bool) {
+            let v = self.mpv_view.load(Ordering::SeqCst);
+            if v != 0 {
+                unsafe {
+                    cinebox_macos_mpv_set_edr(v as *mut c_void, enabled);
+                }
+            }
+        }
+
+        pub fn set_topmost(&self, topmost: bool) {
+            self.topmost.store(topmost, Ordering::SeqCst);
+        }
+
+        pub fn set_bounds(&self, rect: &OverlayRect) {
+            if let Ok(mut guard) = self.last_rect.lock() {
+                *guard = Some(rect.clone());
+            }
+            let v = self.mpv_view.load(Ordering::SeqCst);
+            if v != 0 {
+                unsafe {
+                    cinebox_macos_mpv_set_bounds(
+                        v as *mut c_void,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        rect.visible,
+                    );
+                }
+            }
+        }
+
+        pub fn sync_to_parent(&self, _force_zorder: bool) {
+            let snapshot = self.last_rect.lock().ok().and_then(|g| g.clone());
+            if let Some(rect) = snapshot {
+                self.set_bounds(&rect);
+            }
+        }
+
+        pub fn suspend(&self) {
+            let v = self.mpv_view.load(Ordering::SeqCst);
+            if v != 0 {
+                unsafe {
+                    cinebox_macos_mpv_hide(v as *mut c_void);
+                }
+            }
+        }
+
+        pub fn hide(&self) {
+            if let Ok(mut guard) = self.last_rect.lock() {
+                if let Some(ref mut r) = *guard {
+                    r.visible = false;
+                }
+            }
+            let v = self.mpv_view.load(Ordering::SeqCst);
+            if v != 0 {
+                unsafe {
+                    cinebox_macos_mpv_hide(v as *mut c_void);
+                }
+            }
+        }
+
+        pub fn destroy(&self) {
+            if let Ok(mut guard) = self.last_rect.lock() {
+                *guard = None;
+            }
+            let v = self.mpv_view.swap(0, Ordering::SeqCst);
+            if v != 0 {
+                unsafe {
+                    cinebox_macos_mpv_destroy_view(v as *mut c_void);
+                }
+            }
+        }
+    }
+
+    impl Drop for WindowOverlay {
+        fn drop(&mut self) {
+            self.destroy();
+        }
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 mod imp {
     use super::{AtomicBool, AtomicIsize, Ordering, OverlayRect};
     use std::sync::Mutex;

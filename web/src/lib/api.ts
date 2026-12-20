@@ -147,7 +147,7 @@ export function preconnectOrigin(rawUrlOrOrigin: string | undefined): void {
 }
 
 export interface ShellReleaseAsset {
-  platform: 'android' | 'ios' | 'windows';
+  platform: 'android' | 'ios' | 'windows' | 'macos' | 'macosX64';
   version: string;
   fileName: string;
   downloadUrl: string;
@@ -164,7 +164,9 @@ export interface ShellLatestReleaseInfo {
   publishedAt: string;
   defaultMirrorPrefix: string;
   checkedAt: number;
-  platforms: Partial<Record<'android' | 'ios' | 'windows', ShellReleaseAsset>>;
+  platforms: Partial<
+    Record<'android' | 'ios' | 'windows' | 'macos' | 'macosX64', ShellReleaseAsset>
+  >;
 }
 
 export const api = {

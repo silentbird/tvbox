@@ -337,11 +337,13 @@
     },
   };
 
-  // Global desktop shortcut: Ctrl+Shift+, or F9 opens built-in server/decoder settings
+  // Global desktop shortcut: Ctrl+Shift+, / Cmd+Shift+, / Cmd+, / F9 opens built-in server/decoder settings
   window.addEventListener(
     'keydown',
     function (e) {
-      if ((e.ctrlKey && e.shiftKey && e.key === ',') || e.key === 'F9') {
+      var isWinShortcut = e.ctrlKey && e.shiftKey && e.key === ',';
+      var isMacShortcut = e.metaKey && !e.ctrlKey && !e.altKey && e.key === ',';
+      if (isWinShortcut || isMacShortcut || e.key === 'F9') {
         e.preventDefault();
         openServerSettings().catch(function () {});
       }
@@ -368,7 +370,8 @@
   Object.defineProperty(window, '__CINEBOX_DESKTOP__', {
     value: Object.freeze({
       version: APP_VERSION,
-      platform: 'windows',
+      platform: '__APP_PLATFORM__',
+      arch: '__APP_ARCH__',
       localProxyBaseUrl: LOCAL_PROXY_BASE_URL,
       registerRule: registerRule,
       mpv: Object.freeze(mpvApi),

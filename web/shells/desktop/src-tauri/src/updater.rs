@@ -210,10 +210,36 @@ impl DesktopUpdater {
             Ok(())
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            let pid = std::process::id();
+            let current_app = resolve_macos_running_app_bundle()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "/Applications/CineBox Desktop.app".to_string());
+            let script = build_macos_silent_update_script(
+                pid,
+                &path.display().to_string(),
+                &current_app,
+            );
+
+            Command::new("/bin/sh")
+                .args(["-c", &script])
+                .spawn()
+                .map_err(|e| format!("启动 macOS 自动更新进程失败: {}", e))?;
+
+            let app_handle = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(220));
+                app_handle.exit(0);
+            });
+
+            Ok(())
+        }
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             let _ = &path;
-            Err("自动运行 .exe 安装程序仅支持 Windows 平台".to_string())
+            Err("当前平台暂不支持自动安装更新包".to_string())
         }
     }
 }
@@ -385,13 +411,86 @@ pub fn sanitize_installer_name(raw: Option<&str>) -> String {
             }
         })
         .collect();
+    let lower = safe.to_ascii_lowercase();
     if safe.is_empty() {
-        "CineBox-Desktop-Setup.exe".to_string()
-    } else if safe.to_ascii_lowercase().ends_with(".exe") {
+        #[cfg(target_os = "macos")]
+        return "CineBox-Desktop-macOS.dmg".to_string();
+        #[cfg(not(target_os = "macos"))]
+        return "CineBox-Desktop-Setup.exe".to_string();
+    }
+    if lower.ends_with(".exe") || lower.ends_with(".dmg") || lower.ends_with(".zip") {
         safe
     } else {
-        format!("{}.exe", safe)
+        #[cfg(target_os = "macos")]
+        return format!("{}.dmg", safe);
+        #[cfg(not(target_os = "macos"))]
+        return format!("{}.exe", safe);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_running_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    for ancestor in exe.ancestors() {
+        if ancestor
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false)
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+fn escape_sh_single_quoted(raw: &str) -> String {
+    raw.replace('\'', "'\\''")
+}
+
+/// Build a detached POSIX shell script for macOS that waits for the current app PID to exit,
+/// silently mounts the downloaded `.dmg`, replaces the existing `.app` bundle via `ditto`
+/// (clearing quarantine flags), cleans up the temp DMG, and relaunches CineBox Desktop.
+/// Falls back to `open "$DMG"` if the target Applications directory is not writable.
+pub fn build_macos_silent_update_script(
+    pid: u32,
+    dmg_path: &str,
+    target_app_path: &str,
+) -> String {
+    let dmg = escape_sh_single_quoted(dmg_path);
+    let target_app = escape_sh_single_quoted(target_app_path);
+    format!(
+        r#"PID={pid}
+DMG='{dmg}'
+TARGET_APP='{target_app}'
+
+i=0
+while kill -0 "$PID" 2>/dev/null && [ $i -lt 40 ]; do
+  sleep 0.25
+  i=$((i + 1))
+done
+sleep 0.3
+
+MNT=$(mktemp -d /tmp/cinebox-update.XXXXXX)
+if hdiutil attach -nobrowse -quiet -mountpoint "$MNT" "$DMG"; then
+  SRC_APP=$(find "$MNT" -maxdepth 2 -name "*.app" -type d | head -n 1)
+  PARENT_DIR=$(dirname "$TARGET_APP")
+  if [ -n "$SRC_APP" ] && [ -w "$PARENT_DIR" ] && [ "${{TARGET_APP#/Volumes/}}" = "$TARGET_APP" ]; then
+    rm -rf "$TARGET_APP"
+    ditto "$SRC_APP" "$TARGET_APP"
+    xattr -cr "$TARGET_APP" 2>/dev/null || true
+    hdiutil detach -quiet "$MNT" 2>/dev/null || true
+    rmdir "$MNT" 2>/dev/null || true
+    rm -f "$DMG" 2>/dev/null || true
+    open -n "$TARGET_APP"
+    exit 0
+  fi
+  hdiutil detach -quiet "$MNT" 2>/dev/null || true
+  rmdir "$MNT" 2>/dev/null || true
+fi
+open "$DMG"
+"#
+    )
 }
 
 fn escape_ps_single_quoted(raw: &str) -> String {
@@ -500,8 +599,8 @@ pub fn encode_powershell_utf16le_base64(script: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_windows_silent_update_script, encode_powershell_utf16le_base64,
-        sanitize_installer_name,
+        build_macos_silent_update_script, build_windows_silent_update_script,
+        encode_powershell_utf16le_base64, sanitize_installer_name,
     };
 
     #[test]
@@ -511,13 +610,33 @@ mod tests {
             "CineBox-Desktop-v1.0.28-Windows-x64-Setup.exe"
         );
         assert_eq!(
-            sanitize_installer_name(Some("../evil/name")),
-            "name.exe"
+            sanitize_installer_name(Some("CineBox-Desktop-v1.0.28-macOS-arm64.dmg")),
+            "CineBox-Desktop-v1.0.28-macOS-arm64.dmg"
         );
-        assert_eq!(
-            sanitize_installer_name(None),
-            "CineBox-Desktop-Setup.exe"
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(sanitize_installer_name(Some("../evil/name")), "name.dmg");
+            assert_eq!(sanitize_installer_name(None), "CineBox-Desktop-macOS.dmg");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(sanitize_installer_name(Some("../evil/name")), "name.exe");
+            assert_eq!(sanitize_installer_name(None), "CineBox-Desktop-Setup.exe");
+        }
+    }
+
+    #[test]
+    fn macos_silent_update_script_mounts_dmg_and_replaces_app() {
+        let script = build_macos_silent_update_script(
+            9001,
+            "/tmp/O'Brien/CineBox.dmg",
+            "/Applications/CineBox Desktop.app",
         );
+        assert!(script.contains("PID=9001"));
+        assert!(script.contains("/tmp/O'\\''Brien/CineBox.dmg"));
+        assert!(script.contains("hdiutil attach -nobrowse -quiet"));
+        assert!(script.contains("ditto \"$SRC_APP\" \"$TARGET_APP\""));
+        assert!(script.contains("open -n \"$TARGET_APP\""));
     }
 
     #[test]

@@ -115,7 +115,8 @@ export interface DesktopLiveAuthApi {
 
 export interface CineBoxDesktopBridge {
   version: string;
-  platform: 'windows';
+  platform: 'windows' | 'macos';
+  arch?: 'arm64' | 'x64';
   localProxyBaseUrl: string;
   registerRule(rule: {
     url: string;
@@ -272,7 +273,8 @@ declare global {
 }
 
 export interface NativeShellInfo {
-  kind: 'windows' | 'android' | 'ios';
+  kind: 'windows' | 'macos' | 'android' | 'ios';
+  arch?: 'arm64' | 'x64';
   version: string;
   label: string;
   isTv?: boolean;
@@ -288,7 +290,7 @@ const IOS_AUTO_NATIVE_STORAGE_KEY = 'cinebox.ios.autoNativePlayer';
 export function getDesktopShell(): CineBoxDesktopBridge | null {
   if (typeof window === 'undefined') return null;
   const bridge = window.__CINEBOX_DESKTOP__;
-  if (!bridge || bridge.platform !== 'windows') return null;
+  if (!bridge || (bridge.platform !== 'windows' && bridge.platform !== 'macos')) return null;
   return bridge;
 }
 
@@ -323,12 +325,12 @@ export function getIosShell(): CineBoxIosBridge | null {
 }
 
 export function getEmbeddedNativePlayer(): {
-  platform: 'windows' | 'ios';
+  platform: 'windows' | 'macos' | 'ios';
   api: EmbeddedNativePlayerApi;
 } | null {
   const desktop = getDesktopShell();
   if (desktop?.mpv) {
-    return { platform: 'windows', api: desktop.mpv };
+    return { platform: desktop.platform, api: desktop.mpv };
   }
   const ios = getIosShell();
   if (ios?.player && typeof ios.player.load === 'function') {
@@ -356,9 +358,10 @@ export function getNativeShellInfo(): NativeShellInfo | null {
   const desktop = getDesktopShell();
   if (desktop) {
     return {
-      kind: 'windows',
+      kind: desktop.platform,
+      arch: desktop.arch,
       version: desktop.version || '1.0.0',
-      label: '桌面端内置直连',
+      label: desktop.platform === 'macos' ? 'macOS 桌面端内置直连' : 'Windows 桌面端内置直连',
     };
   }
   const android = getAndroidShell();

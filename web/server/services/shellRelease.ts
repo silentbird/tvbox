@@ -1,4 +1,4 @@
-export type ShellPlatform = 'android' | 'ios' | 'windows';
+export type ShellPlatform = 'android' | 'ios' | 'windows' | 'macos' | 'macosX64';
 
 export interface ShellReleaseAsset {
   platform: ShellPlatform;
@@ -198,6 +198,31 @@ export async function getShellLatestRelease(options?: {
         },
       );
 
+      const macos = pickBestAsset(
+        assets,
+        'macos',
+        /^CineBox-Desktop-v([0-9]+(?:\.[0-9]+)*).*macOS.*\.dmg$/i,
+        name => {
+          const low = name.toLowerCase();
+          if (low.includes('universal')) return 12;
+          if (low.includes('arm64') || low.includes('aarch64')) return 10;
+          if (low.includes('x64') || low.includes('x86_64')) return 2;
+          return 6;
+        },
+      );
+
+      const macosX64 = pickBestAsset(
+        assets,
+        'macosX64',
+        /^CineBox-Desktop-v([0-9]+(?:\.[0-9]+)*).*macOS.*(?:x64|x86_64|universal).*\.dmg$/i,
+        name => {
+          const low = name.toLowerCase();
+          if (low.includes('x64') || low.includes('x86_64')) return 10;
+          if (low.includes('universal')) return 8;
+          return 4;
+        },
+      );
+
       const info: ShellLatestReleaseInfo = {
         repo,
         tagName: raw.tag_name || 'latest',
@@ -211,6 +236,8 @@ export async function getShellLatestRelease(options?: {
           ...(android ? { android } : {}),
           ...(ios ? { ios } : {}),
           ...(windows ? { windows } : {}),
+          ...(macos ? { macos } : {}),
+          ...(macosX64 ? { macosX64 } : {}),
         },
       };
 

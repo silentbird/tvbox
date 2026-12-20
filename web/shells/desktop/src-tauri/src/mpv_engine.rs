@@ -1,4 +1,6 @@
 use crate::server_config::MpvSettings;
+#[cfg(target_os = "macos")]
+use crate::window_overlay::{MacosMpvRenderFns, WindowOverlay};
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -127,6 +129,8 @@ struct MpvFfi {
     wait_event: FnMpvWaitEvent,
     wakeup: FnMpvWakeup,
     error_string: FnMpvErrorString,
+    #[cfg(target_os = "macos")]
+    render_fns: Option<MacosMpvRenderFns>,
 }
 
 unsafe impl Send for MpvFfi {}
@@ -173,10 +177,14 @@ impl MpvFfi {
             }
         }
 
-        Err(format!(
-            "未找到 libmpv-2.dll（请确认已随安装包释放或置于 resources/libmpv-2.dll）。最后错误: {}",
-            last_err
-        ))
+        #[cfg(target_os = "windows")]
+        let missing_hint = "未找到 libmpv-2.dll（请确认已随安装包释放或置于 resources/libmpv-2.dll）";
+        #[cfg(target_os = "macos")]
+        let missing_hint = "未找到 libmpv.2.dylib（请使用完整 .dmg 安装包或执行 brew install mpv）";
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let missing_hint = "未找到 libmpv.so.2（请安装 libmpv 共享库）";
+
+        Err(format!("{}。最后错误: {}", missing_hint, last_err))
     }
 
     unsafe fn from_library(lib: Library, loaded_path: String) -> Result<Arc<Self>, String> {
@@ -212,6 +220,40 @@ impl MpvFfi {
         let wakeup = load_sym!(b"mpv_wakeup\0", FnMpvWakeup);
         let error_string = load_sym!(b"mpv_error_string\0", FnMpvErrorString);
 
+        #[cfg(target_os = "macos")]
+        let render_fns = {
+            let create_ptr = lib
+                .get::<*const c_void>(b"mpv_render_context_create\0")
+                .ok()
+                .map(|s| unsafe { *s.into_raw() });
+            let free_ptr = lib
+                .get::<*const c_void>(b"mpv_render_context_free\0")
+                .ok()
+                .map(|s| unsafe { *s.into_raw() });
+            let set_cb_ptr = lib
+                .get::<*const c_void>(b"mpv_render_context_set_update_callback\0")
+                .ok()
+                .map(|s| unsafe { *s.into_raw() });
+            let render_ptr = lib
+                .get::<*const c_void>(b"mpv_render_context_render\0")
+                .ok()
+                .map(|s| unsafe { *s.into_raw() });
+            let update_ptr = lib
+                .get::<*const c_void>(b"mpv_render_context_update\0")
+                .ok()
+                .map(|s| unsafe { *s.into_raw() });
+            match (create_ptr, free_ptr, set_cb_ptr, render_ptr) {
+                (Some(c), Some(f), Some(cb), Some(r)) => Some(MacosMpvRenderFns {
+                    create: c,
+                    free: f,
+                    set_update_callback: cb,
+                    render: r,
+                    update: update_ptr.unwrap_or(std::ptr::null()),
+                }),
+                _ => None,
+            }
+        };
+
         Ok(Arc::new(Self {
             _lib: lib,
             loaded_path,
@@ -230,6 +272,8 @@ impl MpvFfi {
             wait_event,
             wakeup,
             error_string,
+            #[cfg(target_os = "macos")]
+            render_fns,
         }))
     }
 
@@ -296,6 +340,8 @@ struct RunningInstance {
     shutdown: Arc<AtomicBool>,
     pending_subs: Arc<Mutex<Vec<MpvSubTrackInput>>>,
     _event_thread: JoinHandle<()>,
+    #[cfg(target_os = "macos")]
+    macos_overlay: Option<Arc<WindowOverlay>>,
 }
 
 impl RunningInstance {
@@ -430,6 +476,10 @@ impl RunningInstance {
 impl Drop for RunningInstance {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        if let Some(ref ov) = self.macos_overlay {
+            ov.detach_mpv_render();
+        }
         unsafe {
             (self.ffi.wakeup)(self.handle.0);
             (self.ffi.terminate_destroy)(self.handle.0);
@@ -806,6 +856,8 @@ pub struct MpvEngine {
     search_dirs: Vec<PathBuf>,
     settings: Mutex<MpvSettings>,
     wid: Mutex<Option<i64>>,
+    #[cfg(target_os = "macos")]
+    macos_overlay: Mutex<Option<Arc<WindowOverlay>>>,
     event_sink: Mutex<Option<EventSink>>,
     instance: Mutex<Option<RunningInstance>>,
     last_error: Mutex<Option<String>>,
@@ -823,10 +875,22 @@ impl MpvEngine {
             search_dirs,
             settings: Mutex::new(settings),
             wid: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            macos_overlay: Mutex::new(None),
             event_sink: Mutex::new(None),
             instance: Mutex::new(None),
             last_error: Mutex::new(last_error),
             ffi_cache: Mutex::new(ffi_cache),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_macos_overlay(&self, overlay: Arc<WindowOverlay>) {
+        if let Ok(s) = self.settings.lock() {
+            overlay.set_edr(s.hdr_passthrough);
+        }
+        if let Ok(mut guard) = self.macos_overlay.lock() {
+            *guard = Some(overlay);
         }
     }
 
@@ -845,6 +909,12 @@ impl MpvEngine {
     pub fn update_settings(&self, new_settings: MpvSettings) {
         if let Ok(mut s) = self.settings.lock() {
             *s = new_settings.clone();
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(guard) = self.macos_overlay.lock() {
+            if let Some(ref ov) = *guard {
+                ov.set_edr(new_settings.hdr_passthrough);
+            }
         }
         if let Ok(guard) = self.instance.lock() {
             if let Some(ref inst) = *guard {
@@ -926,17 +996,39 @@ impl MpvEngine {
             .unwrap_or_default();
         let wid_opt = self.wid.lock().ok().and_then(|g| *g);
 
-        // Bind native Win32 child HWND for zero-copy GPU rendering
+        #[cfg(not(target_os = "macos"))]
         if let Some(wid) = wid_opt {
+            // Bind native Win32 child HWND for zero-copy GPU rendering
             let _ = set_option_raw(&ffi, raw_handle, "wid", &wid.to_string());
         }
+        #[cfg(target_os = "macos")]
+        let _ = wid_opt;
 
-        // Apply tuned libmpv baseline from docs/windows-desktop-plan.md
+        // Apply tuned libmpv baseline (Windows: gpu-next + d3d11/d3d11va + WASAPI;
+        // macOS: vo=libmpv + CAOpenGLLayer + VideoToolbox + CoreAudio)
         let cache_str = format!("{}MiB", settings.cache_mb.clamp(64, 1024));
+        let hwdec_effective = {
+            #[cfg(target_os = "macos")]
+            {
+                if settings.hwdec.eq_ignore_ascii_case("d3d11va") || settings.hwdec.trim().is_empty() {
+                    "videotoolbox"
+                } else {
+                    settings.hwdec.as_str()
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                settings.hwdec.as_str()
+            }
+        };
         let base_options: Vec<(&str, &str)> = vec![
+            #[cfg(target_os = "macos")]
+            ("vo", "libmpv"),
+            #[cfg(not(target_os = "macos"))]
             ("vo", "gpu-next"),
+            #[cfg(not(target_os = "macos"))]
             ("gpu-api", settings.gpu_api.as_str()),
-            ("hwdec", settings.hwdec.as_str()),
+            ("hwdec", hwdec_effective),
             ("hwdec-codecs", "all"),
             ("tone-mapping", "bt.2446a"),
             ("gamut-mapping-mode", "perceptual"),
@@ -967,6 +1059,8 @@ impl MpvEngine {
             ),
             #[cfg(target_os = "windows")]
             ("ao", "wasapi"),
+            #[cfg(target_os = "macos")]
+            ("ao", "coreaudio"),
             ("audio-channels", "auto-safe"),
             (
                 "audio-spdif",
@@ -1010,6 +1104,16 @@ impl MpvEngine {
             unsafe { (ffi.terminate_destroy)(raw_handle) };
             return Err(format!("mpv_initialize 失败: {}", msg));
         }
+
+        #[cfg(target_os = "macos")]
+        let macos_overlay_attached = {
+            let ov = self.macos_overlay.lock().ok().and_then(|g| g.clone());
+            if let (Some(ref overlay), Some(fns)) = (&ov, ffi.render_fns) {
+                overlay.set_edr(settings.hdr_passthrough);
+                overlay.attach_mpv_render(raw_handle, fns);
+            }
+            ov
+        };
 
         // Observe playback & metadata properties
         let observed: &[(&str, u64, c_int)] = &[
@@ -1181,6 +1285,8 @@ impl MpvEngine {
             shutdown,
             pending_subs,
             _event_thread: event_thread,
+            #[cfg(target_os = "macos")]
+            macos_overlay: macos_overlay_attached,
         });
         Ok(())
     }

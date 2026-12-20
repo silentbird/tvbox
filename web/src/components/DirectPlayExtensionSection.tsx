@@ -25,7 +25,8 @@ export function DirectPlayExtensionSection() {
   }, []);
 
   if (nativeShell) {
-    const isDesktop = nativeShell.kind === 'windows';
+    const isMac = nativeShell.kind === 'macos';
+    const isDesktop = nativeShell.kind === 'windows' || isMac;
     const isIos = nativeShell.kind === 'ios';
     return (
       <section
@@ -58,11 +59,13 @@ export function DirectPlayExtensionSection() {
               )}
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-              {isDesktop
-                ? '当前运行于 CineBox Windows 桌面客户端，网盘与直播流由内置 libmpv 及本机直连桥直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'
-                : isIos
-                  ? '当前运行于 CineBox iOS 客户端，网盘与直播流由本机 127.0.0.1 直连代理与原生播放器（KSPlayer / AVPlayer，支持 4K HDR / 画中画 / AirPlay）直接拉流，保持 0 VPS 媒体流量。'
-                  : '当前运行于 CineBox 安卓客户端，网盘与直播流由本机直连桥与原生 Media3 播放器直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'}
+              {isMac
+                ? '当前运行于 CineBox macOS 桌面客户端，网盘与直播流由内置 libmpv（VideoToolbox 硬解）及本机直连桥直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'
+                : isDesktop
+                  ? '当前运行于 CineBox Windows 桌面客户端，网盘与直播流由内置 libmpv 及本机直连桥直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'
+                  : isIos
+                    ? '当前运行于 CineBox iOS 客户端，网盘与直播流由本机 127.0.0.1 直连代理与原生播放器（KSPlayer / AVPlayer，支持 4K HDR / 画中画 / AirPlay）直接拉流，保持 0 VPS 媒体流量。'
+                    : '当前运行于 CineBox 安卓客户端，网盘与直播流由本机直连桥与原生 Media3 播放器直接拉流，自动携带所需请求头并保持 0 VPS 媒体流量，无需安装任何浏览器扩展。'}
             </p>
           </div>
 
