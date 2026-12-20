@@ -82,17 +82,23 @@ export type LiveDanmakuSegment =
     };
 
 export interface LiveDanmakuEvent {
-  type: 'message' | 'superchat' | 'status';
+  type: 'message' | 'superchat' | 'superchat_delete' | 'status';
   platform: WebLivePlatform;
   roomId: string;
   id?: string;
   user?: string;
   uid?: string;
+  avatar?: string;
   text: string;
   segments?: LiveDanmakuSegment[];
   color?: string;
+  bgColor?: string;
   price?: number;
   duration?: number;
+  expiresAt?: number;
+  scLabel?: string;
+  scPriority?: number;
+  deleteIds?: string[];
   receivedAt: number;
 }
 

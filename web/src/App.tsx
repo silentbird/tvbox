@@ -1,10 +1,11 @@
-import { Suspense } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, RefreshCw, WifiOff } from 'lucide-react';
 import { api } from './lib/api';
 import { readSwrCache, wrapSwrQuery } from './lib/swrCache';
 import { lazyWithRetry } from './lib/chunkReload';
+import { routeLoaders, scheduleIdleRoutePrefetch } from './lib/routePrefetch';
 import { useOnlineStatus } from './lib/mobile';
 import { AppUpdateManager } from './components/AppUpdateModal';
 import { AuthGate } from './components/AuthGate';
@@ -12,42 +13,30 @@ import { BackgroundScanDock } from './components/BackgroundScanDock';
 import { MobileBottomNav, Navbar } from './components/Navbar';
 import { HomePage } from './pages/HomePage';
 
-const SearchPage = lazyWithRetry(() => import('./pages/SearchPage').then(m => ({ default: m.SearchPage })));
-const DetailPage = lazyWithRetry(() => import('./pages/DetailPage').then(m => ({ default: m.DetailPage })));
-const TMDBDetailPage = lazyWithRetry(() =>
-  import('./pages/TMDBDetailPage').then(m => ({ default: m.TMDBDetailPage })),
-);
-const PersonDetailPage = lazyWithRetry(() =>
-  import('./pages/PersonDetailPage').then(m => ({ default: m.PersonDetailPage })),
-);
-const PlayPage = lazyWithRetry(() => import('./pages/PlayPage').then(m => ({ default: m.PlayPage })));
-const HistoryPage = lazyWithRetry(() => import('./pages/HistoryPage').then(m => ({ default: m.HistoryPage })));
-const FavoritesPage = lazyWithRetry(() =>
-  import('./pages/FavoritesPage').then(m => ({ default: m.FavoritesPage })),
-);
-const SettingsPage = lazyWithRetry(() =>
-  import('./pages/SettingsPage').then(m => ({ default: m.SettingsPage })),
-);
-const LiveLobbyPage = lazyWithRetry(() =>
-  import('./pages/LiveLobbyPage').then(m => ({ default: m.LiveLobbyPage })),
-);
-const LiveWatchPage = lazyWithRetry(() =>
-  import('./pages/LiveWatchPage').then(m => ({ default: m.LiveWatchPage })),
-);
-const LiveDualStudioPage = lazyWithRetry(() =>
-  import('./pages/LiveDualStudioPage').then(m => ({ default: m.LiveDualStudioPage })),
-);
-const LiveMultiPage = lazyWithRetry(() =>
-  import('./pages/LiveMultiPage').then(m => ({ default: m.LiveMultiPage })),
-);
-const LiveIptvPage = lazyWithRetry(() =>
-  import('./pages/LiveIptvPage').then(m => ({ default: m.LiveIptvPage })),
-);
+const SearchPage = lazyWithRetry(routeLoaders.search);
+const DetailPage = lazyWithRetry(routeLoaders.detail);
+const TMDBDetailPage = lazyWithRetry(routeLoaders.tmdbDetail);
+const PersonDetailPage = lazyWithRetry(routeLoaders.personDetail);
+const PlayPage = lazyWithRetry(routeLoaders.play);
+const HistoryPage = lazyWithRetry(routeLoaders.history);
+const FavoritesPage = lazyWithRetry(routeLoaders.favorites);
+const SettingsPage = lazyWithRetry(routeLoaders.settings);
+const LiveLobbyPage = lazyWithRetry(routeLoaders.liveLobby);
+const LiveWatchPage = lazyWithRetry(routeLoaders.liveWatch);
+const LiveDualStudioPage = lazyWithRetry(routeLoaders.liveDual);
+const LiveMultiPage = lazyWithRetry(routeLoaders.liveMulti);
+const LiveIptvPage = lazyWithRetry(routeLoaders.liveIptv);
 
 function RouteFallback() {
+  // 延迟 120ms 再显示微弱加载指示，避免已预热/极快切页时出现一闪而过的转圈闪烁
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const t = window.setTimeout(() => setVisible(true), 120);
+    return () => window.clearTimeout(t);
+  }, []);
   return (
     <div className="flex min-h-[60vh] items-center justify-center">
-      <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
+      {visible && <Loader2 className="h-5 w-5 animate-spin text-amber-400/80" />}
     </div>
   );
 }
@@ -55,6 +44,9 @@ function RouteFallback() {
 function AppShell() {
   const { pathname } = useLocation();
   const isOnline = useOnlineStatus();
+  useEffect(() => {
+    scheduleIdleRoutePrefetch();
+  }, []);
   const isPlayRoute =
     pathname.startsWith('/play/') ||
     pathname.startsWith('/live/watch/') ||

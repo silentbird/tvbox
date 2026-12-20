@@ -12,6 +12,13 @@ import {
   User,
 } from 'lucide-react';
 import { api, subscribeSiteSearch, tmdbImageUrl, type SiteSearchTier } from '../lib/api';
+import {
+  cancelHoverIntent,
+  prefetchPersonDetail,
+  prefetchTmdbDetail,
+  scheduleHoverIntent,
+} from '../lib/routePrefetch';
+import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { formatDepartment } from '../lib/personLabels';
 import {
   rankSearchSections,
@@ -27,10 +34,12 @@ import {
   WATCH_STATUS_META,
 } from '../lib/watchStatus';
 import type {
+  FavoriteItem,
   MovieItem,
   TMDBMediaType,
   TMDBPersonSearchItem,
   TMDBSearchItem,
+  WatchStatus,
 } from '../lib/types';
 
 type SearchFilter = TMDBMediaType | 'person' | null;
@@ -55,10 +64,16 @@ export function SearchPage() {
     setInput(q);
   }, [q]);
 
+  const cachedFavs = readSwrCache<{
+    items: FavoriteItem[];
+    counts: Record<WatchStatus, number>;
+  }>('home:favorites');
   const { data: favoritesData } = useQuery({
     queryKey: ['favorites'],
-    queryFn: () => api.getFavorites(),
+    queryFn: wrapSwrQuery('home:favorites', () => api.getFavorites()),
     staleTime: 30_000,
+    initialData: cachedFavs?.data,
+    initialDataUpdatedAt: cachedFavs?.savedAt,
   });
 
   const watchStatusIndex = useMemo(
@@ -560,6 +575,13 @@ export function SearchPage() {
                                 <button
                                   key={person.id}
                                   type="button"
+                                  onPointerEnter={e =>
+                                    scheduleHoverIntent(e.currentTarget, () =>
+                                      prefetchPersonDetail(queryClient, person.id),
+                                    )
+                                  }
+                                  onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                                  onPointerDown={() => prefetchPersonDetail(queryClient, person.id)}
                                   onClick={() => openPersonDetail(person)}
                                   className="group flex items-center gap-3.5 rounded-2xl border border-white/8 bg-[#12141a] p-3 text-left transition-colors hover:border-amber-400/40 hover:bg-[#171a22] active:scale-[0.99] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
                                 >
@@ -652,6 +674,15 @@ export function SearchPage() {
                               <button
                                 key={id}
                                 type="button"
+                                onPointerEnter={e =>
+                                  scheduleHoverIntent(e.currentTarget, () =>
+                                    prefetchTmdbDetail(queryClient, item.mediaType, item.tmdbID),
+                                  )
+                                }
+                                onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                                onPointerDown={() =>
+                                  prefetchTmdbDetail(queryClient, item.mediaType, item.tmdbID)
+                                }
                                 onClick={() => openTmdbDetail(item)}
                                 className="group flex flex-col rounded-xl text-left transition-transform duration-150 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
                               >

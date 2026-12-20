@@ -6,9 +6,10 @@ import {
   useState,
   type CSSProperties,
 } from 'react';
-import Hls from 'hls.js';
-import mpegts from 'mpegts.js';
+import type Hls from 'hls.js';
+import type mpegts from 'mpegts.js';
 import { AlertCircle, Download, Loader2, Play, RefreshCw } from 'lucide-react';
+import { loadHls, loadMpegts } from '../../lib/loadMediaEngines';
 import {
   applyDirectPlayRule,
   clearDirectPlayRule,
@@ -361,65 +362,78 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
       }
 
       try {
-        if (src.type === 'flv' && mpegts.isSupported()) {
-          const player = mpegts.createPlayer(
-            {
-              type: 'flv',
-              isLive: true,
-              url: effectiveUrl,
-              cors: true,
-            },
-            {
-              enableWorker: false,
-              lazyLoad: false,
-              liveBufferLatencyChasing: !syncManaged,
-              liveBufferLatencyMaxLatency: syncManaged ? 120 : 4.5,
-              liveBufferLatencyMinRemain: syncManaged ? 2 : 0.8,
-              autoCleanupSourceBuffer: true,
-              autoCleanupMaxBackwardDuration: syncManaged ? 150 : 30,
-              autoCleanupMinBackwardDuration: syncManaged ? 120 : 15,
-              stashInitialSize: 128,
-              fixAudioTimestampGap: true,
-            },
-          );
-          flvRef.current = player;
-          player.on(mpegts.Events.ERROR, (_type, detail) => {
-            if (!disposed) {
-              scheduleFallback(String(detail || _type || 'FLV 直播流中断'));
+        if (src.type === 'flv') {
+          const mpegts = await loadMpegts();
+          if (disposed) return;
+          if (mpegts.isSupported()) {
+            const player = mpegts.createPlayer(
+              {
+                type: 'flv',
+                isLive: true,
+                url: effectiveUrl,
+                cors: true,
+              },
+              {
+                enableWorker: false,
+                lazyLoad: false,
+                liveBufferLatencyChasing: !syncManaged,
+                liveBufferLatencyMaxLatency: syncManaged ? 120 : 4.5,
+                liveBufferLatencyMinRemain: syncManaged ? 2 : 0.8,
+                autoCleanupSourceBuffer: true,
+                autoCleanupMaxBackwardDuration: syncManaged ? 150 : 30,
+                autoCleanupMinBackwardDuration: syncManaged ? 120 : 15,
+                stashInitialSize: 128,
+                fixAudioTimestampGap: true,
+              },
+            );
+            flvRef.current = player;
+            player.on(mpegts.Events.ERROR, (_type, detail) => {
+              if (!disposed) {
+                scheduleFallback(String(detail || _type || 'FLV 直播流中断'));
+              }
+            });
+            player.attachMediaElement(video);
+            player.load();
+            if (!paused && !syncManaged) {
+              tryPlayMedia(() => player.play());
             }
-          });
-          player.attachMediaElement(video);
-          player.load();
-          if (!paused && !syncManaged) {
-            tryPlayMedia(() => player.play());
+          } else {
+            // iOS Safari 等不支持 MSE 的环境无法直接播 FLV，立即切到下一条（通常是 HLS）
+            scheduleFallback('当前浏览器不支持 FLV，正在切换 HLS 线路');
           }
-        } else if (src.type === 'flv' && !mpegts.isSupported()) {
-          // iOS Safari 等不支持 MSE 的环境无法直接播 FLV，立即切到下一条（通常是 HLS）
-          scheduleFallback('当前浏览器不支持 FLV，正在切换 HLS 线路');
-        } else if (src.type === 'hls' && Hls.isSupported()) {
-          const mobile = isMobileDevice();
-          const hls = new Hls({
-            enableWorker: true,
-            lowLatencyMode: !syncManaged,
-            backBufferLength: syncManaged ? 150 : mobile ? 15 : 30,
-            maxBufferLength: syncManaged ? 120 : mobile ? 20 : 30,
-            maxMaxBufferLength: syncManaged ? 150 : mobile ? 30 : 60,
-            liveSyncDuration: syncManaged ? 3 : 2,
-            liveMaxLatencyDuration: syncManaged ? Infinity : 12,
-          });
-          hlsRef.current = hls;
-          hls.on(Hls.Events.ERROR, (_ev, data) => {
-            if (!disposed && data.fatal) {
-              scheduleFallback(String(data.details || 'HLS 直播流中断'));
-            }
-          });
-          hls.on(Hls.Events.MANIFEST_PARSED, () => {
-            if (!disposed && !paused && !syncManaged) {
+        } else if (src.type === 'hls') {
+          const Hls = await loadHls();
+          if (disposed) return;
+          if (Hls.isSupported()) {
+            const mobile = isMobileDevice();
+            const hls = new Hls({
+              enableWorker: true,
+              lowLatencyMode: !syncManaged,
+              backBufferLength: syncManaged ? 150 : mobile ? 15 : 30,
+              maxBufferLength: syncManaged ? 120 : mobile ? 20 : 30,
+              maxMaxBufferLength: syncManaged ? 150 : mobile ? 30 : 60,
+              liveSyncDuration: syncManaged ? 3 : 2,
+              liveMaxLatencyDuration: syncManaged ? Infinity : 12,
+            });
+            hlsRef.current = hls;
+            hls.on(Hls.Events.ERROR, (_ev, data) => {
+              if (!disposed && data.fatal) {
+                scheduleFallback(String(data.details || 'HLS 直播流中断'));
+              }
+            });
+            hls.on(Hls.Events.MANIFEST_PARSED, () => {
+              if (!disposed && !paused && !syncManaged) {
+                tryPlayMedia(() => video.play());
+              }
+            });
+            hls.loadSource(effectiveUrl);
+            hls.attachMedia(video);
+          } else {
+            video.src = effectiveUrl;
+            if (!paused && !syncManaged) {
               tryPlayMedia(() => video.play());
             }
-          });
-          hls.loadSource(effectiveUrl);
-          hls.attachMedia(video);
+          }
         } else {
           video.src = effectiveUrl;
           if (!paused && !syncManaged) {

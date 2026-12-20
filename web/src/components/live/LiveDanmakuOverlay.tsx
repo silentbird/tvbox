@@ -16,6 +16,7 @@ export interface LiveDanmakuSettings {
   speed: number; // 1..10 (higher = faster)
   area: number; // 25 | 50 | 75 | 100 (% of stage height)
   bold: boolean;
+  showStageSc: boolean; // 画内左下角停留 SC 卡片开关
 }
 
 export const DEFAULT_LIVE_DANMAKU_SETTINGS: LiveDanmakuSettings = {
@@ -24,6 +25,7 @@ export const DEFAULT_LIVE_DANMAKU_SETTINGS: LiveDanmakuSettings = {
   speed: 5,
   area: 50,
   bold: true,
+  showStageSc: true,
 };
 
 const STORAGE_KEY = 'tvbox.liveDanmakuSettings.v1';
@@ -53,6 +55,10 @@ function loadLiveDanmakuSettings(): LiveDanmakuSettings {
           : DEFAULT_LIVE_DANMAKU_SETTINGS.area,
       bold:
         typeof parsed.bold === 'boolean' ? parsed.bold : DEFAULT_LIVE_DANMAKU_SETTINGS.bold,
+      showStageSc:
+        typeof parsed.showStageSc === 'boolean'
+          ? parsed.showStageSc
+          : DEFAULT_LIVE_DANMAKU_SETTINGS.showStageSc,
     };
   } catch {
     return DEFAULT_LIVE_DANMAKU_SETTINGS;
@@ -786,6 +792,8 @@ export interface LiveDanmakuSettingsPopoverProps {
   onReset: () => void;
   /** 弹窗对齐方向：默认左对齐向上展开 */
   align?: 'left' | 'right';
+  /** 弹窗展开方向：默认向上展开，顶部工具栏可用 bottom 向下展开 */
+  placement?: 'top' | 'bottom';
   compact?: boolean;
   /** hud 变体用于播放器画内悬浮磨砂播控条 */
   variant?: 'default' | 'hud';
@@ -804,6 +812,7 @@ export function LiveDanmakuSettingsPopover({
   onChange,
   onReset,
   align = 'left',
+  placement = 'top',
   compact = false,
   variant = 'default',
   onOpenChange,
@@ -867,7 +876,9 @@ export function LiveDanmakuSettingsPopover({
 
       {open && (
         <div
-          className={`absolute bottom-[calc(100%+8px)] z-40 w-64 rounded-xl border border-white/12 bg-[#12141a]/96 p-3.5 text-xs text-zinc-200 shadow-2xl shadow-black/70 backdrop-blur-md ${
+          className={`absolute z-40 w-64 rounded-xl border border-white/12 bg-[#12141a]/96 p-3.5 text-xs text-zinc-200 shadow-2xl shadow-black/70 backdrop-blur-md ${
+            placement === 'bottom' ? 'top-[calc(100%+8px)]' : 'bottom-[calc(100%+8px)]'
+          } ${
             align === 'right' ? 'right-0' : 'left-0'
           }`}
         >
@@ -976,6 +987,26 @@ export function LiveDanmakuSettingsPopover({
                 <span
                   className={`inline-block h-3.5 w-3.5 rounded-full bg-zinc-950 transition-transform ${
                     settings.bold ? 'translate-x-4.5' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* 画内停留 SC 卡片 */}
+            <div className="flex items-center justify-between pt-0.5">
+              <span className="text-[11px] text-zinc-400">画内 SC 停留卡片</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.showStageSc}
+                onClick={() => onChange({ showStageSc: !settings.showStageSc })}
+                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                  settings.showStageSc ? 'bg-amber-400' : 'bg-white/15'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-zinc-950 transition-transform ${
+                    settings.showStageSc ? 'translate-x-4.5' : 'translate-x-0.5'
                   }`}
                 />
               </button>

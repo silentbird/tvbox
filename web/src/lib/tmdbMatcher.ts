@@ -1,4 +1,4 @@
-import type { TMDBEpisode, TMDBMediaType, VodMetadata, VodPlayItem } from './types';
+import type { TMDBEpisode, TMDBMediaType, VodInfo, VodMetadata, VodPlayItem } from './types';
 import {
   formatTmdbEpisodeTitle,
   isAmbiguousMixedVariety,
@@ -6,7 +6,12 @@ import {
   resolveEpisodeByRef,
   type EpisodeRefString,
 } from '../../server/shared/episodes';
+import {
+  extractBaiduShareFolderTitle,
+  getEffectiveVodName,
+} from '../../server/shared/panTitle';
 
+export { extractBaiduShareFolderTitle, getEffectiveVodName };
 export { isAmbiguousMixedVariety, mixedVarietyRefs };
 
 export { formatTmdbEpisodeTitle, resolveEpisodeByRef, type EpisodeRefString };
@@ -42,23 +47,36 @@ function chineseNumber(text: string): number | null {
 }
 
 export function parseTitle(name: string): { query: string; season: number | null } {
-  let query = name.replace(/[\[【(（][^\]】)）]*[\]】)）]/g, ' ');
+  let working = name;
   let season: number | null = null;
   const patterns: RegExp[] = [
     /第\s*([0-9一二三四五六七八九十]+)\s*季/,
     /season\s*([0-9]+)/i,
-    /\bS([0-9]{1,2})$/i,
+    /\bS([0-9]{1,2})(?=\s*[\]】)）]*$)/i,
   ];
   for (const regex of patterns) {
-    const match = query.match(regex);
+    const match = working.match(regex);
     if (match && match[1]) {
       const parsed = Number.parseInt(match[1], 10);
       season = Number.isFinite(parsed) ? parsed : chineseNumber(match[1]);
-      query = query.replace(match[0], ' ');
+      working = working.replace(match[0], ' ');
       break;
     }
   }
+  const query = working.replace(/[\[【(（][^\]】)）]*[\]】)）]/g, ' ');
   return { query: query.replace(/\s+/g, ' ').trim(), season };
+}
+
+export function parsePlausibleYear(text: string | undefined): number | null {
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed === '0' || /^1970-01-01\b/.test(trimmed)) return null;
+  const m = trimmed.match(/(?<!\d)(19\d{2}|20\d{2})(?!\d)/);
+  if (!m) return null;
+  const y = Number.parseInt(m[1], 10);
+  const maxYear = new Date().getFullYear() + 5;
+  if (!Number.isFinite(y) || y < 1900 || y > maxYear) return null;
+  return y;
 }
 
 function normalize(text: string): string {
@@ -146,13 +164,193 @@ export function matchSource(
   }
 
   const checksYear = target.mediaType === 'movie' || target.season !== null;
-  const siteYear = year ? Number.parseInt(year.slice(0, 4), 10) : NaN;
-  if (checksYear && target.year && Number.isFinite(siteYear) && siteYear > 1900) {
+  const siteYear = parsePlausibleYear(year);
+  if (checksYear && target.year && siteYear !== null) {
     if (Math.abs(siteYear - target.year) > 1) {
       reasons.push(`年份不符 · ${siteYear}`);
     } else if (reasons.length === 1 && reasons[0] === '未标季数') {
       reasons.length = 0;
     }
+  }
+
+  return reasons.length === 0
+    ? { confidence: 'sure', reason: null }
+    : { confidence: 'possible', reason: reasons.join(' · ') };
+}
+
+const SEO_DETAIL_TAIL_RE =
+  /(?:\s*(?:剧情简介|分集剧情|剧情介绍|简介|详情|在线观看|免费观看|在线播放|免费播放|高清完整版|完整版|未删减版?|全集|高清|超清|蓝光|免费|在线|观看|播放|下载|电影|电视剧|连续剧|综艺|动漫|短剧))+$/i;
+
+const PAN_UPDATE_TAIL_RE =
+  /(?:\s+(?:更至?|更新至?|更)\s*第?[0-9一二三四五六七八九十两]+\s*[集期话話]?|\s+全\s*\d+\s*[集期话話]|\s*(?:全集|完结|连载中))+$/i;
+
+const PAN_TAG_TAIL_RE =
+  /(?:\s+(?:4k|2k|2160p|1080p|720p|hdr\d*\+?|dv|sdr|杜比视界?|杜比|原画|臻彩|蓝光|超清|高清|高码率?|60帧|120帧|中英?双?字幕?|中字|国语|粤语|韩语|日语|英语|无删减|未删减|完整版?|恐怖|惊悚|悬疑|喜剧|爱情|动作|科幻|剧情|奇幻|犯罪|动画|纪录片?|韩剧|美剧|日剧|国产剧|港剧|台剧|泰剧|综艺)+)+$/i;
+
+function isUsableDetailTitle(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === '未知片名') return false;
+  if (/^https?:\/\//i.test(trimmed)) return false;
+  return true;
+}
+
+function extractBracketYear(text: string): number | null {
+  const matches = text.matchAll(/[\[【(（]\s*(19\d{2}|20\d{2})\s*[\]】)）]/g);
+  for (const m of matches) {
+    const y = parsePlausibleYear(m[1]);
+    if (y !== null) return y;
+  }
+  return null;
+}
+
+function buildDetailTitleCandidates(
+  rawTitle: string,
+  target: SourceMatchTarget,
+): Array<{ name: string; embeddedYear: number | null }> {
+  const out: Array<{ name: string; embeddedYear: number | null }> = [];
+  const seen = new Set<string>();
+  const add = (name: string, embeddedYear: number | null) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const key = `${trimmed}\u0000${embeddedYear ?? ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ name: trimmed, embeddedYear });
+  };
+
+  const trimmed = rawTitle.trim();
+  const bracketYear = extractBracketYear(trimmed);
+  add(trimmed, bracketYear);
+
+  // 1) 去除影视网页常见 SEO 尾巴（如 "天赋 剧情简介"、"天赋电视剧免费高清完整版在线观看"）
+  const noSeo = trimmed.replace(SEO_DETAIL_TAIL_RE, '').trim();
+  if (noSeo && noSeo !== trimmed) {
+    add(noSeo, extractBracketYear(noSeo) ?? bracketYear);
+  }
+
+  // 2) 书名号格式（如 "| 悬疑犯罪剧《信号》第二季" -> "信号 第二季"；"2025动作惊悚片《天赋的代价》" -> "天赋的代价"）
+  const bookMatch = trimmed.match(/《([^》]+)》\s*((?:第\s*[0-9一二三四五六七八九十]+\s*季|season\s*\d+|s\d{1,2})?)/i);
+  if (bookMatch && bookMatch[1]) {
+    const inner = `${bookMatch[1].trim()} ${(bookMatch[2] || '').trim()}`.trim();
+    const outerYear = parsePlausibleYear(trimmed.replace(bookMatch[0], ' '));
+    add(inner, outerYear ?? bracketYear);
+  }
+
+  // 3) 网盘目录名常见前后缀（字母索引前缀 "C痴迷"、更新尾巴 "好好生活 更第二期"、画质/类型标签 "痴迷  4K恐怖"、尾部年份 "好好生活2011"）
+  let pan = noSeo || trimmed;
+  let panYear: number | null = bracketYear;
+  pan = pan.replace(/^[A-Z](?:[\s._-]+|(?=[\u4e00-\u9fff]))/, '').trim();
+  pan = pan.replace(PAN_UPDATE_TAIL_RE, '').trim();
+  pan = pan.replace(PAN_TAG_TAIL_RE, '').trim();
+  if (pan && pan !== trimmed) {
+    add(pan, panYear);
+  }
+
+  // 尾部年份（仅剥离并记录为年份，避免 "银翼杀手2049" 误拆：原串已在首项加入）
+  const trailingYearMatch = pan.match(/^(.+?)[\s._-]*(19\d{2}|20\d{2})$/);
+  if (trailingYearMatch && trailingYearMatch[1].trim()) {
+    const y = parsePlausibleYear(trailingYearMatch[2]);
+    const prefix = trailingYearMatch[1].replace(PAN_TAG_TAIL_RE, '').trim();
+    if (prefix && y !== null) {
+      panYear = y;
+      add(prefix, y);
+      pan = prefix;
+    }
+  }
+
+  // 双语网盘目录（如 "痴迷 Obsession 2026" -> 仅当英文副标题也命中 target.titles 时才允许拆出中文主标题）
+  const bilingualMatch = pan.match(/^([\u4e00-\u9fff][\u4e00-\u9fff0-9·.\s]{0,30}?)\s+([a-zA-Z][a-zA-Z0-9\s.'&:_-]{1,60})$/);
+  if (bilingualMatch) {
+    const cjkPart = bilingualMatch[1].trim();
+    const latinNorm = normalize(bilingualMatch[2]);
+    const targetNorms = new Set(target.titles.map(normalize).filter(Boolean));
+    if (cjkPart && latinNorm && targetNorms.has(latinNorm)) {
+      add(cjkPart, panYear);
+    }
+  }
+
+  return out;
+}
+
+function splitMatchReasons(reason: string | null): string[] {
+  if (!reason) return [];
+  return reason
+    .split(' · ')
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * 拉取站点详情后进行二次校验：
+ * 1. 核对真实详情片名（百度网盘优先取分享根目录名，防止外部爬虫并发串名）是否仍匹配 TMDB 片名与季数；
+ * 2. 补检详情页返回（或目录名内嵌）的年份，修复搜索列表缺年份导致老片/错片进入精准匹配的问题。
+ * 返回 null 表示详情片名/季数明确不符，应彻底排除。
+ */
+export function verifyResolvedSourceMatch(
+  vodInfo: Pick<VodInfo, 'vod_name' | 'vod_year' | 'sources'>,
+  hitMatch: SourceMatchResult,
+  target: SourceMatchTarget,
+  options?: { isPreferKey?: boolean },
+): SourceMatchResult | null {
+  if (options?.isPreferKey) return hitMatch;
+
+  const effectiveName = getEffectiveVodName(vodInfo);
+  const detailYear = parsePlausibleYear(vodInfo.vod_year);
+  const checksYear = target.mediaType === 'movie' || target.season !== null;
+  const hitReasons = splitMatchReasons(hitMatch.reason);
+  const hitHadUnmarkedSeason = hitReasons.includes('未标季数');
+  const hitYearMismatch = hitReasons.find(r => r.startsWith('年份不符')) ?? null;
+
+  if (!isUsableDetailTitle(effectiveName)) {
+    if (checksYear && target.year && detailYear !== null) {
+      const nextReasons = hitReasons.filter(r => !r.startsWith('年份不符'));
+      if (Math.abs(detailYear - target.year) > 1) {
+        nextReasons.push(`年份不符 · ${detailYear}`);
+      } else if (nextReasons.length === 1 && nextReasons[0] === '未标季数') {
+        nextReasons.length = 0;
+      }
+      return nextReasons.length === 0
+        ? { confidence: 'sure', reason: null }
+        : { confidence: 'possible', reason: nextReasons.join(' · ') };
+    }
+    return hitMatch;
+  }
+
+  const candidates = buildDetailTitleCandidates(effectiveName, target);
+  let best: SourceMatchResult | null = null;
+  let bestYearUsed: number | null = null;
+
+  for (const cand of candidates) {
+    const yearToCheck = detailYear ?? cand.embeddedYear;
+    const m = matchSource(
+      cand.name,
+      yearToCheck !== null ? String(yearToCheck) : undefined,
+      target,
+    );
+    if (!m) continue;
+    if (
+      !best ||
+      (m.confidence === 'sure' && best.confidence !== 'sure') ||
+      (m.confidence === best.confidence &&
+        splitMatchReasons(m.reason).length < splitMatchReasons(best.reason).length)
+    ) {
+      best = m;
+      bestYearUsed = yearToCheck;
+      if (m.confidence === 'sure') break;
+    }
+  }
+
+  if (!best) return null;
+
+  const reasons = splitMatchReasons(best.reason);
+  // 若搜索列表标题已明确带季数（hitMatch 无“未标季数”），但详情页标题省略了季数，不因此降级
+  if (!hitHadUnmarkedSeason) {
+    const idx = reasons.indexOf('未标季数');
+    if (idx >= 0) reasons.splice(idx, 1);
+  }
+  // 若详情未提供年份，则保留搜索列表阶段已判定的年份不符提示
+  if (bestYearUsed === null && hitYearMismatch && !reasons.some(r => r.startsWith('年份不符'))) {
+    reasons.push(hitYearMismatch);
   }
 
   return reasons.length === 0

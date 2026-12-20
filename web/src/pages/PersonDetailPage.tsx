@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   Calendar,
@@ -15,6 +15,12 @@ import {
   X,
 } from 'lucide-react';
 import { api, tmdbImageUrl } from '../lib/api';
+import {
+  cancelHoverIntent,
+  prefetchTmdbDetail,
+  scheduleHoverIntent,
+} from '../lib/routePrefetch';
+import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { formatDepartment, formatJob, isDirectorJob } from '../lib/personLabels';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
@@ -23,10 +29,12 @@ import {
   WATCH_STATUS_META,
 } from '../lib/watchStatus';
 import type {
+  FavoriteItem,
   TMDBMediaType,
   TMDBPersonCredit,
   TMDBPersonSearchItem,
   TMDBSearchItem,
+  WatchStatus,
 } from '../lib/types';
 
 type RoleTab = 'all' | 'directed' | 'cast' | 'crew';
@@ -81,6 +89,7 @@ export function PersonDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const location = useLocation();
+  const queryClient = useQueryClient();
   const preview = (location.state as { personPreview?: TMDBPersonSearchItem } | null)?.personPreview;
 
   const personId = Number.parseInt(id || '', 10);
@@ -99,10 +108,16 @@ export function PersonDetailPage() {
     staleTime: 10 * 60 * 1000,
   });
 
+  const cachedFavs = readSwrCache<{
+    items: FavoriteItem[];
+    counts: Record<WatchStatus, number>;
+  }>('home:favorites');
   const { data: favoritesData } = useQuery({
     queryKey: ['favorites'],
-    queryFn: () => api.getFavorites(),
+    queryFn: wrapSwrQuery('home:favorites', () => api.getFavorites()),
     staleTime: 30_000,
+    initialData: cachedFavs?.data,
+    initialDataUpdatedAt: cachedFavs?.savedAt,
   });
 
   const watchStatusIndex = useMemo(
@@ -326,10 +341,62 @@ export function PersonDetailPage() {
   }
 
   if (isLoading) {
+    if (preview) {
+      const previewAvatar = tmdbImageUrl(preview.imageBase, preview.profilePath, 'w342');
+      return (
+        <div className="mx-auto max-w-[1440px] px-4 pb-16 pt-4 sm:px-6 sm:pt-6">
+          <div className="mb-5 flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={handleBack}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-200 hover:bg-white/10"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              返回
+            </button>
+            <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+              正在加载作品列表…
+            </span>
+          </div>
+          <div className="flex flex-col gap-5 rounded-2xl border border-white/8 bg-[#12141a] p-5 sm:flex-row sm:items-center sm:gap-6 sm:p-6">
+            <div className="h-28 w-28 shrink-0 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/12 sm:h-36 sm:w-36">
+              {previewAvatar ? (
+                <img src={previewAvatar} alt={preview.name} className="h-full w-full object-cover" />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                  <User className="h-10 w-10" strokeWidth={1.5} />
+                </div>
+              )}
+            </div>
+            <div className="min-w-0 flex-1 space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-2xl font-bold tracking-tight text-white">{preview.name}</h1>
+                {preview.knownForDepartment && (
+                  <span className="rounded-md border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-xs font-medium text-amber-200">
+                    {formatDepartment(preview.knownForDepartment)}
+                  </span>
+                )}
+              </div>
+              <div className="h-4 w-2/3 animate-pulse rounded bg-white/8" />
+              <div className="h-4 w-1/2 animate-pulse rounded bg-white/[0.05]" />
+            </div>
+          </div>
+          <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+            {Array.from({ length: 12 }).map((_, i) => (
+              <div
+                key={i}
+                className="aspect-[2/3] animate-pulse rounded-xl border border-white/6 bg-[#12141a]"
+              />
+            ))}
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="mx-auto flex min-h-[60vh] max-w-[1440px] flex-col items-center justify-center gap-3 px-4 text-zinc-400">
         <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
-        <p className="text-sm">正在加载{preview?.name ? `「${preview.name}」` : '影人'}资料…</p>
+        <p className="text-sm">正在加载影人资料…</p>
       </div>
     );
   }
@@ -648,6 +715,15 @@ export function PersonDetailPage() {
                     <button
                       key={`${credit.mediaType}_${credit.tmdbID}`}
                       type="button"
+                      onPointerEnter={e =>
+                        scheduleHoverIntent(e.currentTarget, () =>
+                          prefetchTmdbDetail(queryClient, credit.mediaType, credit.tmdbID),
+                        )
+                      }
+                      onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                      onPointerDown={() =>
+                        prefetchTmdbDetail(queryClient, credit.mediaType, credit.tmdbID)
+                      }
                       onClick={() => openWork(credit)}
                       className="group flex flex-col rounded-xl text-left transition-transform duration-150 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
                     >

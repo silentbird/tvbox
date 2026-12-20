@@ -8,7 +8,7 @@ import {
   type CSSProperties,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlignJustify,
@@ -43,6 +43,17 @@ import {
 } from 'lucide-react';
 import { IptvWatchSidebar } from '../components/live/IptvWatchSidebar';
 import { LiveDanmakuContent } from '../components/live/LiveDanmakuContent';
+import { LiveSuperchatOverlay } from '../components/live/LiveSuperchatOverlay';
+import {
+  LiveSuperchatChatCard,
+  LiveSuperchatPinnedBar,
+} from '../components/live/LiveSuperchatPinnedBar';
+import {
+  removeSuperchatsByIds,
+  toActiveSuperchatItem,
+  upsertSuperchatList,
+  type ActiveSuperchatItem,
+} from '../lib/liveSuperchat';
 import {
   LiveDanmakuOverlay,
   LiveDanmakuSettingsPopover,
@@ -55,13 +66,16 @@ import { PipMiniHud, PipStagePlaceholder } from '../components/PipMiniHud';
 import { proxyImageUrl } from '../lib/api';
 import { copyTextToClipboard, isIosDevice, isMobileDevice } from '../lib/mobile';
 import { liveApi, subscribeLiveDanmaku } from '../lib/liveApi';
+import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import {
   addRoomToMultiSlots,
   assignDualSlot,
   formatOnlineCount,
   PLATFORM_META,
   type LiveDanmakuEvent,
+  type LiveFavoriteItem,
   type LivePlatform,
+  type LiveRoomCard,
   type WebLivePlatform,
 } from '../lib/liveTypes';
 import { useDanmakuPip } from '../lib/useDanmakuPip';
@@ -111,8 +125,10 @@ export function LiveWatchPage() {
   const { platform: rawPlatform = 'bilibili', roomId: rawRoomId = '' } = useParams();
   const platform = rawPlatform as LivePlatform;
   const roomId = decodeURIComponent(rawRoomId);
+  const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const previewRoom = (location.state as { previewRoom?: LiveRoomCard } | null)?.previewRoom;
 
   const playerRef = useRef<LivePlayerHandle | null>(null);
   const danmakuOverlayRef = useRef<LiveDanmakuOverlayHandle | null>(null);
@@ -152,6 +168,7 @@ export function LiveWatchPage() {
 
   const [danmakuStatus, setDanmakuStatus] = useState('未连接');
   const [messages, setMessages] = useState<LiveDanmakuEvent[]>([]);
+  const [activeSuperchats, setActiveSuperchats] = useState<ActiveSuperchatItem[]>([]);
   const [chatFilter, setChatFilter] = useState('');
   const [onlySc, setOnlySc] = useState(false);
   const [scrollLocked, setScrollLocked] = useState(false);
@@ -159,11 +176,12 @@ export function LiveWatchPage() {
   const [compactChat, setCompactChat] = useState(false);
   const [blockedUsers, setBlockedUsers] = useState<string[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
-  const [expandedScKey, setExpandedScKey] = useState<string | null>(null);
   const [danmakuRate, setDanmakuRate] = useState(0);
   const recentTimestampsRef = useRef<number[]>([]);
   const scrollLockedRef = useRef(scrollLocked);
   scrollLockedRef.current = scrollLocked;
+  const showStageScRef = useRef(danmakuSettings.showStageSc);
+  showStageScRef.current = danmakuSettings.showStageSc;
 
   const [toast, setToast] = useState<string | null>(null);
 
@@ -181,15 +199,25 @@ export function LiveWatchPage() {
     queryKey: ['live', 'resolve', platform, roomId, quality, line],
     queryFn: () => liveApi.resolveRoom(platform, roomId, quality, line || undefined),
     enabled: Boolean(platform && roomId),
+    staleTime: 10_000,
     retry: 1,
     refetchOnWindowFocus: false,
   });
 
+  const cachedLiveFavs = readSwrCache<{ items: LiveFavoriteItem[] }>('live:favorites');
   const { data: favData } = useQuery({
     queryKey: ['live', 'favorites'],
-    queryFn: () => liveApi.getFavorites(false),
+    queryFn: wrapSwrQuery('live:favorites', () => liveApi.getFavorites(false)),
     staleTime: 30_000,
+    initialData: cachedLiveFavs?.data,
+    initialDataUpdatedAt: cachedLiveFavs?.savedAt,
   });
+
+  const displayAnchorName = resolved?.anchorName || previewRoom?.anchorName || roomId;
+  const displayAvatar = resolved?.avatar || previewRoom?.avatar || '';
+  const displayTitle = resolved?.title || previewRoom?.title || '';
+  const displayIsLive = resolved?.isLive ?? previewRoom?.isLive ?? false;
+  const displayOnline = resolved?.online ?? previewRoom?.online ?? 0;
 
   const favId = `${platform}:${resolved?.roomId || roomId}`;
   const isFav = useMemo(
@@ -197,7 +225,9 @@ export function LiveWatchPage() {
     [favData?.items, favId],
   );
 
-  useDocumentTitle(resolved ? `${resolved.anchorName} · 直播` : '直播间');
+  useDocumentTitle(
+    displayAnchorName && displayAnchorName !== roomId ? `${displayAnchorName} · 直播` : '直播间',
+  );
 
   const toggleFavMut = useMutation({
     mutationFn: async () => {
@@ -235,12 +265,12 @@ export function LiveWatchPage() {
     if (!targetRoomId) return;
 
     setMessages([]);
+    setActiveSuperchats([]);
     setUnreadCount(0);
     setScrollLocked(false);
     scrollLockedRef.current = false;
     stickToBottomRef.current = true;
     lastScrollTopRef.current = 0;
-    setExpandedScKey(null);
     recentTimestampsRef.current = [];
     setDanmakuRate(0);
     danmakuOverlayRef.current?.clear();
@@ -250,22 +280,45 @@ export function LiveWatchPage() {
         setDanmakuStatus(ev.text);
         return;
       }
+      if (ev.type === 'superchat_delete') {
+        if (ev.deleteIds?.length) {
+          setActiveSuperchats(prev =>
+            removeSuperchatsByIds(prev, ev.platform, ev.roomId, ev.deleteIds!),
+          );
+        }
+        return;
+      }
       const now = Date.now();
+      if (ev.type === 'superchat') {
+        const scItem = toActiveSuperchatItem(ev);
+        setActiveSuperchats(prev => upsertSuperchatList(prev, scItem, now));
+      }
       recentTimestampsRef.current.push(now);
       setMessages(prev => {
+        // 避免服务端 SC 回放或重连造成重复聊天流卡片
+        if (
+          ev.type === 'superchat' &&
+          ev.id &&
+          prev.some(m => m.type === 'superchat' && m.id === ev.id)
+        ) {
+          return prev;
+        }
         const next = [...prev, ev];
         return next.length > 260 ? next.slice(-260) : next;
       });
       if (scrollLockedRef.current || !stickToBottomRef.current) {
         setUnreadCount(c => c + 1);
       }
-      danmakuOverlayRef.current?.push({
-        text: ev.text,
-        segments: ev.segments,
-        color: ev.color,
-        isSuperchat: ev.type === 'superchat',
-        price: ev.price,
-      });
+      // 开启画内停留 SC 卡片时，SC 在左下角稳定停留，不重复作为滚动弹幕飘过
+      if (ev.type !== 'superchat' || !showStageScRef.current) {
+        danmakuOverlayRef.current?.push({
+          text: ev.text,
+          segments: ev.segments,
+          color: ev.color,
+          isSuperchat: ev.type === 'superchat',
+          price: ev.price,
+        });
+      }
     });
 
     return () => {
@@ -406,7 +459,6 @@ export function LiveWatchPage() {
     blockedUsers,
     compactChat,
     showTimestamps,
-    expandedScKey,
     scrollToBottomInstant,
   ]);
 
@@ -624,20 +676,6 @@ export function LiveWatchPage() {
 
   const blockedSet = useMemo(() => new Set(blockedUsers), [blockedUsers]);
 
-  const pinnedScList = useMemo(() => {
-    return messages
-      .filter(m => m.type === 'superchat' && (!m.user || !blockedSet.has(m.user)))
-      .slice(-8)
-      .reverse();
-  }, [messages, blockedSet]);
-
-  const expandedSc = useMemo(() => {
-    if (!expandedScKey) return null;
-    return (
-      pinnedScList.find((m, i) => `${m.receivedAt}_${m.user || ''}_${i}` === expandedScKey) ?? null
-    );
-  }, [pinnedScList, expandedScKey]);
-
   const visibleMessages = useMemo(() => {
     const kw = chatFilter.trim().toLowerCase();
     return messages.filter(m => {
@@ -805,6 +843,15 @@ export function LiveWatchPage() {
                   topPadding={44}
                   pipActive={isPip}
                   pipWindow={pipWindow}
+                />
+
+                {/* 左下角防遮挡 SC 停留卡片（最多 2 条 + 金额降序 + 折叠条 + 一键缩气泡） */}
+                <LiveSuperchatOverlay
+                  items={activeSuperchats}
+                  enabled={showStageDanmaku && danmakuSettings.showStageSc}
+                  maxVisible={2}
+                  bottomOffsetClass={effectiveHudVisible ? 'bottom-16' : 'bottom-3'}
+                  blockedUsers={blockedSet}
                 />
               </div>
             </div>
@@ -1365,19 +1412,19 @@ export function LiveWatchPage() {
                 }}
               >
                 <div className="h-full w-full overflow-hidden rounded-full border-2 border-[#0f1117] bg-[#171a24]">
-                  {resolved?.avatar ? (
+                  {displayAvatar ? (
                     <img
-                      src={proxyImageUrl(resolved.avatar)}
-                      alt={resolved.anchorName}
+                      src={proxyImageUrl(displayAvatar)}
+                      alt={displayAnchorName}
                       className="h-full w-full object-cover"
                     />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center text-xs font-semibold text-amber-200">
-                      {(resolved?.anchorName || roomId).slice(0, 1)}
+                      {displayAnchorName.slice(0, 1)}
                     </div>
                   )}
                 </div>
-                {resolved?.isLive && (
+                {displayIsLive && (
                   <span className="absolute -bottom-0.5 left-1/2 -translate-x-1/2 rounded border border-[#0f1117] bg-red-500 px-1 font-mono text-[8.5px] font-bold leading-tight text-white">
                     LIVE
                   </span>
@@ -1386,7 +1433,7 @@ export function LiveWatchPage() {
 
               <div className="min-w-0">
                 <h1 className="truncate text-sm font-semibold text-zinc-100">
-                  {resolved?.title || `${meta.name} ${roomId}`}
+                  {displayTitle || `${meta.name} ${roomId}`}
                 </h1>
                 <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400">
                   <span
@@ -1403,12 +1450,12 @@ export function LiveWatchPage() {
                     {meta.name}
                   </span>
                   <span className="truncate font-medium text-zinc-200">
-                    {resolved?.anchorName || roomId}
+                    {displayAnchorName}
                   </span>
                   <span className="text-zinc-600">·</span>
                   <span className="font-mono tabular-nums text-zinc-400">
-                    {resolved?.isLive
-                      ? `在线 ${formatOnlineCount(resolved.online)}`
+                    {displayIsLive
+                      ? `在线 ${formatOnlineCount(displayOnline)}`
                       : isLoading
                         ? '解析中'
                         : '未开播'}
@@ -1548,45 +1595,11 @@ export function LiveWatchPage() {
               </div>
             </div>
 
-            {/* 顶部醒目留言 (SC) 胶囊置顶条（仅收到 SC 时显示） */}
-            {pinnedScList.length > 0 && (
-              <div className="shrink-0 border-b border-white/[0.08] bg-gradient-to-b from-amber-400/[0.06] to-transparent">
-                <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto px-2.5 py-2">
-                  {pinnedScList.map((sc, i) => {
-                    const scKey = `${sc.receivedAt}_${sc.user || ''}_${i}`;
-                    const isOpen = expandedScKey === scKey;
-                    return (
-                      <button
-                        key={scKey}
-                        type="button"
-                        onClick={() => setExpandedScKey(curr => (curr === scKey ? null : scKey))}
-                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border py-0.5 pl-1 pr-2.5 text-[11px] transition-colors ${
-                          isOpen
-                            ? 'border-amber-400/65 bg-amber-400/24 text-amber-100'
-                            : 'border-amber-400/35 bg-amber-400/12 text-amber-200 hover:bg-amber-400/20'
-                        }`}
-                      >
-                        <span className="rounded-full bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-zinc-950">
-                          ¥{sc.price ?? 0}
-                        </span>
-                        <span className="max-w-[96px] truncate">{sc.user || '观众'}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-                {expandedSc && (
-                  <div className="mx-2.5 mb-2 rounded-lg border border-amber-400/35 bg-amber-400/12 px-2.5 py-2 text-xs text-amber-50">
-                    <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-amber-300">
-                      <span className="truncate">★ {expandedSc.user || '观众'}</span>
-                      <span className="font-mono tabular-nums">¥{expandedSc.price ?? 0}</span>
-                    </div>
-                    <p className="break-words leading-relaxed">
-                      <LiveDanmakuContent text={expandedSc.text} segments={expandedSc.segments} />
-                    </p>
-                  </div>
-                )}
-              </div>
-            )}
+            {/* 顶部醒目留言 (SC) 倒计时置顶条（按金额降序，到期自动退场） */}
+            <LiveSuperchatPinnedBar
+              items={activeSuperchats}
+              blockedUsers={blockedSet}
+            />
 
             {/* 消息滚动区 + 回到底部悬浮胶囊 */}
             <div className="relative flex min-h-0 flex-1 flex-col">
@@ -1628,22 +1641,17 @@ export function LiveWatchPage() {
                     const key = `${m.receivedAt}_${m.id || idx}`;
                     if (m.type === 'superchat') {
                       return (
-                        <div
+                        <LiveSuperchatChatCard
                           key={key}
-                          className="my-1 overflow-hidden rounded-lg border border-amber-400/35 bg-gradient-to-br from-amber-400/16 to-amber-400/5"
-                        >
-                          <div className="flex items-center justify-between bg-amber-400/14 px-2.5 py-1 text-[11px]">
-                            <span className="truncate font-semibold text-amber-200">
-                              ★ {m.user || '观众'}
-                            </span>
-                            <span className="font-mono font-bold tabular-nums text-amber-300">
-                              ¥{m.price ?? 0}
-                            </span>
-                          </div>
-                          <div className="break-words px-2.5 py-1.5 text-xs leading-relaxed text-amber-50">
-                            <LiveDanmakuContent text={m.text} segments={m.segments} />
-                          </div>
-                        </div>
+                          platform={m.platform}
+                          user={m.user}
+                          text={m.text}
+                          segments={m.segments}
+                          price={m.price}
+                          scLabel={m.scLabel}
+                          scPriority={m.scPriority}
+                          compact={compactChat}
+                        />
                       );
                     }
                     const uColor = hashUserColor(m.user);
@@ -1808,8 +1816,8 @@ export function LiveWatchPage() {
                       stickToBottomRef.current = true;
                       lastScrollTopRef.current = 0;
                       setMessages([]);
+                      setActiveSuperchats([]);
                       setUnreadCount(0);
-                      setExpandedScKey(null);
                     }}
                     title="清空当前弹幕列表"
                     className="inline-flex h-6 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 text-[11px] text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-200"

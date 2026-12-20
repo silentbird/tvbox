@@ -24,6 +24,13 @@ import {
   X,
 } from 'lucide-react';
 import { api, tmdbImageUrl } from '../lib/api';
+import {
+  cancelHoverIntent,
+  prefetchPersonDetail,
+  preloadRouteChunk,
+  scheduleHoverIntent,
+} from '../lib/routePrefetch';
+import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { isMobileDevice, useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import { formatDuration } from '../lib/player';
 import { getTmdbWorkKey, tmdbScanManager } from '../lib/tmdbScanManager';
@@ -32,11 +39,13 @@ import { buildWatchStatusIndex, lookupWatchFavorite } from '../lib/watchStatus';
 import {
   checkEpisodeMismatch,
   extractOverflowEpisodeNumber,
+  getEffectiveVodName,
   groupEpisodesByTmdb,
   isEpisodeSeasonMismatch,
   matchEpisodeRef,
   matchSource,
   shouldNumberByOrder,
+  verifyResolvedSourceMatch,
   type SourceMatchResult,
   type SourceMatchTarget,
 } from '../lib/tmdbMatcher';
@@ -62,10 +71,13 @@ import { WatchStatusControl } from '../components/WatchStatusControl';
 import { navigateBackWithPosterTransition } from '../lib/viewTransition';
 import { computeTvSeasonSchedule } from '../lib/tvSchedule';
 import type {
+  ConfigSummary,
+  FavoriteItem,
   MovieItem,
   TMDBMediaType,
   TMDBSearchItem,
   VodInfo,
+  WatchHistoryItem,
   WatchStatus,
 } from '../lib/types';
 
@@ -145,12 +157,26 @@ export function TMDBDetailPage() {
 
   const state = (location.state ?? {}) as RouterState;
 
-  // 观影清单与历史状态（提前读取，用于默认定位到上次观看的季数以及跨站点同步追剧状态）
+  // 观影清单与历史状态（复用 SWR 持久缓存，首帧即知续播季数与追剧状态）
+  const cachedFavs = readSwrCache<{
+    items: FavoriteItem[];
+    counts: Record<WatchStatus, number>;
+  }>('home:favorites');
   const { data: favData } = useQuery({
     queryKey: ['favorites'],
-    queryFn: () => api.getFavorites(),
+    queryFn: wrapSwrQuery('home:favorites', () => api.getFavorites()),
+    staleTime: 30_000,
+    initialData: cachedFavs?.data,
+    initialDataUpdatedAt: cachedFavs?.savedAt,
   });
-  const { data: historyData } = useQuery({ queryKey: ['history'], queryFn: api.getHistory });
+  const cachedHistory = readSwrCache<{ items: WatchHistoryItem[] }>('home:history:v2');
+  const { data: historyData } = useQuery({
+    queryKey: ['history'],
+    queryFn: wrapSwrQuery('home:history:v2', api.getHistory),
+    staleTime: 15_000,
+    initialData: cachedHistory?.data,
+    initialDataUpdatedAt: cachedHistory?.savedAt,
+  });
 
   const watchStatusIndex = useMemo(
     () => buildWatchStatusIndex(favData?.items ?? []),
@@ -195,10 +221,13 @@ export function TMDBDetailPage() {
     staleTime: 10 * 60_000,
   });
 
+  const cachedConfigSummary = readSwrCache<ConfigSummary>('config:summary');
   const { data: configData } = useQuery({
     queryKey: ['config', 'summary'],
-    queryFn: api.getConfigSummary,
+    queryFn: wrapSwrQuery('config:summary', api.getConfigSummary),
     staleTime: 60_000,
+    initialData: cachedConfigSummary?.data,
+    initialDataUpdatedAt: cachedConfigSummary?.savedAt,
   });
   const { data: siteHealthData } = useQuery({
     queryKey: ['sites', 'health'],
@@ -467,6 +496,11 @@ export function TMDBDetailPage() {
       const cached = detailCache.get(id);
       if (!cached || cached.info.sources.length === 0) continue;
 
+      const detailMatch = verifyResolvedSourceMatch(cached.info, match, matchTarget, {
+        isPreferKey: Boolean(preferKey && id === preferKey),
+      });
+      if (!detailMatch) continue;
+
       const rank = evaluateSourceRank(
         cached.siteKey,
         cached.siteName,
@@ -478,9 +512,10 @@ export function TMDBDetailPage() {
       const maxEp = Math.max(0, ...cached.info.sources.map(s => s.episodes.length));
       const mismatch = checkEpisodeMismatch(maxEp, matchTarget);
       const reasons = [
-        match.reason,
+        detailMatch.reason,
         mismatch,
         rank.isNonVideo ? '非影视站点' : null,
+        rank.isShortDramaMismatch ? '短剧/漫剧站点' : null,
       ].filter((r): r is string => Boolean(r));
       const finalMatch: SourceMatchResult =
         reasons.length > 0
@@ -488,7 +523,7 @@ export function TMDBDetailPage() {
               confidence: 'possible',
               reason: reasons.join(' · '),
             }
-          : match;
+          : detailMatch;
 
       list.push({
         id,
@@ -1154,9 +1189,10 @@ export function TMDBDetailPage() {
     return 0;
   }, [activeFlag, activeHistory, activeTmdbGrouping]);
 
-  // 详情页选中可播片源后静默预热首播分集（网盘提前转存取直链 + CDN 预连接，点播放即可秒开）
+  // 详情页选中可播片源后静默预热首播分集 + PlayPage 路由 chunk（网盘提前转存取直链 + CDN 预连接，点播放即可秒开）
   useEffect(() => {
     if (!activeVodSource || !activeFlag) return;
+    preloadRouteChunk('play');
     const ep = activeFlag.episodes[primaryPlayEpIdx];
     if (!ep?.url) return;
     const timer = window.setTimeout(() => {
@@ -1191,6 +1227,152 @@ export function TMDBDetailPage() {
   };
 
   if (tmdbLoading) {
+    const preview = state.searchItem;
+    if (preview) {
+      const previewBackdrop = tmdbImageUrl(preview.imageBase, preview.backdropPath, 'w1280');
+      const previewPoster = tmdbImageUrl(preview.imageBase, preview.posterPath, 'w500');
+      const previewAmbient = tmdbImageUrl(
+        preview.imageBase,
+        preview.posterPath || preview.backdropPath,
+        'w185',
+      );
+      return (
+        <div className="relative pb-12 sm:pb-20">
+          {previewAmbient && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 h-[440px] overflow-hidden sm:h-[560px]"
+            >
+              <img
+                src={previewAmbient}
+                alt=""
+                decoding="async"
+                referrerPolicy="no-referrer"
+                className="h-full w-full scale-125 object-cover opacity-[0.26] blur-[68px] saturate-150"
+              />
+              <div className="absolute inset-0 bg-gradient-to-b from-transparent via-[#0b0c10]/65 to-[#0b0c10]" />
+            </div>
+          )}
+          {previewBackdrop && (
+            <div className="pointer-events-none absolute inset-x-0 top-0 h-[360px] overflow-hidden sm:h-[480px]">
+              <img
+                src={previewBackdrop}
+                alt=""
+                className="h-full w-full object-cover object-top opacity-40"
+              />
+              <div className="absolute inset-0 bg-gradient-to-b from-[#0b0c10]/35 via-[#0b0c10]/75 to-[#0b0c10]" />
+              <div className="absolute inset-0 bg-gradient-to-r from-[#0b0c10]/90 via-[#0b0c10]/30 to-transparent" />
+            </div>
+          )}
+          <div className="relative mx-auto max-w-[1320px] px-4 pt-4 sm:px-6 sm:pt-6">
+            <div className="mb-4 flex items-center justify-between gap-3 sm:mb-6">
+              <button
+                type="button"
+                onClick={handleGoBack}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-black/50 px-3 text-xs font-medium text-zinc-200 backdrop-blur-sm transition-colors hover:bg-white/12 hover:text-white"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
+                返回
+              </button>
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-3 py-1.5 text-xs text-zinc-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                正在加载完整资料…
+              </span>
+            </div>
+
+            <div className="flex flex-col gap-5 md:flex-row md:gap-8">
+              <div className="flex items-start gap-4 md:block">
+                <div
+                  style={{ viewTransitionName: 'cb-poster' }}
+                  className="w-28 shrink-0 overflow-hidden rounded-xl bg-[#16181f] shadow-2xl shadow-black/60 ring-1 ring-white/14 sm:w-36 md:w-52 md:rounded-2xl"
+                >
+                  {previewPoster ? (
+                    <img
+                      src={previewPoster}
+                      alt={preview.title}
+                      className="aspect-[2/3] w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex aspect-[2/3] items-center justify-center text-xs text-zinc-600">
+                      暂无海报
+                    </div>
+                  )}
+                </div>
+                <div className="min-w-0 flex-1 md:hidden">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded bg-white/10 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200">
+                      {preview.mediaType === 'tv' ? '剧集' : '电影'}
+                    </span>
+                    {preview.year && (
+                      <span className="rounded bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-300 tabular-nums">
+                        {preview.year}
+                      </span>
+                    )}
+                    {preview.rating ? (
+                      <span className="rounded bg-amber-400/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 tabular-nums">
+                        TMDB {preview.rating.toFixed(1)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <h1 className="mt-2 text-lg font-semibold leading-snug tracking-tight text-white sm:text-xl">
+                    {preview.title}
+                  </h1>
+                  {preview.originalTitle && preview.originalTitle !== preview.title && (
+                    <p className="mt-0.5 truncate text-xs text-zinc-400">{preview.originalTitle}</p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex min-w-0 flex-1 flex-col gap-4">
+                <div className="hidden md:block">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded bg-white/10 px-2 py-0.5 text-xs font-medium text-zinc-200">
+                      TMDB · {preview.mediaType === 'tv' ? '剧集' : '电影'}
+                    </span>
+                    {preview.year && (
+                      <span className="rounded bg-white/8 px-2 py-0.5 text-xs text-zinc-300 tabular-nums">
+                        {preview.year}
+                      </span>
+                    )}
+                    {preview.rating ? (
+                      <span className="rounded bg-amber-400/15 px-2 py-0.5 text-xs font-medium text-amber-300 tabular-nums">
+                        TMDB {preview.rating.toFixed(1)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <h1 className="mt-3 text-3xl font-bold tracking-tight text-white">
+                    {preview.title}
+                  </h1>
+                  {preview.originalTitle && preview.originalTitle !== preview.title && (
+                    <p className="mt-1 text-sm text-zinc-400">{preview.originalTitle}</p>
+                  )}
+                </div>
+
+                {preview.overview && (
+                  <p className="line-clamp-3 max-w-3xl text-sm leading-relaxed text-zinc-300">
+                    {preview.overview}
+                  </p>
+                )}
+
+                <div className="mt-1 flex flex-wrap items-center gap-2.5">
+                  <div className="h-11 w-36 animate-pulse rounded-xl bg-white/10" />
+                  <div className="h-11 w-28 animate-pulse rounded-xl bg-white/[0.06]" />
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+              {Array.from({ length: 6 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="h-11 animate-pulse rounded-xl border border-white/6 bg-[#12141a]"
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 text-zinc-400">
         <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
@@ -1782,9 +1964,30 @@ export function TMDBDetailPage() {
                   <button
                     key={`${person.id ?? person.name}_${idx}`}
                     type="button"
+                    onPointerEnter={e => {
+                      if (!person.id) return;
+                      scheduleHoverIntent(e.currentTarget, () =>
+                        prefetchPersonDetail(queryClient, person.id!),
+                      );
+                    }}
+                    onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                    onPointerDown={() => {
+                      if (person.id) prefetchPersonDetail(queryClient, person.id);
+                    }}
                     onClick={() => {
                       if (person.id) {
-                        navigate(`/person/${person.id}`);
+                        navigate(`/person/${person.id}`, {
+                          state: {
+                            personPreview: {
+                              id: person.id,
+                              name: person.name,
+                              profilePath: person.profilePath,
+                              knownForDepartment: person.isDirector ? 'Directing' : 'Acting',
+                              imageBase: meta.imageBase,
+                              knownFor: [],
+                            },
+                          },
+                        });
                       } else {
                         navigate(`/search?q=${encodeURIComponent(person.name)}`);
                       }
@@ -2062,7 +2265,7 @@ export function TMDBDetailPage() {
                                     </span>
                                   )}
                                   <span className="truncate text-xs font-normal text-zinc-400">
-                                    {src.vodInfo.vod_name}
+                                    {getEffectiveVodName(src.vodInfo)}
                                   </span>
                                 </div>
                                 <div className="flex shrink-0 items-center gap-1.5">
@@ -2167,7 +2370,7 @@ export function TMDBDetailPage() {
                                     </span>
                                   )}
                                   <span className="truncate text-xs font-normal text-zinc-400">
-                                    {src.vodInfo.vod_name}
+                                    {getEffectiveVodName(src.vodInfo)}
                                   </span>
                                 </div>
                                 {src.match.reason && (

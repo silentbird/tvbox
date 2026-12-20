@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import Hls from 'hls.js';
-import mpegts from 'mpegts.js';
+import type Hls from 'hls.js';
+import type mpegts from 'mpegts.js';
 import type AVPlayer from '@libmedia/avplayer';
+import { loadHls, loadMpegts } from '../lib/loadMediaEngines';
 import {
   Activity,
   ArrowLeft,
@@ -1439,136 +1440,154 @@ export function UnifiedPlayerView({
 
     try {
       if (effectiveKind === 'hls') {
-        if (Hls.isSupported()) {
-          let netRetries = 0;
-          let mediaRetries = 0;
-          let adToastShown = false;
-          const mobile = isMobileDevice();
-          const hlsStartPosition =
-            !soughtInitialRef.current && resumeTimeRef.current > 3
-              ? resumeTimeRef.current
-              : !soughtInitialRef.current && introSkipSec > 3
-                ? introSkipSec
-                : -1;
+        void loadHls()
+          .then(Hls => {
+            if (disposed) return;
+            if (Hls.isSupported()) {
+              let netRetries = 0;
+              let mediaRetries = 0;
+              let adToastShown = false;
+              const mobile = isMobileDevice();
+              const hlsStartPosition =
+                !soughtInitialRef.current && resumeTimeRef.current > 3
+                  ? resumeTimeRef.current
+                  : !soughtInitialRef.current && introSkipSec > 3
+                    ? introSkipSec
+                    : -1;
 
-          const BaseLoader = Hls.DefaultConfig.loader;
-          class AdFilterPlaylistLoader extends BaseLoader {
-            override load(
-              context: Parameters<InstanceType<typeof BaseLoader>['load']>[0],
-              config: Parameters<InstanceType<typeof BaseLoader>['load']>[1],
-              callbacks: Parameters<InstanceType<typeof BaseLoader>['load']>[2],
-            ) {
-              const origOnSuccess = callbacks.onSuccess;
-              callbacks.onSuccess = (response, stats, ctx, networkDetails) => {
-                if (typeof response.data === 'string') {
-                  const cleaned = stripHlsAds(response.data, response.url || ctx.url || url);
-                  if (cleaned.removedSeconds > 0) {
-                    response.data = cleaned.text;
-                    if (!adToastShown && !disposed) {
-                      adToastShown = true;
-                      showToast(`已跳过 ${Math.round(cleaned.removedSeconds)}s 插播广告`, 2200);
+              const BaseLoader = Hls.DefaultConfig.loader;
+              class AdFilterPlaylistLoader extends BaseLoader {
+                override load(
+                  context: Parameters<InstanceType<typeof BaseLoader>['load']>[0],
+                  config: Parameters<InstanceType<typeof BaseLoader>['load']>[1],
+                  callbacks: Parameters<InstanceType<typeof BaseLoader>['load']>[2],
+                ) {
+                  const origOnSuccess = callbacks.onSuccess;
+                  callbacks.onSuccess = (response, stats, ctx, networkDetails) => {
+                    if (typeof response.data === 'string') {
+                      const cleaned = stripHlsAds(response.data, response.url || ctx.url || url);
+                      if (cleaned.removedSeconds > 0) {
+                        response.data = cleaned.text;
+                        if (!adToastShown && !disposed) {
+                          adToastShown = true;
+                          showToast(`已跳过 ${Math.round(cleaned.removedSeconds)}s 插播广告`, 2200);
+                        }
+                      }
                     }
+                    origOnSuccess(response, stats, ctx, networkDetails);
+                  };
+                  super.load(context, config, callbacks);
+                }
+              }
+
+              const hls = new Hls({
+                enableWorker: true,
+                lowLatencyMode: false,
+                startPosition: hlsStartPosition,
+                startFragPrefetch: true,
+                backBufferLength: mobile ? 20 : 60,
+                maxBufferLength: mobile ? 30 : 60,
+                manifestLoadingMaxRetry: 2,
+                levelLoadingMaxRetry: 2,
+                fragLoadingMaxRetry: 4,
+                pLoader: AdFilterPlaylistLoader as unknown as typeof Hls.DefaultConfig.pLoader,
+              });
+              hlsRef.current = hls;
+              hls.loadSource(url);
+              hls.attachMedia(video);
+              hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                if (disposed) return;
+                void video.play().catch(() => {});
+              });
+              hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
+                if (disposed) return;
+                const lvl = hls.levels[data.level];
+                if (!lvl) return;
+                if (lvl.bitrate && lvl.bitrate > 0) {
+                  hlsBitrateBpsRef.current = lvl.bitrate / 8;
+                }
+                callbacksRef.current.onMediaInfo?.({
+                  width: lvl.width || video.videoWidth || 0,
+                  height: lvl.height || video.videoHeight || 0,
+                  duration: Number.isFinite(video.duration) ? video.duration : durationRef.current,
+                  container: 'HLS',
+                  videoCodec: normalizeHlsCodec(lvl.videoCodec),
+                  audioCodec: normalizeHlsCodec(lvl.audioCodec),
+                  fps: lvl.frameRate && lvl.frameRate > 0 ? Math.round(lvl.frameRate) : undefined,
+                });
+              });
+              hls.on(Hls.Events.FRAG_LOADED, (_ev, data) => {
+                if (disposed) return;
+                const stats = data.frag?.stats;
+                if (stats && stats.loaded > 0) {
+                  const durMs = Math.max(1, (stats.loading?.end || 0) - (stats.loading?.start || 0));
+                  const bps = (stats.loaded * 1000) / durMs;
+                  if (Number.isFinite(bps) && bps > 0) {
+                    hlsSpeedSampleRef.current = { bps, at: performance.now() };
                   }
                 }
-                origOnSuccess(response, stats, ctx, networkDetails);
-              };
-              super.load(context, config, callbacks);
+              });
+              hls.on(Hls.Events.ERROR, (_ev, data) => {
+                if (!data.fatal || disposed) return;
+                if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 1) {
+                  netRetries += 1;
+                  hls.startLoad();
+                  return;
+                }
+                if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 1) {
+                  mediaRetries += 1;
+                  hls.recoverMediaError();
+                  return;
+                }
+                handleNativeFailure(
+                  `HLS 流加载失败 (${data.response?.code ? `HTTP ${data.response.code}` : data.details})`,
+                  data.type === Hls.ErrorTypes.MEDIA_ERROR,
+                );
+              });
+            } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+              video.src = url;
+            } else {
+              handleNativeFailure('当前浏览器不支持 HLS 播放', true);
             }
-          }
-
-          const hls = new Hls({
-            enableWorker: true,
-            lowLatencyMode: false,
-            startPosition: hlsStartPosition,
-            startFragPrefetch: true,
-            backBufferLength: mobile ? 20 : 60,
-            maxBufferLength: mobile ? 30 : 60,
-            manifestLoadingMaxRetry: 2,
-            levelLoadingMaxRetry: 2,
-            fragLoadingMaxRetry: 4,
-            pLoader: AdFilterPlaylistLoader as unknown as typeof Hls.DefaultConfig.pLoader,
-          });
-          hlsRef.current = hls;
-          hls.loadSource(url);
-          hls.attachMedia(video);
-          hls.on(Hls.Events.MANIFEST_PARSED, () => {
-            if (disposed) return;
-            void video.play().catch(() => {});
-          });
-          hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
-            if (disposed) return;
-            const lvl = hls.levels[data.level];
-            if (!lvl) return;
-            if (lvl.bitrate && lvl.bitrate > 0) {
-              hlsBitrateBpsRef.current = lvl.bitrate / 8;
-            }
-            callbacksRef.current.onMediaInfo?.({
-              width: lvl.width || video.videoWidth || 0,
-              height: lvl.height || video.videoHeight || 0,
-              duration: Number.isFinite(video.duration) ? video.duration : durationRef.current,
-              container: 'HLS',
-              videoCodec: normalizeHlsCodec(lvl.videoCodec),
-              audioCodec: normalizeHlsCodec(lvl.audioCodec),
-              fps: lvl.frameRate && lvl.frameRate > 0 ? Math.round(lvl.frameRate) : undefined,
-            });
-          });
-          hls.on(Hls.Events.FRAG_LOADED, (_ev, data) => {
-            if (disposed) return;
-            const stats = data.frag?.stats;
-            if (stats && stats.loaded > 0) {
-              const durMs = Math.max(1, (stats.loading?.end || 0) - (stats.loading?.start || 0));
-              const bps = (stats.loaded * 1000) / durMs;
-              if (Number.isFinite(bps) && bps > 0) {
-                hlsSpeedSampleRef.current = { bps, at: performance.now() };
-              }
+          })
+          .catch(err => {
+            if (!disposed) {
+              handleNativeFailure(err instanceof Error ? err.message : 'HLS 引擎加载失败', true);
             }
           });
-          hls.on(Hls.Events.ERROR, (_ev, data) => {
-            if (!data.fatal || disposed) return;
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 1) {
-              netRetries += 1;
-              hls.startLoad();
-              return;
-            }
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 1) {
-              mediaRetries += 1;
-              hls.recoverMediaError();
-              return;
-            }
-            handleNativeFailure(
-              `HLS 流加载失败 (${data.response?.code ? `HTTP ${data.response.code}` : data.details})`,
-              data.type === Hls.ErrorTypes.MEDIA_ERROR,
-            );
-          });
-        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-          video.src = url;
-        } else {
-          handleNativeFailure('当前浏览器不支持 HLS 播放', true);
-        }
       } else if (effectiveKind === 'flv' || effectiveKind === 'ts') {
-        if (mpegts.getFeatureList().mseLivePlayback) {
-          const player = mpegts.createPlayer({
-            type: effectiveKind === 'flv' ? 'flv' : 'mpegts',
-            url,
-            isLive: false,
-          });
-          mpegtsRef.current = player;
-          player.on(mpegts.Events.STATISTICS_INFO, info => {
+        void loadMpegts()
+          .then(mpegts => {
             if (disposed) return;
-            const kbPerSec = Number((info as { speed?: number } | null)?.speed ?? 0);
-            if (Number.isFinite(kbPerSec) && kbPerSec >= 0) {
-              mpegtsSpeedSampleRef.current = { bps: kbPerSec * 1024, at: performance.now() };
+            if (mpegts.getFeatureList().mseLivePlayback) {
+              const player = mpegts.createPlayer({
+                type: effectiveKind === 'flv' ? 'flv' : 'mpegts',
+                url,
+                isLive: false,
+              });
+              mpegtsRef.current = player;
+              player.on(mpegts.Events.STATISTICS_INFO, info => {
+                if (disposed) return;
+                const kbPerSec = Number((info as { speed?: number } | null)?.speed ?? 0);
+                if (Number.isFinite(kbPerSec) && kbPerSec >= 0) {
+                  mpegtsSpeedSampleRef.current = { bps: kbPerSec * 1024, at: performance.now() };
+                }
+              });
+              player.on(mpegts.Events.ERROR, (_type, detail) => {
+                handleNativeFailure(`流加载失败 (${String(detail)})`, true);
+              });
+              player.attachMediaElement(video);
+              player.load();
+              void Promise.resolve(player.play()).catch(() => {});
+            } else {
+              handleNativeFailure('当前浏览器不支持 FLV/TS 播放', true);
+            }
+          })
+          .catch(err => {
+            if (!disposed) {
+              handleNativeFailure(err instanceof Error ? err.message : 'FLV/TS 引擎加载失败', true);
             }
           });
-          player.on(mpegts.Events.ERROR, (_type, detail) => {
-            handleNativeFailure(`流加载失败 (${String(detail)})`, true);
-          });
-          player.attachMediaElement(video);
-          player.load();
-          void Promise.resolve(player.play()).catch(() => {});
-        } else {
-          handleNativeFailure('当前浏览器不支持 FLV/TS 播放', true);
-        }
       } else {
         video.src = url;
       }

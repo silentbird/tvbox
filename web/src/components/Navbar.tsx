@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
+import { prefetchNavTarget, preloadRouteChunk } from '../lib/routePrefetch';
 import { readSwrCache, removeSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { useSiteName } from '../lib/useDocumentTitle';
 import type { ConfigSummary } from '../lib/types';
@@ -88,15 +89,30 @@ export function Navbar() {
           <NavLink to="/" end className={navClass}>
             首页
           </NavLink>
-          <NavLink to="/live" className={navClass}>
+          <NavLink
+            to="/live"
+            className={navClass}
+            onPointerEnter={() => prefetchNavTarget('/live', queryClient)}
+            onFocus={() => prefetchNavTarget('/live', queryClient)}
+          >
             <Radio className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             <span>直播</span>
           </NavLink>
-          <NavLink to="/history" className={navClass}>
+          <NavLink
+            to="/history"
+            className={navClass}
+            onPointerEnter={() => prefetchNavTarget('/history', queryClient)}
+            onFocus={() => prefetchNavTarget('/history', queryClient)}
+          >
             <Clock className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             <span>历史</span>
           </NavLink>
-          <NavLink to="/favorites" className={navClass}>
+          <NavLink
+            to="/favorites"
+            className={navClass}
+            onPointerEnter={() => prefetchNavTarget('/favorites', queryClient)}
+            onFocus={() => prefetchNavTarget('/favorites', queryClient)}
+          >
             <Bookmark className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             <span>片单</span>
           </NavLink>
@@ -112,7 +128,12 @@ export function Navbar() {
               <span className="hidden md:inline">配置中心</span>
             </a>
           )}
-          <NavLink to="/settings" className={navClass}>
+          <NavLink
+            to="/settings"
+            className={navClass}
+            onPointerEnter={() => prefetchNavTarget('/settings', queryClient)}
+            onFocus={() => prefetchNavTarget('/settings', queryClient)}
+          >
             <Settings className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             <span>设置</span>
           </NavLink>
@@ -129,6 +150,7 @@ export function Navbar() {
               <input
                 type="search"
                 value={keyword}
+                onFocus={() => preloadRouteChunk('search')}
                 onChange={e => setKeyword(e.target.value)}
                 placeholder="搜索影片、剧集、演员或导演"
                 className="h-9 w-full rounded-lg border border-white/10 bg-white/[0.04] pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 transition-colors focus:border-amber-400/50 focus:bg-white/[0.07] focus:outline-none"
@@ -226,6 +248,7 @@ export function Navbar() {
 }
 
 export function MobileBottomNav() {
+  const queryClient = useQueryClient();
   const tabClass = ({ isActive }: { isActive: boolean }) =>
     `flex min-h-[48px] flex-1 flex-col items-center justify-center gap-1 py-1.5 text-[11px] font-medium transition-colors ${
       isActive ? 'text-amber-400' : 'text-zinc-400 active:text-zinc-200'
@@ -241,19 +264,39 @@ export function MobileBottomNav() {
           <Compass className="h-5 w-5" strokeWidth={1.75} />
           <span>发现</span>
         </NavLink>
-        <NavLink to="/live" className={tabClass}>
+        <NavLink
+          to="/live"
+          className={tabClass}
+          onTouchStart={() => prefetchNavTarget('/live', queryClient)}
+          onPointerDown={() => prefetchNavTarget('/live', queryClient)}
+        >
           <Radio className="h-5 w-5" strokeWidth={1.75} />
           <span>直播</span>
         </NavLink>
-        <NavLink to="/favorites" className={tabClass}>
+        <NavLink
+          to="/favorites"
+          className={tabClass}
+          onTouchStart={() => prefetchNavTarget('/favorites', queryClient)}
+          onPointerDown={() => prefetchNavTarget('/favorites', queryClient)}
+        >
           <Bookmark className="h-5 w-5" strokeWidth={1.75} />
           <span>片单</span>
         </NavLink>
-        <NavLink to="/history" className={tabClass}>
+        <NavLink
+          to="/history"
+          className={tabClass}
+          onTouchStart={() => prefetchNavTarget('/history', queryClient)}
+          onPointerDown={() => prefetchNavTarget('/history', queryClient)}
+        >
           <Clock className="h-5 w-5" strokeWidth={1.75} />
           <span>历史</span>
         </NavLink>
-        <NavLink to="/settings" className={tabClass}>
+        <NavLink
+          to="/settings"
+          className={tabClass}
+          onTouchStart={() => prefetchNavTarget('/settings', queryClient)}
+          onPointerDown={() => prefetchNavTarget('/settings', queryClient)}
+        >
           <Settings className="h-5 w-5" strokeWidth={1.75} />
           <span>设置</span>
         </NavLink>

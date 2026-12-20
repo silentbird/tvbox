@@ -1,7 +1,9 @@
 import type { ReactNode } from 'react';
 import { NavLink } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { LayoutGrid, PictureInPicture2, Radio, Tv } from 'lucide-react';
 import { loadMultiSlots } from '../../lib/liveTypes';
+import { prefetchNavTarget } from '../../lib/routePrefetch';
 
 interface LiveShellProps {
   leftSlot?: ReactNode;
@@ -16,6 +18,7 @@ export function LiveShell({
   children,
   fullBleed = false,
 }: LiveShellProps) {
+  const queryClient = useQueryClient();
   const multiCount = loadMultiSlots().length;
 
   const tabClass = ({ isActive }: { isActive: boolean }) =>
@@ -43,18 +46,34 @@ export function LiveShell({
                 leftSlot ? 'pl-2 sm:pl-2.5' : 'px-3 sm:px-4'
               }`}
             >
-            <NavLink to="/live" end className={tabClass}>
+            <NavLink
+              to="/live"
+              end
+              className={tabClass}
+              onPointerEnter={() => prefetchNavTarget('/live', queryClient)}
+              onTouchStart={() => prefetchNavTarget('/live', queryClient)}
+            >
               <Radio className="h-4 w-4 shrink-0" strokeWidth={1.5} />
               <span>网络直播</span>
               <span className="hidden font-mono text-[11px] text-zinc-500 lg:inline">
                 B站 / 虎牙 / 斗鱼 / 抖音
               </span>
             </NavLink>
-            <NavLink to="/live/studio" className={tabClass}>
+            <NavLink
+              to="/live/studio"
+              className={tabClass}
+              onPointerEnter={() => prefetchNavTarget('/live/studio', queryClient)}
+              onTouchStart={() => prefetchNavTarget('/live/studio', queryClient)}
+            >
               <PictureInPicture2 className="h-4 w-4 shrink-0" strokeWidth={1.5} />
               <span>双房合并</span>
             </NavLink>
-            <NavLink to="/live/multi" className={tabClass}>
+            <NavLink
+              to="/live/multi"
+              className={tabClass}
+              onPointerEnter={() => prefetchNavTarget('/live/multi', queryClient)}
+              onTouchStart={() => prefetchNavTarget('/live/multi', queryClient)}
+            >
               <LayoutGrid className="h-4 w-4 shrink-0" strokeWidth={1.5} />
               <span>多屏同看</span>
               {multiCount > 0 && (
@@ -63,7 +82,12 @@ export function LiveShell({
                 </span>
               )}
             </NavLink>
-            <NavLink to="/live/iptv" className={tabClass}>
+            <NavLink
+              to="/live/iptv"
+              className={tabClass}
+              onPointerEnter={() => prefetchNavTarget('/live/iptv', queryClient)}
+              onTouchStart={() => prefetchNavTarget('/live/iptv', queryClient)}
+            >
               <Tv className="h-4 w-4 shrink-0" strokeWidth={1.5} />
               <span>电视 IPTV</span>
             </NavLink>

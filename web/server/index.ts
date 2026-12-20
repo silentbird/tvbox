@@ -12,6 +12,48 @@ const gzipAsync = promisify(zlib.gzip);
 const COMPRESSIBLE_CT_RE =
   /^(?:text\/|application\/(?:json|javascript|ecmascript|xml|wasm)|image\/svg\+xml)/i;
 
+// 静态资源压缩内存 LRU 缓存（按 encoding + ETag 索引，index.html 与 /assets/* 仅压缩一次，后续 <0.2ms 直接返回 Buffer）
+const STATIC_COMP_MAX_BYTES = 24 * 1024 * 1024;
+const STATIC_COMP_MAX_ITEMS = 64;
+const staticCompressedCache = new Map<string, Buffer>();
+let staticCompressedBytes = 0;
+
+function putStaticCompressedCache(key: string, buf: Buffer): void {
+  if (buf.byteLength > 4 * 1024 * 1024) return;
+  const prev = staticCompressedCache.get(key);
+  if (prev) {
+    staticCompressedBytes -= prev.byteLength;
+    staticCompressedCache.delete(key);
+  }
+  while (
+    staticCompressedCache.size >= STATIC_COMP_MAX_ITEMS ||
+    staticCompressedBytes + buf.byteLength > STATIC_COMP_MAX_BYTES
+  ) {
+    const oldestKey = staticCompressedCache.keys().next().value;
+    if (!oldestKey) break;
+    const old = staticCompressedCache.get(oldestKey);
+    staticCompressedCache.delete(oldestKey);
+    if (old) staticCompressedBytes -= old.byteLength;
+  }
+  staticCompressedCache.set(key, buf);
+  staticCompressedBytes += buf.byteLength;
+}
+
+async function readStreamToBuffer(stream: Readable, maxBytes: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      stream.destroy();
+      return null;
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
+}
+
 // 解决 Node 22 在双栈/跨境网络下 Happy Eyeballs 切换过慢或过快问题：优先 IPv4，单 IP 1.5s 无响应即切换备用 IP
 dns.setDefaultResultOrder('ipv4first');
 net.setDefaultAutoSelectFamilyAttemptTimeout(1500);
@@ -27,6 +69,7 @@ import { fetchDoubanCategory } from './services/douban.js';
 import { getShortsOverview } from './services/shorts.js';
 import { jarBridgeService } from './services/jarBridge.js';
 import { liveDanmakuHub } from './services/live/danmakuHub.js';
+import { getLiveRecommend } from './services/live/index.js';
 import { siteHealthService } from './services/siteHealth.js';
 import { siteProbeJobService } from './services/siteProbeJob.js';
 import { store } from './services/store.js';
@@ -191,6 +234,33 @@ async function main(): Promise<void> {
     }
 
     if (payload instanceof Readable) {
+      const etag = String(reply.getHeader('etag') || '');
+      const contentLen = Number(reply.getHeader('content-length') || 0);
+      // 静态构建资源（带 ETag 且 1KB~4MB）：命中内存预压缩缓存直接秒返，避免每次重复流式 Brotli 压缩
+      if (etag && contentLen >= 1024 && contentLen <= 4 * 1024 * 1024) {
+        const cacheKey = `${encoding}:${etag}`;
+        const hit = staticCompressedCache.get(cacheKey);
+        if (hit) {
+          payload.destroy();
+          staticCompressedCache.delete(cacheKey);
+          staticCompressedCache.set(cacheKey, hit);
+          reply.header('Content-Encoding', encoding);
+          reply.header('Content-Length', hit.byteLength);
+          return hit;
+        }
+        const rawBuf = await readStreamToBuffer(payload, 4 * 1024 * 1024);
+        if (rawBuf) {
+          const compressed = useBr
+            ? await brotliCompressAsync(rawBuf, {
+                params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 },
+              })
+            : await gzipAsync(rawBuf, { level: 6 });
+          putStaticCompressedCache(cacheKey, compressed);
+          reply.header('Content-Encoding', encoding);
+          reply.header('Content-Length', compressed.byteLength);
+          return compressed;
+        }
+      }
       reply.removeHeader('content-length');
       reply.header('Content-Encoding', encoding);
       const compressor = useBr
@@ -275,6 +345,10 @@ async function main(): Promise<void> {
     tmdbService.discover('trending', 1),
     fetchDoubanCategory('hot', 1),
   ]);
+  // 延迟 2s 静默预热直播大厅热门榜，避免抢占首屏启动资源，同时让点进直播页瞬出
+  setTimeout(() => {
+    void getLiveRecommend('all', 'all', 1).catch(() => {});
+  }, 2000).unref();
   // Docker / Redroid 模式下自动通过 ADB 安装 APK 并拉起 SpiderBridgeService
   jarBridgeService.initAutoBootstrap();
   // 启动站点定期健康体检调度器（仅在用户开启定时体检时触发）

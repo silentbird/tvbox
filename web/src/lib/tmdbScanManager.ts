@@ -8,6 +8,7 @@ import { buildRankContext, compareRankedSources, evaluateSourceRank } from './so
 import {
   checkEpisodeMismatch,
   matchSource,
+  verifyResolvedSourceMatch,
   type SourceMatchResult,
   type SourceMatchTarget,
 } from './tmdbMatcher';
@@ -168,7 +169,12 @@ function computeSeasonResolvedCount(session: SessionInternal): number {
     seen.add(key);
     const cached = session.detailCache.get(key);
     if (cached && cached.info.sources.length > 0) {
-      count += 1;
+      const verified = verifyResolvedSourceMatch(cached.info, m, session.matchTarget, {
+        isPreferKey: Boolean(session.preferKey && key === session.preferKey),
+      });
+      if (verified) {
+        count += 1;
+      }
     }
   }
   return count;
@@ -553,13 +559,18 @@ class TmdbScanManager {
       if (entry) {
         for (const seasonList of Object.values(entry.seasons ?? {})) {
           for (const src of seasonList) {
-            const key = `${src.siteKey}|${src.vodInfo.vod_id}`;
-            session.detailCache.set(key, {
+            const detailItem: CachedVodDetail = {
               siteKey: src.siteKey,
               siteName: src.siteName,
               info: src.vodInfo,
-            });
-            session.requestedSet.add(key);
+            };
+            const vodKey = `${src.siteKey}|${src.vodInfo.vod_id}`;
+            session.detailCache.set(vodKey, detailItem);
+            session.requestedSet.add(vodKey);
+            if (src.id && src.id !== vodKey) {
+              session.detailCache.set(src.id, detailItem);
+              session.requestedSet.add(src.id);
+            }
           }
         }
         const existingBefore = session.candidates;
@@ -1324,6 +1335,11 @@ class TmdbScanManager {
       const cached = session.detailCache.get(id);
       if (!cached || cached.info.sources.length === 0) continue;
 
+      const detailMatch = verifyResolvedSourceMatch(cached.info, match, session.matchTarget, {
+        isPreferKey: Boolean(session.preferKey && id === session.preferKey),
+      });
+      if (!detailMatch) continue;
+
       const rank = evaluateSourceRank(
         cached.siteKey,
         cached.siteName,
@@ -1334,13 +1350,14 @@ class TmdbScanManager {
       const maxEp = Math.max(0, ...cached.info.sources.map(s => s.episodes.length));
       const mismatch = checkEpisodeMismatch(maxEp, session.matchTarget);
       const reasons = [
-        match.reason,
+        detailMatch.reason,
         mismatch,
         rank.isNonVideo ? '非影视站点' : null,
+        rank.isShortDramaMismatch ? '短剧/漫剧站点' : null,
       ].filter((r): r is string => Boolean(r));
       const finalConfidence: 'sure' | 'possible' =
-        reasons.length > 0 ? 'possible' : match.confidence;
-      const finalReason = reasons.length > 0 ? reasons.join(' · ') : match.reason;
+        reasons.length > 0 ? 'possible' : detailMatch.confidence;
+      const finalReason = reasons.length > 0 ? reasons.join(' · ') : detailMatch.reason;
 
       rankedList.push({
         stored: {

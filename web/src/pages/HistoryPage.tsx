@@ -3,8 +3,17 @@ import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, Loader2, Play, Trash2 } from 'lucide-react';
 import { api, proxyImageUrl } from '../lib/api';
+import {
+  cancelHoverIntent,
+  prefetchPlayFromHistory,
+  prefetchSpiderDetail,
+  prefetchTmdbDetail,
+  scheduleHoverIntent,
+} from '../lib/routePrefetch';
+import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { formatDuration } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import type { WatchHistoryItem } from '../lib/types';
 
 export function HistoryPage() {
   useDocumentTitle('观看历史');
@@ -17,9 +26,13 @@ export function HistoryPage() {
     return () => window.clearTimeout(t);
   }, [confirmClear]);
 
+  const cachedHistory = readSwrCache<{ items: WatchHistoryItem[] }>('home:history:v2');
   const { data, isLoading } = useQuery({
     queryKey: ['history'],
-    queryFn: api.getHistory,
+    queryFn: wrapSwrQuery('home:history:v2', api.getHistory),
+    staleTime: 15_000,
+    initialData: cachedHistory?.data,
+    initialDataUpdatedAt: cachedHistory?.savedAt,
   });
 
   const items = data?.items ?? [];
@@ -115,6 +128,13 @@ export function HistoryPage() {
                   to={playUrl}
                   title="直接续播"
                   aria-label={`直接播放 ${item.vodName}`}
+                  onPointerEnter={e =>
+                    scheduleHoverIntent(e.currentTarget, () =>
+                      prefetchPlayFromHistory(queryClient, item),
+                    )
+                  }
+                  onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                  onPointerDown={() => prefetchPlayFromHistory(queryClient, item)}
                   className="play-poster group/play relative z-10 h-24 w-16 shrink-0 overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 transition-all duration-200 hover:ring-2 hover:ring-amber-400/90 hover:shadow-[0_0_18px_-4px_rgba(251,191,36,0.55)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 active:scale-95 sm:h-28 sm:w-20"
                 >
                   {img && (
@@ -137,6 +157,33 @@ export function HistoryPage() {
                       <Link
                         to={detailUrl}
                         title="查看详情"
+                        onPointerEnter={e =>
+                          scheduleHoverIntent(e.currentTarget, () => {
+                            if (item.tmdbType && item.tmdbId) {
+                              prefetchTmdbDetail(
+                                queryClient,
+                                item.tmdbType,
+                                item.tmdbId,
+                                item.tmdbSeason ?? 1,
+                              );
+                            } else {
+                              prefetchSpiderDetail(queryClient, item.siteKey, item.vodId);
+                            }
+                          })
+                        }
+                        onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                        onPointerDown={() => {
+                          if (item.tmdbType && item.tmdbId) {
+                            prefetchTmdbDetail(
+                              queryClient,
+                              item.tmdbType,
+                              item.tmdbId,
+                              item.tmdbSeason ?? 1,
+                            );
+                          } else {
+                            prefetchSpiderDetail(queryClient, item.siteKey, item.vodId);
+                          }
+                        }}
                         className="min-w-0 flex-1 text-left text-sm font-medium text-white transition-colors after:absolute after:inset-0 after:z-0 after:rounded-2xl group-hover/card:text-amber-300 group-has-[.play-poster:hover]/card:text-white group-has-[.delete-btn:hover]/card:text-white focus-visible:outline-none focus-visible:text-amber-300 focus-visible:after:ring-2 focus-visible:after:ring-amber-400/70"
                       >
                         <span className="block truncate">{item.vodName}</span>

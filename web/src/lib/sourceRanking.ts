@@ -90,6 +90,8 @@ export interface RankedFlag {
 
 export interface SourceRankMeta {
   isNonVideo: boolean;
+  /** 短剧/漫剧专站匹配到常规长片/非动画长剧，应降权至“可能相关”避免抢占默认首选 */
+  isShortDramaMismatch: boolean;
   isPinned: boolean;
   healthScore: number;
   healthLatencyMs: number | null;
@@ -139,12 +141,40 @@ const NON_VIDEO_SITE_NAME_RE =
 const NON_VIDEO_SITE_KEY_RE =
   /(?:^|[_-])(music|book|ting|audio|xiqu|biliych)|教育|课堂/i;
 
+const SHORT_DRAMA_SITE_NAME_RE = /漫剧|漫短|短剧/;
+const SHORT_DRAMA_SITE_KEY_RE = /(?:manju|duanju)/i;
+
 const AD_WARNING_RE = /有广|勿信广告|不要信广告|切勿相信|澳门|博彩/;
 const EXTRA_FLAG_RE = /花絮|预告|彩蛋|特辑|片花/;
 const TRAILER_ONLY_RE = /预告片?|花絮|彩蛋|纯享|先导片?|特辑|幕后|路透|直播回放|vlog|陪看|抢先看|片花|宣传片|解说|主题曲|片尾曲|插曲|\b(pv|mv|cm|ncop|nced)\b/i;
 
 export function isNonVideoSite(siteKey: string, siteName: string): boolean {
   return NON_VIDEO_SITE_NAME_RE.test(siteName) || NON_VIDEO_SITE_KEY_RE.test(siteKey);
+}
+
+export function isShortDramaSite(siteKey: string, siteName: string): boolean {
+  return SHORT_DRAMA_SITE_NAME_RE.test(siteName) || SHORT_DRAMA_SITE_KEY_RE.test(siteKey);
+}
+
+export function isShortDramaMismatch(
+  siteKey: string,
+  siteName: string,
+  mediaType: TMDBMediaType,
+  metadata: VodMetadata | null,
+): boolean {
+  if (!isShortDramaSite(siteKey, siteName)) return false;
+  if (mediaType === 'movie') return true;
+  if (!metadata) return false;
+  // 动画/动漫（TMDB genre 16）可能本来就是国漫/漫剧，不降权
+  if (metadata.genreIds?.includes(16)) return false;
+  const epRuntimes = (metadata.episodes ?? [])
+    .map(ep => ep.runtime ?? 0)
+    .filter(rt => rt > 0);
+  const avgEpRuntime =
+    epRuntimes.length > 0
+      ? epRuntimes.reduce((sum, v) => sum + v, 0) / epRuntimes.length
+      : (metadata.runtime ?? 0);
+  return avgEpRuntime >= 25;
 }
 
 /** 计算当前季的预期集数（优先使用 TMDB 已播正片集数，避免未播出的未来集数拉低完整度） */
@@ -767,6 +797,7 @@ export function evaluateSourceRank(
   mode: SourceSortMode = 'balanced',
 ): SourceRankMeta {
   const nonVideo = isNonVideoSite(siteKey, siteName);
+  const shortDramaMismatch = isShortDramaMismatch(siteKey, siteName, ctx.mediaType, ctx.metadata);
   const isPinned = Boolean(ctx.pinnedKeys?.has(siteKey));
   const healthRec = ctx.healthRecords?.[siteKey];
   const healthScore = healthRec ? healthRec.score : 50;
@@ -835,6 +866,7 @@ export function evaluateSourceRank(
 
   return {
     isNonVideo: nonVideo,
+    isShortDramaMismatch: shortDramaMismatch,
     isPinned,
     healthScore,
     healthLatencyMs,

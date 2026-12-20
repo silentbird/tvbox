@@ -19,6 +19,15 @@ import {
   X,
 } from 'lucide-react';
 import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
+import {
+  cancelHoverIntent,
+  getCachedDoubanMatch,
+  prefetchPlayFromHistory,
+  prefetchSpiderDetail,
+  prefetchTmdbDetail,
+  resolveDoubanMatchCached,
+  scheduleHoverIntent,
+} from '../lib/routePrefetch';
 import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import {
   countDoubanActiveFilters,
@@ -333,30 +342,38 @@ export function HomePage() {
         state: {
           siteName: item.sourceName || siteKey,
           shortDrama: true,
+          previewItem: item,
         },
       },
     );
   };
 
+  const inferDoubanIsTv = (item: MovieItem): boolean =>
+    (isDoubanFilter && /剧|综艺|动漫|番/i.test(doubanFilter.form)) ||
+    (!isDoubanFilter && /tv|show|anime|drama/i.test(doubanCat)) ||
+    Boolean(item.vod_remarks && /更新至|全\d+[集期]|第\d+[集期季]/.test(item.vod_remarks));
+
   const openDoubanItem = async (item: MovieItem) => {
     if (resolvingDoubanTitle) return;
+    const inferredTv = inferDoubanIsTv(item);
+    const cachedHit = getCachedDoubanMatch(item.vod_name, item.vod_year, inferredTv);
+    if (cachedHit) {
+      const seasonQuery =
+        cachedHit.mediaType === 'tv' && cachedHit.season ? `?season=${cachedHit.season}` : '';
+      navigate(`/tmdb/${cachedHit.mediaType}/${cachedHit.tmdbID}${seasonQuery}`);
+      return;
+    }
+
     setResolvingDoubanTitle(item.vod_name);
     try {
-      const inferredTv =
-        (isDoubanFilter && /剧|综艺|动漫|番/i.test(doubanFilter.form)) ||
-        (!isDoubanFilter && /tv|show|anime|drama/i.test(doubanCat)) ||
-        Boolean(item.vod_remarks && /更新至|全\d+[集期]|第\d+[集期季]/.test(item.vod_remarks));
-      const res = await api.matchTmdb({
-        siteKey: 'douban',
-        vodName: item.vod_name,
-        year: item.vod_year,
-        episodeCount: inferredTv ? 2 : 1,
-        episodeNames: [],
-      });
-      if (res.metadata) {
-        const meta = res.metadata;
-        const seasonQuery = meta.mediaType === 'tv' && meta.season ? `?season=${meta.season}` : '';
-        navigate(`/tmdb/${meta.mediaType}/${meta.tmdbID}${seasonQuery}`);
+      const mapped = await resolveDoubanMatchCached(
+        { vodName: item.vod_name, year: item.vod_year, inferredTv },
+        queryClient,
+      );
+      if (mapped) {
+        const seasonQuery =
+          mapped.mediaType === 'tv' && mapped.season ? `?season=${mapped.season}` : '';
+        navigate(`/tmdb/${mapped.mediaType}/${mapped.tmdbID}${seasonQuery}`);
         return;
       }
     } catch {
@@ -707,19 +724,24 @@ export function HomePage() {
               return (
                 <div
                   key={item.id}
-                  onMouseEnter={() => {
+                  onMouseEnter={e => {
+                    scheduleHoverIntent(e.currentTarget, () =>
+                      prefetchPlayFromHistory(queryClient, item),
+                    );
                     if (spotTimerRef.current !== null) window.clearTimeout(spotTimerRef.current);
                     spotTimerRef.current = window.setTimeout(() => {
                       setSpotHistoryId(item.id);
                     }, 700);
                   }}
-                  onMouseLeave={() => {
+                  onMouseLeave={e => {
+                    cancelHoverIntent(e.currentTarget);
                     if (spotTimerRef.current !== null) {
                       window.clearTimeout(spotTimerRef.current);
                       spotTimerRef.current = null;
                     }
                     setSpotHistoryId(cur => (cur === item.id ? null : cur));
                   }}
+                  onPointerDown={() => prefetchPlayFromHistory(queryClient, item)}
                   style={{
                     transition:
                       'width 260ms cubic-bezier(0.2, 0, 0, 1), border-color 200ms cubic-bezier(0.2, 0, 0, 1), box-shadow 260ms cubic-bezier(0.2, 0, 0, 1)',
@@ -1174,6 +1196,15 @@ export function HomePage() {
                   <button
                     key={posterKey}
                     type="button"
+                    onPointerEnter={e =>
+                      scheduleHoverIntent(e.currentTarget, () =>
+                        prefetchTmdbDetail(queryClient, item.mediaType, item.tmdbID),
+                      )
+                    }
+                    onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                    onPointerDown={() =>
+                      prefetchTmdbDetail(queryClient, item.mediaType, item.tmdbID)
+                    }
                     onClick={e => {
                       const frameEl = e.currentTarget.querySelector<HTMLElement>('[data-poster-frame]');
                       navigateWithPosterTransition(
@@ -1330,6 +1361,19 @@ export function HomePage() {
                             badge={section.isLatest ? item.type_name || '短剧' : undefined}
                             watchStatus={fav?.status ?? null}
                             priority={sIdx === 0 && idx < 6}
+                            onPointerEnter={e => {
+                              if (item.sourceKey && item.vod_id) {
+                                scheduleHoverIntent(e.currentTarget, () =>
+                                  prefetchSpiderDetail(queryClient, item.sourceKey!, item.vod_id),
+                                );
+                              }
+                            }}
+                            onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                            onPointerDown={() => {
+                              if (item.sourceKey && item.vod_id) {
+                                prefetchSpiderDetail(queryClient, item.sourceKey, item.vod_id);
+                              }
+                            }}
                             onClick={() => openShortDrama(item)}
                           />
                         );
@@ -1387,6 +1431,19 @@ export function HomePage() {
                     badge={activeShortTab.isLatest ? item.type_name || '短剧' : undefined}
                     watchStatus={fav?.status ?? null}
                     priority={idx < 6}
+                    onPointerEnter={e => {
+                      if (item.sourceKey && item.vod_id) {
+                        scheduleHoverIntent(e.currentTarget, () =>
+                          prefetchSpiderDetail(queryClient, item.sourceKey!, item.vod_id),
+                        );
+                      }
+                    }}
+                    onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                    onPointerDown={() => {
+                      if (item.sourceKey && item.vod_id) {
+                        prefetchSpiderDetail(queryClient, item.sourceKey, item.vod_id);
+                      }
+                    }}
                     onClick={() => openShortDrama(item)}
                   />
                 );
@@ -1479,6 +1536,22 @@ export function HomePage() {
                   remarks={item.vod_remarks}
                   watchStatus={fav?.status ?? null}
                   priority={idx < 6}
+                  onPointerEnter={e =>
+                    scheduleHoverIntent(
+                      e.currentTarget,
+                      () =>
+                        void resolveDoubanMatchCached(
+                          {
+                            vodName: item.vod_name,
+                            year: item.vod_year,
+                            inferredTv: inferDoubanIsTv(item),
+                          },
+                          queryClient,
+                        ),
+                      120,
+                    )
+                  }
+                  onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
                   onClick={() => void openDoubanItem(item)}
                 />
               );

@@ -90,7 +90,13 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
 
   // 获取可播放流与画质/线路列表
   app.get<{
-    Querystring: { platform?: string; roomId?: string; quality?: string; line?: string };
+    Querystring: {
+      platform?: string;
+      roomId?: string;
+      quality?: string;
+      line?: string;
+      refresh?: string;
+    };
   }>('/api/live/resolve', async (req, reply) => {
     const platform = (req.query.platform || '').toLowerCase();
     const roomId = (req.query.roomId || '').trim();
@@ -100,12 +106,14 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     }
     const quality = req.query.quality !== undefined ? Number(req.query.quality) : undefined;
     const line = typeof req.query.line === 'string' ? req.query.line : undefined;
+    const bypassCache = req.query.refresh === '1';
     try {
       return await resolveLiveRoom(
         platform,
         roomId,
         Number.isFinite(quality) ? quality : undefined,
         line,
+        bypassCache,
       );
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : '解析直播流失败' });
@@ -172,6 +180,89 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     const cleanup = () => {
       clearInterval(pingTimer);
       unsubscribe();
+      if (!raw.writableEnded) {
+        try {
+          raw.end();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    req.raw.on('close', cleanup);
+    req.raw.on('error', cleanup);
+  });
+
+  // 多屏多路聚合实时弹幕 SSE 流（单连接复用，避免多路 SSE 占满浏览器 HTTP/1.1 连接池）
+  app.get<{
+    Querystring: { rooms?: string };
+  }>('/api/live/danmaku/multi-stream', async (req, reply) => {
+    const rawRooms = (req.query.rooms || '').trim();
+    const targets: Array<{ platform: WebLivePlatform; roomId: string }> = [];
+    const seen = new Set<string>();
+
+    for (const part of rawRooms.split(',')) {
+      const trimmed = part.trim();
+      const sep = trimmed.indexOf(':');
+      if (sep <= 0) continue;
+      const platform = trimmed.slice(0, sep).toLowerCase();
+      const roomId = trimmed.slice(sep + 1).trim();
+      if (!isDanmakuPlatform(platform) || !roomId) continue;
+      const key = `${platform}:${roomId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      targets.push({ platform, roomId });
+      if (targets.length >= 12) break;
+    }
+
+    if (targets.length === 0) {
+      reply.code(400).send({ error: '缺少有效的弹幕房间列表（支持 bilibili / huya / douyu / douyin）' });
+      return;
+    }
+
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    const writeEvent = (data: unknown) => {
+      if (raw.writableEnded || raw.destroyed) return;
+      raw.write(`data: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const unsubscribers = targets.map(({ platform, roomId }) =>
+      liveDanmakuHub.subscribe(
+        platform,
+        roomId,
+        () =>
+          platform === 'douyin'
+            ? store.getLiveSettings().douyinCookie
+            : store.getLiveSettings().bilibiliCookie,
+        ev => writeEvent(ev),
+      ),
+    );
+
+    const pingTimer = setInterval(() => {
+      if (raw.writableEnded || raw.destroyed) return;
+      raw.write(': ping\n\n');
+    }, 20_000);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(pingTimer);
+      for (const unsub of unsubscribers) {
+        try {
+          unsub();
+        } catch {
+          // ignore
+        }
+      }
       if (!raw.writableEnded) {
         try {
           raw.end();

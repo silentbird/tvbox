@@ -634,6 +634,9 @@ class TMDBService {
       expiresAt: number;
     }
   >();
+  private detailInFlight = new Map<string, Promise<VodMetadata | null>>();
+  private personInFlight = new Map<string, Promise<TMDBPersonDetail | null>>();
+  private cacheDirReady = false;
   private readonly cacheDir: string;
 
   constructor() {
@@ -688,12 +691,19 @@ class TMDBService {
 
   private writeCache(key: string, entry: CacheEntry): void {
     this.memoryCache.set(key, entry);
-    try {
-      fs.mkdirSync(this.cacheDir, { recursive: true });
-      fs.writeFileSync(this.cacheFile(key), JSON.stringify(entry), 'utf8');
-    } catch {
-      // ignore disk cache write failure
-    }
+    const file = this.cacheFile(key);
+    const payload = JSON.stringify(entry);
+    void (async () => {
+      try {
+        if (!this.cacheDirReady) {
+          await fs.promises.mkdir(this.cacheDir, { recursive: true });
+          this.cacheDirReady = true;
+        }
+        await fs.promises.writeFile(file, payload, 'utf8');
+      } catch {
+        // ignore disk cache write failure
+      }
+    })();
   }
 
   private removeCache(key: string): void {
@@ -718,6 +728,7 @@ class TMDBService {
     this.memoryCache.clear();
     this.discoverCache.clear();
     this.personCache.clear();
+    this.cacheDirReady = false;
     try {
       fs.rmSync(this.cacheDir, { recursive: true, force: true });
     } catch {
@@ -1439,6 +1450,24 @@ class TMDBService {
       };
     }
 
+    const existingTask = this.personInFlight.get(cacheKey);
+    if (existingTask) return existingTask;
+
+    const task = this.loadPersonUncached(id, settings, cacheKey).finally(() => {
+      if (this.personInFlight.get(cacheKey) === task) {
+        this.personInFlight.delete(cacheKey);
+      }
+    });
+    this.personInFlight.set(cacheKey, task);
+    return task;
+  }
+
+  private async loadPersonUncached(
+    id: number,
+    settings: ReturnType<TMDBService['getEffectiveSettings']>,
+    cacheKey: string,
+  ): Promise<TMDBPersonDetail | null> {
+
     type RawCredit = {
       id?: number;
       media_type?: string;
@@ -1791,6 +1820,27 @@ class TMDBService {
   private async loadTV(id: number, season: number): Promise<VodMetadata> {
     const settings = this.getEffectiveSettings();
     const imageLanguages = `${settings.language.slice(0, 2)},en,ja,null`;
+    const seasonAppendKey = `season/${season}`;
+    const appendParts = [
+      'aggregate_credits',
+      'content_ratings',
+      'images',
+      'external_ids',
+      'alternative_titles',
+      seasonAppendKey,
+    ];
+    if (season !== 0) {
+      appendParts.push('season/0');
+    }
+
+    type RawEp = {
+      episode_number: number;
+      name?: string;
+      overview?: string;
+      still_path?: string | null;
+      runtime?: number | null;
+      air_date?: string | null;
+    };
 
     const detail = await this.getJson<{
       name: string;
@@ -1861,26 +1911,40 @@ class TMDBService {
       alternative_titles?: {
         results?: Array<{ iso_3166_1?: string; title?: string }>;
       };
+      [key: `season/${number}`]: { episodes?: RawEp[] } | undefined;
     }>(`/tv/${id}`, {
-      append_to_response: 'aggregate_credits,content_ratings,images,external_ids,alternative_titles',
+      append_to_response: appendParts.join(','),
       include_image_language: imageLanguages,
     });
-
-    type RawEp = {
-      episode_number: number;
-      name?: string;
-      overview?: string;
-      still_path?: string | null;
-      runtime?: number | null;
-      air_date?: string | null;
-    };
 
     let episodes: TMDBEpisode[] = [];
     let episodeCount = detail.number_of_episodes;
 
     const allSeasons = detail.seasons ?? [];
-    if (allSeasons.some(s => s.season_number === season)) {
-      const seasonDetail = await this.getJson<{ episodes?: RawEp[] }>(`/tv/${id}/season/${season}`);
+    const hasTargetSeason = allSeasons.some(s => s.season_number === season);
+    const hasSpecialsSeason =
+      season !== 0 &&
+      allSeasons.some(s => s.season_number === 0) &&
+      Boolean(allSeasons.find(s => s.season_number === season)?.air_date);
+
+    // 优先复用单次 append_to_response 已返回的 season 数据，仅在缺失时并行补拉
+    const appendedSeason = detail[seasonAppendKey as `season/${number}`];
+    const appendedSpecials = detail['season/0'];
+
+    const [seasonDetail, specialSeason] = await Promise.all([
+      hasTargetSeason
+        ? appendedSeason
+          ? Promise.resolve(appendedSeason)
+          : this.getJson<{ episodes?: RawEp[] }>(`/tv/${id}/season/${season}`)
+        : Promise.resolve(null),
+      hasSpecialsSeason
+        ? appendedSpecials
+          ? Promise.resolve(appendedSpecials)
+          : this.getJson<{ episodes?: RawEp[] }>(`/tv/${id}/season/0`).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    if (seasonDetail) {
       let rawEpisodes = seasonDetail.episodes ?? [];
 
       const origLang = detail.original_language || '';
@@ -1921,26 +1985,21 @@ class TMDBService {
     }
 
     let specials: TMDBEpisode[] = [];
-    if (season !== 0 && allSeasons.some(s => s.season_number === 0)) {
+    if (hasSpecialsSeason && specialSeason) {
       const start = allSeasons.find(s => s.season_number === season)?.air_date;
       if (start) {
-        try {
-          const specialSeason = await this.getJson<{ episodes?: RawEp[] }>(`/tv/${id}/season/0`);
-          const from = shiftDate(start, -30);
-          const nextDates = allSeasons
-            .filter(s => s.season_number > season && s.air_date)
-            .map(s => s.air_date!)
-            .sort();
-          const end = nextDates[0];
-          specials = (specialSeason.episodes ?? [])
-            .filter(ep => {
-              if (!ep.air_date) return false;
-              return ep.air_date >= from && (!end || ep.air_date < end);
-            })
-            .map(ep => this.makeEpisode(ep));
-        } catch {
-          // ignore specials error
-        }
+        const from = shiftDate(start, -30);
+        const nextDates = allSeasons
+          .filter(s => s.season_number > season && s.air_date)
+          .map(s => s.air_date!)
+          .sort();
+        const end = nextDates[0];
+        specials = (specialSeason.episodes ?? [])
+          .filter(ep => {
+            if (!ep.air_date) return false;
+            return ep.air_date >= from && (!end || ep.air_date < end);
+          })
+          .map(ep => this.makeEpisode(ep));
       }
     }
 
@@ -2183,17 +2242,44 @@ class TMDBService {
   async loadById(type: TMDBMediaType, id: number, season = 1): Promise<VodMetadata | null> {
     if (!this.isConfigured()) return null;
     const key = this.detailKey(type, id, season);
+    const imageBase = this.getEffectiveSettings().imageBase;
     const cached = this.readCache(key);
-    if (cached?.metadata && this.isCacheFresh(cached) && cached.metadata.alternativeTitles !== undefined) {
-      return { ...cached.metadata, imageBase: this.getEffectiveSettings().imageBase };
+    const hasCompleteCached = Boolean(
+      cached?.metadata && cached.metadata.alternativeTitles !== undefined,
+    );
+
+    if (hasCompleteCached && cached && this.isCacheFresh(cached)) {
+      return { ...cached.metadata!, imageBase };
     }
-    try {
-      const metadata = type === 'tv' ? await this.loadTV(id, season) : await this.loadMovie(id);
-      this.writeCache(key, { metadata, date: Date.now() });
-      return metadata;
-    } catch {
-      return cached?.metadata ?? null;
+
+    const runFetch = (): Promise<VodMetadata | null> => {
+      const existing = this.detailInFlight.get(key);
+      if (existing) return existing;
+      const task = (async () => {
+        try {
+          const metadata =
+            type === 'tv' ? await this.loadTV(id, season) : await this.loadMovie(id);
+          this.writeCache(key, { metadata, date: Date.now() });
+          return metadata;
+        } catch {
+          return cached?.metadata ?? null;
+        }
+      })().finally(() => {
+        if (this.detailInFlight.get(key) === task) {
+          this.detailInFlight.delete(key);
+        }
+      });
+      this.detailInFlight.set(key, task);
+      return task;
+    };
+
+    // SWR：若已有完整旧缓存（30天内），立即返回给前端秒开，后台静默刷新最新分集/连载状态
+    if (hasCompleteCached && cached && Date.now() - cached.date < 30 * 24 * 3600_000) {
+      void runFetch();
+      return { ...cached.metadata!, imageBase };
     }
+
+    return runFetch();
   }
 
   async metadataForSite(input: {

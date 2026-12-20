@@ -105,6 +105,19 @@ interface CachedStatus {
 const statusCache = new Map<string, CachedStatus>();
 const STATUS_TTL_MS = 25_000;
 
+type RecommendResult = { items: LiveRoomCard[]; errors: Record<string, string>; hasMore: boolean };
+const recommendCache = new Map<
+  string,
+  { data: RecommendResult; freshUntil: number; staleUntil: number }
+>();
+const recommendInFlight = new Map<string, Promise<RecommendResult>>();
+const RECOMMEND_FRESH_MS = 30_000;
+const RECOMMEND_STALE_MS = 3 * 60_000;
+
+const resolveCache = new Map<string, { data: LiveResolvedRoom; expiresAt: number }>();
+const resolveInFlight = new Map<string, Promise<LiveResolvedRoom>>();
+const RESOLVE_TTL_MS = 10_000;
+
 export async function parseLiveInput(raw: string): Promise<{ platform: LivePlatform; roomId: string }> {
   const text = raw.trim();
   if (!text) {
@@ -174,13 +187,61 @@ export async function getLiveRecommend(
   platform: WebLivePlatform | 'all' = 'all',
   categoryId = 'all',
   page = 1,
-): Promise<{ items: LiveRoomCard[]; errors: Record<string, string>; hasMore: boolean }> {
+): Promise<RecommendResult> {
+  const safePage = Math.max(1, page);
+  const cacheKey = `${platform}:${categoryId}:${safePage}`;
+  const now = Date.now();
+  const cached = recommendCache.get(cacheKey);
+  if (cached && cached.freshUntil > now) {
+    return cached.data;
+  }
+
+  const runFetch = (): Promise<RecommendResult> => {
+    const existing = recommendInFlight.get(cacheKey);
+    if (existing) return existing;
+    const task = fetchLiveRecommendUncached(platform, categoryId, safePage)
+      .then(data => {
+        if (data.items.length > 0) {
+          const ts = Date.now();
+          if (recommendCache.size >= 80) {
+            const oldestKey = recommendCache.keys().next().value;
+            if (oldestKey) recommendCache.delete(oldestKey);
+          }
+          recommendCache.set(cacheKey, {
+            data,
+            freshUntil: ts + RECOMMEND_FRESH_MS,
+            staleUntil: ts + RECOMMEND_STALE_MS,
+          });
+        }
+        return data;
+      })
+      .finally(() => {
+        if (recommendInFlight.get(cacheKey) === task) {
+          recommendInFlight.delete(cacheKey);
+        }
+      });
+    recommendInFlight.set(cacheKey, task);
+    return task;
+  };
+
+  if (cached && cached.staleUntil > now) {
+    void runFetch().catch(() => {});
+    return cached.data;
+  }
+
+  return runFetch();
+}
+
+async function fetchLiveRecommendUncached(
+  platform: WebLivePlatform | 'all',
+  categoryId: string,
+  safePage: number,
+): Promise<RecommendResult> {
   const cat = LIVE_CATEGORIES.find(c => c.id === categoryId) || LIVE_CATEGORIES[0];
   const targets: WebLivePlatform[] =
     platform === 'all' ? ['bilibili', 'huya', 'douyu', 'douyin'] : [platform];
   // 控制单页卡片数量避免 DOM 与图片代理过载：全部平台每平台 10 个（共 40 个），单平台 24 个
   const perPlatform = targets.length > 1 ? 10 : 24;
-  const safePage = Math.max(1, page);
 
   const errors: Record<string, string> = {};
   let hasMore = false;
@@ -304,52 +365,83 @@ export async function resolveLiveRoom(
   roomId: string,
   quality?: number,
   line?: string,
+  bypassCache = false,
 ): Promise<LiveResolvedRoom> {
-  let resolved: LiveResolvedRoom;
-  if (platform === 'bilibili') {
-    resolved = await resolveBilibiliRoom(roomId, quality ?? 10000, getBiliCookie());
-  } else if (platform === 'huya') {
-    resolved = await resolveHuyaRoom(roomId, quality ?? 0);
-  } else if (platform === 'douyu') {
-    resolved = await resolveDouyuRoom(roomId, quality ?? 0, line ?? '');
-  } else if (platform === 'douyin') {
-    resolved = await resolveDouyinRoom(roomId, quality ?? 0, getDouyinCookie());
-  } else if (platform === 'direct') {
-    const parsed = new URL(roomId);
-    const kind: 'flv' | 'hls' = /\.m3u8$/i.test(parsed.pathname) ? 'hls' : 'flv';
-    resolved = {
-      platform: 'direct',
-      roomId: parsed.href,
-      inputId: parsed.href,
-      title: `直播直链 · ${parsed.hostname}`,
-      anchorName: parsed.hostname,
-      anchorId: '',
-      avatar: '',
-      cover: '',
-      isLive: true,
-      online: 0,
-      qualities: [{ value: 0, label: '源画质' }],
-      requestedQuality: 0,
-      lines: [{ value: '0', label: '直链' }],
-      line: '0',
-      sources: [{ url: parsed.href, type: kind, quality: 0, line: '直链' }],
-    };
-  } else if (platform === 'iptv') {
-    resolved = await iptvService.resolveIptvRoom(roomId, line);
-  } else {
-    throw new Error('不支持的直播平台');
+  const cacheKey = `${platform}:${roomId}:${quality ?? ''}:${line ?? ''}`;
+  if (!bypassCache) {
+    const hit = resolveCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.data;
+    }
+    const existing = resolveInFlight.get(cacheKey);
+    if (existing) return existing;
   }
 
-  // 纯前端直连模式：不再创建服务端直播反代会话，直接返回源 CDN 地址与必需请求头（0 VPS 流量）
-  const directSources = resolved.sources.map(src => ({
-    ...src,
-    proxyUrl: undefined,
-  }));
+  const task = (async (): Promise<LiveResolvedRoom> => {
+    let resolved: LiveResolvedRoom;
+    if (platform === 'bilibili') {
+      resolved = await resolveBilibiliRoom(roomId, quality ?? 10000, getBiliCookie());
+    } else if (platform === 'huya') {
+      resolved = await resolveHuyaRoom(roomId, quality ?? 0);
+    } else if (platform === 'douyu') {
+      resolved = await resolveDouyuRoom(roomId, quality ?? 0, line ?? '');
+    } else if (platform === 'douyin') {
+      resolved = await resolveDouyinRoom(roomId, quality ?? 0, getDouyinCookie());
+    } else if (platform === 'direct') {
+      const parsed = new URL(roomId);
+      const kind: 'flv' | 'hls' = /\.m3u8$/i.test(parsed.pathname) ? 'hls' : 'flv';
+      resolved = {
+        platform: 'direct',
+        roomId: parsed.href,
+        inputId: parsed.href,
+        title: `直播直链 · ${parsed.hostname}`,
+        anchorName: parsed.hostname,
+        anchorId: '',
+        avatar: '',
+        cover: '',
+        isLive: true,
+        online: 0,
+        qualities: [{ value: 0, label: '源画质' }],
+        requestedQuality: 0,
+        lines: [{ value: '0', label: '直链' }],
+        line: '0',
+        sources: [{ url: parsed.href, type: kind, quality: 0, line: '直链' }],
+      };
+    } else if (platform === 'iptv') {
+      resolved = await iptvService.resolveIptvRoom(roomId, line);
+    } else {
+      throw new Error('不支持的直播平台');
+    }
 
-  return {
-    ...resolved,
-    sources: directSources,
-  };
+    // 纯前端直连模式：不再创建服务端直播反代会话，直接返回源 CDN 地址与必需请求头（0 VPS 流量）
+    const directSources = resolved.sources.map(src => ({
+      ...src,
+      proxyUrl: undefined,
+    }));
+
+    const out: LiveResolvedRoom = {
+      ...resolved,
+      sources: directSources,
+    };
+
+    if (out.isLive && out.sources.length > 0) {
+      if (resolveCache.size >= 120) {
+        const oldestKey = resolveCache.keys().next().value;
+        if (oldestKey) resolveCache.delete(oldestKey);
+      }
+      resolveCache.set(cacheKey, { data: out, expiresAt: Date.now() + RESOLVE_TTL_MS });
+    }
+    return out;
+  })().finally(() => {
+    if (resolveInFlight.get(cacheKey) === task) {
+      resolveInFlight.delete(cacheKey);
+    }
+  });
+
+  if (!bypassCache) {
+    resolveInFlight.set(cacheKey, task);
+  }
+  return task;
 }
 
 export async function getLiveRoomStatus(

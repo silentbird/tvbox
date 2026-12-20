@@ -121,22 +121,50 @@ function normalizeBiliMessage(body: Record<string, unknown>, roomId: string): Li
     const userInfo = (d.user_info as Record<string, unknown>) || {};
     const text = String(d.message || '').trim().slice(0, 500);
     if (!text) return null;
+    const duration = Math.max(10, Math.min(7200, Number(d.time) || 60));
+    const endTimeSec = Number(d.end_time) || 0;
+    const expiresAt =
+      endTimeSec > 1_000_000_000
+        ? Math.max(now + 10_000, Math.min(now + 7200_000, endTimeSec * 1000))
+        : now + duration * 1000;
+    const face = typeof userInfo.face === 'string' ? userInfo.face.trim() : '';
     return {
       type: 'superchat',
       platform: 'bilibili',
       roomId,
-      id: String(d.id ?? ''),
+      id: String(d.id ?? `${now}_${Math.random().toString(36).slice(2, 7)}`),
       user: String(userInfo.uname || '观众').slice(0, 64),
       uid: String(d.uid || userInfo.uid || ''),
+      ...(face ? { avatar: face } : {}),
       text,
       color: normalizeColor(d.background_bottom_color) || normalizeColor(d.background_color),
+      bgColor: normalizeColor(d.background_color),
       price: Number(d.price) || 0,
-      duration: Number(d.time) || 60,
+      duration,
+      expiresAt,
+      scLabel: '醒目留言',
+      receivedAt: now,
+    };
+  }
+  if (cmd === 'SUPER_CHAT_MESSAGE_DELETE' && body.data && typeof body.data === 'object') {
+    const d = body.data as Record<string, unknown>;
+    const ids = Array.isArray(d.ids)
+      ? d.ids.map(x => String(x || '').trim()).filter(Boolean)
+      : [];
+    if (ids.length === 0) return null;
+    return {
+      type: 'superchat_delete',
+      platform: 'bilibili',
+      roomId,
+      deleteIds: ids,
+      text: '',
       receivedAt: now,
     };
   }
   return null;
 }
+
+export { normalizeBiliMessage };
 
 // ==================== Douyu Protocol ====================
 function douyuPacket(fields: Record<string, string>): Uint8Array {
@@ -190,6 +218,132 @@ class DouyuDecoder {
 }
 
 const DOUYU_COLORS = ['#ff0000', '#1e87f0', '#7ac84b', '#ff7f00', '#9b39f4', '#ff69b4'];
+
+function parseDouyuSttString(raw: string): Record<string, string> {
+  const obj: Record<string, string> = {};
+  if (!raw) return obj;
+  const un = (s: string) => s.replaceAll('@S', '/').replaceAll('@A', '@');
+  for (const part of raw.split('/')) {
+    const at = part.indexOf('@=');
+    if (at < 0) continue;
+    obj[un(part.slice(0, at))] = un(part.slice(at + 2));
+  }
+  return obj;
+}
+
+export function normalizeDouyuItem(
+  item: Record<string, string>,
+  roomId: string,
+  cfgRoomId = roomId,
+  now = Date.now(),
+): LiveDanmakuEvent | null {
+  if (item.type === 'chatmsg') {
+    const text = String(item.txt || '').trim().slice(0, 500);
+    if (!text) return null;
+    const colIdx = Number(item.col);
+    const gag = Number(item.gag) || 0;
+    const segments = parseDouyuSegments(cfgRoomId, text, gag);
+    return {
+      type: 'message',
+      platform: 'douyu',
+      roomId,
+      id: item.cid || '',
+      user: String(item.nn || '观众').slice(0, 64),
+      uid: String(item.uid || ''),
+      text,
+      ...(segments ? { segments } : {}),
+      color: colIdx >= 1 && colIdx <= 6 ? DOUYU_COLORS[colIdx - 1] : undefined,
+      receivedAt: now,
+    };
+  }
+
+  // 斗鱼醒目留言（comm_chatmsg）：cprice 单位通常为“分”，cet 为持续秒数或结束时间戳；0 元多为开箱系统通知，需过滤
+  if (item.type === 'comm_chatmsg') {
+    const nested = item.chatmsg ? parseDouyuSttString(item.chatmsg) : {};
+    const text = String(item.txt || item.content || nested.txt || '').trim().slice(0, 500);
+    if (!text) return null;
+
+    const rawCprice = Number(item.cprice ?? nested.cprice ?? 0);
+    const rawPrice = Number(item.price ?? nested.price ?? 0);
+    const priceYuan =
+      rawCprice > 0
+        ? Math.round((rawCprice / 100) * 100) / 100
+        : rawPrice > 0
+          ? rawPrice
+          : 0;
+
+    const rawCet = Number(item.cet ?? item.cdur ?? nested.cet ?? 0);
+    let duration = 0;
+    if (rawCet > 1_000_000_000) {
+      duration = Math.max(0, Math.round(rawCet - now / 1000));
+    } else if (rawCet > 0) {
+      duration = Math.round(rawCet);
+    }
+
+    // 仅将真正付费且有停留时长的醒目留言识别为 SC，避免 0 元开箱通知误入
+    if (priceYuan <= 0 || duration <= 0) return null;
+    const clampedDur = Math.max(15, Math.min(3600, duration));
+    const gag = Number(item.gag ?? nested.gag) || 0;
+    const segments = parseDouyuSegments(cfgRoomId, text, gag);
+    const user = String(item.nn || nested.nn || item.snick || '观众').slice(0, 64);
+    const uid = String(item.uid || nested.uid || '');
+    const id = String(item.cid || nested.cid || item.scid || `dy_sc_${now}_${Math.random().toString(36).slice(2, 6)}`);
+
+    return {
+      type: 'superchat',
+      platform: 'douyu',
+      roomId,
+      id,
+      user,
+      uid,
+      text,
+      ...(segments ? { segments } : {}),
+      price: priceYuan,
+      duration: clampedDur,
+      expiresAt: now + clampedDur * 1000,
+      scLabel: '醒目留言',
+      receivedAt: now,
+    };
+  }
+
+  // 斗鱼超级弹幕（ssd / super_chat）
+  if (item.type === 'ssd' || item.type === 'super_chat') {
+    const text = String(item.content || item.txt || '').trim().slice(0, 500);
+    if (!text) return null;
+    // 跳过全站跳转推广类广告（存在跳转房间 trid 且与当前房不同且无发送者昵称）
+    if (item.trid && item.trid !== cfgRoomId && !item.nn && !item.snick) {
+      return null;
+    }
+    const rawCprice = Number(item.cprice || 0);
+    const rawPrice = Number(item.price || 0);
+    const priceYuan =
+      rawCprice > 0
+        ? Math.round((rawCprice / 100) * 100) / 100
+        : rawPrice > 0
+          ? rawPrice
+          : 0;
+    const duration = Math.max(20, Math.min(600, Number(item.cet || item.duration) || 45));
+    const segments = parseDouyuSegments(cfgRoomId, text, 0);
+    return {
+      type: 'superchat',
+      platform: 'douyu',
+      roomId,
+      id: String(item.sdid || item.cid || `dy_ssd_${now}_${Math.random().toString(36).slice(2, 6)}`),
+      user: String(item.nn || item.snick || '超级弹幕').slice(0, 64),
+      uid: String(item.uid || ''),
+      text,
+      ...(segments ? { segments } : {}),
+      ...(priceYuan > 0 ? { price: priceYuan } : {}),
+      duration,
+      expiresAt: now + duration * 1000,
+      scLabel: '超级弹幕',
+      scPriority: 15,
+      receivedAt: now,
+    };
+  }
+
+  return null;
+}
 
 // ==================== Douyin Protobuf Protocol ====================
 function pbEncodeVarint(value: bigint): Uint8Array {
@@ -533,6 +687,78 @@ function decodeDouyinEmojiChatMessage(buf: Uint8Array): {
   return { user, uid, text, segments };
 }
 
+export function decodeDouyinScreenChatMessage(
+  buf: Uint8Array,
+  isPrivilege = false,
+): {
+  user: string;
+  uid: string;
+  text: string;
+  segments?: LiveDanmakuSegment[];
+  color?: string;
+  priority: number;
+  duration: number;
+  scLabel: string;
+} | null {
+  let user = '观众';
+  let uid = '';
+  let text = '';
+  let color: string | undefined;
+  let priority = isPrivilege ? 25 : 10;
+  let rtfBytes: Uint8Array | null = null;
+
+  for (const f of pbDecodeFields(buf)) {
+    if (f.field === 2 && f.bytes) {
+      const u = decodeDouyinUser(f.bytes);
+      user = u.user;
+      uid = u.uid;
+    } else if (f.field === 3 && f.bytes) {
+      text = decoder.decode(f.bytes).trim().slice(0, 500);
+    } else if (f.field === 4 && f.varint !== undefined) {
+      const val = Number(f.varint);
+      if (Number.isFinite(val) && val > 0) {
+        priority = isPrivilege ? Math.max(25, Math.min(100, val + 20)) : Math.max(10, Math.min(50, val));
+      }
+    } else if (f.field === 6 && f.bytes) {
+      const candidate = decoder.decode(f.bytes).trim();
+      const normalized = normalizeColor(candidate);
+      if (normalized) color = normalized;
+    } else if ((f.field === 12 || f.field === 22) && f.bytes && !rtfBytes) {
+      rtfBytes = f.bytes;
+    }
+  }
+
+  let segments: LiveDanmakuSegment[] | undefined;
+  if (rtfBytes) {
+    const pieces = decodeDouyinTextPieces(rtfBytes, false);
+    if (pieces.some(p => p.type === 'image')) {
+      segments = normalizeDouyinRtfSegments(pieces);
+      if (!text) {
+        text = pieces
+          .map(p => (p.type === 'text' ? p.text : p.alt))
+          .join('')
+          .trim()
+          .slice(0, 500);
+      }
+    }
+  }
+
+  if (!text) return null;
+  if (!segments) {
+    segments = parseDouyinTextSegments(text);
+  }
+  return {
+    user,
+    uid,
+    text,
+    segments,
+    color,
+    priority,
+    duration: isPrivilege ? 45 : 30,
+    scLabel: isPrivilege ? '特权飘屏' : '飘屏',
+  };
+}
+
 type NodeWebSocketCtor = new (
   url: string,
   init?: { headers?: Record<string, string> },
@@ -583,6 +809,39 @@ class TarsWriter {
   data(tag: number, bytes: Uint8Array): this {
     this.head(tag, 13).head(0, 0).int(0, bytes.length);
     this.parts.push(bytes);
+    return this;
+  }
+
+  struct(tag: number, innerBytes: Uint8Array): this {
+    this.head(tag, 10);
+    this.parts.push(innerBytes);
+    this.head(0, 11);
+    return this;
+  }
+
+  stringList(tag: number, items: string[]): this {
+    this.head(tag, 9).int(0, items.length);
+    for (const item of items) {
+      this.string(0, item);
+    }
+    return this;
+  }
+
+  mapStringBytes(tag: number, entries: Array<[string, Uint8Array]>): this {
+    this.head(tag, 8).int(0, entries.length);
+    for (const [k, bytes] of entries) {
+      this.string(0, k);
+      this.data(1, bytes);
+    }
+    return this;
+  }
+
+  mapStringString(tag: number, entries: Array<[string, string]>): this {
+    this.head(tag, 8).int(0, entries.length);
+    for (const [k, val] of entries) {
+      this.string(0, k);
+      this.string(1, val);
+    }
     return this;
   }
 
@@ -708,28 +967,298 @@ function decodeTars(b: Uint8Array): Record<number, unknown> {
   return fields(0);
 }
 
-function huyaJoinPacket(cfg: { uid: string; tid: string; sid: string }): Uint8Array {
-  const inner = new TarsWriter()
-    .int(0, cfg.uid)
-    .int(1, 1)
-    .string(2, '')
-    .string(3, '')
-    .int(4, cfg.tid)
-    .int(5, cfg.sid)
-    .int(6, 0)
-    .int(7, 0)
+const HUYA_HYSDK_UA =
+  'HYSDK(Windows,30000002)_APP(pc_exe&7100004&official)_SDK(trans&2.40.0.6448)';
+const HUYA_HEADLINE_SC_REGEX = /\(来自.+?上头条\)/;
+const HUYA_SC_RETRY_DELAYS_MS = [0, 600, 1800, 4000] as const;
+
+function huyaRegisterGroupPacket(tid: string): Uint8Array {
+  const group = new TarsWriter()
+    .stringList(0, [`live:${tid}`, `chat:${tid}`])
+    .string(1, '')
     .finish();
-  return new TarsWriter().int(0, 1).data(1, inner).finish();
+  return new TarsWriter().int(0, 16).data(1, group).finish();
 }
 
-const HUYA_HEARTBEAT = Uint8Array.from([0, 20, 29, 0, 12, 44, 54, 0, 76]);
+const HUYA_HEARTBEAT_V2 = new TarsWriter().int(0, 20).data(1, new Uint8Array(0)).finish();
+
+function extractHuyaPushEntries(command: Record<number, unknown>): Array<{ uri: number; payload: Uint8Array }> {
+  const type = Number(command[0]);
+  const entries: Array<{ uri: number; payload: Uint8Array }> = [];
+  if (type === 7 && command[1] instanceof Uint8Array) {
+    const push = decodeTars(command[1]);
+    const uri = Number(push[1]);
+    if (Number.isFinite(uri) && push[2] instanceof Uint8Array) {
+      entries.push({ uri, payload: push[2] });
+    }
+  } else if (type === 22 && command[1] instanceof Uint8Array) {
+    const pushV2 = decodeTars(command[1]);
+    const items = Array.isArray(pushV2[1]) ? pushV2[1] : [];
+    for (const rawItem of items) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<number, unknown>;
+      const uri = Number(item[0]);
+      if (Number.isFinite(uri) && item[1] instanceof Uint8Array) {
+        entries.push({ uri, payload: item[1] });
+      }
+    }
+  }
+  return entries;
+}
+
+export function decodeHuyaMessageBoardPanel(
+  panelOrPayload: Uint8Array | Record<number, unknown>,
+  roomId: string,
+  now = Date.now(),
+): LiveDanmakuEvent[] {
+  let panel: Record<number, unknown>;
+  if (panelOrPayload instanceof Uint8Array) {
+    if (panelOrPayload.length === 0) return [];
+    try {
+      panel = decodeTars(panelOrPayload);
+    } catch {
+      return [];
+    }
+  } else {
+    panel = panelOrPayload;
+  }
+
+  const rawItems = Array.isArray(panel[1]) ? panel[1] : [];
+  const events: LiveDanmakuEvent[] = [];
+
+  for (const rawItem of rawItems) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<number, unknown>;
+    const text = String(item[1] || '').trim().slice(0, 500);
+    if (!text) continue;
+
+    const totalSec = Number(item[4]) || 0;
+    const countDown = Number(item[5]) || 0;
+
+    let expireSec = 0;
+    if (Array.isArray(item[8])) {
+      for (const pair of item[8]) {
+        if (Array.isArray(pair) && pair[0] === 'lExpireTime') {
+          const parsed = Number(pair[1]);
+          if (Number.isFinite(parsed) && parsed > 1_000_000_000) {
+            expireSec = parsed;
+          }
+        }
+      }
+    }
+
+    let remainSec = 0;
+    if (countDown > 0) {
+      remainSec = countDown;
+    } else if (expireSec > 1_000_000_000) {
+      remainSec = Math.round(expireSec - now / 1000);
+    } else {
+      remainSec = totalSec;
+    }
+    if (remainSec <= 0) continue;
+
+    const clampedRemain = Math.max(1, Math.min(7200, Math.round(remainSec)));
+    const duration = Math.max(
+      10,
+      Math.min(7200, Math.round(totalSec > 0 ? Math.max(totalSec, clampedRemain) : clampedRemain)),
+    );
+    const expiresAt = now + clampedRemain * 1000;
+    const receivedAt = Math.min(now, Math.max(0, expiresAt - duration * 1000));
+
+    const rawCost = Number(item[2]) || 0;
+    const rawCostPay = Number(item[12]) || 0;
+    const price =
+      rawCost > 0
+        ? Math.round(rawCost * 100) / 100
+        : rawCostPay > 0
+          ? Math.round((rawCostPay / 100) * 100) / 100
+          : 0;
+
+    const userObj = (item[0] as Record<number, unknown>) || {};
+    const uid = String(userObj[0] || '');
+    const user = String(userObj[1] || '观众').trim().slice(0, 64) || '观众';
+    const avatar = typeof userObj[2] === 'string' ? userObj[2].trim() : '';
+
+    const rawMsgId = item[9] ?? item[6];
+    const msgIdStr = rawMsgId !== undefined && rawMsgId !== null && String(rawMsgId) !== '0'
+      ? String(rawMsgId)
+      : '';
+    const id = msgIdStr ? `hy_mb_${msgIdStr}` : `hy_mb_${uid}_${text.slice(0, 16)}`;
+    const segments = parseHuyaSegments(text);
+
+    events.push({
+      type: 'superchat',
+      platform: 'huya',
+      roomId,
+      id,
+      user,
+      uid,
+      ...(avatar ? { avatar } : {}),
+      text,
+      ...(segments ? { segments } : {}),
+      ...(price > 0 ? { price } : {}),
+      duration,
+      expiresAt,
+      scLabel: '醒目留言',
+      scPriority: 20,
+      receivedAt,
+    });
+  }
+
+  events.sort((a, b) => b.receivedAt - a.receivedAt);
+  return events;
+}
+
+async function fetchHuyaHeadLineSuperchats(
+  lPid: string,
+  roomId: string,
+  now = Date.now(),
+): Promise<LiveDanmakuEvent[]> {
+  if (!/^\d+$/.test(lPid)) return [];
+
+  const userId = new TarsWriter()
+    .int(0, 0)
+    .string(1, '')
+    .string(2, '')
+    .string(3, HUYA_HYSDK_UA)
+    .string(4, '')
+    .int(5, 0)
+    .string(6, '')
+    .string(7, '')
+    .finish();
+  const reqBody = new TarsWriter()
+    .int(0, lPid)
+    .string(1, '')
+    .struct(2, userId)
+    .int(3, 0)
+    .int(4, 50)
+    .finish();
+  const tReqWrapped = new TarsWriter().struct(0, reqBody).finish();
+  const sBuffer = new TarsWriter().mapStringBytes(0, [['tReq', tReqWrapped]]).finish();
+  const packetBody = new TarsWriter()
+    .int(1, 3)
+    .int(2, 0)
+    .int(3, 0)
+    .int(4, 0)
+    .string(5, 'wupui')
+    .string(6, 'getHeadLineMessageBoard')
+    .data(7, sBuffer)
+    .int(8, 0)
+    .mapStringString(9, [])
+    .mapStringString(10, [])
+    .finish();
+
+  const header = new Uint8Array(4);
+  new DataView(header.buffer).setInt32(0, packetBody.length + 4, false);
+  const reqBytes = concatBytes([header, packetBody]);
+
+  const res = await fetch('https://wup.huya.com', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-wup',
+      Origin: 'https://www.huya.com',
+      Referer: 'https://www.huya.com',
+      'User-Agent': HUYA_HYSDK_UA,
+    },
+    body: reqBytes,
+    signal: AbortSignal.timeout(3000),
+  });
+  if (!res.ok) return [];
+
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.length <= 4) return [];
+
+  const respPacket = decodeTars(buf.subarray(4));
+  if (!(respPacket[7] instanceof Uint8Array)) return [];
+  const innerMap = decodeTars(respPacket[7]);
+  const pairs = Array.isArray(innerMap[0]) ? innerMap[0] : [];
+  const mapObj = new Map<string, Uint8Array>();
+  for (const pair of pairs) {
+    if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1] instanceof Uint8Array) {
+      mapObj.set(pair[0], pair[1]);
+    }
+  }
+
+  const codeBytes = mapObj.get('');
+  if (codeBytes) {
+    const code = Number(decodeTars(codeBytes)[0]);
+    if (Number.isFinite(code) && code !== 0) return [];
+  }
+
+  const tRspBytes = mapObj.get('tRsp');
+  if (!tRspBytes) return [];
+  const tRsp = decodeTars(tRspBytes)[0] as Record<number, unknown> | undefined;
+  const panel = tRsp?.[1] as Record<number, unknown> | undefined;
+  if (!panel || typeof panel !== 'object') return [];
+
+  return decodeHuyaMessageBoardPanel(panel, roomId, now).slice(0, 20);
+}
+
+export function normalizeHuyaPushEntry(
+  uri: number,
+  payload: Uint8Array,
+  roomId: string,
+  now = Date.now(),
+): { event: LiveDanmakuEvent | null; superchats?: LiveDanmakuEvent[]; triggerScRefresh?: boolean } {
+  if (uri === 1400) {
+    const chat = decodeTars(payload);
+    const userObj = (chat[0] as Record<number, unknown>) || {};
+    const text = String(chat[3] || '').trim().slice(0, 500);
+    if (!text) return { event: null };
+    const colorObj = (chat[6] as Record<number, unknown>) || (chat[5] as Record<number, unknown>) || {};
+    const segments = parseHuyaSegments(text);
+    const user = String(userObj[2] || '观众').slice(0, 64);
+    const uid = String(userObj[0] || '');
+    const color = normalizeColor(colorObj[0]);
+
+    // 虎牙上头条醒目留言会在弹幕区播报“xxx(来自XX上头条)”或触发弹窗样式，
+    // 真实 SC 金额与倒计时统一由 getHeadLineMessageBoard / URI 2001314 拉取，不再伪造无价格的 SC 卡片
+    const popupStyle = Number(colorObj[4]) || 0;
+    const triggerScRefresh = HUYA_HEADLINE_SC_REGEX.test(text) || popupStyle > 0;
+
+    return {
+      event: {
+        type: 'message',
+        platform: 'huya',
+        roomId,
+        user,
+        uid,
+        text,
+        ...(segments ? { segments } : {}),
+        color,
+        receivedAt: now,
+      },
+      ...(triggerScRefresh ? { triggerScRefresh: true } : {}),
+    };
+  }
+
+  // 虎牙头条留言板（醒目留言 / SuperChat）推送：URI 2001314
+  if (uri === 2001314) {
+    const superchats = decodeHuyaMessageBoardPanel(payload, roomId, now);
+    if (superchats.length > 0) {
+      return { event: null, superchats };
+    }
+    // 部分 2001314 为轻量变更通知（无内联面板），需要通过 WUP 接口补拉最新留言板快照
+    return { event: null, triggerScRefresh: true };
+  }
+
+  return { event: null };
+}
 
 // ==================== Shared Room Channel ====================
 type Listener = (event: LiveDanmakuEvent) => void;
 
+const MAX_CACHED_SUPERCHATS = 30;
+
 class SharedRoomChannel {
   readonly key: string;
   private listeners = new Set<Listener>();
+  private activeSuperchats = new Map<string, LiveDanmakuEvent>();
+  private seenHuyaScIds = new Set<string>();
+  private huyaRefreshRunning = false;
+  private huyaRefreshQueued = false;
+  private huyaRefreshGen = 0;
+  private huyaTopSid = '';
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -747,19 +1276,38 @@ class SharedRoomChannel {
     this.key = `${platform}:${roomId}`;
   }
 
+  private pruneExpiredSuperchats(now = Date.now()): void {
+    for (const [k, sc] of this.activeSuperchats) {
+      const exp = sc.expiresAt ?? sc.receivedAt + Math.max(10, sc.duration ?? 60) * 1000;
+      if (exp <= now) {
+        this.activeSuperchats.delete(k);
+      }
+    }
+  }
+
   subscribe(listener: Listener): () => void {
     if (this.idleCloseTimer) {
       clearTimeout(this.idleCloseTimer);
       this.idleCloseTimer = null;
     }
     this.listeners.add(listener);
+    const now = Date.now();
     listener({
       type: 'status',
       platform: this.platform,
       roomId: this.roomId,
       text: this.lastStatus,
-      receivedAt: Date.now(),
+      receivedAt: now,
     });
+    // 回放房间内仍在停留中的 SC，刷新或新进房不会丢掉当前活跃 SC
+    this.pruneExpiredSuperchats(now);
+    for (const sc of this.activeSuperchats.values()) {
+      try {
+        listener(sc);
+      } catch {
+        // ignore listener failure
+      }
+    }
     if (!this.ws && !this.reconnectTimer && !this.closed) {
       void this.connect();
     }
@@ -779,6 +1327,19 @@ class SharedRoomChannel {
   private emit(ev: LiveDanmakuEvent): void {
     if (ev.type === 'status') {
       this.lastStatus = ev.text;
+    } else if (ev.type === 'superchat') {
+      const now = Date.now();
+      this.pruneExpiredSuperchats(now);
+      const idKey = ev.id || `${ev.receivedAt}_${ev.user || ''}_${ev.text.slice(0, 16)}`;
+      this.activeSuperchats.set(idKey, ev);
+      if (this.activeSuperchats.size > MAX_CACHED_SUPERCHATS) {
+        const oldestKey = this.activeSuperchats.keys().next().value;
+        if (oldestKey) this.activeSuperchats.delete(oldestKey);
+      }
+    } else if (ev.type === 'superchat_delete' && ev.deleteIds?.length) {
+      for (const delId of ev.deleteIds) {
+        this.activeSuperchats.delete(delId);
+      }
     }
     for (const fn of this.listeners) {
       try {
@@ -911,22 +1472,80 @@ class SharedRoomChannel {
     });
   }
 
+  private emitHuyaSuperchats(list: LiveDanmakuEvent[]): boolean {
+    let emittedAny = false;
+    for (const sc of list) {
+      const scId = sc.id || `${sc.uid || sc.user}_${sc.text.slice(0, 16)}`;
+      if (this.seenHuyaScIds.has(scId)) continue;
+      this.seenHuyaScIds.add(scId);
+      if (this.seenHuyaScIds.size > 512) {
+        const oldest = this.seenHuyaScIds.values().next().value;
+        if (oldest) this.seenHuyaScIds.delete(oldest);
+      }
+      emittedAny = true;
+      this.emit(sc);
+    }
+    return emittedAny;
+  }
+
+  private scheduleHuyaSuperChatRefresh(tid: string, delays: readonly number[] = HUYA_SC_RETRY_DELAYS_MS): void {
+    if (this.closed || this.listeners.size === 0 || !tid) return;
+    this.huyaTopSid = tid;
+    if (this.huyaRefreshRunning) {
+      this.huyaRefreshQueued = true;
+      return;
+    }
+    const gen = this.huyaRefreshGen;
+    this.huyaRefreshRunning = true;
+    this.huyaRefreshQueued = false;
+
+    void (async () => {
+      try {
+        const hadBaseline = this.seenHuyaScIds.size > 0;
+        for (let idx = 0; idx < delays.length; idx++) {
+          const delayMs = delays[idx];
+          if (delayMs > 0) {
+            await new Promise<void>(resolve => setTimeout(resolve, delayMs));
+          }
+          if (this.closed || this.listeners.size === 0 || gen !== this.huyaRefreshGen) return;
+          try {
+            const list = await fetchHuyaHeadLineSuperchats(tid, this.roomId);
+            if (this.closed || this.listeners.size === 0 || gen !== this.huyaRefreshGen) return;
+            const emittedNew = this.emitHuyaSuperchats(list);
+            if (hadBaseline && emittedNew) return;
+          } catch {
+            // ignore transient WUP errors and continue bounded retries
+          }
+        }
+      } finally {
+        this.huyaRefreshRunning = false;
+        if (this.huyaRefreshQueued && !this.closed && this.listeners.size > 0 && gen === this.huyaRefreshGen) {
+          this.huyaRefreshQueued = false;
+          this.scheduleHuyaSuperChatRefresh(this.huyaTopSid, HUYA_SC_RETRY_DELAYS_MS);
+        }
+      }
+    })();
+  }
+
   private async connectHuya(): Promise<void> {
     const cfg = await getHuyaDanmuConfig(this.roomId);
     if (this.closed || this.listeners.size === 0) return;
+    this.huyaTopSid = cfg.tid;
     const ws = new WebSocket(cfg.url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
     ws.addEventListener('open', () => {
       if (this.ws !== ws) return;
-      ws.send(huyaJoinPacket(cfg));
-      ws.send(HUYA_HEARTBEAT);
+      ws.send(huyaRegisterGroupPacket(cfg.tid));
+      ws.send(HUYA_HEARTBEAT_V2);
       this.attempt = 0;
       this.emitStatus('弹幕已连接');
+      // 进房立即拉一次头条留言板，回放房间内正在停留中的真实付费 SC（含真实金额与倒计时）
+      this.scheduleHuyaSuperChatRefresh(cfg.tid, [0]);
       this.heartbeatTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(HUYA_HEARTBEAT);
+          ws.send(HUYA_HEARTBEAT_V2);
         }
       }, 25_000);
     });
@@ -937,27 +1556,15 @@ class SharedRoomChannel {
       if (!raw) return;
       try {
         const command = decodeTars(raw);
-        const type = Number(command[0]);
-        if (type === 7 && command[1] instanceof Uint8Array) {
-          const push = decodeTars(command[1]);
-          if (Number(push[1]) === 1400 && push[2] instanceof Uint8Array) {
-            const chat = decodeTars(push[2]);
-            const userObj = (chat[0] as Record<number, unknown>) || {};
-            const text = String(chat[3] || '').trim().slice(0, 500);
-            if (!text) return;
-            const colorObj = (chat[6] as Record<number, unknown>) || (chat[5] as Record<number, unknown>) || {};
-            const segments = parseHuyaSegments(text);
-            this.emit({
-              type: 'message',
-              platform: 'huya',
-              roomId: this.roomId,
-              user: String(userObj[2] || '观众').slice(0, 64),
-              uid: String(userObj[0] || ''),
-              text,
-              ...(segments ? { segments } : {}),
-              color: normalizeColor(colorObj[0]),
-              receivedAt: Date.now(),
-            });
+        const now = Date.now();
+        for (const entry of extractHuyaPushEntries(command)) {
+          const res = normalizeHuyaPushEntry(entry.uri, entry.payload, this.roomId, now);
+          if (res.event) this.emit(res.event);
+          if (res.superchats && res.superchats.length > 0) {
+            this.emitHuyaSuperchats(res.superchats);
+          }
+          if (res.triggerScRefresh) {
+            this.scheduleHuyaSuperChatRefresh(cfg.tid, HUYA_SC_RETRY_DELAYS_MS);
           }
         }
       } catch {
@@ -1006,24 +1613,9 @@ class SharedRoomChannel {
           ws.send(douyuPacket({ type: 'joingroup', rid: cfg.roomId, gid: '-9999' }));
           this.attempt = 0;
           this.emitStatus('弹幕已连接');
-        } else if (item.type === 'chatmsg') {
-          const text = String(item.txt || '').trim().slice(0, 500);
-          if (!text) continue;
-          const colIdx = Number(item.col);
-          const gag = Number(item.gag) || 0;
-          const segments = parseDouyuSegments(cfg.roomId, text, gag);
-          this.emit({
-            type: 'message',
-            platform: 'douyu',
-            roomId: this.roomId,
-            id: item.cid || '',
-            user: String(item.nn || '观众').slice(0, 64),
-            uid: String(item.uid || ''),
-            text,
-            ...(segments ? { segments } : {}),
-            color: colIdx >= 1 && colIdx <= 6 ? DOUYU_COLORS[colIdx - 1] : undefined,
-            receivedAt: Date.now(),
-          });
+        } else {
+          const ev = normalizeDouyuItem(item, this.roomId, cfg.roomId);
+          if (ev) this.emit(ev);
         }
       }
     });
@@ -1137,6 +1729,29 @@ class SharedRoomChannel {
               ...(emojiChat.segments ? { segments: emojiChat.segments } : {}),
               receivedAt: now,
             });
+          } else if (
+            msg.method === 'WebcastScreenChatMessage' ||
+            msg.method === 'WebcastPrivilegeScreenChatMessage'
+          ) {
+            const isPriv = msg.method === 'WebcastPrivilegeScreenChatMessage';
+            const screenChat = decodeDouyinScreenChatMessage(msg.payload, isPriv);
+            if (!screenChat) continue;
+            this.emit({
+              type: 'superchat',
+              platform: 'douyin',
+              roomId: this.roomId,
+              id: msg.msgId || `dyin_sc_${now}_${Math.random().toString(36).slice(2, 6)}`,
+              user: screenChat.user,
+              uid: screenChat.uid,
+              text: screenChat.text,
+              ...(screenChat.segments ? { segments: screenChat.segments } : {}),
+              color: screenChat.color,
+              duration: screenChat.duration,
+              expiresAt: now + screenChat.duration * 1000,
+              scLabel: screenChat.scLabel,
+              scPriority: screenChat.priority,
+              receivedAt: now,
+            });
           }
         }
       } catch {
@@ -1157,6 +1772,8 @@ class SharedRoomChannel {
 
   close(): void {
     this.closed = true;
+    this.huyaRefreshGen++;
+    this.huyaRefreshQueued = false;
     this.clearTimers();
     if (this.idleCloseTimer) {
       clearTimeout(this.idleCloseTimer);

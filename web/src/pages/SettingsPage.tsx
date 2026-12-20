@@ -42,36 +42,43 @@ export function SettingsPage() {
   const { data: config } = useQuery({
     queryKey: ['config'],
     queryFn: api.getConfig,
+    staleTime: 30_000,
   });
 
   const { data: sysInfo } = useQuery({
     queryKey: ['system', 'info'],
     queryFn: api.systemInfo,
+    staleTime: 60_000,
   });
 
   const { data: tmdbSettings } = useQuery({
     queryKey: ['tmdb', 'settings'],
     queryFn: api.getTmdbSettings,
+    staleTime: 60_000,
   });
 
   const { data: ratingsSettings } = useQuery({
     queryKey: ['ratings', 'settings'],
     queryFn: api.getRatingsSettings,
+    staleTime: 60_000,
   });
 
   const { data: aiSettings } = useQuery({
     queryKey: ['tmdb', 'ai', 'settings'],
     queryFn: api.getAiMatchSettings,
+    staleTime: 60_000,
   });
 
   const { data: danmakuSettings } = useQuery({
     queryKey: ['danmaku', 'settings'],
     queryFn: api.getDanmakuSettings,
+    staleTime: 60_000,
   });
 
   const { data: watchStatusSettings } = useQuery({
     queryKey: ['watchlist', 'settings'],
     queryFn: api.getWatchStatusSettings,
+    staleTime: 60_000,
   });
   const [watchSettingsBusy, setWatchSettingsBusy] = useState(false);
   const [watchSettingsMsg, setWatchSettingsMsg] = useState<string | null>(null);

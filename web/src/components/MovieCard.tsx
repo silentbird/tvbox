@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState, type PointerEventHandler } from 'react';
 import { Film, Play } from 'lucide-react';
 import { proxyImageUrl } from '../lib/api';
 import { WATCH_STATUS_META } from '../lib/watchStatus';
@@ -13,6 +13,9 @@ interface MovieCardProps {
   subtitle?: string;
   priority?: boolean;
   onClick: () => void;
+  onPointerEnter?: PointerEventHandler<HTMLButtonElement>;
+  onPointerLeave?: PointerEventHandler<HTMLButtonElement>;
+  onPointerDown?: PointerEventHandler<HTMLButtonElement>;
 }
 
 const POSTER_GRADIENTS = [
@@ -41,15 +44,28 @@ export function MovieCard({
   subtitle,
   priority = false,
   onClick,
+  onPointerEnter,
+  onPointerLeave,
+  onPointerDown,
 }: MovieCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
   const src = proxyImageUrl(pic);
 
+  // 浏览器缓存已命中的图片在挂载瞬间即 complete，跳过 opacity-0 淡入闪烁
+  const imgRef = useCallback((el: HTMLImageElement | null) => {
+    if (el && el.complete && el.naturalWidth > 0) {
+      setImgLoaded(true);
+    }
+  }, []);
+
   return (
     <button
       type="button"
       onClick={onClick}
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
+      onPointerDown={onPointerDown}
       className="cb-card group relative flex flex-col text-left focus:outline-none"
     >
       <div
@@ -59,6 +75,7 @@ export function MovieCard({
       >
         {src && !imgFailed ? (
           <img
+            ref={imgRef}
             src={src}
             alt={title}
             loading={priority ? 'eager' : 'lazy'}

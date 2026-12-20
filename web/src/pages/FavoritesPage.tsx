@@ -15,6 +15,14 @@ import {
   X,
 } from 'lucide-react';
 import { api, proxyImageUrl } from '../lib/api';
+import {
+  cancelHoverIntent,
+  prefetchPlayFromHistory,
+  prefetchSpiderDetail,
+  prefetchTmdbDetail,
+  scheduleHoverIntent,
+} from '../lib/routePrefetch';
+import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import { formatDuration } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
@@ -100,15 +108,25 @@ export function FavoritesPage() {
   useBodyScrollLock(Boolean(editingItem));
   useEscapeKey(Boolean(editingItem), () => setEditingItem(null));
 
+  const cachedFavorites = readSwrCache<{
+    items: FavoriteItem[];
+    counts: Record<WatchStatus | 'all', number>;
+  }>('home:favorites');
   const { data, isLoading } = useQuery({
     queryKey: ['favorites'],
-    queryFn: () => api.getFavorites(),
+    queryFn: wrapSwrQuery('home:favorites', () => api.getFavorites()),
+    staleTime: 30_000,
+    initialData: cachedFavorites?.data,
+    initialDataUpdatedAt: cachedFavorites?.savedAt,
   });
 
+  const cachedHistory = readSwrCache<{ items: WatchHistoryItem[] }>('home:history:v2');
   const { data: historyData } = useQuery({
     queryKey: ['history'],
-    queryFn: api.getHistory,
+    queryFn: wrapSwrQuery('home:history:v2', api.getHistory),
     staleTime: 15_000,
+    initialData: cachedHistory?.data,
+    initialDataUpdatedAt: cachedHistory?.savedAt,
   });
 
   const allItems = data?.items ?? [];
@@ -367,6 +385,33 @@ export function FavoritesPage() {
                 {/* 海报 */}
                 <button
                   type="button"
+                  onPointerEnter={e =>
+                    scheduleHoverIntent(e.currentTarget, () => {
+                      if (item.tmdbType && item.tmdbId) {
+                        prefetchTmdbDetail(
+                          queryClient,
+                          item.tmdbType,
+                          item.tmdbId,
+                          item.tmdbSeason ?? 1,
+                        );
+                      } else {
+                        prefetchSpiderDetail(queryClient, item.siteKey, item.vodId);
+                      }
+                    })
+                  }
+                  onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                  onPointerDown={() => {
+                    if (item.tmdbType && item.tmdbId) {
+                      prefetchTmdbDetail(
+                        queryClient,
+                        item.tmdbType,
+                        item.tmdbId,
+                        item.tmdbSeason ?? 1,
+                      );
+                    } else {
+                      prefetchSpiderDetail(queryClient, item.siteKey, item.vodId);
+                    }
+                  }}
                   onClick={() => navigate(detailUrl)}
                   className="relative h-32 w-20 shrink-0 overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 sm:h-36 sm:w-24"
                 >
@@ -455,6 +500,15 @@ export function FavoritesPage() {
                           </span>
                           <button
                             type="button"
+                            onPointerEnter={e =>
+                              scheduleHoverIntent(e.currentTarget, () =>
+                                prefetchPlayFromHistory(queryClient, matchedHistory),
+                              )
+                            }
+                            onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                            onPointerDown={() =>
+                              prefetchPlayFromHistory(queryClient, matchedHistory)
+                            }
                             onClick={() => navigate(buildResumePlayUrl(matchedHistory))}
                             className="inline-flex h-6 shrink-0 items-center gap-1 rounded bg-amber-400/20 px-2 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-400/30"
                           >

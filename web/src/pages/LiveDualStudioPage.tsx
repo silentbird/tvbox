@@ -33,6 +33,17 @@ import {
   X,
 } from 'lucide-react';
 import { LiveDanmakuContent } from '../components/live/LiveDanmakuContent';
+import { LiveSuperchatOverlay } from '../components/live/LiveSuperchatOverlay';
+import {
+  LiveSuperchatChatCard,
+  LiveSuperchatPinnedBar,
+} from '../components/live/LiveSuperchatPinnedBar';
+import {
+  removeSuperchatsByIds,
+  toActiveSuperchatItem,
+  upsertSuperchatList,
+  type ActiveSuperchatItem,
+} from '../lib/liveSuperchat';
 import {
   LiveDanmakuOverlay,
   LiveDanmakuSettingsPopover,
@@ -71,6 +82,8 @@ import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 interface MergedChatRow {
   key: string;
+  id?: string;
+  platform: WebLivePlatform;
   source: 'a' | 'b';
   user: string;
   text: string;
@@ -78,6 +91,8 @@ interface MergedChatRow {
   color?: string;
   type: 'message' | 'superchat';
   price?: number;
+  scLabel?: string;
+  scPriority?: number;
   count: number;
   at: number;
 }
@@ -130,11 +145,14 @@ export function LiveDualStudioPage() {
 
   // Danmaku state
   const [chatRows, setChatRows] = useState<MergedChatRow[]>([]);
+  const [activeSuperchats, setActiveSuperchats] = useState<ActiveSuperchatItem[]>([]);
   const {
     settings: danmakuSettings,
     updateSettings: updateDanmakuSettings,
     resetSettings: resetDanmakuSettings,
   } = useLiveDanmakuSettings();
+  const showStageScRef = useRef(danmakuSettings.showStageSc);
+  showStageScRef.current = danmakuSettings.showStageSc;
   const [chatStatusA, setChatStatusA] = useState('未连接');
   const [chatStatusB, setChatStatusB] = useState('未连接');
   const [blockWord, setBlockWord] = useState('');
@@ -336,6 +354,7 @@ export function LiveDualStudioPage() {
         setResolvedA(resA);
         setResolvedB(resB);
         setChatRows([]);
+        setActiveSuperchats([]);
         danmakuOverlayRef.current?.clear();
         setPaused(false);
         setRunning(true);
@@ -363,6 +382,7 @@ export function LiveDualStudioPage() {
     queueBRef.current.clear();
     pauseLagRef.current = 0;
     setChatRows([]);
+    setActiveSuperchats([]);
     danmakuOverlayRef.current?.clear();
     setChatStatusA('未连接');
     setChatStatusB('未连接');
@@ -404,9 +424,27 @@ export function LiveDualStudioPage() {
       if (!filtered.length) return;
 
       const now = Date.now();
+      const scIncoming = filtered.filter(({ ev }) => ev.type === 'superchat');
+      if (scIncoming.length > 0) {
+        setActiveSuperchats(prev => {
+          let next = prev;
+          for (const { source, ev } of scIncoming) {
+            next = upsertSuperchatList(next, toActiveSuperchatItem(ev, source), now);
+          }
+          return next;
+        });
+      }
+
       setChatRows(prev => {
         const next = [...prev];
         for (const { source, ev } of filtered) {
+          if (
+            ev.type === 'superchat' &&
+            ev.id &&
+            next.some(r => r.type === 'superchat' && r.source === source && r.id === ev.id)
+          ) {
+            continue;
+          }
           // 8 秒内同源相同文本合并计数 ×N（FreeCast 刷屏合并）
           let merged = false;
           if (ev.type === 'message') {
@@ -422,6 +460,8 @@ export function LiveDualStudioPage() {
           if (!merged) {
             next.push({
               key: `${source}_${now}_${Math.random().toString(36).slice(2, 7)}`,
+              id: ev.id,
+              platform: ev.platform,
               source,
               user: ev.user || '观众',
               text: ev.text,
@@ -430,6 +470,8 @@ export function LiveDualStudioPage() {
                 source === 'a' ? mixRef.current.danmakuColorA : mixRef.current.danmakuColorB,
               type: ev.type === 'superchat' ? 'superchat' : 'message',
               price: ev.price,
+              scLabel: ev.scLabel,
+              scPriority: ev.scPriority,
               count: 1,
               at: now,
             });
@@ -439,15 +481,19 @@ export function LiveDualStudioPage() {
       });
 
       if (mixRef.current.showStageDanmaku && !document.hidden) {
-        danmakuOverlayRef.current?.pushBatch(
-          filtered.slice(-8).map(({ source, ev }) => ({
+        const stageBullets = filtered
+          .filter(({ ev }) => ev.type !== 'superchat' || !showStageScRef.current)
+          .slice(-8)
+          .map(({ source, ev }) => ({
             text: ev.text,
             segments: ev.segments,
             color: source === 'a' ? mixRef.current.danmakuColorA : mixRef.current.danmakuColorB,
             isSuperchat: ev.type === 'superchat',
             price: ev.price,
-          })),
-        );
+          }));
+        if (stageBullets.length > 0) {
+          danmakuOverlayRef.current?.pushBatch(stageBullets);
+        }
       }
     },
     [],
@@ -471,6 +517,14 @@ export function LiveDualStudioPage() {
     return subscribeLiveDanmaku(resolvedA.platform as WebLivePlatform, resolvedA.roomId, ev => {
       if (ev.type === 'status') {
         setChatStatusA(ev.text);
+        return;
+      }
+      if (ev.type === 'superchat_delete') {
+        if (ev.deleteIds?.length) {
+          setActiveSuperchats(prev =>
+            removeSuperchatsByIds(prev, ev.platform, ev.roomId, ev.deleteIds!, 'a'),
+          );
+        }
         return;
       }
       const edge = playerARef.current?.getEdge(performance.now());
@@ -499,6 +553,14 @@ export function LiveDualStudioPage() {
     return subscribeLiveDanmaku(resolvedB.platform as WebLivePlatform, resolvedB.roomId, ev => {
       if (ev.type === 'status') {
         setChatStatusB(ev.text);
+        return;
+      }
+      if (ev.type === 'superchat_delete') {
+        if (ev.deleteIds?.length) {
+          setActiveSuperchats(prev =>
+            removeSuperchatsByIds(prev, ev.platform, ev.roomId, ev.deleteIds!, 'b'),
+          );
+        }
         return;
       }
       const edge = playerBRef.current?.getEdge(performance.now());
@@ -1171,6 +1233,16 @@ export function LiveDualStudioPage() {
                     topPadding={44}
                   />
 
+                  {/* 左下角双房合并 SC 停留卡片（按金额降序 + A/B 标识 + 防遮挡折叠） */}
+                  <LiveSuperchatOverlay
+                    items={activeSuperchats}
+                    enabled={mix.showStageDanmaku && danmakuSettings.showStageSc}
+                    maxVisible={2}
+                    bottomOffsetClass="bottom-3"
+                    showSourceBadge
+                    showPlatformBadge
+                  />
+
                   {/* 可拖拽 + 可框选裁切 + 可调透明度的画中画小窗（手机端自动限宽防超出 16:9 舞台） */}
                   {miniKey && (
                     <div
@@ -1670,6 +1742,13 @@ export function LiveDualStudioPage() {
               </div>
             </div>
 
+            {/* 顶部双房 SC 倒计时置顶条（按金额降序） */}
+            <LiveSuperchatPinnedBar
+              items={activeSuperchats}
+              showSourceBadge
+              showPlatformBadge
+            />
+
             {/* 弹幕流列表 */}
             <div
               ref={chatListRef}
@@ -1697,37 +1776,45 @@ export function LiveDualStudioPage() {
                   <div className="mt-1">B：{chatStatusB}</div>
                 </div>
               ) : (
-                chatRows.map(row => (
-                  <div
-                    key={row.key}
-                    className={
-                      row.type === 'superchat'
-                        ? 'rounded-lg border border-amber-400/30 bg-amber-400/10 p-2 text-xs'
-                        : 'flex items-baseline gap-1.5 break-words'
-                    }
-                  >
-                    <span
-                      className={`inline-flex h-4 shrink-0 items-center rounded px-1 font-mono text-[10px] font-semibold ${
-                        row.source === 'a'
-                          ? 'bg-[#5bb8f5]/15 text-[#5bb8f5]'
-                          : 'bg-amber-400/15 text-amber-400'
-                      }`}
-                    >
-                      {row.source.toUpperCase()}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <span className="mr-1.5 font-medium text-zinc-400">{row.user}</span>
-                      <span style={{ color: row.color || '#eef0f5' }}>
-                        <LiveDanmakuContent text={row.text} segments={row.segments} compact />
+                chatRows.map(row =>
+                  row.type === 'superchat' ? (
+                    <LiveSuperchatChatCard
+                      key={row.key}
+                      platform={row.platform}
+                      source={row.source}
+                      user={row.user}
+                      text={row.text}
+                      segments={row.segments}
+                      price={row.price}
+                      scLabel={row.scLabel}
+                      scPriority={row.scPriority}
+                      compact
+                    />
+                  ) : (
+                    <div key={row.key} className="flex items-baseline gap-1.5 break-words">
+                      <span
+                        className={`inline-flex h-4 shrink-0 items-center rounded px-1 font-mono text-[10px] font-semibold ${
+                          row.source === 'a'
+                            ? 'bg-[#5bb8f5]/15 text-[#5bb8f5]'
+                            : 'bg-amber-400/15 text-amber-400'
+                        }`}
+                      >
+                        {row.source.toUpperCase()}
                       </span>
-                      {row.count > 1 && (
-                        <span className="ml-1.5 rounded border border-white/15 bg-[#191c24] px-1 font-mono text-[10px] text-zinc-300">
-                          ×{row.count}
+                      <div className="min-w-0 flex-1">
+                        <span className="mr-1.5 font-medium text-zinc-400">{row.user}</span>
+                        <span style={{ color: row.color || '#eef0f5' }}>
+                          <LiveDanmakuContent text={row.text} segments={row.segments} compact />
                         </span>
-                      )}
+                        {row.count > 1 && (
+                          <span className="ml-1.5 rounded border border-white/15 bg-[#191c24] px-1 font-mono text-[10px] text-zinc-300">
+                            ×{row.count}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))
+                  ),
+                )
               )}
               </div>
             </div>

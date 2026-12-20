@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  extractBaiduShareFolderTitle,
+  getEffectiveVodName,
   groupEpisodesByTmdb,
   isAmbiguousMixedVariety,
   matchEpisodesBatch,
+  matchSource,
+  parsePlausibleYear,
+  parseTitle,
+  verifyResolvedSourceMatch,
+  type SourceMatchTarget,
 } from '../src/lib/tmdbMatcher';
-import { buildRankContext, compareRankedSources, evaluateSourceRank } from '../src/lib/sourceRanking';
+import {
+  buildRankContext,
+  compareRankedSources,
+  evaluateSourceRank,
+  isShortDramaMismatch,
+} from '../src/lib/sourceRanking';
 import type { VodInfo, VodMetadata } from '../src/lib/types';
 
 const meta: VodMetadata = {
@@ -172,4 +184,172 @@ test('纯路透短视频线路不再击败规范正片线路', () => {
   const rank = evaluateSourceRank('LG_xianyu', '龍哥┃咸鱼影视', xianyuInfo, ctx);
   assert.equal(rank.bestFlag?.source.flag, 'z360m3u8');
   assert.equal(rank.bestFlag?.completeness.isComplete, true);
+});
+
+test('百度盘搜详情二次校验：排除错片/教程并修正并发串名，保留合法网盘与SEO片名', () => {
+  const giftTarget: SourceMatchTarget = {
+    mediaType: 'tv',
+    titles: ['天赋', '기프트'],
+    season: 1,
+    year: 2026,
+    episodeCount: 12,
+  };
+  const hitSure = matchSource('天赋', undefined, giftTarget);
+  assert.deepEqual(hitSure, { confidence: 'sure', reason: null });
+
+  const makeBaiduInfo = (vodName: string, sharePath: string): VodInfo => ({
+    vod_id: 'surl',
+    vod_name: vodName,
+    sources: [
+      {
+        flag: '嘟嘟无限',
+        episodes: [
+          {
+            name: '[4.63GB]ep01.mp4',
+            url: JSON.stringify({ path: encodeURIComponent(sharePath) }),
+          },
+        ],
+      },
+    ],
+  });
+
+  // 1) 真实目录为 T.天赋异禀 / AI教程 / 2025电影《天赋的代价》 -> 彻底排除
+  const giftedWrong = makeBaiduInfo(
+    '2025动作惊悚片《天赋的代价》',
+    '/sharelink0-426/T.天赋异禀/T.天赋异禀S01-S02.4K/S01/the.gifted.s01e01.mp4',
+  );
+  assert.equal(extractBaiduShareFolderTitle(giftedWrong.sources), 'T.天赋异禀');
+  assert.equal(verifyResolvedSourceMatch(giftedWrong, hitSure!, giftTarget), null);
+
+  const courseWrong = makeBaiduInfo(
+    '2025动作惊悚片《天赋的代价》',
+    '/sharelink289-252/AI短篇+网文通关攻略：让写作变现不再依赖天赋与文笔/01.mp4',
+  );
+  assert.equal(verifyResolvedSourceMatch(courseWrong, hitSure!, giftTarget), null);
+
+  const movieWrong = makeBaiduInfo(
+    '2025动作惊悚片《天赋的代价》',
+    '/sharelink110-960/2025动作惊悚片《天赋的代价》/天赋的代价.2025.mp4',
+  );
+  assert.equal(verifyResolvedSourceMatch(movieWrong, hitSure!, giftTarget), null);
+
+  // 2) 外部爬虫并发串名但真实网盘根目录为 天.赋（2026） -> 正确识别为精准匹配并还原展示名
+  const realGiftPolluted = makeBaiduInfo(
+    '2025动作惊悚片《天赋的代价》',
+    '/sharelink110-817/天.赋（2026）/S01/Gift.S01E01.2026.mkv',
+  );
+  assert.equal(getEffectiveVodName(realGiftPolluted), '天.赋（2026）');
+  assert.deepEqual(verifyResolvedSourceMatch(realGiftPolluted, hitSure!, giftTarget), {
+    confidence: 'sure',
+    reason: null,
+  });
+
+  // 3) 合法 SEO 尾巴 / 占位名 / URL 标题保持匹配；真正换了片名则排除
+  for (const okName of ['天赋电视剧免费高清完整版在线观看', '天赋 剧情简介', '【韩剧】天赋(2026)', '未知片名', '', 'https://pan.quark.cn/s/abc']) {
+    assert.deepEqual(
+      verifyResolvedSourceMatch({ vod_name: okName, sources: [] }, hitSure!, giftTarget),
+      { confidence: 'sure', reason: null },
+    );
+  }
+  assert.equal(
+    verifyResolvedSourceMatch({ vod_name: '高手下山,一拳定乾坤', sources: [] }, hitSure!, giftTarget),
+    null,
+  );
+  assert.equal(
+    verifyResolvedSourceMatch({ vod_name: '2025动作惊悚片《天赋的代价》', sources: [] }, hitSure!, giftTarget),
+    null,
+  );
+});
+
+test('详情年份补检、括号季数解析与网盘双语目录名', () => {
+  const haohaoTarget: SourceMatchTarget = {
+    mediaType: 'tv',
+    titles: ['好好生活'],
+    season: 1,
+    year: 2026,
+    episodeCount: 12,
+  };
+  const hitSure = { confidence: 'sure' as const, reason: null };
+
+  // 搜索列表无年份，详情返回 2021 或尾部年份 2011 -> 降级为可能相关并标年份不符
+  assert.deepEqual(
+    verifyResolvedSourceMatch({ vod_name: '好好生活', vod_year: '2021', sources: [] }, hitSure, haohaoTarget),
+    { confidence: 'possible', reason: '年份不符 · 2021' },
+  );
+  assert.deepEqual(
+    verifyResolvedSourceMatch({ vod_name: '好好生活2011', sources: [] }, hitSure, haohaoTarget),
+    { confidence: 'possible', reason: '年份不符 · 2011' },
+  );
+  // 1970-01-01 占位时间戳与 88855 异常数字不视为有效年份；"年份：2016" 可正确解析
+  assert.equal(parsePlausibleYear('1970-01-01'), null);
+  assert.equal(parsePlausibleYear('88855'), null);
+  assert.equal(parsePlausibleYear('类型：剧情 / 地区：韩国 / 年份：2016'), 2016);
+
+  // 括号内季数不再丢失：极速前进（第二季）在第 39 季应被排除
+  assert.deepEqual(parseTitle('极速前进（第二季）'), { query: '极速前进', season: 2 });
+  assert.equal(
+    matchSource('极速前进（第二季）', undefined, {
+      mediaType: 'tv',
+      titles: ['极速前进'],
+      season: 39,
+      year: 2026,
+      episodeCount: 12,
+    }),
+    null,
+  );
+
+  // 书名号带季数 & 网盘前缀/双语目录
+  const signalS2: SourceMatchTarget = {
+    mediaType: 'tv',
+    titles: ['信号'],
+    season: 2,
+    year: 2026,
+    episodeCount: 8,
+  };
+  assert.deepEqual(
+    verifyResolvedSourceMatch({ vod_name: '| 悬疑犯罪剧《信号》第二季', sources: [] }, hitSure, signalS2),
+    { confidence: 'sure', reason: null },
+  );
+
+  const obsessionTarget: SourceMatchTarget = {
+    mediaType: 'movie',
+    titles: ['痴迷', 'Obsession'],
+    season: null,
+    year: 2026,
+    episodeCount: null,
+  };
+  for (const okName of ['C痴迷', '痴迷  4K恐怖', '痴迷 Obsession 2026']) {
+    assert.deepEqual(
+      verifyResolvedSourceMatch({ vod_name: okName, sources: [] }, hitSure, obsessionTarget),
+      { confidence: 'sure', reason: null },
+    );
+  }
+});
+
+test('漫剧/短剧专站对常规长剧降权，但对动画/漫剧保留精准匹配', () => {
+  const giftDramaMeta: VodMetadata = {
+    title: '天赋',
+    tmdbID: 302987,
+    mediaType: 'tv',
+    season: 1,
+    runtime: 67,
+    genreIds: [18],
+    genres: ['剧情'],
+    cast: [],
+    seasons: [],
+    episodes: [],
+    specials: [],
+    imageBase: '',
+  };
+  const donghuaMeta: VodMetadata = {
+    ...giftDramaMeta,
+    title: '持械入宋',
+    runtime: 5,
+    genreIds: [16, 10759, 18],
+    genres: ['动画'],
+  };
+  assert.equal(isShortDramaMismatch('nodejs_manjuxifan', '漫剧|小喜', 'tv', giftDramaMeta), true);
+  assert.equal(isShortDramaMismatch('nodejs_manjuxifan', '漫剧|小喜', 'movie', null), true);
+  assert.equal(isShortDramaMismatch('nodejs_manjuxifan', '漫剧|小喜', 'tv', donghuaMeta), false);
+  assert.equal(isShortDramaMismatch('花卷', '💓花卷┃4K💓‍', 'tv', giftDramaMeta), false);
 });

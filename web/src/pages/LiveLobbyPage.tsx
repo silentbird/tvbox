@@ -16,6 +16,12 @@ import { LiveShell } from '../components/live/LiveShell';
 import { proxyImageUrl } from '../lib/api';
 import { liveApi } from '../lib/liveApi';
 import {
+  cancelHoverIntent,
+  prefetchLiveWatchRoom,
+  scheduleHoverIntent,
+} from '../lib/routePrefetch';
+import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
+import {
   addRoomToMultiSlots,
   assignDualSlot,
   formatOnlineCount,
@@ -23,6 +29,7 @@ import {
   saveMultiSlots,
   type LiveFavoriteItem,
   type LiveRoomCard,
+  type LiveRoomStatus,
   type WebLivePlatform,
 } from '../lib/liveTypes';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
@@ -56,20 +63,32 @@ export function LiveLobbyPage() {
     }, 2200);
   };
 
+  const cachedCats = readSwrCache<{ categories: Array<{ id: string; label: string }> }>(
+    'live:categories',
+    7 * 24 * 3600_000,
+  );
   const { data: catData } = useQuery({
     queryKey: ['live', 'categories'],
-    queryFn: liveApi.getCategories,
+    queryFn: wrapSwrQuery('live:categories', liveApi.getCategories),
     staleTime: 60 * 60_000,
+    initialData: cachedCats?.data,
+    initialDataUpdatedAt: cachedCats?.savedAt,
   });
 
+  const cachedLiveFavs = readSwrCache<{
+    items: LiveFavoriteItem[];
+    statuses: Record<string, LiveRoomStatus>;
+  }>('live:favorites:status', 6 * 3600_000);
   const {
     data: favData,
     isFetching: favRefreshing,
     refetch: refetchFavs,
   } = useQuery({
     queryKey: ['live', 'favorites', 'status'],
-    queryFn: () => liveApi.getFavorites(true, false),
+    queryFn: wrapSwrQuery('live:favorites:status', () => liveApi.getFavorites(true, false)),
     staleTime: 25_000,
+    initialData: cachedLiveFavs?.data,
+    initialDataUpdatedAt: cachedLiveFavs?.savedAt,
   });
 
   const { data: dualPresetsData } = useQuery({
@@ -79,6 +98,16 @@ export function LiveLobbyPage() {
   });
 
   const isSearching = searchKeyword.trim().length > 0;
+
+  const recommendSwrKey =
+    !isSearching && page === 1 ? `live:recommend:${platform}:${category}:1` : null;
+  const cachedRecommend = recommendSwrKey
+    ? readSwrCache<{
+        items: LiveRoomCard[];
+        errors: Record<string, string>;
+        hasMore: boolean;
+      }>(recommendSwrKey, 30 * 60_000)
+    : undefined;
 
   const {
     data: feedData,
@@ -91,9 +120,13 @@ export function LiveLobbyPage() {
     queryFn: () =>
       isSearching
         ? liveApi.searchRooms(searchKeyword, platform, page)
-        : liveApi.getRecommend(platform, category, page),
-    staleTime: 20_000,
+        : recommendSwrKey
+          ? wrapSwrQuery(recommendSwrKey, () => liveApi.getRecommend(platform, category, page))()
+          : liveApi.getRecommend(platform, category, page),
+    staleTime: 25_000,
     retry: 1,
+    initialData: cachedRecommend?.data,
+    initialDataUpdatedAt: cachedRecommend?.savedAt,
   });
 
   const favSet = useMemo(() => {
@@ -512,18 +545,32 @@ export function LiveLobbyPage() {
                 return (
                   <article
                     key={favId}
+                    onPointerEnter={e =>
+                      scheduleHoverIntent(
+                        e.currentTarget,
+                        () => prefetchLiveWatchRoom(queryClient, room.platform, room.roomId),
+                        110,
+                      )
+                    }
+                    onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                    onPointerDown={() =>
+                      prefetchLiveWatchRoom(queryClient, room.platform, room.roomId)
+                    }
                     className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#12141a] transition-colors hover:border-white/15 hover:bg-[#151820]"
                   >
                     <div
                       role="button"
                       tabIndex={0}
                       onClick={() =>
-                        navigate(`/live/watch/${room.platform}/${encodeURIComponent(room.roomId)}`)
+                        navigate(`/live/watch/${room.platform}/${encodeURIComponent(room.roomId)}`, {
+                          state: { previewRoom: room },
+                        })
                       }
                       onKeyDown={e => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           navigate(
                             `/live/watch/${room.platform}/${encodeURIComponent(room.roomId)}`,
+                            { state: { previewRoom: room } },
                           );
                         }
                       }}
@@ -560,7 +607,10 @@ export function LiveLobbyPage() {
                       <button
                         type="button"
                         onClick={() =>
-                          navigate(`/live/watch/${room.platform}/${encodeURIComponent(room.roomId)}`)
+                          navigate(
+                            `/live/watch/${room.platform}/${encodeURIComponent(room.roomId)}`,
+                            { state: { previewRoom: room } },
+                          )
                         }
                         className="flex items-start gap-2.5 text-left"
                       >

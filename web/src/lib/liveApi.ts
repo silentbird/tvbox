@@ -279,3 +279,40 @@ export function subscribeLiveDanmaku(
     es.close();
   };
 }
+
+/** 订阅多屏聚合实时弹幕 SSE 流（单连接复用多路房间） */
+export function subscribeLiveDanmakuMulti(
+  rooms: Array<{ platform: WebLivePlatform; roomId: string }>,
+  onEvent: (event: LiveDanmakuEvent) => void,
+): () => void {
+  const uniqueKeys = Array.from(
+    new Set(
+      rooms
+        .map(r => ({ platform: r.platform, roomId: r.roomId.trim() }))
+        .filter(r => r.roomId.length > 0)
+        .map(r => `${r.platform}:${r.roomId}`),
+    ),
+  ).sort();
+
+  if (uniqueKeys.length === 0) {
+    return () => {};
+  }
+
+  const qs = new URLSearchParams({ rooms: uniqueKeys.join(',') });
+  const es = new EventSource(`/api/live/danmaku/multi-stream?${qs.toString()}`, {
+    withCredentials: true,
+  });
+
+  es.onmessage = ev => {
+    try {
+      const data = JSON.parse(ev.data) as LiveDanmakuEvent;
+      onEvent(data);
+    } catch {
+      // ignore parse error
+    }
+  };
+
+  return () => {
+    es.close();
+  };
+}

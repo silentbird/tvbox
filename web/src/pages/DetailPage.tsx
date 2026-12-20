@@ -9,13 +9,15 @@ import {
   Search,
 } from 'lucide-react';
 import { api, proxyImageUrl } from '../lib/api';
+import { preloadRouteChunk } from '../lib/routePrefetch';
+import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { formatDuration } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { EpisodeShelf } from '../components/EpisodeShelf';
 import { MultiRatingBar } from '../components/MultiRatingBar';
 import { TMDBMatchModal } from '../components/TMDBMatchModal';
 import { WatchStatusControl } from '../components/WatchStatusControl';
-import type { TMDBSearchItem, WatchStatus } from '../lib/types';
+import type { FavoriteItem, MovieItem, TMDBSearchItem, WatchStatus } from '../lib/types';
 
 /**
  * `/detail/:siteKey/:vodId` 智能桥接与无 TMDB 兜底页：
@@ -32,7 +34,11 @@ export function DetailPage() {
 
   const decodedSiteKey = decodeURIComponent(siteKey);
   const decodedVodId = decodeURIComponent(vodId);
-  const routeState = (location.state ?? null) as { siteName?: string; shortDrama?: boolean } | null;
+  const routeState = (location.state ?? null) as {
+    siteName?: string;
+    shortDrama?: boolean;
+    previewItem?: MovieItem;
+  } | null;
   const isDirectMode = searchParams.get('direct') === '1' || Boolean(routeState?.shortDrama);
   const isShortDrama = searchParams.get('kind') === 'short' || Boolean(routeState?.shortDrama);
 
@@ -45,17 +51,26 @@ export function DetailPage() {
     queryKey: ['spider', 'detail', decodedSiteKey, decodedVodId],
     queryFn: () => api.spiderDetail(decodedSiteKey, decodedVodId),
     enabled: Boolean(decodedSiteKey && decodedVodId),
+    staleTime: 60_000,
   });
 
   const { data: config } = useQuery({
     queryKey: ['config'],
     queryFn: api.getConfig,
     enabled: !routeState?.siteName,
+    staleTime: 60_000,
   });
 
+  const cachedFavs = readSwrCache<{
+    items: FavoriteItem[];
+    counts: Record<WatchStatus, number>;
+  }>('home:favorites');
   const { data: favData } = useQuery({
     queryKey: ['favorites'],
-    queryFn: () => api.getFavorites(),
+    queryFn: wrapSwrQuery('home:favorites', () => api.getFavorites()),
+    staleTime: 30_000,
+    initialData: cachedFavs?.data,
+    initialDataUpdatedAt: cachedFavs?.savedAt,
   });
 
   const info = data?.info;
@@ -134,9 +149,10 @@ export function DetailPage() {
     return hit ?? data?.favorite ?? null;
   }, [favData?.items, decodedSiteKey, info?.vod_id, data?.favorite]);
 
-  // 无 TMDB 跳转、停留在原站详情页时，延迟 350ms 静默预热首播集（网盘提前转存 + CDN 预连接）
+  // 无 TMDB 跳转、停留在原站详情页时，延迟 350ms 静默预热首播集 + PlayPage chunk（网盘提前转存 + CDN 预连接）
   useEffect(() => {
     if (!info || meta || tmdbLoading) return;
+    preloadRouteChunk('play');
     const sIdx = data?.history?.sourceIndex ?? 0;
     const src = info.sources[sIdx] ?? info.sources[0];
     if (!src || src.episodes.length === 0) return;
@@ -165,6 +181,78 @@ export function DetailPage() {
   };
 
   if (isLoading || (!isDirectMode && info && (tmdbLoading || Boolean(meta)))) {
+    const preview = routeState?.previewItem;
+    if (isLoading && isDirectMode && preview) {
+      const previewPic = proxyImageUrl(preview.vod_pic);
+      return (
+        <div className="mx-auto max-w-[1320px] px-4 pb-12 pt-4 sm:px-6 sm:pt-6">
+          <div className="mb-4 flex items-center justify-between gap-3 sm:mb-6">
+            <button
+              type="button"
+              onClick={handleGoBack}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-black/50 px-3 text-xs font-medium text-zinc-200 backdrop-blur-sm transition-colors hover:bg-white/12 hover:text-white"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
+              返回
+            </button>
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-3 py-1.5 text-xs text-zinc-400">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+              正在加载分集…
+            </span>
+          </div>
+          <div className="flex flex-col gap-5 md:flex-row md:gap-8">
+            <div className="flex items-start gap-4 md:block">
+              <div className="w-28 shrink-0 overflow-hidden rounded-xl bg-[#16181f] shadow-2xl shadow-black/60 ring-1 ring-white/14 sm:w-36 md:w-52 md:rounded-2xl">
+                {previewPic ? (
+                  <img
+                    src={previewPic}
+                    alt={preview.vod_name}
+                    className="aspect-[2/3] w-full object-cover"
+                  />
+                ) : (
+                  <div className="flex aspect-[2/3] items-center justify-center text-xs text-zinc-600">
+                    暂无海报
+                  </div>
+                )}
+              </div>
+              <div className="min-w-0 flex-1 md:hidden">
+                <span className="rounded bg-amber-400/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
+                  {isShortDrama ? '短剧' : siteName}
+                </span>
+                <h1 className="mt-2 text-lg font-semibold leading-snug text-white">
+                  {preview.vod_name}
+                </h1>
+                {preview.vod_remarks && (
+                  <p className="mt-1 text-xs text-zinc-400">{preview.vod_remarks}</p>
+                )}
+              </div>
+            </div>
+            <div className="flex min-w-0 flex-1 flex-col gap-4">
+              <div className="hidden md:block">
+                <span className="rounded bg-amber-400/15 px-2 py-0.5 text-xs font-medium text-amber-300">
+                  {isShortDrama ? `短剧 · ${siteName}` : siteName}
+                </span>
+                <h1 className="mt-3 text-3xl font-bold tracking-tight text-white">
+                  {preview.vod_name}
+                </h1>
+                {preview.vod_remarks && (
+                  <p className="mt-1.5 text-sm text-zinc-400">{preview.vod_remarks}</p>
+                )}
+              </div>
+              <div className="h-11 w-36 animate-pulse rounded-xl bg-white/10" />
+            </div>
+          </div>
+          <div className="mt-8 grid grid-cols-3 gap-2.5 sm:grid-cols-6 md:grid-cols-8">
+            {Array.from({ length: 12 }).map((_, i) => (
+              <div
+                key={i}
+                className="h-10 animate-pulse rounded-lg border border-white/6 bg-[#12141a]"
+              />
+            ))}
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 text-zinc-400">
         <Loader2 className="h-7 w-7 animate-spin text-amber-400" />

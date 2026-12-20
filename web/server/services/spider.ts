@@ -19,6 +19,7 @@ import { jarBridgeService } from './jarBridge.js';
 import { jsSpiderManager, runJsSpider } from './jsSpider.js';
 import { runPythonSpider } from './pythonSpider.js';
 import { parseQuarkSharePayload, quarkPanService } from './quarkPan.js';
+import { extractBaiduShareFolderTitle } from '../shared/panTitle.js';
 import { siteHealthService } from './siteHealth.js';
 import { store } from './store.js';
 import { tryParseLooseJson } from './tvboxDecode.js';
@@ -82,9 +83,11 @@ function normalizeVodInfo(raw: Record<string, unknown>, siteKey: string): VodInf
   const playFrom = typeof raw.vod_play_from === 'string' ? raw.vod_play_from : '';
   const playUrl = typeof raw.vod_play_url === 'string' ? raw.vod_play_url : '';
   const rawScore = Number(raw.vod_douban_score ?? raw.vod_score ?? 0);
+  const sources = parseSources(playFrom, playUrl);
+  const baiduFolderTitle = extractBaiduShareFolderTitle(sources);
   return {
     vod_id: String(raw.vod_id ?? ''),
-    vod_name: String(raw.vod_name ?? '未知片名'),
+    vod_name: baiduFolderTitle || String(raw.vod_name ?? '未知片名'),
     vod_pic: typeof raw.vod_pic === 'string' ? raw.vod_pic : undefined,
     vod_year: raw.vod_year != null ? String(raw.vod_year) : undefined,
     vod_area: typeof raw.vod_area === 'string' ? raw.vod_area : undefined,
@@ -96,7 +99,7 @@ function normalizeVodInfo(raw: Record<string, unknown>, siteKey: string): VodInf
     vod_pic_slide:
       typeof raw.vod_pic_slide === 'string' && raw.vod_pic_slide ? raw.vod_pic_slide : undefined,
     vod_score: Number.isFinite(rawScore) && rawScore > 0 ? rawScore : undefined,
-    sources: parseSources(playFrom, playUrl),
+    sources,
     siteKey,
   };
 }

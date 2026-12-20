@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Bookmark,
   ExternalLink,
+  Headphones,
+  MessageSquareText,
   PictureInPicture2,
   Plus,
   RefreshCw,
@@ -13,10 +15,24 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import {
+  LiveDanmakuOverlay,
+  LiveDanmakuSettingsPopover,
+  useLiveDanmakuSettings,
+  type LiveDanmakuOverlayHandle,
+  type LiveDanmakuSettings,
+} from '../components/live/LiveDanmakuOverlay';
 import { LiveFavoritesPanel } from '../components/live/LiveFavoritesPanel';
-import { LivePlayer } from '../components/live/LivePlayer';
+import { LivePlayer, type LivePlayerHandle } from '../components/live/LivePlayer';
 import { LiveShell } from '../components/live/LiveShell';
-import { liveApi } from '../lib/liveApi';
+import { LiveSuperchatOverlay } from '../components/live/LiveSuperchatOverlay';
+import { liveApi, subscribeLiveDanmakuMulti } from '../lib/liveApi';
+import {
+  removeSuperchatsByIds,
+  toActiveSuperchatItem,
+  upsertSuperchatList,
+  type ActiveSuperchatItem,
+} from '../lib/liveSuperchat';
 import {
   assignDualSlot,
   loadMultiLayout,
@@ -25,9 +41,28 @@ import {
   saveMultiLayout,
   saveMultiSlots,
   type LiveMultiLayout,
+  type LivePlatform,
   type LiveSourceRef,
+  type WebLivePlatform,
 } from '../lib/liveTypes';
+import { isIosDevice } from '../lib/mobile';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+
+const DEFAULT_CELL_VOLUME = 85;
+const EMPTY_SC_LIST: ActiveSuperchatItem[] = [];
+
+function getSlotKey(slot: Pick<LiveSourceRef, 'platform' | 'roomId'>): string {
+  return `${slot.platform}:${slot.roomId}`;
+}
+
+function isDanmakuSupportedPlatform(platform: LivePlatform): platform is WebLivePlatform {
+  return (
+    platform === 'bilibili' ||
+    platform === 'huya' ||
+    platform === 'douyu' ||
+    platform === 'douyin'
+  );
+}
 
 const LAYOUT_OPTIONS: Array<{ id: LiveMultiLayout; label: string; maxSlots: number }> = [
   { id: '1+1', label: '1+1 并排', maxSlots: 2 },
@@ -39,8 +74,23 @@ const LAYOUT_OPTIONS: Array<{ id: LiveMultiLayout; label: string; maxSlots: numb
 interface MultiCellProps {
   slot: LiveSourceRef;
   index: number;
-  isSolo: boolean;
+  compact?: boolean;
+  isUnmuted: boolean;
+  isSoloActive: boolean;
+  showSolo: boolean;
+  volume: number;
+  iosDevice: boolean;
   isFav: boolean;
+  danmakuSupported: boolean;
+  danmakuEnabled: boolean;
+  danmakuSettings: LiveDanmakuSettings;
+  superchats: ActiveSuperchatItem[];
+  onRegisterDanmakuOverlay: (slotKey: string, handle: LiveDanmakuOverlayHandle | null) => void;
+  onResolvedRoomId: (slotKey: string, roomId: string) => void;
+  onToggleDanmaku: () => void;
+  onRefreshed: (anchorName: string) => void;
+  onToggleMute: () => void;
+  onVolumeChange: (volume: number) => void;
   onSolo: () => void;
   onToggleFav: () => void;
   onRemove: () => void;
@@ -50,30 +100,96 @@ interface MultiCellProps {
 function MultiViewCell({
   slot,
   index,
-  isSolo,
+  compact = false,
+  isUnmuted,
+  isSoloActive,
+  showSolo,
+  volume,
+  iosDevice,
   isFav,
+  danmakuSupported,
+  danmakuEnabled,
+  danmakuSettings,
+  superchats,
+  onRegisterDanmakuOverlay,
+  onResolvedRoomId,
+  onToggleDanmaku,
+  onRefreshed,
+  onToggleMute,
+  onVolumeChange,
   onSolo,
   onToggleFav,
   onRemove,
   onOpenWatch,
 }: MultiCellProps) {
   const [quality, setQuality] = useState<number | undefined>(undefined);
-  const [manualMute, setManualMute] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const playerRef = useRef<LivePlayerHandle | null>(null);
+  const danmakuOverlayRef = useRef<LiveDanmakuOverlayHandle | null>(null);
+  const reloadTimerRef = useRef<number | null>(null);
 
-  const { data: resolved, isLoading, error, refetch } = useQuery({
+  const slotKey = getSlotKey(slot);
+
+  const { data: resolved, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: ['live', 'resolve', slot.platform, slot.roomId, quality],
     queryFn: () => liveApi.resolveRoom(slot.platform, slot.roomId, quality),
     retry: 1,
     refetchOnWindowFocus: false,
   });
 
+  useEffect(() => {
+    if (resolved?.roomId) {
+      onResolvedRoomId(slotKey, resolved.roomId);
+    }
+  }, [slotKey, resolved?.roomId, onResolvedRoomId]);
+
+  useEffect(() => {
+    if (!danmakuEnabled) {
+      danmakuOverlayRef.current?.clear();
+    }
+  }, [danmakuEnabled]);
+
+  useEffect(() => {
+    return () => {
+      if (reloadTimerRef.current !== null) {
+        window.clearTimeout(reloadTimerRef.current);
+      }
+      onRegisterDanmakuOverlay(slotKey, null);
+    };
+  }, [slotKey, onRegisterDanmakuOverlay]);
+
+  const setOverlayRef = useCallback(
+    (handle: LiveDanmakuOverlayHandle | null) => {
+      danmakuOverlayRef.current = handle;
+      onRegisterDanmakuOverlay(slotKey, handle);
+    },
+    [slotKey, onRegisterDanmakuOverlay],
+  );
+
+  const handleRefreshCell = () => {
+    setReloading(true);
+    danmakuOverlayRef.current?.clear();
+    playerRef.current?.reload();
+    onRefreshed(resolved?.anchorName || slot.anchorName);
+    void refetch().finally(() => {
+      if (reloadTimerRef.current !== null) {
+        window.clearTimeout(reloadTimerRef.current);
+      }
+      reloadTimerRef.current = window.setTimeout(() => {
+        setReloading(false);
+        reloadTimerRef.current = null;
+      }, 450);
+    });
+  };
+
   const meta = PLATFORM_META[slot.platform] || PLATFORM_META.direct;
-  const effectiveMuted = !isSolo || manualMute;
+  const effectiveMuted = !isUnmuted || volume <= 0;
+  const spinning = reloading || isFetching;
 
   return (
     <div
       className={`flex flex-col overflow-hidden rounded-xl border bg-[#12141a] transition-colors ${
-        isSolo ? 'border-amber-400/70' : 'border-white/[0.08]'
+        !effectiveMuted ? 'border-amber-400/70' : 'border-white/[0.08]'
       }`}
     >
       <div className="relative aspect-video flex-1 overflow-hidden bg-[#06070a]">
@@ -84,30 +200,60 @@ function MultiViewCell({
             </p>
             <button
               type="button"
-              onClick={() => void refetch()}
+              onClick={handleRefreshCell}
               className="inline-flex h-7 items-center gap-1 rounded-md border border-white/10 bg-[#191c24] px-2.5 text-xs text-zinc-200"
             >
-              <RefreshCw className="h-3 w-3" strokeWidth={1.5} />
+              <RefreshCw className={`h-3 w-3 ${spinning ? 'animate-spin' : ''}`} strokeWidth={1.5} />
               <span>重试</span>
             </button>
           </div>
         ) : resolved && !resolved.isLive ? (
-          <div className="flex h-full flex-col items-center justify-center gap-1 p-4 text-center">
+          <div className="flex h-full flex-col items-center justify-center gap-1.5 p-4 text-center">
             <span className="text-xs font-medium text-zinc-300">{resolved.anchorName}</span>
             <span className="text-[11px] text-zinc-500">当前未开播</span>
+            <button
+              type="button"
+              onClick={handleRefreshCell}
+              className="mt-1 inline-flex h-7 items-center gap-1 rounded-md border border-white/10 bg-[#191c24] px-2.5 text-xs text-zinc-300 hover:text-zinc-100"
+            >
+              <RefreshCw className={`h-3 w-3 ${spinning ? 'animate-spin' : ''}`} strokeWidth={1.5} />
+              <span>刷新状态</span>
+            </button>
           </div>
         ) : (
           <LivePlayer
+            ref={playerRef}
             sources={resolved?.sources ?? []}
             muted={effectiveMuted}
-            volume={0.85}
+            volume={volume / 100}
             label={slot.anchorName}
             onRequestRefreshSources={() => void refetch()}
           />
         )}
 
+        {/* 画内弹幕层 */}
+        {danmakuSupported && (
+          <LiveDanmakuOverlay
+            ref={setOverlayRef}
+            enabled={danmakuEnabled}
+            settings={danmakuSettings}
+            topPadding={38}
+          />
+        )}
+
+        {/* 多屏小窗精简 SC 停留卡片（最多 1 条 + 底部折叠条 + 一键缩气泡） */}
+        {danmakuSupported && (
+          <LiveSuperchatOverlay
+            items={superchats}
+            enabled={danmakuEnabled && danmakuSettings.showStageSc}
+            maxVisible={1}
+            compact
+            bottomOffsetClass="bottom-2"
+          />
+        )}
+
         {/* 左上角克制信号标签 */}
-        <div className="pointer-events-none absolute left-2.5 top-2.5 flex items-center gap-1.5">
+        <div className="pointer-events-none absolute left-2.5 top-2.5 z-10 flex items-center gap-1.5">
           <span className="inline-flex h-6 items-center gap-1.5 rounded-md border border-white/10 bg-[#08090d]/80 px-2 text-xs text-zinc-100">
             <span className="font-mono text-[10px] text-zinc-400">{index + 1}</span>
             <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: meta.dotColor }} />
@@ -116,7 +262,21 @@ function MultiViewCell({
         </div>
 
         {/* 右上角快捷操作 */}
-        <div className="absolute right-2 top-2 flex items-center gap-1.5 sm:right-2.5 sm:top-2.5 sm:gap-1">
+        <div className="absolute right-2 top-2 z-10 flex items-center gap-1.5 sm:right-2.5 sm:top-2.5 sm:gap-1">
+          <button
+            type="button"
+            onClick={handleRefreshCell}
+            title="刷新此直播间（卡顿或断流时重连）"
+            aria-label="刷新此直播间"
+            className={`inline-flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#08090d]/85 transition-colors hover:bg-[#191c24] sm:h-6 sm:w-6 ${
+              spinning ? 'text-amber-300' : 'text-zinc-300 hover:text-white'
+            }`}
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 sm:h-3 sm:w-3 ${spinning ? 'animate-spin' : ''}`}
+              strokeWidth={1.5}
+            />
+          </button>
           <button
             type="button"
             onClick={onOpenWatch}
@@ -139,18 +299,24 @@ function MultiViewCell({
       </div>
 
       {/* 底部单格控制条 */}
-      <div className="flex min-h-[44px] items-center justify-between gap-2 border-t border-white/[0.08] bg-[#0b0c10] px-3 py-1.5">
+      <div
+        className={`flex flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.08] bg-[#0b0c10] sm:flex-nowrap ${
+          compact ? 'min-h-[38px] px-2 py-1' : 'min-h-[44px] gap-2 px-3 py-1.5'
+        }`}
+      >
         <div className="min-w-0 flex-1 truncate text-xs text-zinc-300">
           {resolved?.title || slot.title || (isLoading ? '正在获取直播流…' : slot.roomId)}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className={`flex shrink-0 items-center ${compact ? 'gap-1' : 'gap-1.5'}`}>
           {resolved && resolved.qualities.length > 1 && (
             <select
               aria-label="切换此屏画质"
               value={quality ?? resolved.requestedQuality}
               onChange={e => setQuality(Number(e.target.value))}
-              className="no-mobile-zoom-guard h-8 rounded border border-white/[0.08] bg-[#191c24] px-1.5 text-xs text-zinc-300 focus:outline-none sm:h-6 sm:text-[11px]"
+              className={`no-mobile-zoom-guard h-8 rounded border border-white/[0.08] bg-[#191c24] text-xs text-zinc-300 focus:outline-none sm:h-6 sm:text-[11px] ${
+                compact ? 'max-w-[68px] px-1' : 'px-1.5'
+              }`}
             >
               {resolved.qualities.map(q => (
                 <option key={q.value} value={q.value}>
@@ -160,20 +326,32 @@ function MultiViewCell({
             </select>
           )}
 
+          {!iosDevice && !effectiveMuted && (
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={volume}
+              onChange={e => onVolumeChange(Number(e.target.value))}
+              title={`音量 ${volume}%`}
+              aria-label={`调节 ${resolved?.anchorName || slot.anchorName} 音量`}
+              className={`h-1 cursor-pointer accent-amber-400 ${
+                compact ? 'w-11 xl:w-14' : 'w-14 sm:w-16'
+              }`}
+            />
+          )}
+
           <button
             type="button"
-            onClick={() => {
-              if (isSolo) {
-                setManualMute(m => !m);
-              } else {
-                setManualMute(false);
-                onSolo();
-              }
-            }}
-            className={`inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors sm:h-6 sm:px-2 sm:text-[11px] ${
-              isSolo && !manualMute
-                ? 'border-transparent bg-amber-400 text-[#0b0c10]'
-                : 'border-white/[0.08] bg-[#191c24] text-zinc-300 hover:border-white/15'
+            onClick={onToggleMute}
+            title={effectiveMuted ? '开启此屏声音（可多屏同时播放）' : '静音此屏'}
+            aria-label={effectiveMuted ? '开启此屏声音' : '静音此屏'}
+            className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border text-xs font-medium transition-colors sm:h-6 sm:text-[11px] ${
+              compact ? 'w-8 px-0 sm:w-6 2xl:w-auto 2xl:px-2' : 'px-2'
+            } ${
+              !effectiveMuted
+                ? 'border-transparent bg-amber-400 text-[#0b0c10] hover:bg-amber-300'
+                : 'border-white/[0.08] bg-[#191c24] text-zinc-300 hover:border-white/15 hover:text-zinc-100'
             }`}
           >
             {effectiveMuted ? (
@@ -181,8 +359,45 @@ function MultiViewCell({
             ) : (
               <Volume2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" strokeWidth={1.75} />
             )}
-            <span>{isSolo && !manualMute ? '独奏中' : '仅听此屏'}</span>
+            <span className={compact ? 'hidden 2xl:inline' : ''}>
+              {effectiveMuted ? '静音' : '有声'}
+            </span>
           </button>
+
+          {showSolo && (
+            <button
+              type="button"
+              onClick={onSolo}
+              title={isSoloActive ? '当前仅此屏发声' : '仅听此屏（静音其他画面）'}
+              aria-label="仅听此屏"
+              className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border text-xs font-medium transition-colors sm:h-6 sm:text-[11px] ${
+                compact ? 'w-8 px-0 sm:w-6 2xl:w-auto 2xl:px-2' : 'px-2'
+              } ${
+                isSoloActive
+                  ? 'border-amber-400/35 bg-amber-400/12 text-amber-300'
+                  : 'border-white/[0.08] bg-[#191c24] text-zinc-400 hover:border-white/15 hover:text-zinc-100'
+              }`}
+            >
+              <Headphones className="h-3.5 w-3.5 sm:h-3 sm:w-3" strokeWidth={1.5} />
+              <span className={compact ? 'hidden 2xl:inline' : ''}>独奏</span>
+            </button>
+          )}
+
+          {danmakuSupported && (
+            <button
+              type="button"
+              onClick={onToggleDanmaku}
+              title={danmakuEnabled ? '关闭此屏弹幕' : '开启此屏弹幕'}
+              aria-label={danmakuEnabled ? '关闭此屏弹幕' : '开启此屏弹幕'}
+              className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition-colors sm:h-6 sm:w-6 ${
+                danmakuEnabled
+                  ? 'border-amber-400/35 bg-amber-400/12 text-amber-300 hover:bg-amber-400/20'
+                  : 'border-white/[0.08] bg-[#191c24] text-zinc-500 hover:border-white/15 hover:text-zinc-200'
+              }`}
+            >
+              <MessageSquareText className="h-3.5 w-3.5 sm:h-3 sm:w-3" strokeWidth={1.5} />
+            </button>
+          )}
 
           <button
             type="button"
@@ -212,9 +427,23 @@ export function LiveMultiPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
+  const iosDevice = useMemo(() => isIosDevice(), []);
+  const {
+    settings: danmakuSettings,
+    updateSettings: updateDanmakuSettings,
+    resetSettings: resetDanmakuSettings,
+  } = useLiveDanmakuSettings();
   const [slots, setSlots] = useState<LiveSourceRef[]>(() => loadMultiSlots());
   const [layout, setLayout] = useState<LiveMultiLayout>(() => loadMultiLayout());
-  const [soloIndex, setSoloIndex] = useState(0);
+  const [unmutedKeys, setUnmutedKeys] = useState<Set<string>>(() => {
+    const initial = loadMultiSlots();
+    return initial.length > 0 ? new Set([getSlotKey(initial[0])]) : new Set();
+  });
+  const [volumes, setVolumes] = useState<Record<string, number>>({});
+  const [defaultDanmakuOn, setDefaultDanmakuOn] = useState(true);
+  const [danmakuOverrides, setDanmakuOverrides] = useState<Record<string, boolean>>({});
+  const [resolvedRoomIds, setResolvedRoomIds] = useState<Record<string, string>>({});
+  const danmakuOverlayMapRef = useRef<Map<string, LiveDanmakuOverlayHandle>>(new Map());
   const [pickerOpen, setPickerOpen] = useState(() => loadMultiSlots().length < 2);
   const [addInput, setAddInput] = useState('');
   const [addError, setAddError] = useState('');
@@ -306,14 +535,15 @@ export function LiveMultiPage() {
         setAddInput('');
         return;
       }
-      setSlots(prev => [
-        ...prev,
-        {
-          platform: parsed.platform,
-          roomId: parsed.roomId,
-          anchorName: `${PLATFORM_META[parsed.platform].short} ${parsed.roomId}`,
-        },
-      ].slice(0, 9));
+      const nextSlot: LiveSourceRef = {
+        platform: parsed.platform,
+        roomId: parsed.roomId,
+        anchorName: `${PLATFORM_META[parsed.platform].short} ${parsed.roomId}`,
+      };
+      if (slots.length === 0) {
+        setUnmutedKeys(new Set([getSlotKey(nextSlot)]));
+      }
+      setSlots(prev => [...prev, nextSlot].slice(0, 9));
       setAddInput('');
     } catch (err) {
       setAddError(err instanceof Error ? err.message : '无法解析该链接');
@@ -321,23 +551,266 @@ export function LiveMultiPage() {
   };
 
   const activeLayoutMeta = LAYOUT_OPTIONS.find(l => l.id === layout) ?? LAYOUT_OPTIONS[2];
-  const visibleSlots = slots.slice(0, activeLayoutMeta.maxSlots);
+  const visibleSlots = useMemo(
+    () => slots.slice(0, activeLayoutMeta.maxSlots),
+    [slots, activeLayoutMeta.maxSlots],
+  );
   const selectedMultiKeys = useMemo(
-    () => visibleSlots.map(s => `${s.platform}:${s.roomId}`),
+    () => visibleSlots.map(s => getSlotKey(s)),
     [visibleSlots],
   );
 
+  const isCellDanmakuOn = useCallback(
+    (slot: LiveSourceRef) => {
+      if (!isDanmakuSupportedPlatform(slot.platform)) return false;
+      const key = getSlotKey(slot);
+      return danmakuOverrides[key] ?? defaultDanmakuOn;
+    },
+    [danmakuOverrides, defaultDanmakuOn],
+  );
+
+  const danmakuSupportedVisible = useMemo(
+    () => visibleSlots.filter(s => isDanmakuSupportedPlatform(s.platform)),
+    [visibleSlots],
+  );
+
+  const activeDanmakuSubs = useMemo(() => {
+    const subs: Array<{ slotKey: string; platform: WebLivePlatform; roomId: string }> = [];
+    for (const slot of visibleSlots) {
+      if (!isDanmakuSupportedPlatform(slot.platform)) continue;
+      const slotKey = getSlotKey(slot);
+      if (!(danmakuOverrides[slotKey] ?? defaultDanmakuOn)) continue;
+      subs.push({
+        slotKey,
+        platform: slot.platform,
+        roomId: resolvedRoomIds[slotKey] || slot.roomId,
+      });
+    }
+    return subs;
+  }, [visibleSlots, danmakuOverrides, defaultDanmakuOn, resolvedRoomIds]);
+
+  const activeDanmakuCount = activeDanmakuSubs.length;
+  const [cellSuperchats, setCellSuperchats] = useState<Record<string, ActiveSuperchatItem[]>>({});
+  const showStageScRef = useRef(danmakuSettings.showStageSc);
+  showStageScRef.current = danmakuSettings.showStageSc;
+  const activeDanmakuSubsRef = useRef(activeDanmakuSubs);
+  activeDanmakuSubsRef.current = activeDanmakuSubs;
+  const activeDanmakuSig = activeDanmakuSubs
+    .map(s => `${s.slotKey}=${s.platform}:${s.roomId}`)
+    .join('|');
+
+  useEffect(() => {
+    const subs = activeDanmakuSubsRef.current;
+    if (!activeDanmakuSig || subs.length === 0) return;
+
+    const routeMap = new Map<string, string[]>();
+    for (const sub of subs) {
+      const targetKey = `${sub.platform}:${sub.roomId}`;
+      const list = routeMap.get(targetKey);
+      if (list) {
+        list.push(sub.slotKey);
+      } else {
+        routeMap.set(targetKey, [sub.slotKey]);
+      }
+    }
+
+    const unsub = subscribeLiveDanmakuMulti(
+      subs.map(s => ({ platform: s.platform, roomId: s.roomId })),
+      ev => {
+        if (ev.type === 'status') return;
+        const targetKey = `${ev.platform}:${ev.roomId}`;
+        const slotKeys = routeMap.get(targetKey);
+        if (!slotKeys) return;
+
+        if (ev.type === 'superchat_delete') {
+          if (ev.deleteIds?.length) {
+            setCellSuperchats(prev => {
+              let changed = false;
+              const next = { ...prev };
+              for (const slotKey of slotKeys) {
+                const list = prev[slotKey];
+                if (!list?.length) continue;
+                const updated = removeSuperchatsByIds(list, ev.platform, ev.roomId, ev.deleteIds!);
+                if (updated !== list) {
+                  next[slotKey] = updated;
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
+          return;
+        }
+
+        if (ev.type === 'superchat') {
+          const now = Date.now();
+          const scItem = toActiveSuperchatItem(ev);
+          setCellSuperchats(prev => {
+            const next = { ...prev };
+            for (const slotKey of slotKeys) {
+              next[slotKey] = upsertSuperchatList(prev[slotKey] ?? [], scItem, now, 12);
+            }
+            return next;
+          });
+        }
+
+        if (ev.type !== 'superchat' || !showStageScRef.current) {
+          for (const slotKey of slotKeys) {
+            danmakuOverlayMapRef.current.get(slotKey)?.push({
+              text: ev.text,
+              segments: ev.segments,
+              color: ev.color,
+              isSuperchat: ev.type === 'superchat',
+              price: ev.price,
+            });
+          }
+        }
+      },
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [activeDanmakuSig]);
+
+  const handleRegisterDanmakuOverlay = useCallback(
+    (slotKey: string, handle: LiveDanmakuOverlayHandle | null) => {
+      if (handle) {
+        danmakuOverlayMapRef.current.set(slotKey, handle);
+      } else {
+        danmakuOverlayMapRef.current.delete(slotKey);
+      }
+    },
+    [],
+  );
+
+  const handleResolvedRoomId = useCallback((slotKey: string, roomId: string) => {
+    setResolvedRoomIds(prev => (prev[slotKey] === roomId ? prev : { ...prev, [slotKey]: roomId }));
+  }, []);
+
+  const handleToggleCellDanmaku = useCallback(
+    (slot: LiveSourceRef) => {
+      const key = getSlotKey(slot);
+      setDanmakuOverrides(prev => {
+        const current = prev[key] ?? defaultDanmakuOn;
+        return { ...prev, [key]: !current };
+      });
+    },
+    [defaultDanmakuOn],
+  );
+
+  const handleDanmakuAllOn = () => {
+    setDefaultDanmakuOn(true);
+    setDanmakuOverrides({});
+  };
+
+  const handleDanmakuAllOff = () => {
+    setDefaultDanmakuOn(false);
+    setDanmakuOverrides({});
+  };
+
+  const getCellVolume = (key: string) => volumes[key] ?? DEFAULT_CELL_VOLUME;
+  const isCellActiveAudio = (key: string) => unmutedKeys.has(key) && getCellVolume(key) > 0;
+  const activeAudioKeys = selectedMultiKeys.filter(isCellActiveAudio);
+  const activeAudioCount = activeAudioKeys.length;
+
+  const removeSlotAudioState = (key: string) => {
+    setUnmutedKeys(prev => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setVolumes(prev => {
+      if (!(key in prev)) return prev;
+      const { [key]: _, ...rest } = prev;
+      return rest;
+    });
+    setDanmakuOverrides(prev => {
+      if (!(key in prev)) return prev;
+      const { [key]: _, ...rest } = prev;
+      return rest;
+    });
+    setResolvedRoomIds(prev => {
+      if (!(key in prev)) return prev;
+      const { [key]: _, ...rest } = prev;
+      return rest;
+    });
+  };
+
+  const handleToggleCellMute = (key: string) => {
+    if (isCellActiveAudio(key)) {
+      setUnmutedKeys(prev => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+      return;
+    }
+    setUnmutedKeys(prev => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    if (getCellVolume(key) <= 0) {
+      setVolumes(prev => ({ ...prev, [key]: DEFAULT_CELL_VOLUME }));
+    }
+  };
+
+  const handleCellVolumeChange = (key: string, nextVol: number) => {
+    const clamped = Math.max(0, Math.min(100, nextVol));
+    setVolumes(prev => ({ ...prev, [key]: clamped }));
+    setUnmutedKeys(prev => {
+      const next = new Set(prev);
+      if (clamped <= 0) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  };
+
+  const handleSoloCell = (key: string) => {
+    setUnmutedKeys(new Set([key]));
+    if (getCellVolume(key) <= 0) {
+      setVolumes(prev => ({ ...prev, [key]: DEFAULT_CELL_VOLUME }));
+    }
+  };
+
+  const handleUnmuteAll = () => {
+    setUnmutedKeys(new Set(selectedMultiKeys));
+    setVolumes(prev => {
+      let changed = false;
+      const next = { ...prev };
+      for (const key of selectedMultiKeys) {
+        if ((next[key] ?? DEFAULT_CELL_VOLUME) <= 0) {
+          next[key] = DEFAULT_CELL_VOLUME;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
+
+  const handleMuteAll = () => {
+    setUnmutedKeys(new Set());
+  };
+
   const toggleFromFavorite = (fav: LiveSourceRef) => {
-    const key = `${fav.platform}:${fav.roomId}`;
-    const existingIdx = slots.findIndex(s => `${s.platform}:${s.roomId}` === key);
+    const key = getSlotKey(fav);
+    const existingIdx = slots.findIndex(s => getSlotKey(s) === key);
     if (existingIdx >= 0) {
       setSlots(prev => prev.filter((_, i) => i !== existingIdx));
-      if (soloIndex >= existingIdx && soloIndex > 0) setSoloIndex(s => s - 1);
+      removeSlotAudioState(key);
       return;
     }
     if (slots.length >= activeLayoutMeta.maxSlots) {
       showToast(`当前 ${activeLayoutMeta.label} 布局已满，请先移出一屏或切换更大布局`);
       return;
+    }
+    if (slots.length === 0) {
+      setUnmutedKeys(new Set([key]));
     }
     setSlots(prev => [...prev, fav].slice(0, 9));
   };
@@ -360,7 +833,7 @@ export function LiveMultiPage() {
       return;
     }
     setSlots(liveFavs);
-    setSoloIndex(0);
+    setUnmutedKeys(new Set([getSlotKey(liveFavs[0])]));
     setPickerOpen(false);
     showToast(`已一键载入 ${liveFavs.length} 个开播收藏`);
   };
@@ -379,9 +852,9 @@ export function LiveMultiPage() {
     layout === '1+1'
       ? 'grid-cols-1 md:grid-cols-2'
       : layout === '1+3'
-        ? 'grid-cols-1 lg:grid-cols-[2fr_1fr] lg:grid-rows-3'
+        ? 'grid-cols-1 md:grid-cols-[2fr_1fr] md:grid-rows-3'
         : layout === '3x3'
-          ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3'
+          ? 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3'
           : 'grid-cols-1 md:grid-cols-2';
 
   return (
@@ -444,7 +917,7 @@ export function LiveMultiPage() {
         </div>
       }
     >
-      <div className="mx-auto flex max-w-[1600px] flex-col gap-4 p-4">
+      <div className="mx-auto flex w-full flex-col gap-3 p-3 sm:p-4">
         {/* 快捷添加、预设恢复与一键填满栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#12141a] p-3">
           <form onSubmit={handleAddByInput} className="flex min-w-0 flex-1 flex-col gap-1.5 sm:min-w-[260px]">
@@ -471,6 +944,87 @@ export function LiveMultiPage() {
           </form>
 
           <div className="flex flex-wrap items-center gap-2">
+            {visibleSlots.length > 1 && (
+              <div className="inline-flex h-8 items-center divide-x divide-white/[0.08] overflow-hidden rounded-lg border border-white/[0.08] bg-[#191c24] text-xs">
+                <span className="inline-flex h-full items-center gap-1 px-2 text-zinc-400">
+                  {activeAudioCount > 0 ? (
+                    <Volume2 className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
+                  ) : (
+                    <VolumeX className="h-3.5 w-3.5 text-zinc-500" strokeWidth={1.5} />
+                  )}
+                  <span className="font-mono text-[11px] text-zinc-300">
+                    {activeAudioCount}/{visibleSlots.length}
+                  </span>
+                </span>
+                {activeAudioCount < visibleSlots.length && (
+                  <button
+                    type="button"
+                    onClick={handleUnmuteAll}
+                    title="同时开启当前所有画面的声音"
+                    className="h-full px-2 text-zinc-200 hover:bg-[#212530]"
+                  >
+                    全开声
+                  </button>
+                )}
+                {activeAudioCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleMuteAll}
+                    title="静音当前所有画面"
+                    className="h-full px-2 text-zinc-300 hover:bg-[#212530] hover:text-zinc-100"
+                  >
+                    全静音
+                  </button>
+                )}
+              </div>
+            )}
+
+            {danmakuSupportedVisible.length > 0 && (
+              <div className="inline-flex items-center gap-1.5">
+                <div className="inline-flex h-8 items-center divide-x divide-white/[0.08] overflow-hidden rounded-lg border border-white/[0.08] bg-[#191c24] text-xs">
+                  <span className="inline-flex h-full items-center gap-1 px-2 text-zinc-400">
+                    <MessageSquareText
+                      className={`h-3.5 w-3.5 ${
+                        activeDanmakuCount > 0 ? 'text-amber-400' : 'text-zinc-500'
+                      }`}
+                      strokeWidth={1.6}
+                    />
+                    <span className="font-mono text-[11px] text-zinc-300">
+                      {activeDanmakuCount}/{danmakuSupportedVisible.length}
+                    </span>
+                  </span>
+                  {activeDanmakuCount < danmakuSupportedVisible.length && (
+                    <button
+                      type="button"
+                      onClick={handleDanmakuAllOn}
+                      title="开启所有支持平台的画内弹幕"
+                      className="h-full px-2 text-zinc-200 hover:bg-[#212530]"
+                    >
+                      全开弹幕
+                    </button>
+                  )}
+                  {activeDanmakuCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleDanmakuAllOff}
+                      title="关闭当前所有画内弹幕"
+                      className="h-full px-2 text-zinc-300 hover:bg-[#212530] hover:text-zinc-100"
+                    >
+                      全关弹幕
+                    </button>
+                  )}
+                </div>
+                <LiveDanmakuSettingsPopover
+                  settings={danmakuSettings}
+                  onChange={updateDanmakuSettings}
+                  onReset={resetDanmakuSettings}
+                  align="right"
+                  placement="bottom"
+                  compact
+                />
+              </div>
+            )}
+
             {(favData?.items ?? []).length > 0 && (
               <button
                 type="button"
@@ -491,7 +1045,7 @@ export function LiveMultiPage() {
                   onClick={() => {
                     setLayout(p.layout);
                     setSlots(p.slots);
-                    setSoloIndex(0);
+                    setUnmutedKeys(p.slots.length > 0 ? new Set([getSlotKey(p.slots[0])]) : new Set());
                     setPickerOpen(false);
                     showToast(`已载入多屏预设：${p.name}`);
                   }}
@@ -515,6 +1069,10 @@ export function LiveMultiPage() {
                 type="button"
                 onClick={() => {
                   setSlots([]);
+                  setUnmutedKeys(new Set());
+                  setVolumes({});
+                  setDanmakuOverrides({});
+                  setResolvedRoomIds({});
                   setPickerOpen(true);
                 }}
                 className="h-8 rounded-lg px-2 text-xs text-zinc-400 hover:bg-[#191c24] hover:text-red-300"
@@ -554,7 +1112,7 @@ export function LiveMultiPage() {
           <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-white/[0.08] bg-[#12141a] py-20 text-center">
             <p className="text-sm font-medium text-zinc-200">多屏监视墙暂无直播间</p>
             <p className="max-w-md text-xs text-zinc-500">
-              可在上方直接输入链接加屏，或去「网络直播大厅」点击任意卡片的「+ 多屏」加入。支持一键 Solo 独奏切换声音。
+              可在上方直接输入链接加屏，或去「网络直播大厅」点击任意卡片的「+ 多屏」加入。支持每屏独立开关与调节音量，也可一键独奏只听单屏。
             </p>
             <button
               type="button"
@@ -565,29 +1123,59 @@ export function LiveMultiPage() {
             </button>
           </div>
         ) : (
-          <div className={`grid gap-3 ${gridClass}`}>
-            {visibleSlots.map((slot, idx) => (
-              <div
-                key={`${slot.platform}:${slot.roomId}`}
-                className={layout === '1+3' && idx === 0 ? 'lg:row-span-3' : ''}
-              >
-                <MultiViewCell
-                  slot={slot}
-                  index={idx}
-                  isSolo={idx === Math.min(soloIndex, visibleSlots.length - 1)}
-                  isFav={favSet.has(`${slot.platform}:${slot.roomId}`)}
-                  onSolo={() => setSoloIndex(idx)}
-                  onToggleFav={() => toggleFavMut.mutate(slot)}
-                  onRemove={() => {
-                    setSlots(prev => prev.filter((_, i) => i !== idx));
-                    if (soloIndex >= idx && soloIndex > 0) setSoloIndex(s => s - 1);
-                  }}
-                  onOpenWatch={() =>
-                    navigate(`/live/watch/${slot.platform}/${encodeURIComponent(slot.roomId)}`)
-                  }
-                />
-              </div>
-            ))}
+          <div className={`grid ${layout === '3x3' ? 'gap-2.5' : 'gap-3'} ${gridClass}`}>
+            {visibleSlots.map((slot, idx) => {
+              const slotKey = getSlotKey(slot);
+              const isUnmuted = unmutedKeys.has(slotKey);
+              const cellVolume = getCellVolume(slotKey);
+              const isSoloActive = activeAudioCount === 1 && activeAudioKeys[0] === slotKey;
+              const danmakuSupported = isDanmakuSupportedPlatform(slot.platform);
+              const danmakuEnabled = isCellDanmakuOn(slot);
+
+              return (
+                <div
+                  key={slotKey}
+                  className={`min-w-0 ${layout === '1+3' && idx === 0 ? 'md:row-span-3' : ''}`}
+                >
+                  <MultiViewCell
+                    slot={slot}
+                    index={idx}
+                    compact={layout === '3x3'}
+                    isUnmuted={isUnmuted}
+                    isSoloActive={isSoloActive}
+                    showSolo={visibleSlots.length > 1}
+                    volume={cellVolume}
+                    iosDevice={iosDevice}
+                    isFav={favSet.has(slotKey)}
+                    danmakuSupported={danmakuSupported}
+                    danmakuEnabled={danmakuEnabled}
+                    danmakuSettings={danmakuSettings}
+                    superchats={cellSuperchats[slotKey] ?? EMPTY_SC_LIST}
+                    onRegisterDanmakuOverlay={handleRegisterDanmakuOverlay}
+                    onResolvedRoomId={handleResolvedRoomId}
+                    onToggleDanmaku={() => handleToggleCellDanmaku(slot)}
+                    onRefreshed={anchorName => showToast(`已刷新「${anchorName}」直播流`)}
+                    onToggleMute={() => handleToggleCellMute(slotKey)}
+                    onVolumeChange={vol => handleCellVolumeChange(slotKey, vol)}
+                    onSolo={() => handleSoloCell(slotKey)}
+                    onToggleFav={() => toggleFavMut.mutate(slot)}
+                    onRemove={() => {
+                      setSlots(prev => prev.filter((_, i) => i !== idx));
+                      removeSlotAudioState(slotKey);
+                      setCellSuperchats(prev => {
+                        if (!(slotKey in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[slotKey];
+                        return next;
+                      });
+                    }}
+                    onOpenWatch={() =>
+                      navigate(`/live/watch/${slot.platform}/${encodeURIComponent(slot.roomId)}`)
+                    }
+                  />
+                </div>
+              );
+            })}
 
             {/* 柔和空屏占位槽（填补未满屏位，点击直接打开选房栏） */}
             {Array.from({

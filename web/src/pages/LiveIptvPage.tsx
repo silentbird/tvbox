@@ -29,11 +29,15 @@ import { LivePlayer, type LivePlayerHandle } from '../components/live/LivePlayer
 import { LiveShell } from '../components/live/LiveShell';
 import { proxyImageUrl } from '../lib/api';
 import { liveApi } from '../lib/liveApi';
+import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import {
   addRoomToMultiSlots,
   assignDualSlot,
   type EpgProgram,
   type IptvChannel,
+  type IptvChannelsResponse,
+  type IptvSourcesResponse,
+  type LiveFavoriteItem,
   type LiveSourceRef,
   type LiveStreamSource,
 } from '../lib/liveTypes';
@@ -154,6 +158,11 @@ export function LiveIptvPage() {
     return () => window.clearInterval(timer);
   }, []);
 
+  const iptvSwrKey =
+    selectedGroup === 'all' && !httpsOnly ? 'iptv:channels:all:0' : null;
+  const cachedIptvChannels = iptvSwrKey
+    ? readSwrCache<IptvChannelsResponse>(iptvSwrKey, 12 * 3600_000)
+    : undefined;
   const {
     data: channelsData,
     isLoading,
@@ -162,26 +171,37 @@ export function LiveIptvPage() {
     refetch,
   } = useQuery({
     queryKey: ['iptv', 'channels', selectedGroup, httpsOnly],
-    queryFn: () =>
-      liveApi.getIptvChannels({
-        group: selectedGroup === 'favorites' || selectedGroup === 'all' ? undefined : selectedGroup,
-        favoritesOnly: selectedGroup === 'favorites',
-        httpsOnly,
-      }),
+    queryFn: () => {
+      const fetcher = () =>
+        liveApi.getIptvChannels({
+          group: selectedGroup === 'favorites' || selectedGroup === 'all' ? undefined : selectedGroup,
+          favoritesOnly: selectedGroup === 'favorites',
+          httpsOnly,
+        });
+      return iptvSwrKey ? wrapSwrQuery(iptvSwrKey, fetcher)() : fetcher();
+    },
     staleTime: 60_000,
     refetchOnWindowFocus: false,
+    initialData: cachedIptvChannels?.data,
+    initialDataUpdatedAt: cachedIptvChannels?.savedAt,
   });
 
+  const cachedSourcesMeta = readSwrCache<IptvSourcesResponse>('iptv:sources', 12 * 3600_000);
   const { data: sourcesMeta } = useQuery({
     queryKey: ['iptv', 'sources'],
-    queryFn: liveApi.getIptvSources,
+    queryFn: wrapSwrQuery('iptv:sources', liveApi.getIptvSources),
     staleTime: 60_000,
+    initialData: cachedSourcesMeta?.data,
+    initialDataUpdatedAt: cachedSourcesMeta?.savedAt,
   });
 
+  const cachedLiveFavs = readSwrCache<{ items: LiveFavoriteItem[] }>('live:favorites');
   const { data: favData } = useQuery({
     queryKey: ['live', 'favorites'],
-    queryFn: () => liveApi.getFavorites(false),
+    queryFn: wrapSwrQuery('live:favorites', () => liveApi.getFavorites(false)),
     staleTime: 30_000,
+    initialData: cachedLiveFavs?.data,
+    initialDataUpdatedAt: cachedLiveFavs?.savedAt,
   });
 
   const favIptvIds = useMemo(
