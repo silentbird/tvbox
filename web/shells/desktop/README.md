@@ -1,4 +1,4 @@
-# CineBox Desktop (Windows x64 & macOS Apple Silicon / Intel)
+# CineBox Desktop (Windows x64 & macOS Apple Silicon)
 
 CineBox 跨平台桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + 顶层透明 WebView** 架构（详见 [docs/windows-desktop-plan.md](../../../docs/windows-desktop-plan.md)）。
 
@@ -7,7 +7,7 @@ CineBox 跨平台桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + �
 - **零浏览器插件 · 0 VPS 媒体流量**：通过 `libmpv` 原生 `user-agent` / `referrer` / `http-header-fields` 与本机 `127.0.0.1` 轻量直连桥直连上游网盘/直播 CDN，彻底无需安装 Chrome/Edge 扩展，不消耗任何 VPS 媒体带宽。
 - **极致 4K / HDR / 杜比视界解码**：
   - **Windows**：`vo=gpu-next` + `gpu-api=d3d11` + `hwdec=d3d11va` + `tone-mapping=bt.2446a` + `ewa_lanczossharp` + 256MiB 环形预读缓存 + WASAPI / HDMI 源码直通。
-  - **macOS**：`vo=libmpv` 原生 `CAOpenGLLayer` 内嵌视图（严格锁在透明 `WKWebView` 下层，完整支持窗口拖动、画中画小窗与原生全屏）+ `hwdec=videotoolbox`（Apple Silicon / Intel 硬解）+ EDR / HDR 直通 + CoreAudio。
+  - **macOS**：`vo=libmpv` 原生 `CAOpenGLLayer` 内嵌视图（严格锁在透明 `WKWebView` 下层，完整支持窗口拖动、画中画小窗与原生全屏）+ `hwdec=videotoolbox`（Apple Silicon 硬解）+ EDR / HDR 直通 + CoreAudio。
 - **100% 复用现有 CineBox Web 界面**：透明 WebView 顶层保留全部 React OSD、快捷键、Canvas 弹幕、直播聚合与选集页面，服务端更新客户端自动同步。
 - **多服务器容灾 & DoH**：支持同时配置主域名（Cloudflare）、备用 IPv6 DDNS、Tailscale / 局域网地址与 Cloudflare 优选 IP，启动时并发测速并自动选择最快线路。
   - Windows：任意页面按 `Ctrl + Shift + ,` 或 `F9` 呼出桌面设置；
@@ -22,8 +22,7 @@ CineBox 跨平台桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + �
 
 1. 在 GitHub 仓库打开 **Actions → Build CineBox Desktop (Windows & macOS) → Run workflow**（或向 `web/shells/desktop/` 推送代码自动触发）。
 2. 构建完成后可在 GitHub Release (`latest`) 或 Artifacts 中直接下载：
-   - **macOS Apple Silicon (M1–M4)**：`CineBox-Desktop-v*-macOS-arm64.dmg`（已内置完整 `libmpv.2.dylib` 与全部依赖，拖入「应用程序」即用，无需本机安装 Homebrew / mpv）
-   - **macOS Intel**：`CineBox-Desktop-v*-macOS-x64.dmg`
+   - **macOS Apple Silicon (M 系列)**：`CineBox-Desktop-v*-macOS-arm64.dmg`（已内置完整 `libmpv.2.dylib` 与全部依赖，拖入「应用程序」即用，无需本机安装 Homebrew / mpv）
    - **Windows x64 安装版**：`CineBox-Desktop-v*-Windows-x64-Setup.exe`
    - **Windows x64 便携版**：`CineBox-Desktop-v*-Windows-x64-Portable.zip`
 
@@ -55,7 +54,7 @@ CineBox 跨平台桌面客户端，采用 **Tauri 2 + 底层原生 `libmpv` + �
 ```bash
 cd web/shells/desktop/src-tauri
 
-# 开发调试（会自动加载 /opt/homebrew/lib/libmpv.2.dylib 或 /usr/local/lib/libmpv.2.dylib）
+# 开发调试（会自动加载 /opt/homebrew/lib/libmpv.2.dylib）
 mkdir -p resources && touch resources/.keep
 cargo tauri dev
 

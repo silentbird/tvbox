@@ -198,20 +198,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-macos:
-    name: Build macOS ${{ matrix.arch_label }} (DMG + libmpv)
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            arch_slug: arm64
-            arch_label: Apple Silicon (arm64)
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            arch_slug: x64
-            arch_label: Intel (x64)
-    runs-on: ${{ matrix.runner }}
+    name: Build macOS Apple Silicon (arm64) (DMG + libmpv)
+    runs-on: macos-15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -220,13 +209,13 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: web/shells/desktop/src-tauri -> target
-          key: macos-${{ matrix.arch_slug }}
+          key: macos-arm64
 
       - name: Install Tauri CLI v2
         uses: taiki-e/install-action@v2
@@ -271,32 +260,32 @@ jobs:
 
       - name: Run Rust unit tests
         working-directory: web/shells/desktop/src-tauri
-        run: cargo test --target ${{ matrix.target }}
+        run: cargo test --target aarch64-apple-darwin
 
       - name: Build Tauri macOS .app bundle
         working-directory: web/shells/desktop/src-tauri
-        run: cargo tauri build --target ${{ matrix.target }} --bundles app
+        run: cargo tauri build --target aarch64-apple-darwin --bundles app
 
       - name: Bundle self-contained libmpv & package DMG
         run: |
           set -euo pipefail
           chmod +x web/shells/desktop/scripts/bundle-macos-libmpv.sh
-          APP_PATH="$(find "web/shells/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          APP_PATH="$(find "web/shells/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos" -maxdepth 1 -name '*.app' -type d | head -n 1)"
           if [ -z "$APP_PATH" ]; then
             echo "Error: .app bundle not found" >&2
             exit 1
           fi
           DIST_DIR="${RUNNER_TEMP}/cinebox-desktop-macos-dist"
           mkdir -p "$DIST_DIR"
-          DMG_PATH="${DIST_DIR}/CineBox-Desktop-v${APP_VERSION}-macOS-${{ matrix.arch_slug }}.dmg"
+          DMG_PATH="${DIST_DIR}/CineBox-Desktop-v${APP_VERSION}-macOS-arm64.dmg"
           web/shells/desktop/scripts/bundle-macos-libmpv.sh "$APP_PATH" "$DMG_PATH"
           ls -lh "$DIST_DIR"
 
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CineBox-Desktop-macOS-${{ matrix.arch_slug }}-DMG
-          path: ${{ runner.temp }}/cinebox-desktop-macos-dist/CineBox-Desktop-*-macOS-${{ matrix.arch_slug }}.dmg
+          name: CineBox-Desktop-macOS-arm64-DMG
+          path: ${{ runner.temp }}/cinebox-desktop-macos-dist/CineBox-Desktop-*-macOS-arm64.dmg
           if-no-files-found: error
 
       - name: Publish macOS DMG to GitHub Release
@@ -304,7 +293,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.release_tag || 'latest' }}
-          ARCH_SLUG: ${{ matrix.arch_slug }}
+          ARCH_SLUG: arm64
         run: |
           set -euo pipefail
           TAG="$RELEASE_TAG"
