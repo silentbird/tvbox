@@ -1,6 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { api } from './api';
 import { liveApi } from './liveApi';
+import { musicApi } from './musicApi';
 import { readSwrCache, wrapSwrQuery, writeSwrCache } from './swrCache';
 import type { LivePlatform } from './liveTypes';
 import type { TMDBMediaType, VodMetadata } from './types';
@@ -28,6 +29,7 @@ export const routeLoaders = {
     import('../pages/LiveDualStudioPage').then(m => ({ default: m.LiveDualStudioPage })),
   liveMulti: () => import('../pages/LiveMultiPage').then(m => ({ default: m.LiveMultiPage })),
   liveIptv: () => import('../pages/LiveIptvPage').then(m => ({ default: m.LiveIptvPage })),
+  music: () => import('../pages/MusicPage').then(m => ({ default: m.MusicPage })),
 } as const;
 
 export type RouteKey = keyof typeof routeLoaders;
@@ -175,6 +177,19 @@ export function prefetchNavTarget(path: string, queryClient: QueryClient): void 
         queryKey: ['config'],
         queryFn: api.getConfig,
         staleTime: 30_000,
+      });
+    }
+    return;
+  }
+
+  if (path === '/music') {
+    preloadRouteChunk('music');
+    if (canPrefetchData) {
+      navPrefetchedAt.set(path, now);
+      void queryClient.prefetchQuery({
+        queryKey: ['music', 'home'],
+        queryFn: musicApi.getHome,
+        staleTime: 60_000,
       });
     }
     return;

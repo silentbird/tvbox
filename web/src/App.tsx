@@ -11,6 +11,9 @@ import { AppUpdateManager } from './components/AppUpdateModal';
 import { AuthGate } from './components/AuthGate';
 import { BackgroundScanDock } from './components/BackgroundScanDock';
 import { MobileBottomNav, Navbar } from './components/Navbar';
+import { MusicNowPlayingOverlay } from './components/music/MusicNowPlayingOverlay';
+import { MusicPlayerBar } from './components/music/MusicPlayerBar';
+import { MusicPlayerProvider } from './lib/musicPlayerContext';
 import { HomePage } from './pages/HomePage';
 
 const SearchPage = lazyWithRetry(routeLoaders.search);
@@ -26,6 +29,7 @@ const LiveWatchPage = lazyWithRetry(routeLoaders.liveWatch);
 const LiveDualStudioPage = lazyWithRetry(routeLoaders.liveDual);
 const LiveMultiPage = lazyWithRetry(routeLoaders.liveMulti);
 const LiveIptvPage = lazyWithRetry(routeLoaders.liveIptv);
+const MusicPage = lazyWithRetry(routeLoaders.music);
 
 function RouteFallback() {
   // 延迟 120ms 再显示微弱加载指示，避免已预热/极快切页时出现一闪而过的转圈闪烁
@@ -81,6 +85,7 @@ function AppShell() {
             <Route path="/live/studio" element={<LiveDualStudioPage />} />
             <Route path="/live/multi" element={<LiveMultiPage />} />
             <Route path="/live/iptv" element={<LiveIptvPage />} />
+            <Route path="/music" element={<MusicPage />} />
             <Route path="/history" element={<HistoryPage />} />
             <Route path="/favorites" element={<FavoritesPage />} />
             <Route path="/settings" element={<SettingsPage />} />
@@ -90,6 +95,8 @@ function AppShell() {
       </main>
       <BackgroundScanDock />
       <AppUpdateManager />
+      <MusicPlayerBar />
+      <MusicNowPlayingOverlay />
       {!isPlayRoute && <MobileBottomNav />}
     </div>
   );
@@ -167,7 +174,9 @@ export function App() {
 
   return (
     <BrowserRouter>
-      <AppShell />
+      <MusicPlayerProvider>
+        <AppShell />
+      </MusicPlayerProvider>
     </BrowserRouter>
   );
 }

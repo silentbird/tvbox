@@ -48,6 +48,7 @@ import { store } from '../services/store.js';
 import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
 import { formatTmdbEpisodeTitle, mixedVarietyRefs, resolveEpisodeByRef } from '../shared/episodes.js';
 import { registerLiveRoutes } from './liveApi.js';
+import { registerMusicRoutes } from './musicApi.js';
 import { getShellLatestRelease } from '../services/shellRelease.js';
 import { transcodeService, type TranscodeMode } from '../services/transcode.js';
 import type {
@@ -2646,4 +2647,5 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   await registerLiveRoutes(app);
+  await registerMusicRoutes(app);
 }

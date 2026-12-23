@@ -5,6 +5,7 @@ import {
   Clock,
   Compass,
   LogOut,
+  Music2,
   Radio,
   Search,
   Settings,
@@ -97,6 +98,15 @@ export function Navbar() {
           >
             <Radio className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             <span>直播</span>
+          </NavLink>
+          <NavLink
+            to="/music"
+            className={navClass}
+            onPointerEnter={() => prefetchNavTarget('/music', queryClient)}
+            onFocus={() => prefetchNavTarget('/music', queryClient)}
+          >
+            <Music2 className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+            <span>音乐</span>
           </NavLink>
           <NavLink
             to="/history"
@@ -272,6 +282,15 @@ export function MobileBottomNav() {
         >
           <Radio className="h-5 w-5" strokeWidth={1.75} />
           <span>直播</span>
+        </NavLink>
+        <NavLink
+          to="/music"
+          className={tabClass}
+          onTouchStart={() => prefetchNavTarget('/music', queryClient)}
+          onPointerDown={() => prefetchNavTarget('/music', queryClient)}
+        >
+          <Music2 className="h-5 w-5" strokeWidth={1.75} />
+          <span>音乐</span>
         </NavLink>
         <NavLink
           to="/favorites"

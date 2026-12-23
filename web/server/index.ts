@@ -198,7 +198,12 @@ async function main(): Promise<void> {
       return payload;
     }
     const url = req.url;
-    if (url.startsWith('/api/proxy/') || url.startsWith('/api/play/') || url.startsWith('/website')) {
+    if (
+      url.startsWith('/api/proxy/') ||
+      url.startsWith('/api/play/') ||
+      url.startsWith('/api/music/stream') ||
+      url.startsWith('/website')
+    ) {
       return payload;
     }
     const ct = String(reply.getHeader('content-type') || '');
