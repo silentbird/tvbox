@@ -45,7 +45,7 @@ export function preloadEmojiImage(url: string): CachedEmojiEntry {
   }
 
   const img = new Image();
-  img.crossOrigin = 'anonymous';
+  img.crossOrigin = url.startsWith('/') ? 'use-credentials' : 'anonymous';
   img.decoding = 'async';
   img.referrerPolicy = 'no-referrer';
 

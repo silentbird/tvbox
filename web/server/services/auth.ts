@@ -99,6 +99,34 @@ export function isAuthenticated(req: FastifyRequest): boolean {
   return false;
 }
 
+/** 为无 Cookie 客户端（如桌面壳 libmpv 加载在线字幕）签发限时 HMAC 链接签名 */
+export function signResourceToken(scope: string, target: string, expiresAtSec: number): string {
+  if (!AUTH_TOKEN) return '';
+  return crypto
+    .createHmac('sha256', AUTH_TOKEN)
+    .update(`${scope}:${expiresAtSec}:${target}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+export function verifyResourceToken(
+  scope: string,
+  target: string | undefined,
+  expParam: string | undefined,
+  sigParam: string | undefined,
+): boolean {
+  if (!AUTH_PASSWORD) return true;
+  if (!target || !expParam || !sigParam) return false;
+  const exp = Number.parseInt(expParam, 10);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+  const expected = signResourceToken(scope, target, exp);
+  if (!expected) return false;
+  const a = Buffer.from(sigParam, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 function isSecureRequest(req?: FastifyRequest): boolean {
   if (!req) return false;
   if (req.protocol === 'https') return true;

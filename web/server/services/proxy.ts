@@ -763,7 +763,7 @@ class ProxyService {
 
     const hash = crypto.createHash('sha1').update(rawUrl).digest('hex');
     const etag = `"img-${hash.slice(0, 16)}"`;
-    const cacheHeaders = 'public, max-age=604800, immutable';
+    const cacheHeaders = 'private, max-age=604800, immutable';
 
     if (req.headers['if-none-match'] === etag) {
       reply

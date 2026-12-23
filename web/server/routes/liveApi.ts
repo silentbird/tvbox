@@ -287,8 +287,7 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
       const { data, contentType } = await fetchProxiedEmojiImage(rawUrl);
       reply
         .header('Content-Type', contentType)
-        .header('Cache-Control', 'public, max-age=86400, immutable')
-        .header('Access-Control-Allow-Origin', '*')
+        .header('Cache-Control', 'private, max-age=86400, immutable')
         .send(data);
     } catch (err) {
       reply

@@ -13,6 +13,7 @@ import {
   recordLoginFailure,
   setAuthCookie,
   verifyPassword,
+  verifyResourceToken,
 } from '../services/auth.js';
 import { catNodeRuntime } from '../services/catnode.js';
 import { configService, isSiteExecutable } from '../services/config.js';
@@ -310,7 +311,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     return { ok: true };
   });
 
-  // 保护其余 /api/* 路由（视频流与转码切片本身使用随机 sessionId/jobId，方便外部播放器 IINA/Infuse/VLC 免 Cookie 直接播放）
+  // 保护其余 /api/* 路由（视频流与转码切片已禁用；图片/表情/字幕代理须登录鉴权或持有效签名，防公网盗刷 VPS 流量）
   app.addHook('preHandler', async (req, reply) => {
     if (!req.url.startsWith('/api/')) return;
     const urlPath = req.url.split('?')[0];
@@ -323,12 +324,17 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       urlPath.startsWith('/api/proxy/stream/') ||
       urlPath.startsWith('/api/proxy/live/') ||
       urlPath.startsWith('/api/proxy/subtitle/') ||
-      urlPath === '/api/subtitles/download' ||
-      urlPath === '/api/proxy/image' ||
-      urlPath === '/api/live/emoji' ||
       urlPath === '/api/fonts/cjk' ||
       isTranscodeAsset
     ) {
+      return;
+    }
+    if (urlPath === '/api/subtitles/download') {
+      const q = (req.query ?? {}) as { url?: string; exp?: string; sig?: string };
+      if (isAuthenticated(req) || verifyResourceToken('subtitle', (q.url || '').trim(), q.exp, q.sig)) {
+        return;
+      }
+      reply.code(401).send({ error: '请先登录' });
       return;
     }
     if (!isAuthenticated(req)) {
@@ -2380,8 +2386,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         lang: q.lang,
       });
       reply.header('Content-Type', payload.contentType);
-      reply.header('Cache-Control', 'public, max-age=1800');
-      reply.header('Access-Control-Allow-Origin', '*');
+      reply.header('Cache-Control', 'private, max-age=1800');
       reply.header(
         'Content-Disposition',
         `inline; filename*=UTF-8''${encodeURIComponent(payload.fileName)}`,

@@ -3,6 +3,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import zlib from 'node:zlib';
 import type { TMDBMediaType } from '../types.js';
+import { signResourceToken } from './auth.js';
 import { tmdbService } from './tmdb.js';
 
 export type SubtitleProviderId = 'all' | 'xunlei' | 'opensubtitles';
@@ -282,6 +283,12 @@ function buildProxyUrl(downloadUrl: string, format: SubtitleFormat, fileName: st
     name: fileName.slice(0, 120),
     lang: langCode,
   });
+  const exp = Math.floor(Date.now() / 1000) + 24 * 3600;
+  const sig = signResourceToken('subtitle', downloadUrl, exp);
+  if (sig) {
+    sp.set('exp', String(exp));
+    sp.set('sig', sig);
+  }
   return `/api/subtitles/download?${sp.toString()}`;
 }
 
