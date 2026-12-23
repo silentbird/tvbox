@@ -126,6 +126,10 @@ interface SessionInternal {
   toastTimer: ReturnType<typeof setTimeout> | null;
   persistTimer: ReturnType<typeof setTimeout> | null;
 
+  resolvedCountCacheKey: string;
+  resolvedCountMatchTarget: SourceMatchTarget | null;
+  cachedResolvedCount: number;
+
   snapshot: TmdbScanSnapshot;
 }
 
@@ -180,6 +184,21 @@ function computeSeasonResolvedCount(session: SessionInternal): number {
   return count;
 }
 
+function getCachedSeasonResolvedCount(session: SessionInternal): number {
+  const key = `${session.seasonKey}|${session.candidates.length}|${session.detailCacheVersion}|${session.preferKey ?? ''}`;
+  if (
+    session.resolvedCountMatchTarget === session.matchTarget &&
+    session.resolvedCountCacheKey === key
+  ) {
+    return session.cachedResolvedCount;
+  }
+  const count = computeSeasonResolvedCount(session);
+  session.resolvedCountMatchTarget = session.matchTarget;
+  session.resolvedCountCacheKey = key;
+  session.cachedResolvedCount = count;
+  return count;
+}
+
 function buildSnapshot(session: SessionInternal): TmdbScanSnapshot {
   const isActive =
     session.searchingSites || session.jarPhase !== 'idle' || session.loadingDetailBatches > 0;
@@ -208,7 +227,7 @@ function buildSnapshot(session: SessionInternal): TmdbScanSnapshot {
     loadingDetailBatches: session.loadingDetailBatches,
     candidates: session.candidates,
     detailCacheVersion: session.detailCacheVersion,
-    resolvedCount: computeSeasonResolvedCount(session),
+    resolvedCount: getCachedSeasonResolvedCount(session),
     isActive,
     finishedAt: session.finishedAt,
     lastFinishedSummary: session.lastFinishedSummary,
@@ -408,6 +427,9 @@ class TmdbScanManager {
       evictTimer: null,
       toastTimer: null,
       persistTimer: null,
+      resolvedCountCacheKey: '',
+      resolvedCountMatchTarget: null,
+      cachedResolvedCount: 0,
       snapshot: null as unknown as TmdbScanSnapshot,
     };
     session.snapshot = buildSnapshot(session);
@@ -1158,20 +1180,44 @@ class TmdbScanManager {
       matched.push({ movie, match: m });
     }
 
-    const surePending = matched.filter(
-      ({ movie, match }) =>
-        match.confidence === 'sure' &&
-        !session.detailCache.has(`${movie.sourceKey}|${movie.vod_id}`) &&
-        !session.requestedSet.has(`${movie.sourceKey}|${movie.vod_id}`),
-    );
-    const possiblePending = matched
-      .filter(
-        ({ movie, match }) =>
-          match.confidence === 'possible' &&
-          !session.detailCache.has(`${movie.sourceKey}|${movie.vod_id}`) &&
-          !session.requestedSet.has(`${movie.sourceKey}|${movie.vod_id}`),
-      )
-      .slice(0, 12);
+    const MAX_AUTO_DETAIL_SURE = 60;
+    const MAX_AUTO_DETAIL_POSSIBLE = 12;
+
+    let sureExistingCount = 0;
+    let possibleExistingCount = 0;
+    const surePendingAll: typeof matched = [];
+    const possiblePendingAll: typeof matched = [];
+
+    for (const item of matched) {
+      const key = `${item.movie.sourceKey}|${item.movie.vod_id}`;
+      const alreadyHandled = session.detailCache.has(key) || session.requestedSet.has(key);
+      if (item.match.confidence === 'sure') {
+        if (alreadyHandled) sureExistingCount += 1;
+        else surePendingAll.push(item);
+      } else {
+        if (alreadyHandled) possibleExistingCount += 1;
+        else possiblePendingAll.push(item);
+      }
+    }
+
+    const sureQuota = Math.max(0, MAX_AUTO_DETAIL_SURE - sureExistingCount);
+    const possibleQuota = Math.max(0, MAX_AUTO_DETAIL_POSSIBLE - possibleExistingCount);
+    const preferPending = session.preferKey
+      ? surePendingAll.filter(
+          ({ movie }) => `${movie.sourceKey}|${movie.vod_id}` === session.preferKey,
+        )
+      : [];
+    const restSurePending = session.preferKey
+      ? surePendingAll.filter(
+          ({ movie }) => `${movie.sourceKey}|${movie.vod_id}` !== session.preferKey,
+        )
+      : surePendingAll;
+
+    const surePending = [
+      ...preferPending,
+      ...restSurePending.slice(0, Math.max(0, sureQuota - preferPending.length)),
+    ];
+    const possiblePending = possiblePendingAll.slice(0, possibleQuota);
 
     const queue = [...surePending, ...possiblePending];
     if (queue.length === 0) return;
@@ -1284,7 +1330,7 @@ class TmdbScanManager {
       if (session.dirtyForCache) {
         this.persistCacheNow(session);
       }
-    }, 2500);
+    }, 10_000);
   }
 
   private maybePersistCache(session: SessionInternal): void {

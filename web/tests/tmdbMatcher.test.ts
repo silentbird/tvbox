@@ -18,6 +18,7 @@ import {
   evaluateSourceRank,
   isShortDramaMismatch,
 } from '../src/lib/sourceRanking';
+import { makeRouteProbeKey, type HlsProbeResult } from '../src/lib/clientHlsProbe';
 import type { VodInfo, VodMetadata } from '../src/lib/types';
 
 const meta: VodMetadata = {
@@ -352,4 +353,77 @@ test('漫剧/短剧专站对常规长剧降权，但对动画/漫剧保留精准
   assert.equal(isShortDramaMismatch('nodejs_manjuxifan', '漫剧|小喜', 'movie', null), true);
   assert.equal(isShortDramaMismatch('nodejs_manjuxifan', '漫剧|小喜', 'tv', donghuaMeta), false);
   assert.equal(isShortDramaMismatch('花卷', '💓花卷┃4K💓‍', 'tv', giftDramaMeta), false);
+});
+
+test('大样本综艺多源排序复用完整性缓存且实测探针更新即时生效', () => {
+  const largeVarietyMeta: VodMetadata = {
+    title: '现在就出发',
+    tmdbID: 231620,
+    mediaType: 'tv',
+    season: 4,
+    genreIds: [10764, 35],
+    genres: ['真人秀', '喜剧'],
+    cast: [],
+    seasons: [],
+    imageBase: '',
+    episodes: Array.from({ length: 50 }, (_, i) => ({
+      number: i + 1,
+      airDate: `2026-10-${String((i % 28) + 1).padStart(2, '0')}`,
+      name: `第${Math.floor(i / 2) + 1}期${i % 2 === 0 ? '上' : '下'}`,
+    })),
+    specials: Array.from({ length: 40 }, (_, i) => ({
+      number: i + 1,
+      airDate: `2026-10-${String((i % 28) + 1).padStart(2, '0')}`,
+      name: `第${Math.floor(i / 2) + 1}期纯享·片段${i + 1}`,
+    })),
+  };
+
+  const varietyEpisodes = Array.from({ length: 60 }, (_, i) => ({
+    name: `[2.1GB]2026.10.${String((i % 28) + 1).padStart(2, '0')}_第${Math.floor(i / 2) + 1}期${i % 2 === 0 ? '上' : '下'}`,
+    url: `https://example.com/ep${i + 1}.m3u8`,
+  }));
+  const info: VodInfo = {
+    vod_id: 'v1',
+    vod_name: '现在就出发第四季',
+    sources: [
+      { flag: '线路A', episodes: varietyEpisodes },
+      { flag: '线路B', episodes: varietyEpisodes.map(e => ({ ...e, url: e.url.replace('example.com', 'cdn2.example.com') })) },
+    ],
+  };
+
+  const ctx1 = buildRankContext('tv', largeVarietyMeta);
+  const rank1 = evaluateSourceRank('siteA', '测试站', info, ctx1);
+  assert.ok(rank1.bestFlag && rank1.bestFlag.completeness.covered > 0);
+  assert.equal(rank1.probedCount, 0);
+
+  // 更新 hlsProbes 后，completeness 复用缓存，probe 状态与画质排序立即更新
+  const probes = new Map<string, HlsProbeResult>();
+  const keyA = makeRouteProbeKey('siteA', '线路A', info.sources[0].episodes[0].url);
+  const keyB = makeRouteProbeKey('siteA', '线路B', info.sources[1].episodes[0].url);
+  probes.set(keyA, {
+    url: info.sources[0].episodes[0].url,
+    ok: false,
+    dead: true,
+    latencyMs: -1,
+    width: 0,
+    height: 0,
+    label: null,
+    probedAt: Date.now(),
+  });
+  probes.set(keyB, {
+    url: info.sources[1].episodes[0].url,
+    ok: true,
+    dead: false,
+    latencyMs: 120,
+    width: 1920,
+    height: 1080,
+    label: '1080P',
+    probedAt: Date.now(),
+  });
+  const ctx2 = buildRankContext('tv', largeVarietyMeta, { hlsProbes: probes });
+  const rank2 = evaluateSourceRank('siteA', '测试站', info, ctx2);
+  assert.equal(rank2.bestFlag?.source.flag, '线路B');
+  assert.equal(rank2.bestFlag?.quality.label, '1080P');
+  assert.equal(rank2.deadCount, 1);
+  assert.equal(rank2.probedCount, 2);
 });

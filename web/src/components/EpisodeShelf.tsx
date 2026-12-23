@@ -17,6 +17,7 @@ import {
   cleanEpisodeName,
   extractEpisodeNumber,
   groupEpisodesByTmdb,
+  type TmdbEpisodeGrouping,
 } from '../lib/tmdbMatcher';
 import {
   computeTvSeasonSchedule,
@@ -31,6 +32,7 @@ interface EpisodeShelfProps {
   metadata: VodMetadata | null;
   posterUrl?: string;
   schedule?: TvSeasonSchedule | null;
+  tmdbGrouping?: TmdbEpisodeGrouping | null;
   activeIndex?: number;
   activeProgress?: { progress: number; duration: number } | null;
   episodeOverrides?: Record<string, string>;
@@ -125,6 +127,7 @@ export function EpisodeShelf({
   metadata,
   posterUrl,
   schedule,
+  tmdbGrouping: externalTmdbGrouping,
   activeIndex,
   activeProgress,
   episodeOverrides = {},
@@ -150,8 +153,16 @@ export function EpisodeShelf({
   } | null>(null);
 
   const tmdbGrouping = useMemo(
-    () => groupEpisodesByTmdb(episodes, metadata, episodeOverrides, aiMatches),
-    [episodes, metadata, episodeOverrides, aiMatches],
+    () =>
+      externalTmdbGrouping ??
+      groupEpisodesByTmdb(episodes, metadata, episodeOverrides, aiMatches),
+    [externalTmdbGrouping, episodes, metadata, episodeOverrides, aiMatches],
+  );
+
+  // 卡片占位底图仅需 w154 小图即可完成模糊占位，避免 100+ 集卡片同时对 w500 海报做 GPU blur-md
+  const posterBlurUrl = useMemo(
+    () => tmdbImageUrl(metadata?.imageBase, metadata?.posterPath, 'w154') || posterUrl,
+    [metadata?.imageBase, metadata?.posterPath, posterUrl],
   );
 
   const resolvedList = useMemo(() => {
@@ -486,6 +497,7 @@ export function EpisodeShelf({
               return (
                 <div
                   key={item.key}
+                  style={{ contentVisibility: 'auto', containIntrinsicSize: '224px 168px' }}
                   className={`group relative w-44 shrink-0 snap-start sm:w-56 ${
                     playable || upcoming?.isNext ? '' : upcoming ? 'opacity-80' : 'opacity-50'
                   }`}
@@ -523,17 +535,19 @@ export function EpisodeShelf({
                           src={stillUrl}
                           alt={item.title}
                           loading="lazy"
+                          decoding="async"
                           className={`h-full w-full object-cover ${
                             playable ? '' : upcoming ? 'opacity-70 grayscale-[20%]' : 'grayscale-[45%]'
                           }`}
                         />
                       ) : (
                         <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-[#16181f]">
-                          {posterUrl && (
+                          {posterBlurUrl && (
                             <img
-                              src={posterUrl}
+                              src={posterBlurUrl}
                               alt=""
                               loading="lazy"
+                              decoding="async"
                               className={`absolute inset-0 h-full w-full scale-110 object-cover blur-md ${
                                 upcoming ? 'opacity-30' : 'opacity-50'
                               }`}
@@ -567,7 +581,7 @@ export function EpisodeShelf({
                       {/* 悬停播放图标（仅可播集展示） */}
                       {playable && (
                         <div className="pointer-events-none absolute inset-0 hidden items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover:opacity-100 sm:flex">
-                          <div className="flex h-10 w-10 items-center justify-center rounded-full bg-black/65 backdrop-blur-sm">
+                          <div className="flex h-10 w-10 items-center justify-center rounded-full bg-black/75">
                             <Play className="ml-0.5 h-5 w-5 fill-white text-white" />
                           </div>
                         </div>
@@ -694,7 +708,7 @@ export function EpisodeShelf({
                       }}
                       title="手动对应 TMDB 分集"
                       aria-label="手动对应 TMDB 分集"
-                      className="absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-lg bg-black/70 text-zinc-200 opacity-80 backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 hover:bg-amber-400 hover:text-zinc-950"
+                      className="absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-lg bg-black/75 text-zinc-200 opacity-80 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 hover:bg-amber-400 hover:text-zinc-950"
                     >
                       <Link2 className="h-3.5 w-3.5" />
                     </button>
@@ -724,11 +738,12 @@ export function EpisodeShelf({
                     />
                   ) : (
                     <div className="relative flex h-full w-full items-center justify-center overflow-hidden">
-                      {posterUrl && (
+                      {posterBlurUrl && (
                         <img
-                          src={posterUrl}
+                          src={posterBlurUrl}
                           alt=""
                           loading="lazy"
+                          decoding="async"
                           className="absolute inset-0 h-full w-full scale-110 object-cover opacity-20 blur-md"
                         />
                       )}
@@ -841,6 +856,7 @@ export function EpisodeShelf({
             return (
               <div
                 key={item.key}
+                style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 168px' }}
                 className={`group relative ${
                   playable || upcoming?.isNext ? '' : upcoming ? 'opacity-80' : 'opacity-50'
                 }`}
@@ -877,17 +893,19 @@ export function EpisodeShelf({
                         src={stillUrl}
                         alt={item.title}
                         loading="lazy"
+                        decoding="async"
                         className={`h-full w-full object-cover ${
                           playable ? '' : upcoming ? 'opacity-70 grayscale-[20%]' : 'grayscale-[45%]'
                         }`}
                       />
                     ) : (
                       <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-[#16181f]">
-                        {posterUrl && (
+                        {posterBlurUrl && (
                           <img
-                            src={posterUrl}
+                            src={posterBlurUrl}
                             alt=""
                             loading="lazy"
+                            decoding="async"
                             className={`absolute inset-0 h-full w-full scale-110 object-cover blur-md ${
                               upcoming ? 'opacity-30' : 'opacity-50'
                             }`}
@@ -919,7 +937,7 @@ export function EpisodeShelf({
                     )}
                     {playable && (
                       <div className="pointer-events-none absolute inset-0 hidden items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover:opacity-100 sm:flex">
-                        <div className="flex h-10 w-10 items-center justify-center rounded-full bg-black/65 backdrop-blur-sm">
+                        <div className="flex h-10 w-10 items-center justify-center rounded-full bg-black/75">
                           <Play className="ml-0.5 h-5 w-5 fill-white text-white" />
                         </div>
                       </div>
@@ -1026,7 +1044,7 @@ export function EpisodeShelf({
                     }}
                     title="手动对应 TMDB 分集"
                     aria-label="手动对应 TMDB 分集"
-                    className="absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-lg bg-black/70 text-zinc-200 opacity-80 backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 hover:bg-amber-400 hover:text-zinc-950"
+                    className="absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-lg bg-black/75 text-zinc-200 opacity-80 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 hover:bg-amber-400 hover:text-zinc-950"
                   >
                     <Link2 className="h-3.5 w-3.5" />
                   </button>
@@ -1055,11 +1073,12 @@ export function EpisodeShelf({
                   />
                 ) : (
                   <div className="relative flex h-full w-full items-center justify-center overflow-hidden">
-                    {posterUrl && (
+                    {posterBlurUrl && (
                       <img
-                        src={posterUrl}
+                        src={posterBlurUrl}
                         alt=""
                         loading="lazy"
+                        decoding="async"
                         className="absolute inset-0 h-full w-full scale-110 object-cover opacity-20 blur-md"
                       />
                     )}

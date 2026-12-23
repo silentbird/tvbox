@@ -36,6 +36,8 @@ export interface SourceStoreEntry {
 /** 对应 iOS SourceStore.swift：按 TMDB 作品持久化各站点检索结果，重启与刷新页面后秒开，点「重新检索」才覆盖 */
 class SourceStoreService {
   private memoryCache = new Map<string, SourceStoreEntry>();
+  private writeChains = new Map<string, Promise<void>>();
+  private latestPendingWrite = new Map<string, SourceStoreEntry>();
   private readonly dir: string;
 
   constructor() {
@@ -91,16 +93,38 @@ class SourceStoreService {
   save(type: TMDBMediaType, id: number, entry: SourceStoreEntry): SourceStoreEntry {
     const cacheKey = this.key(type, id);
     this.memoryCache.set(cacheKey, entry);
-    try {
-      fs.mkdirSync(this.dir, { recursive: true });
-      const file = this.filePath(cacheKey);
-      const tmp = `${file}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(entry), 'utf8');
-      fs.renameSync(tmp, file);
-    } catch (err) {
-      console.warn('[source-store] 保存片源缓存失败:', err);
-    }
+    this.scheduleDiskWrite(cacheKey, entry);
     return entry;
+  }
+
+  private scheduleDiskWrite(cacheKey: string, entry: SourceStoreEntry): void {
+    this.latestPendingWrite.set(cacheKey, entry);
+    if (this.writeChains.has(cacheKey)) return;
+
+    const task = (async () => {
+      while (true) {
+        const nextEntry = this.latestPendingWrite.get(cacheKey);
+        if (!nextEntry) break;
+        this.latestPendingWrite.delete(cacheKey);
+        try {
+          await fs.promises.mkdir(this.dir, { recursive: true });
+          const file = this.filePath(cacheKey);
+          const tmp = `${file}.tmp`;
+          await fs.promises.writeFile(tmp, JSON.stringify(nextEntry), 'utf8');
+          await fs.promises.rename(tmp, file);
+        } catch (err) {
+          console.warn('[source-store] 保存片源缓存失败:', err);
+        }
+      }
+    })().finally(() => {
+      this.writeChains.delete(cacheKey);
+      if (this.latestPendingWrite.has(cacheKey)) {
+        const pending = this.latestPendingWrite.get(cacheKey)!;
+        this.scheduleDiskWrite(cacheKey, pending);
+      }
+    });
+
+    this.writeChains.set(cacheKey, task);
   }
 
   /** 合并单季/增量缓存，避免每次保存都全量上传所有季并防止覆盖其他季数据 */

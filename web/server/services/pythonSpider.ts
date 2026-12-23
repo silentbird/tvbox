@@ -11,6 +11,22 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PY_CACHE_DIR = path.join(store.dataDir, 'py-spiders');
+const PY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PY_REFRESH_FAIL_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const refreshFailCooldown = new Map<string, number>();
+
+function isInvalidPythonScript(content: string): boolean {
+  const trimmed = content.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return true;
+  const head = trimmed.slice(0, 200).toLowerCase();
+  return (
+    head.startsWith('<!doctype') ||
+    head.startsWith('<html') ||
+    head.startsWith('<head') ||
+    head.startsWith('<body') ||
+    head.startsWith('<?xml')
+  );
+}
 
 function resolveRunnerPath(): string {
   const candidates = [
@@ -28,20 +44,46 @@ async function ensureLocalScript(site: SiteBean): Promise<string> {
   fs.mkdirSync(PY_CACHE_DIR, { recursive: true });
   const hash = crypto.createHash('md5').update(site.api).digest('hex');
   const filePath = path.join(PY_CACHE_DIR, `${hash}.py`);
+  let hasStaleCache = false;
   if (fs.existsSync(filePath)) {
     const stat = fs.statSync(filePath);
-    // 24 小时内直接复用缓存脚本
-    if (Date.now() - stat.mtimeMs < 24 * 60 * 60 * 1000 && stat.size > 0) {
-      return filePath;
+    if (stat.size > 0) {
+      hasStaleCache = true;
+      // 24 小时内直接复用缓存脚本；若远端仓库失效（如 Gitee 423/404），在冷却期内直接复用本地缓存
+      const cooldownUntil = refreshFailCooldown.get(hash) ?? 0;
+      if (Date.now() - stat.mtimeMs < PY_CACHE_TTL_MS || Date.now() < cooldownUntil) {
+        return filePath;
+      }
     }
   }
 
-  const { res, text } = await fetchAuthSafe(site.api, { ua: OKHTTP_UA, timeoutMs: 15_000 });
-  if (!res.ok || !text.trim()) {
-    throw new Error(`下载 Python 爬虫脚本失败 (HTTP ${res.status})`);
+  let failureReason = '';
+  try {
+    const { res, text } = await fetchAuthSafe(site.api, {
+      ua: OKHTTP_UA,
+      timeoutMs: hasStaleCache ? 8_000 : 15_000,
+    });
+    if (res.ok && !isInvalidPythonScript(text)) {
+      const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, text, 'utf8');
+      fs.renameSync(tmp, filePath);
+      refreshFailCooldown.delete(hash);
+      return filePath;
+    }
+    failureReason = res.ok ? '返回内容无效' : `HTTP ${res.status}`;
+  } catch (err) {
+    failureReason = err instanceof Error ? err.message : String(err);
   }
-  fs.writeFileSync(filePath, text, 'utf8');
-  return filePath;
+
+  if (hasStaleCache) {
+    refreshFailCooldown.set(hash, Date.now() + PY_REFRESH_FAIL_COOLDOWN_MS);
+    console.warn(
+      `[pythonSpider] 刷新脚本失败 (${site.name}: ${failureReason})，继续复用本地缓存脚本`,
+    );
+    return filePath;
+  }
+
+  throw new Error(`下载 Python 爬虫脚本失败 (${failureReason})`);
 }
 
 export async function runPythonSpider(

@@ -113,13 +113,44 @@ export interface SourceMatchResult {
   reason: string | null;
 }
 
+interface CachedMatchTarget {
+  titles: Set<string>;
+  titleCount: number;
+  customRaw: string;
+  customKey: string;
+  customParsedKey: string;
+}
+
+const matchTargetCache = new WeakMap<SourceMatchTarget, CachedMatchTarget>();
+
+function getPreparedMatchTarget(target: SourceMatchTarget): CachedMatchTarget {
+  const customRaw = target.customKeyword?.trim() ?? '';
+  const cached = matchTargetCache.get(target);
+  if (cached && cached.titleCount === target.titles.length && cached.customRaw === customRaw) {
+    return cached;
+  }
+  const titles = new Set(target.titles.map(normalize).filter(Boolean));
+  const customStripped = customRaw ? stripVersion(customRaw) : '';
+  const customKey = customStripped ? normalize(customStripped) : '';
+  const customParsedKey = customStripped ? normalize(parseTitle(customStripped).query) : '';
+  const prepared: CachedMatchTarget = {
+    titles,
+    titleCount: target.titles.length,
+    customRaw,
+    customKey,
+    customParsedKey,
+  };
+  matchTargetCache.set(target, prepared);
+  return prepared;
+}
+
 /** 对应 iOS SourceMatcher.match */
 export function matchSource(
   name: string,
   year: string | undefined,
   target: SourceMatchTarget,
 ): SourceMatchResult | null {
-  const titles = new Set(target.titles.map(normalize).filter(Boolean));
+  const { titles, customKey, customParsedKey } = getPreparedMatchTarget(target);
   if (titles.size === 0) return null;
 
   const stripped = stripVersion(name);
@@ -139,10 +170,6 @@ export function matchSource(
     season = split.number;
   }
 
-  const customRaw = target.customKeyword?.trim() ?? '';
-  const customStripped = customRaw ? stripVersion(customRaw) : '';
-  const customKey = customStripped ? normalize(customStripped) : '';
-  const customParsedKey = customStripped ? normalize(parseTitle(customStripped).query) : '';
   const matchedCustomKeyword = Boolean(
     customKey &&
       (strippedNorm === customKey ||
@@ -688,12 +715,111 @@ function parseVarietySignature(text: string): VarietySignature {
   return { norm, periodNum, subPart, extraTags, core };
 }
 
-function dateDiffDays(a: string | null | undefined, b: string | null | undefined): number | null {
-  if (!a || !b) return null;
-  const ta = Date.parse(`${a}T00:00:00Z`);
-  const tb = Date.parse(`${b}T00:00:00Z`);
-  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return null;
-  return Math.round(Math.abs(ta - tb) / 86_400_000);
+function parseAirDateDay(d: string | null | undefined): number | null {
+  if (!d) return null;
+  const t = Date.parse(`${d}T00:00:00Z`);
+  return Number.isFinite(t) ? Math.round(t / 86_400_000) : null;
+}
+
+interface PreparsedVarietyCandidate {
+  ref: EpisodeRefString;
+  ep: TMDBEpisode;
+  isSpecial: boolean;
+  sig: VarietySignature;
+  airDateDay: number | null;
+  order: number;
+}
+
+interface MetadataMatchIndex {
+  epLen: number;
+  spLen: number;
+  episodeNumSet: Set<number>;
+  specialNumSet: Set<number>;
+  maxEpisodeNum: number;
+  allCandidates: PreparsedVarietyCandidate[];
+  specialCandidates: PreparsedVarietyCandidate[];
+  allByAirDateDay: Map<number, PreparsedVarietyCandidate[]>;
+  specialByAirDateDay: Map<number, PreparsedVarietyCandidate[]>;
+  allByExactDate: Map<string, PreparsedVarietyCandidate[]>;
+}
+
+const metadataMatchIndexCache = new WeakMap<VodMetadata, MetadataMatchIndex>();
+
+function getMetadataMatchIndex(metadata: VodMetadata): MetadataMatchIndex {
+  const cached = metadataMatchIndexCache.get(metadata);
+  if (
+    cached &&
+    cached.epLen === metadata.episodes.length &&
+    cached.spLen === metadata.specials.length
+  ) {
+    return cached;
+  }
+
+  const episodeNumSet = new Set<number>();
+  const specialNumSet = new Set<number>();
+  let maxEpisodeNum = 0;
+  const allCandidates: PreparsedVarietyCandidate[] = [];
+  const specialCandidates: PreparsedVarietyCandidate[] = [];
+  const allByAirDateDay = new Map<number, PreparsedVarietyCandidate[]>();
+  const specialByAirDateDay = new Map<number, PreparsedVarietyCandidate[]>();
+  const allByExactDate = new Map<string, PreparsedVarietyCandidate[]>();
+
+  const pushToMap = <K, V>(map: Map<K, V[]>, key: K, val: V) => {
+    const arr = map.get(key);
+    if (arr) arr.push(val);
+    else map.set(key, [val]);
+  };
+
+  let order = 0;
+  for (const ep of metadata.episodes) {
+    episodeNumSet.add(ep.number);
+    if (ep.number > maxEpisodeNum) maxEpisodeNum = ep.number;
+    const cand: PreparsedVarietyCandidate = {
+      ref: `E${ep.number}`,
+      ep,
+      isSpecial: false,
+      sig: parseVarietySignature(ep.name ?? ''),
+      airDateDay: parseAirDateDay(ep.airDate),
+      order: order++,
+    };
+    allCandidates.push(cand);
+    if (cand.airDateDay !== null) pushToMap(allByAirDateDay, cand.airDateDay, cand);
+    if (ep.airDate) pushToMap(allByExactDate, ep.airDate, cand);
+  }
+
+  for (const ep of metadata.specials) {
+    specialNumSet.add(ep.number);
+    const cand: PreparsedVarietyCandidate = {
+      ref: `S0E${ep.number}`,
+      ep,
+      isSpecial: true,
+      sig: parseVarietySignature(ep.name ?? ''),
+      airDateDay: parseAirDateDay(ep.airDate),
+      order: order++,
+    };
+    allCandidates.push(cand);
+    specialCandidates.push(cand);
+    if (cand.airDateDay !== null) {
+      pushToMap(allByAirDateDay, cand.airDateDay, cand);
+      pushToMap(specialByAirDateDay, cand.airDateDay, cand);
+    }
+    if (ep.airDate) pushToMap(allByExactDate, ep.airDate, cand);
+  }
+
+  const index: MetadataMatchIndex = {
+    epLen: metadata.episodes.length,
+    spLen: metadata.specials.length,
+    episodeNumSet,
+    specialNumSet,
+    maxEpisodeNum,
+    allCandidates,
+    specialCandidates,
+    allByAirDateDay,
+    specialByAirDateDay,
+    allByExactDate,
+  };
+  metadataMatchIndexCache.set(metadata, index);
+  return index;
 }
 
 function areExtraTagsCompatible(fileTags: Set<string>, epTags: Set<string>): boolean {
@@ -711,9 +837,10 @@ function areExtraTagsCompatible(fileTags: Set<string>, epTags: Set<string>): boo
 function scoreVarietyCandidate(
   fileSig: VarietySignature,
   fileDate: string | null,
-  cand: { ref: EpisodeRefString; ep: TMDBEpisode; isSpecial: boolean },
-): { ref: EpisodeRefString; score: number; confidence: number; specificity: number } | null {
-  const epSig = parseVarietySignature(cand.ep.name ?? '');
+  fileDateDay: number | null,
+  cand: PreparsedVarietyCandidate,
+): { ref: EpisodeRefString; score: number; confidence: number; specificity: number; order: number } | null {
+  const epSig = cand.sig;
   const fileIsExtra = fileSig.extraTags.size > 0;
   const epHasExtraTag = epSig.extraTags.size > 0;
 
@@ -726,7 +853,10 @@ function scoreVarietyCandidate(
   }
 
   // 允许 ±3 天日期容差（常见网盘上传者把周日下集/次日加更写成前一天日期）
-  const diff = fileDate ? dateDiffDays(fileDate, cand.ep.airDate) : null;
+  const diff =
+    fileDateDay !== null && cand.airDateDay !== null
+      ? Math.abs(fileDateDay - cand.airDateDay)
+      : null;
   if (fileDate && (diff === null || diff > 3)) {
     return null;
   }
@@ -803,7 +933,53 @@ function scoreVarietyCandidate(
     score,
     confidence: isSpecific ? 3 : 2,
     specificity: score,
+    order: cand.order,
   };
+}
+
+function findBestVarietyCandidate(
+  fileSig: VarietySignature,
+  fileDate: string | null,
+  allCandidates: PreparsedVarietyCandidate[],
+  byAirDateDay: Map<number, PreparsedVarietyCandidate[]>,
+): { ref: EpisodeRefString; score: number; confidence: number; specificity: number; order: number } | null {
+  let best: {
+    ref: EpisodeRefString;
+    score: number;
+    confidence: number;
+    specificity: number;
+    order: number;
+  } | null = null;
+
+  const tryCand = (cand: PreparsedVarietyCandidate, fileDateDay: number | null) => {
+    const scored = scoreVarietyCandidate(fileSig, fileDate, fileDateDay, cand);
+    if (
+      scored &&
+      (!best ||
+        scored.score > best.score ||
+        (scored.score === best.score && scored.order < best.order))
+    ) {
+      best = scored;
+    }
+  };
+
+  if (fileDate) {
+    const fileDateDay = parseAirDateDay(fileDate);
+    if (fileDateDay === null) return null;
+    for (let d = fileDateDay - 3; d <= fileDateDay + 3; d += 1) {
+      const bucket = byAirDateDay.get(d);
+      if (!bucket) continue;
+      for (const cand of bucket) {
+        tryCand(cand, fileDateDay);
+      }
+    }
+    return best;
+  }
+
+  for (const cand of allCandidates) {
+    tryCand(cand, null);
+  }
+  return best;
 }
 
 export interface EpisodeRuleMatch {
@@ -831,29 +1007,23 @@ export function matchEpisodeRefDetailed(
     return null;
   }
 
+  const metaIdx = getMetadataMatchIndex(metadata);
   const parsedNumber = extractEpisodeNumber(episodeName);
   const variety = varietyKey(episodeName);
 
   // S00 / 第0季 明确指向 TMDB 特别篇（Season 0），不误归入正片分集
   if (episodeSeason === 0) {
-    if (parsedNumber !== null && metadata.specials.some(ep => ep.number === parsedNumber)) {
+    if (parsedNumber !== null && metaIdx.specialNumSet.has(parsedNumber)) {
       return { ref: `S0E${parsedNumber}`, confidence: 3, specificity: 15 };
     }
-    const specialsOnly = metadata.specials.map(ep => ({
-      ref: `S0E${ep.number}` as EpisodeRefString,
-      ep,
-      isSpecial: true,
-    }));
     const fileSig = parseVarietySignature(variety.title);
-    if (fileSig.norm.length > 0 && specialsOnly.length > 0) {
-      let best: { ref: EpisodeRefString; score: number; confidence: number; specificity: number } | null =
-        null;
-      for (const cand of specialsOnly) {
-        const scored = scoreVarietyCandidate(fileSig, variety.airDate, cand);
-        if (scored && (!best || scored.score > best.score)) {
-          best = scored;
-        }
-      }
+    if (fileSig.norm.length > 0 && metaIdx.specialCandidates.length > 0) {
+      const best = findBestVarietyCandidate(
+        fileSig,
+        variety.airDate,
+        metaIdx.specialCandidates,
+        metaIdx.specialByAirDateDay,
+      );
       if (best) {
         return {
           ref: best.ref,
@@ -869,21 +1039,15 @@ export function matchEpisodeRefDetailed(
     targetSeason !== null && episodeSeason === targetSeason ? 5 : 0;
 
   if (variety.isPart || variety.airDate !== null || parsedNumber === null) {
-    const all: Array<{ ref: EpisodeRefString; ep: TMDBEpisode; isSpecial: boolean }> = [
-      ...metadata.episodes.map(ep => ({ ref: `E${ep.number}`, ep, isSpecial: false })),
-      ...metadata.specials.map(ep => ({ ref: `S0E${ep.number}`, ep, isSpecial: true })),
-    ];
     const fileSig = parseVarietySignature(variety.title);
 
     if (fileSig.norm.length > 0) {
-      let best: { ref: EpisodeRefString; score: number; confidence: number; specificity: number } | null =
-        null;
-      for (const cand of all) {
-        const scored = scoreVarietyCandidate(fileSig, variety.airDate, cand);
-        if (scored && (!best || scored.score > best.score)) {
-          best = scored;
-        }
-      }
+      const best = findBestVarietyCandidate(
+        fileSig,
+        variety.airDate,
+        metaIdx.allCandidates,
+        metaIdx.allByAirDateDay,
+      );
       if (best) {
         return {
           ref: best.ref,
@@ -895,13 +1059,15 @@ export function matchEpisodeRefDetailed(
 
     // 仅当文件名完全没有标题文字（如纯日期 20230813.mp4）时，才按当天唯一条目/唯一正片兜底
     if (variety.airDate && fileSig.norm.length === 0 && !variety.isExtra) {
-      const exact = all.filter(x => x.ep.airDate === variety.airDate);
-      if (exact.length === 1) {
-        return { ref: exact[0].ref, confidence: 2, specificity: 3 + seasonSpecificityBonus };
-      }
-      const regular = exact.filter(c => !c.isSpecial);
-      if (regular.length === 1) {
-        return { ref: regular[0].ref, confidence: 2, specificity: 2 + seasonSpecificityBonus };
+      const exact = metaIdx.allByExactDate.get(variety.airDate);
+      if (exact) {
+        if (exact.length === 1) {
+          return { ref: exact[0].ref, confidence: 2, specificity: 3 + seasonSpecificityBonus };
+        }
+        const regular = exact.filter(c => !c.isSpecial);
+        if (regular.length === 1) {
+          return { ref: regular[0].ref, confidence: 2, specificity: 2 + seasonSpecificityBonus };
+        }
       }
     }
   }
@@ -909,7 +1075,7 @@ export function matchEpisodeRefDetailed(
   const num = variety.isExtra
     ? null
     : (variety.isPart ? null : parsedNumber) ?? (numberByOrder ? index + 1 : null);
-  if (num !== null && metadata.episodes.some(ep => ep.number === num)) {
+  if (num !== null && metaIdx.episodeNumSet.has(num)) {
     return {
       ref: `E${num}`,
       confidence: parsedNumber !== null ? 3 : 2,
@@ -950,11 +1116,8 @@ export function extractOverflowEpisodeNumber(
   const num = parsedNumber ?? (numberByOrder ? index + 1 : null);
   if (num === null || num <= 0) return null;
 
-  let maxTmdbNum = 0;
-  for (const ep of metadata.episodes) {
-    if (ep.number > maxTmdbNum) maxTmdbNum = ep.number;
-  }
-  return num > maxTmdbNum ? num : null;
+  const { maxEpisodeNum } = getMetadataMatchIndex(metadata);
+  return num > maxEpisodeNum ? num : null;
 }
 
 export function shouldNumberByOrder(episodeNames: string[]): boolean {

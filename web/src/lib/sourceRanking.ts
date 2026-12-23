@@ -569,6 +569,41 @@ function detectQualityInfo(
   };
 }
 
+const NULL_METADATA_KEY: object = {};
+const completenessCache = new WeakMap<
+  VodPlaySource,
+  WeakMap<object, Map<string, CompletenessInfo>>
+>();
+
+function detectCompletenessCached(source: VodPlaySource, ctx: RankContext): CompletenessInfo {
+  const eps = source.episodes;
+  const metaKey: object = ctx.metadata ?? NULL_METADATA_KEY;
+  const firstEpName = eps[0]?.name ?? '';
+  const lastEpName = eps.length > 1 ? (eps[eps.length - 1]?.name ?? '') : firstEpName;
+  const cacheKey = `${ctx.mediaType}|${ctx.expectedEpisodes ?? ''}|${ctx.metadata?.episodes.length ?? 0}|${ctx.metadata?.specials.length ?? 0}|${eps.length}|${firstEpName}|${lastEpName}`;
+
+  let byMeta = completenessCache.get(source);
+  if (byMeta) {
+    const byKey = byMeta.get(metaKey);
+    const hit = byKey?.get(cacheKey);
+    if (hit) return hit;
+  }
+
+  const computed = detectCompleteness(source, ctx);
+  if (!byMeta) {
+    byMeta = new WeakMap<object, Map<string, CompletenessInfo>>();
+    completenessCache.set(source, byMeta);
+  }
+  let byKey = byMeta.get(metaKey);
+  if (!byKey) {
+    byKey = new Map<string, CompletenessInfo>();
+    byMeta.set(metaKey, byKey);
+  }
+  if (byKey.size >= 8) byKey.clear();
+  byKey.set(cacheKey, computed);
+  return computed;
+}
+
 function detectCompleteness(source: VodPlaySource, ctx: RankContext): CompletenessInfo {
   const eps = source.episodes;
   const rawCount = eps.length;
@@ -822,7 +857,7 @@ export function evaluateSourceRank(
         /m3u8$/i.test(source.flag.trim()) ||
         Boolean(probe?.ok && (probe.container === 'hls' || probe.container === 'mp4')));
     const quality = detectQualityInfo(source, vodInfo, pan, ctx, probe);
-    const completeness = detectCompleteness(source, ctx);
+    const completeness = detectCompletenessCached(source, ctx);
     const hasAdWarning = AD_WARNING_RE.test(source.flag);
     const isExtraFlag = EXTRA_FLAG_RE.test(source.flag);
     return {

@@ -4,6 +4,8 @@ import path from 'node:path';
 
 const OKHTTP_UA = 'okhttp/3.15';
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const REFRESH_FAIL_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const refreshFailCooldown = new Map();
 
 const EMPTY_MODULE_CODE = `
 const empty = null;
@@ -103,14 +105,19 @@ async function fetchRemoteModule(url) {
   const hash = crypto.createHash('md5').update(url).digest('hex');
   const modulesDir = cacheDir ? path.join(cacheDir, 'modules') : '';
   const cachePath = modulesDir ? path.join(modulesDir, `${hash}.js`) : '';
+  let staleCached = null;
 
   if (cachePath && fs.existsSync(cachePath)) {
     try {
       const stat = fs.statSync(cachePath);
-      if (Date.now() - stat.mtimeMs < CACHE_TTL_MS && stat.size > 0) {
+      if (stat.size > 0) {
         const cached = fs.readFileSync(cachePath, 'utf8');
         if (!isInvalidModuleContent(cached)) {
-          return cached;
+          const cooldownUntil = refreshFailCooldown.get(hash) ?? 0;
+          if (Date.now() - stat.mtimeMs < CACHE_TTL_MS || Date.now() < cooldownUntil) {
+            return cached;
+          }
+          staleCached = cached;
         }
       }
     } catch {
@@ -118,31 +125,42 @@ async function fetchRemoteModule(url) {
     }
   }
 
-  const res = await fetch(url, {
-    headers: { 'User-Agent': OKHTTP_UA },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching ${url}`);
-  }
-  const text = await res.text();
-  if (isInvalidModuleContent(text)) {
-    throw new Error(`Invalid module content from ${url}`);
-  }
-
-  if (cachePath) {
-    try {
-      fs.mkdirSync(modulesDir, { recursive: true });
-      const tmp = `${cachePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-      fs.writeFileSync(tmp, text, 'utf8');
-      fs.renameSync(tmp, cachePath);
-    } catch {
-      // ignore cache write failure
+  let lastErr = null;
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': OKHTTP_UA },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(staleCached ? 8_000 : 15_000),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${url}`);
     }
+    const text = await res.text();
+    if (isInvalidModuleContent(text)) {
+      throw new Error(`Invalid module content from ${url}`);
+    }
+
+    if (cachePath) {
+      try {
+        fs.mkdirSync(modulesDir, { recursive: true });
+        const tmp = `${cachePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+        fs.writeFileSync(tmp, text, 'utf8');
+        fs.renameSync(tmp, cachePath);
+      } catch {
+        // ignore cache write failure
+      }
+    }
+    refreshFailCooldown.delete(hash);
+    return text;
+  } catch (err) {
+    lastErr = err;
   }
 
-  return text;
+  if (staleCached !== null) {
+    refreshFailCooldown.set(hash, Date.now() + REFRESH_FAIL_COOLDOWN_MS);
+    return staleCached;
+  }
+  throw lastErr;
 }
 
 function decodeVirtualUrl(virtualUrl) {

@@ -60,6 +60,7 @@ import {
 import {
   getCachedRouteProbe,
   makeRouteProbeKey,
+  setCachedRouteProbe,
   type HlsProbeResult,
 } from '../lib/clientHlsProbe';
 import { EpisodeShelf, TMDBPlaceholderShelf } from '../components/EpisodeShelf';
@@ -83,6 +84,11 @@ import type {
 
 const EMPTY_CANDIDATES: MovieItem[] = [];
 const EMPTY_PROGRESS = { finished: 0, total: 0 };
+const AUTO_PROBE_CLOSED_LIMIT = 8;
+const AUTO_PROBE_OPEN_LIMIT = 24;
+const AUTO_PROBE_POSSIBLE_LIMIT = 6;
+const PICKER_INITIAL_SURE_LIMIT = 36;
+const PICKER_INITIAL_POSSIBLE_LIMIT = 16;
 
 interface RouterState {
   searchItem?: TMDBSearchItem;
@@ -285,6 +291,7 @@ export function TMDBDetailPage() {
 
   // 弹窗状态
   const [showSourcePicker, setShowSourcePicker] = useState(false);
+  const [showAllPickerSources, setShowAllPickerSources] = useState(false);
   const [showKeywordModal, setShowKeywordModal] = useState(false);
   const [keywordDraft, setKeywordDraft] = useState('');
   const [togglingFav, setTogglingFav] = useState(false);
@@ -294,6 +301,10 @@ export function TMDBDetailPage() {
   useBodyScrollLock(showSourcePicker || showKeywordModal);
   useEscapeKey(showSourcePicker, () => setShowSourcePicker(false));
   useEscapeKey(showKeywordModal, () => setShowKeywordModal(false));
+
+  useEffect(() => {
+    if (!showSourcePicker) setShowAllPickerSources(false);
+  }, [showSourcePicker, seasonKey, sourceSortMode]);
 
   // 单集手动对应 & AI 匹配
   const [episodeOverrides, setEpisodeOverrides] = useState<Record<string, string>>({});
@@ -606,6 +617,9 @@ export function TMDBDetailPage() {
   const mergeRouteProbes = useCallback(
     (items: Array<{ siteKey: string; flag: string; url: string; probe: HlsProbeResult }>) => {
       if (items.length === 0) return;
+      for (const item of items) {
+        setCachedRouteProbe(item.siteKey, item.flag, item.url, item.probe);
+      }
       setHlsProbes(prev => {
         let changed = false;
         const next = new Map(prev);
@@ -658,7 +672,8 @@ export function TMDBDetailPage() {
     [mergeRouteProbes],
   );
 
-  // 对全部非网盘候选站点按静态优先级排好队，分批顺序（每批 2 站，不并发轰炸）持续 256KB 实测直到全部测完
+  // 按优先级收敛自动 256KB 实测队列：默认仅测当前片源及前 8 个高优站点，展开切换片源弹窗后再扩测前 24 个（避免百站综艺连续发几十批请求反复重绘）
+  const activeVodSourceId = activeVodSource?.id ?? null;
   const probeSiteTargets = useMemo(() => {
     const out: Array<{
       siteKey: string;
@@ -668,7 +683,7 @@ export function TMDBDetailPage() {
     }> = [];
     const seenSites = new Set<string>();
 
-    const collectSite = (src: ResolvedVodSource, basePriority: number) => {
+    const collectSite = (src: ResolvedVodSource, basePriority: number, orderBonus: number) => {
       if (src.rank.isNonVideo || seenSites.has(src.siteKey)) return;
       const panFlagIdxSet = new Set<number>();
       let hasCompleteNonPan = false;
@@ -690,30 +705,45 @@ export function TMDBDetailPage() {
       const sliced = routes.slice(0, 8);
       if (sliced.length === 0) return;
       seenSites.add(src.siteKey);
+      const isActivePick = activeVodSourceId !== null && src.id === activeVodSourceId;
       const isExplicitPick =
         (selectedSourceId !== null && src.id === selectedSourceId) ||
         (Boolean(preferSiteParam) && src.siteKey === preferSiteParam);
       const pri =
         basePriority +
+        (isActivePick ? 20_000 : 0) +
         (isExplicitPick ? 10_000 : 0) +
         (src.rank.isPinned ? 200 : 0) +
         (hasCompleteNonPan ? 100 : 0) +
+        orderBonus +
         src.rank.healthScore;
       out.push({ siteKey: src.siteKey, siteName: src.siteName, routes: sliced, priority: pri });
     };
 
-    for (const src of sureSources) {
-      collectSite(src, 1_000);
+    if (activeVodSource) {
+      collectSite(activeVodSource, 2_000, 100);
     }
+    sureSources.forEach((src, idx) => {
+      collectSite(src, 1_000, Math.max(0, 60 - idx));
+    });
     if (showSourcePicker) {
-      for (const src of possibleSources) {
-        collectSite(src, 0);
-      }
+      possibleSources.slice(0, AUTO_PROBE_POSSIBLE_LIMIT).forEach((src, idx) => {
+        collectSite(src, 0, Math.max(0, 20 - idx));
+      });
     }
 
     out.sort((a, b) => b.priority - a.priority || a.siteKey.localeCompare(b.siteKey));
-    return out;
-  }, [sureSources, possibleSources, showSourcePicker, selectedSourceId, preferSiteParam]);
+    const maxAutoSites = showSourcePicker ? AUTO_PROBE_OPEN_LIMIT : AUTO_PROBE_CLOSED_LIMIT;
+    return out.slice(0, maxAutoSites);
+  }, [
+    activeVodSource,
+    activeVodSourceId,
+    sureSources,
+    possibleSources,
+    showSourcePicker,
+    selectedSourceId,
+    preferSiteParam,
+  ]);
 
   const probeTargetsKey = useMemo(
     () =>
@@ -827,11 +857,11 @@ export function TMDBDetailPage() {
             });
           }
           if (!cancelled && bi + 1 < batches.length) {
-            await new Promise(resolve => window.setTimeout(resolve, 50));
+            await new Promise(resolve => window.setTimeout(resolve, 120));
           }
         }
       })();
-    }, 180);
+    }, 260);
 
     return () => {
       cancelled = true;
@@ -1934,6 +1964,7 @@ export function TMDBDetailPage() {
               metadata={meta}
               posterUrl={posterUrl}
               schedule={tvSchedule}
+              tmdbGrouping={activeTmdbGrouping}
               activeIndex={
                 activeHistoryMatchesCurrentSource && activeHistory
                   ? activeHistory.episodeIndex
@@ -2022,7 +2053,8 @@ export function TMDBDetailPage() {
         )}
       </div>
 
-      {/* 切换片源弹窗（#9 支持手机端下拉跟手阻尼关闭） */}
+      {/* 切换片源弹窗（#9 支持手机端下拉跟手阻尼关闭；关闭时不构建内部上百个片源节点） */}
+      {showSourcePicker && (
       <SwipeableSheet
         open={showSourcePicker}
         onClose={() => setShowSourcePicker(false)}
@@ -2145,7 +2177,10 @@ export function TMDBDetailPage() {
                     <div>
                       <h3 className="mb-2 text-xs font-medium text-emerald-300">精准匹配</h3>
                       <div className="space-y-2">
-                        {sureSources.map(src => {
+                        {(showAllPickerSources
+                          ? sureSources
+                          : sureSources.slice(0, PICKER_INITIAL_SURE_LIMIT)
+                        ).map(src => {
                           const isCurrent = activeVodSource?.id === src.id;
                           const best = src.rank.bestFlag;
                           return (
@@ -2333,7 +2368,10 @@ export function TMDBDetailPage() {
                     <div>
                       <h3 className="mb-2 text-xs font-medium text-zinc-400">可能相关</h3>
                       <div className="space-y-2">
-                        {possibleSources.map(src => {
+                        {(showAllPickerSources
+                          ? possibleSources
+                          : possibleSources.slice(0, PICKER_INITIAL_POSSIBLE_LIMIT)
+                        ).map(src => {
                           const isCurrent = activeVodSource?.id === src.id;
                           const best = src.rank.bestFlag;
                           return (
@@ -2406,10 +2444,28 @@ export function TMDBDetailPage() {
                       </div>
                     </div>
                   )}
+
+                  {!showAllPickerSources &&
+                    (sureSources.length > PICKER_INITIAL_SURE_LIMIT ||
+                      possibleSources.length > PICKER_INITIAL_POSSIBLE_LIMIT) && (
+                      <div className="flex justify-center pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowAllPickerSources(true)}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.04] px-4 text-xs font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:bg-white/10 hover:text-amber-200 tabular-nums"
+                        >
+                          展开剩余{' '}
+                          {Math.max(0, sureSources.length - PICKER_INITIAL_SURE_LIMIT) +
+                            Math.max(0, possibleSources.length - PICKER_INITIAL_POSSIBLE_LIMIT)}{' '}
+                          个片源（共 {resolvedSources.length} 个）
+                        </button>
+                      </div>
+                    )}
                 </>
               )}
               </div>
       </SwipeableSheet>
+      )}
 
       {/* 换个片名找源弹窗 */}
       {showKeywordModal &&
