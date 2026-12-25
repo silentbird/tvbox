@@ -38,6 +38,39 @@ interface QuarkFileItem {
   size?: number;
   updated_at?: number;
   created_at?: number;
+  share_fid_token?: string;
+  file_type?: number;
+}
+
+const VIDEO_EXT_RE = /\.(mp4|mkv|mov|m4v|ts|webm|flv|avi|rmvb|wmv|mpg|mpeg)$/i;
+const AD_VIDEO_NAME_RE = /(?:扫码|关注|公众号|加群|防失联|广告|推广|免责声明|解压密码)/i;
+
+function formatBytesCompact(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
+  const gb = bytes / (1024 ** 3);
+  if (gb >= 1) return `${gb.toFixed(gb >= 10 ? 1 : 2)}GB`;
+  const mb = bytes / (1024 ** 2);
+  if (mb >= 1) return `${Math.round(mb)}MB`;
+  return '';
+}
+
+export function parseQuarkShareUrl(
+  rawUrl: string,
+  fallbackPasscode?: string,
+): { pwdId: string; passcode?: string } | null {
+  const trimmed = rawUrl.trim();
+  const m = trimmed.match(/pan\.quark\.cn\/s\/([a-zA-Z0-9]+)/i);
+  if (!m?.[1]) return null;
+  let passcode = fallbackPasscode?.trim() || undefined;
+  try {
+    const parsed = new URL(trimmed);
+    const qPwd = parsed.searchParams.get('pwd')?.trim();
+    if (qPwd) passcode = qPwd;
+  } catch {
+    const pm = trimmed.match(/[?&#]pwd=([a-zA-Z0-9]+)/i);
+    if (pm?.[1]) passcode = pm[1];
+  }
+  return { pwdId: m[1], passcode };
 }
 
 function normalizeCompareName(name: string): string {
@@ -925,6 +958,136 @@ class QuarkPanService {
     const { url, format } = await this.fetchDownloadUrl(cookieState, savedFid, preferTranscode);
     console.log(`[quark-pan] 直连解析成功 (${flag}): ${savedFileName || savedFid}`);
     return buildResult(url, format, savedFileName);
+  }
+
+  /**
+   * 递归列出夸克分享链接内的视频文件（最多 2 层子目录），直接产出可供 resolveShareToPlay 播放的剧集列表
+   */
+  async listShareVideos(
+    shareUrl: string,
+    passcode?: string,
+    options?: { maxDepth?: number; maxDirs?: number; maxVideos?: number },
+  ): Promise<{
+    pwdId: string;
+    folderTitle?: string;
+    files: Array<{ name: string; rawName: string; size?: number; playId: string }>;
+  }> {
+    const parsed = parseQuarkShareUrl(shareUrl, passcode);
+    if (!parsed) {
+      throw new Error('无效的夸克分享链接');
+    }
+    const cookieState = this.getActiveCookie();
+    const stoken = await this.fetchFreshStoken(cookieState, parsed.pwdId, parsed.passcode);
+    if (!stoken) {
+      throw new Error('未能获取夸克分享令牌');
+    }
+
+    const maxDepth = options?.maxDepth ?? 2;
+    const maxDirs = options?.maxDirs ?? 8;
+    const maxVideos = options?.maxVideos ?? 160;
+    let visitedDirs = 0;
+    let rootFolderTitle: string | undefined;
+    const collected: Array<{ rawName: string; size?: number; fid: string; shareFidToken: string }> = [];
+
+    const walk = async (pdirFid: string, depth: number) => {
+      if (collected.length >= maxVideos) return;
+      const { data } = await this.quarkFetch<{ data?: { list?: QuarkFileItem[] } }>(
+        '/share/sharepage/detail',
+        cookieState,
+        {
+          query: {
+            pwd_id: parsed.pwdId,
+            stoken,
+            pdir_fid: pdirFid,
+            force: 0,
+            _page: 1,
+            _size: 100,
+            _fetch_banner: 0,
+            _fetch_share: 0,
+            _fetch_total: 1,
+            _sort: 'file_type:asc,file_name:asc',
+          },
+          timeoutMs: 10_000,
+        },
+      );
+      if (data.code && data.code !== 0) {
+        if (depth === 0) {
+          throw new Error(data.message || `读取夸克分享目录失败 (code=${data.code})`);
+        }
+        return;
+      }
+      const list = Array.isArray(data.data?.list) ? data.data!.list! : [];
+      const dirs: QuarkFileItem[] = [];
+      for (const item of list) {
+        const isDir = Boolean(item.dir || item.file_type === 0);
+        const fname = (item.file_name || '').trim();
+        if (!fname || !item.fid) continue;
+        if (isDir) {
+          dirs.push(item);
+        } else if (
+          VIDEO_EXT_RE.test(fname) &&
+          !AD_VIDEO_NAME_RE.test(fname) &&
+          item.share_fid_token
+        ) {
+          // 跳过极小广告视频（<5MB）
+          if (typeof item.size === 'number' && item.size > 0 && item.size < 5 * 1024 * 1024) {
+            continue;
+          }
+          collected.push({
+            rawName: fname,
+            size: item.size,
+            fid: item.fid,
+            shareFidToken: item.share_fid_token,
+          });
+          if (collected.length >= maxVideos) break;
+        }
+      }
+
+      if (depth === 0 && dirs.length === 1 && collected.length === 0) {
+        rootFolderTitle = dirs[0].file_name?.trim() || undefined;
+      }
+
+      if (depth < maxDepth && collected.length < maxVideos) {
+        for (const d of dirs) {
+          if (visitedDirs >= maxDirs || collected.length >= maxVideos) break;
+          if (!d.fid) continue;
+          visitedDirs += 1;
+          await walk(d.fid, depth + 1);
+        }
+      }
+    };
+
+    await walk('0', 0);
+
+    collected.sort((a, b) =>
+      a.rawName.localeCompare(b.rawName, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' }),
+    );
+
+    const files = collected.map(item => {
+      const sizeStr = formatBytesCompact(item.size);
+      const displayName = sizeStr ? `${item.rawName} [${sizeStr}]` : item.rawName;
+      const playId = JSON.stringify({
+        pwd_id: parsed.pwdId,
+        stoken,
+        fid: item.fid,
+        share_fid_token: item.shareFidToken,
+        passcode: parsed.passcode,
+        file_name: item.rawName,
+        flag: '夸克原画',
+      });
+      return {
+        name: displayName,
+        rawName: item.rawName,
+        size: item.size,
+        playId,
+      };
+    });
+
+    return {
+      pwdId: parsed.pwdId,
+      folderTitle: rootFolderTitle,
+      files,
+    };
   }
 }
 

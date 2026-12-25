@@ -864,6 +864,159 @@ class SiteHealthService {
     };
   }
 
+  /**
+   * 识别网盘/盘搜/4K 原盘/美剧外剧优先站点（追当天新剧时最先出片）
+   */
+  isPanOrPriorityExpandSite(
+    site: Pick<SiteBean, 'key' | 'name'>,
+    rec?: Pick<SiteHealthRecord, 'hasPan'>,
+  ): boolean {
+    if (rec?.hasPan) return true;
+    return /盘|搜|网盘|夸克|阿里|uc|百度|迅雷|115|云盘|原盘|4k|美剧|外剧|海外|团长|玩偶|蜡笔|木偶|闪电|虎斑|欧哥|快映|立播|盘库|盘迷|剧透|聚剧/i.test(
+      `${site.name} ${site.key}`,
+    );
+  }
+
+  /**
+   * 为详情页「深度扩搜」临时挑选备选站点池（绝不修改全局 disabledKeys）：
+   * 1) 已启用但处于熔断冷却的站点
+   * 2) 禁用池中历史体检有命中的可用站点（网盘/4K/盘搜优先，含慢速站，过滤非影视杂项）
+   * 3) 禁用池中尚未体检的可执行影视站（上限 80 个，防止拖慢扩搜）
+   */
+  selectDeepExpandSites(
+    allExecutableSearchable: SiteBean[],
+    options?: { excludeKeys?: Set<string>; maxUntested?: number },
+  ): {
+    sites: SiteBean[];
+    backupWorkingCount: number;
+    backupPanCount: number;
+    cooldownCount: number;
+    untestedCount: number;
+  } {
+    const now = Date.now();
+    const prefs = store.getSitePrefs();
+    const disabledSet = new Set(prefs.disabledKeys);
+    const exclude = options?.excludeKeys;
+    const maxUntested = options?.maxUntested ?? 80;
+
+    const cooldownSites: SiteBean[] = [];
+    const backupPanSites: SiteBean[] = [];
+    const backupOtherWorkingSites: SiteBean[] = [];
+    const untestedSites: SiteBean[] = [];
+
+    for (const site of allExecutableSearchable) {
+      if (exclude?.has(site.key)) continue;
+      const rec = this.records.get(site.key);
+      const nonVideo = rec?.isNonVideo ?? isNonVideoSite(site.key, site.name, site.api);
+      if (nonVideo) continue;
+
+      if (!disabledSet.has(site.key)) {
+        if (this.isInCooldown(site.key, now)) {
+          cooldownSites.push(site);
+        }
+        continue;
+      }
+
+      const isUntested =
+        !rec ||
+        (rec.searchAttempts === 0 &&
+          rec.lastProbeAt === null &&
+          rec.detailSamples === 0 &&
+          rec.playAttempts === 0);
+
+      if (isUntested) {
+        untestedSites.push(site);
+        continue;
+      }
+
+      if (rec.searchHits > 0) {
+        if (this.isPanOrPriorityExpandSite(site, rec)) {
+          backupPanSites.push(site);
+        } else {
+          backupOtherWorkingSites.push(site);
+        }
+      }
+    }
+
+    const sortWorking = (list: SiteBean[]) =>
+      list.sort((a, b) => {
+        const ra = this.records.get(a.key);
+        const rb = this.records.get(b.key);
+        const hitsDiff = (rb?.searchHits ?? 0) - (ra?.searchHits ?? 0);
+        if (hitsDiff !== 0) return hitsDiff;
+        const latA = getEffectiveLatencyMs(ra) ?? 99_999;
+        const latB = getEffectiveLatencyMs(rb) ?? 99_999;
+        return latA - latB;
+      });
+
+    sortWorking(backupPanSites);
+    sortWorking(backupOtherWorkingSites);
+    const sortedCooldown = this.sortSitesByHealth(cooldownSites, now);
+    const pickedUntested = untestedSites
+      .sort((a, b) => {
+        const pa = this.isPanOrPriorityExpandSite(a) ? 0 : 1;
+        const pb = this.isPanOrPriorityExpandSite(b) ? 0 : 1;
+        return pa - pb;
+      })
+      .slice(0, maxUntested);
+
+    const combined = [
+      ...backupPanSites,
+      ...sortedCooldown,
+      ...backupOtherWorkingSites,
+      ...pickedUntested,
+    ];
+
+    return {
+      sites: combined,
+      backupWorkingCount: backupPanSites.length + backupOtherWorkingSites.length,
+      backupPanCount: backupPanSites.length,
+      cooldownCount: sortedCooldown.length,
+      untestedCount: pickedUntested.length,
+    };
+  }
+
+  /**
+   * 为多关键词增量补搜挑选网盘/4K/高分核心站点，保证在数秒内完成多词补充
+   */
+  selectMultiKeywordSites(allExecutableSearchable: SiteBean[], maxSites = 55): SiteBean[] {
+    const now = Date.now();
+    const prefs = store.getSitePrefs();
+    const disabledSet = new Set(prefs.disabledKeys);
+    const panEnabled: SiteBean[] = [];
+    const panBackup: SiteBean[] = [];
+    const topEnabled: SiteBean[] = [];
+
+    for (const site of allExecutableSearchable) {
+      const rec = this.records.get(site.key);
+      const nonVideo = rec?.isNonVideo ?? isNonVideoSite(site.key, site.name, site.api);
+      if (nonVideo) continue;
+      const isPan = this.isPanOrPriorityExpandSite(site, rec);
+      if (!disabledSet.has(site.key)) {
+        if (isPan) panEnabled.push(site);
+        else topEnabled.push(site);
+      } else if (isPan && rec && rec.searchHits > 0) {
+        panBackup.push(site);
+      }
+    }
+
+    const combined = [
+      ...this.sortSitesByHealth(panEnabled, now),
+      ...this.sortSitesByHealth(panBackup, now),
+      ...this.sortSitesByHealth(topEnabled, now),
+    ];
+
+    const out: SiteBean[] = [];
+    const seen = new Set<string>();
+    for (const s of combined) {
+      if (seen.has(s.key)) continue;
+      seen.add(s.key);
+      out.push(s);
+      if (out.length >= maxSites) break;
+    }
+    return out;
+  }
+
   getOverviewAndRecords(
     executableSites: SiteBean[],
     disabledKeys: string[],

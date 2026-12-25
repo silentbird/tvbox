@@ -23,6 +23,9 @@ services:
       - JAR_BRIDGE_APK_URL=${JAR_BRIDGE_APK_URL:-}
       # macOS Docker 模式下自动对接宿主机轻量模拟器守护进程（无需修改域名/Tunnel 配置）
       - JAR_BRIDGE_DAEMON_URL=${JAR_BRIDGE_DAEMON_URL:-http://host.docker.internal:19979}
+      # 可选：独立 PanSou 网盘聚合搜索服务地址（启用 pansou profile 时设为 http://pansou:8888）
+      - PANSOU_URL=${PANSOU_URL:-}
+      - PANSOU_TOKEN=${PANSOU_TOKEN:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -70,3 +73,20 @@ services:
     command: tunnel --no-autoupdate --protocol http2 run
     environment:
       - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+
+  # 可选：独立 PanSou 网盘聚合搜索服务（适合追当天刚上线的新剧，直出夸克/百度网盘分享链接）
+  # 启用方式：在 .env 中将 pansou 加入 COMPOSE_PROFILES，并设 PANSOU_URL=http://pansou:8888
+  pansou:
+    image: ${PANSOU_IMAGE:-ghcr.nju.edu.cn/fish2018/pansou:latest}
+    container_name: tvbox-pansou
+    restart: unless-stopped
+    profiles:
+      - pansou
+    mem_limit: ${PANSOU_MEM_LIMIT:-256m}
+    environment:
+      - PORT=8888
+      - CACHE_ENABLED=true
+      - CACHE_PATH=/app/cache
+      - ASYNC_PLUGIN_ENABLED=true
+    volumes:
+      - ./data/pansou-cache:/app/cache

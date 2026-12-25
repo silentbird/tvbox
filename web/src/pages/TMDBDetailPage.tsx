@@ -20,6 +20,7 @@ import {
   RefreshCw,
   Search,
   Smartphone,
+  Sparkles,
   User,
   X,
 } from 'lucide-react';
@@ -37,7 +38,9 @@ import { getTmdbWorkKey, tmdbScanManager } from '../lib/tmdbScanManager';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { buildWatchStatusIndex, lookupWatchFavorite } from '../lib/watchStatus';
 import {
+  buildSmartSearchVariants,
   checkEpisodeMismatch,
+  checkMediaTypeMismatch,
   extractOverflowEpisodeNumber,
   getEffectiveVodName,
   groupEpisodesByTmdb,
@@ -53,6 +56,7 @@ import {
   buildRankContext,
   compareRankedSources,
   evaluateSourceRank,
+  isHardSourceMismatch,
   type RankedFlag,
   type SourceRankMeta,
   type SourceSortMode,
@@ -133,6 +137,11 @@ function formatFlagHint(rf: RankedFlag): string | null {
   if (rf.quality.sizeLabel) {
     parts.push(rf.quality.sizeLabel);
   }
+  if (rf.durationMismatch) {
+    parts.push(rf.durationMismatch.shortLabel);
+  } else if (rf.probe?.ok && rf.probe.durationSec && rf.probe.durationSec >= 60) {
+    parts.push(`${Math.round(rf.probe.durationSec / 60)}分`);
+  }
   if (rf.probeMs !== null) {
     parts.push(`${rf.probeMs}ms`);
   }
@@ -147,6 +156,8 @@ function formatRelativeTime(ts: number | null): string {
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
   return `${Math.floor(diffSec / 86400)} 天前`;
 }
+
+const EMPTY_KEYWORDS: string[] = [];
 
 export function TMDBDetailPage() {
   const { mediaType: rawType = 'tv', id: rawId = '' } = useParams();
@@ -267,26 +278,36 @@ export function TMDBDetailPage() {
     ),
   );
 
+  const { data: expandInfo } = useQuery({
+    queryKey: ['tmdb', 'expand-info'],
+    queryFn: api.getTmdbExpandInfo,
+    staleTime: 60_000,
+  });
+
   const cacheHydrated = scanSnap?.cacheHydrated ?? false;
   const lastSearchDate = scanSnap?.lastSearchDate ?? null;
   const cachedSiteCount = scanSnap?.siteCount ?? 0;
   const allCandidates = scanSnap?.candidates ?? EMPTY_CANDIDATES;
   const hasSearchedSites = scanSnap?.hasSearchedSites ?? false;
   const searchingSites = scanSnap?.searchingSites ?? false;
+  const activeScanMode = scanSnap?.activeScanMode ?? null;
   const searchProgress = scanSnap?.searchProgress ?? EMPTY_PROGRESS;
   const searchTier = scanSnap?.searchTier ?? 'full';
   const remainingSites = scanSnap?.remainingSites ?? 0;
   const skippedCooldownSites = scanSnap?.skippedCooldownSites ?? 0;
   const customSearchQuery = scanSnap?.customKeyword ?? null;
+  const extraMatchedKeywords = scanSnap?.extraMatchedKeywords ?? EMPTY_KEYWORDS;
   const detailCacheVersion = scanSnap?.detailCacheVersion ?? 0;
   const loadingDetails = (scanSnap?.loadingDetailBatches ?? 0) > 0;
   const jarSupplementPhase = scanSnap?.jarPhase ?? 'idle';
   const jarSupplementProgress = scanSnap?.jarProgress ?? EMPTY_PROGRESS;
   const jarSupplementMsg = scanSnap?.jarMsg ?? null;
+  const expandMsg = scanSnap?.expandMsg ?? null;
 
   // 选中的片源与线路（selectedFlagIdx 为 null 时自动取排序最佳线路）
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
   const [selectedFlagIdx, setSelectedFlagIdx] = useState<number | null>(null);
+  const [selectionOrigin, setSelectionOrigin] = useState<'manual' | 'restored' | null>(null);
   const [sourceSortMode, setSourceSortMode] = useState<SourceSortMode>('balanced');
 
   // 弹窗状态
@@ -346,11 +367,13 @@ export function TMDBDetailPage() {
     if (state.preferSource) {
       setSelectedSourceId(`${state.preferSource.siteKey}|${state.preferSource.info.vod_id}`);
       setSelectedFlagIdx(null);
+      setSelectionOrigin('manual');
       return;
     }
     if (preferSiteParam && preferVodParam) {
       setSelectedSourceId(`${preferSiteParam}|${preferVodParam}`);
       setSelectedFlagIdx(null);
+      setSelectionOrigin('manual');
       return;
     }
     const savedSel = workKey
@@ -359,15 +382,18 @@ export function TMDBDetailPage() {
     if (savedSel) {
       setSelectedSourceId(savedSel.sourceId);
       setSelectedFlagIdx(savedSel.flagIdx);
+      setSelectionOrigin('restored');
     } else if (
       tmdbHistory &&
       (mediaType === 'movie' || !tmdbHistory.tmdbSeason || tmdbHistory.tmdbSeason === season)
     ) {
       setSelectedSourceId(`${tmdbHistory.siteKey}|${tmdbHistory.vodId}`);
       setSelectedFlagIdx(tmdbHistory.sourceIndex);
+      setSelectionOrigin('restored');
     } else {
       setSelectedSourceId(null);
       setSelectedFlagIdx(null);
+      setSelectionOrigin(null);
     }
   }, [workKey, seasonKey, cacheHydrated, preferSiteParam, preferVodParam, state.preferSource, tmdbHistory, mediaType, season]);
 
@@ -388,6 +414,7 @@ export function TMDBDetailPage() {
         ...(meta.alternativeTitles ?? []),
         !isGenericSeasonName ? currentSeasonName : undefined,
         customKw,
+        ...extraMatchedKeywords,
       ];
       const seen = new Set<string>();
       const out: string[] = [];
@@ -401,7 +428,7 @@ export function TMDBDetailPage() {
       }
       return out;
     },
-    [meta, season],
+    [meta, season, extraMatchedKeywords],
   );
 
   const matchTarget = useMemo<SourceMatchTarget | null>(() => {
@@ -414,11 +441,17 @@ export function TMDBDetailPage() {
       season: meta.mediaType === 'tv' ? season : null,
       year: yearNum && Number.isFinite(yearNum) ? yearNum : null,
       episodeCount: meta.episodeCount ?? (meta.episodes.length > 0 ? meta.episodes.length : null),
+      episodeNames: meta.episodes.map(e => e.name).filter((n): n is string => Boolean(n)),
       customKeyword: customSearchQuery?.trim() || undefined,
     };
   }, [meta, season, customSearchQuery, buildMatchTitles]);
 
   const activeKeyword = customSearchQuery ?? meta?.title ?? state.searchItem?.title ?? '';
+
+  const smartSearchVariants = useMemo(
+    () => buildSmartSearchVariants(meta ?? null, season, activeKeyword),
+    [meta, season, activeKeyword],
+  );
 
   // 同步当前季、TMDB 元数据与匹配目标到后台管理器（切季会自动补拉该季详情并缓存，且不中断正在进行的检索）
   useEffect(() => {
@@ -522,9 +555,18 @@ export function TMDBDetailPage() {
 
       const maxEp = Math.max(0, ...cached.info.sources.map(s => s.episodes.length));
       const mismatch = checkEpisodeMismatch(maxEp, matchTarget);
+      const mediaTypeMismatch = checkMediaTypeMismatch(cached.info, matchTarget);
+      const durReason = rank.durationMismatchReason;
+      const effectiveMediaMismatch =
+        mediaTypeMismatch === '疑似电影版' && durReason?.startsWith('疑似电影版')
+          ? null
+          : mediaTypeMismatch;
       const reasons = [
         detailMatch.reason,
         mismatch,
+        effectiveMediaMismatch,
+        durReason,
+        rank.isExtraOnly ? '仅预告/花絮' : null,
         rank.isNonVideo ? '非影视站点' : null,
         rank.isShortDramaMismatch ? '短剧/漫剧站点' : null,
       ].filter((r): r is string => Boolean(r));
@@ -567,11 +609,15 @@ export function TMDBDetailPage() {
 
   const isFindingSources = !cacheHydrated || searchingSites || loadingDetails;
 
-  // 自动选用最佳片源（跳过非影视站点，优先取排序最佳线路）
+  // 自动选用最佳片源（跳过非影视站点与年份/时长/形态明确错版源，优先取排序最佳线路）
   const cachedSource = useMemo(() => {
     if (selectedSourceId) {
       const hit = resolvedSources.find(s => s.id === selectedSourceId);
-      if (hit) return hit;
+      if (hit) {
+        if (selectionOrigin === 'manual' || !isHardSourceMismatch(hit.match.reason, hit.rank)) {
+          return hit;
+        }
+      }
     }
     if (preferSiteParam) {
       const bySite = resolvedSources.find(s => s.siteKey === preferSiteParam);
@@ -579,10 +625,20 @@ export function TMDBDetailPage() {
     }
     if (sureSources.length > 0) return sureSources[0];
     if (!isFindingSources && resolvedSources.length > 0) {
-      return resolvedSources.find(s => !s.rank.isNonVideo) ?? resolvedSources[0];
+      const safeFallback = resolvedSources.find(
+        s => !isHardSourceMismatch(s.match.reason, s.rank),
+      );
+      return safeFallback ?? null;
     }
     return null;
-  }, [selectedSourceId, preferSiteParam, resolvedSources, sureSources, isFindingSources]);
+  }, [
+    selectedSourceId,
+    selectionOrigin,
+    preferSiteParam,
+    resolvedSources,
+    sureSources,
+    isFindingSources,
+  ]);
 
   // 综艺的片源快照可能比 TMDB 少最新的特别篇，与播放页共用当前站点的实时详情。
   const siteKey = cachedSource?.siteKey;
@@ -880,6 +936,7 @@ export function TMDBDetailPage() {
   const handlePickSource = (sourceId: string, flagIdx: number) => {
     setSelectedSourceId(sourceId);
     setSelectedFlagIdx(flagIdx);
+    setSelectionOrigin('manual');
     setShowSourcePicker(false);
     if (workKey) {
       tmdbScanManager.persistSelection(workKey, seasonKey, { sourceId, flagIdx });
@@ -896,6 +953,7 @@ export function TMDBDetailPage() {
     const nextTitles = buildMatchTitles(nextCustom);
     setSelectedSourceId(null);
     setSelectedFlagIdx(null);
+    setSelectionOrigin(null);
     tmdbScanManager.startFullScan({
       mediaType,
       tmdbId,
@@ -910,6 +968,46 @@ export function TMDBDetailPage() {
       },
       meta,
       reset: true,
+    });
+  };
+
+  // 深度扩搜：临时解锁禁用池可用站/网盘站/慢速站/熔断站 + 多词变体 + 第2页补漏 + PanSou 聚合（增量合并）
+  const triggerDeepExpand = () => {
+    if (!matchTarget || !activeKeyword) return;
+    const extraKeywords = smartSearchVariants.slice(0, 3);
+    const nextTitles = buildMatchTitles(customSearchQuery);
+    tmdbScanManager.startDeepExpand({
+      mediaType,
+      tmdbId,
+      season,
+      title: meta?.title || state.searchItem?.title || activeKeyword,
+      keyword: activeKeyword,
+      extraKeywords,
+      matchTarget: {
+        ...matchTarget,
+        titles: nextTitles.length > 0 ? nextTitles : matchTarget.titles,
+      },
+      meta,
+    });
+  };
+
+  // 多关键词增量补搜：保留现有候选与缓存，使用新关键词补充搜索
+  const triggerSupplementKeyword = (kw: string) => {
+    const trimmed = kw.trim();
+    if (!trimmed || !matchTarget) return;
+    const nextTitles = Array.from(new Set([...buildMatchTitles(customSearchQuery), trimmed]));
+    tmdbScanManager.startSupplementScan({
+      mediaType,
+      tmdbId,
+      season,
+      title: meta?.title || state.searchItem?.title || trimmed,
+      keyword: trimmed,
+      matchTarget: {
+        ...matchTarget,
+        titles: nextTitles,
+        customKeyword: trimmed,
+      },
+      meta,
     });
   };
 
@@ -1180,12 +1278,16 @@ export function TMDBDetailPage() {
     }
   };
 
-  const handleCustomKeywordSearch = (e: FormEvent) => {
+  const handleCustomKeywordSearch = (e: FormEvent, mode: 'supplement' | 'reset' = 'supplement') => {
     e.preventDefault();
     const trimmed = keywordDraft.trim();
     if (!trimmed) return;
     setShowKeywordModal(false);
-    triggerFullRescan(trimmed);
+    if (mode === 'supplement' && allCandidates.length > 0) {
+      triggerSupplementKeyword(trimmed);
+    } else {
+      triggerFullRescan(trimmed);
+    }
   };
 
   const handleJarSupplementSearch = async () => {
@@ -1790,6 +1892,7 @@ export function TMDBDetailPage() {
                       const hint = formatFlagHint(rf);
                       const isBestProbed =
                         !rf.isDead &&
+                        !rf.durationMismatch &&
                         activeVodSource.rank.totalNonPanCount > 1 &&
                         activeVodSource.rank.probedCount > 0 &&
                         activeVodSource.rank.bestFlag?.flagIdx === rf.flagIdx;
@@ -1803,9 +1906,11 @@ export function TMDBDetailPage() {
                               ? 'bg-amber-400 text-zinc-950'
                               : rf.isDead
                                 ? 'bg-rose-500/10 text-rose-300/70 line-through hover:bg-rose-500/20'
-                                : isBestProbed
-                                  ? 'bg-emerald-500/15 text-emerald-200 ring-1 ring-emerald-400/30 hover:bg-emerald-500/25'
-                                  : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12 hover:text-white'
+                                : rf.durationMismatch
+                                  ? 'bg-rose-500/12 text-rose-200/85 ring-1 ring-rose-400/25 hover:bg-rose-500/22'
+                                  : isBestProbed
+                                    ? 'bg-emerald-500/15 text-emerald-200 ring-1 ring-emerald-400/30 hover:bg-emerald-500/25'
+                                    : 'bg-white/[0.06] text-zinc-300 hover:bg-white/12 hover:text-white'
                           }`}
                         >
                           {isBestProbed && rf.flagIdx !== effectiveFlagIdx ? '最优 ' : ''}
@@ -1834,7 +1939,17 @@ export function TMDBDetailPage() {
                     : jarSupplementPhase === 'searching'
                       ? `JAR 补搜 ${jarSupplementProgress.finished}/${jarSupplementProgress.total || '…'}`
                       : searchingSites
-                        ? `${searchTier === 'curated' ? '精选检索' : searchTier === 'rest' ? '扩展检索' : '检索站点'} ${searchProgress.finished}/${searchProgress.total || '…'}`
+                        ? `${
+                            activeScanMode === 'deep'
+                              ? '深度扩搜'
+                              : activeScanMode === 'supplement'
+                                ? '增量补搜'
+                                : searchTier === 'curated'
+                                  ? '精选检索'
+                                  : searchTier === 'rest'
+                                    ? '扩展检索'
+                                    : '检索站点'
+                          } ${searchProgress.finished}/${searchProgress.total || '…'}`
                         : '加载线路中…'}
                 </span>
               ) : (
@@ -1862,6 +1977,24 @@ export function TMDBDetailPage() {
                       继续搜剩余 {remainingSites} 站
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => triggerDeepExpand()}
+                    title={
+                      expandInfo
+                        ? `临时扩搜 ${expandInfo.backupWorkingCount} 个备选可用站（含 ${expandInfo.backupPanCount} 个4K/网盘站）、${expandInfo.cooldownCount} 个熔断站、${expandInfo.untestedCount} 个未测站${expandInfo.panSouEnabled ? ' + PanSou 网盘聚合' : ''} + 多词变体与第2页补漏（不修改全局禁用设置）`
+                        : '临时扩搜备选/网盘/熔断站 + 多词变体 + 第2页补漏（不修改全局禁用设置）'
+                    }
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 text-xs font-medium text-sky-200 transition-colors hover:bg-sky-500/22 tabular-nums"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-sky-300" strokeWidth={1.75} />
+                    深度扩搜
+                    {expandInfo && expandInfo.totalExpandable > 0 ? (
+                      <span className="text-[10px] text-sky-300/80">
+                        +{expandInfo.totalExpandable}
+                      </span>
+                    ) : null}
+                  </button>
                   {jarBridgeStatus?.enabled && (
                     <button
                       type="button"
@@ -1900,6 +2033,26 @@ export function TMDBDetailPage() {
             </div>
           </div>
 
+          {expandMsg && (
+            <div
+              className={`mb-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                expandMsg.type === 'ok'
+                  ? 'border-sky-400/25 bg-sky-500/10 text-sky-200'
+                  : 'border-rose-400/30 bg-rose-500/10 text-rose-200'
+              }`}
+            >
+              <span>{expandMsg.text}</span>
+              <button
+                type="button"
+                onClick={() => workKey && tmdbScanManager.clearExpandMsg(workKey)}
+                className="rounded p-0.5 text-current/70 hover:text-current"
+                aria-label="关闭提示"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {jarSupplementMsg && (
             <div
               className={`mb-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
@@ -1925,20 +2078,44 @@ export function TMDBDetailPage() {
               {!isFindingSources && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.03] px-4 py-3 text-xs text-zinc-300">
                   <span>
-                    未在已配置站点找到「{meta.title}
-                    {meta.mediaType === 'tv' && meta.seasons.length > 1 ? ` 第 ${season} 季` : ''}
-                    」的精准资源，可换个片名再搜或查看原始站点结果。
+                    {possibleSources.length > 0
+                      ? `未在已配置站点找到「${meta.title}${
+                          meta.mediaType === 'tv' && meta.seasons.length > 1 ? ` 第 ${season} 季` : ''
+                        }」的精准资源（已排除 ${possibleSources.length} 个年份/时长或版本不符的候选，可点「切换片源」查看）。`
+                      : `未在已配置站点找到「${meta.title}${
+                          meta.mediaType === 'tv' && meta.seasons.length > 1 ? ` 第 ${season} 季` : ''
+                        }」的精准资源，可换个片名再搜或查看原始站点结果。`}
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => triggerDeepExpand()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 px-3 py-1.5 font-medium text-sky-200 ring-1 ring-sky-400/35 hover:bg-sky-500/30"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      一键深度扩搜
+                      {expandInfo && expandInfo.totalExpandable > 0
+                        ? ` (+${expandInfo.totalExpandable} 站/多词)`
+                        : ''}
+                    </button>
+                    {possibleSources.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowSourcePicker(true)}
+                        className="rounded-lg bg-white/10 px-3 py-1.5 text-white hover:bg-white/15"
+                      >
+                        查看可能相关 ({possibleSources.length})
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
-                        setKeywordDraft(meta.title);
+                        setKeywordDraft(smartSearchVariants[0] || meta.title);
                         setShowKeywordModal(true);
                       }}
                       className="rounded-lg bg-white/10 px-3 py-1.5 text-white hover:bg-white/15"
                     >
-                      换个片名搜索
+                      多词增量补搜
                     </button>
                     <button
                       type="button"
@@ -2099,6 +2276,17 @@ export function TMDBDetailPage() {
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {!isFindingSources && (
+                    <button
+                      type="button"
+                      onClick={() => triggerDeepExpand()}
+                      title="临时扩搜备选/网盘/熔断站 + 多词变体 + 第2页补漏（保留已有片源）"
+                      className="inline-flex h-9 items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 text-xs font-medium text-sky-200 hover:bg-sky-500/22 sm:h-8 tabular-nums"
+                    >
+                      <Sparkles className="h-3 w-3 text-sky-300" />
+                      深度扩搜
+                    </button>
+                  )}
                   {!isFindingSources && remainingSites > 0 && (
                     <button
                       type="button"
@@ -2496,9 +2684,9 @@ export function TMDBDetailPage() {
               <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-medium text-white">换个片名搜索片源</h2>
+                  <h2 className="text-base font-medium text-white">多词补搜 / 换个片名</h2>
                   <p className="mt-1 text-xs text-zinc-400">
-                    用别名、原名或更短的关键词在所有已配置站点重新匹配
+                    支持保留现有结果增量补搜（推荐用于去标点、英文原名、年份/季数），或清空重搜
                   </p>
                 </div>
                 <button
@@ -2516,21 +2704,51 @@ export function TMDBDetailPage() {
                 autoFocus={!isMobileDevice()}
                 value={keywordDraft}
                 onChange={e => setKeywordDraft(e.target.value)}
+                placeholder="输入去标点片名、英文原名或年份…"
                 className="mt-4 h-11 w-full rounded-lg border border-white/10 bg-black/30 px-3 text-base text-white focus:border-amber-400/60 focus:outline-none sm:h-10 sm:text-sm"
               />
-              <div className="mt-4 flex justify-end gap-2">
+              {smartSearchVariants.length > 0 && (
+                <div className="mt-3">
+                  <p className="mb-1.5 text-[11px] text-zinc-400">推荐扩展词（点击即可增量补搜）</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {smartSearchVariants.map(variant => (
+                      <button
+                        key={variant}
+                        type="button"
+                        onClick={() => {
+                          setShowKeywordModal(false);
+                          triggerSupplementKeyword(variant);
+                        }}
+                        className="rounded-lg border border-sky-400/25 bg-sky-500/10 px-2.5 py-1 text-xs text-sky-200 transition hover:border-sky-400/50 hover:bg-sky-500/20"
+                      >
+                        + {variant}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="mt-4 flex flex-wrap justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setShowKeywordModal(false)}
-                  className="h-10 rounded-lg border border-white/10 px-4 text-xs text-zinc-300 hover:bg-white/10 sm:h-9"
+                  className="h-10 rounded-lg border border-white/10 px-3.5 text-xs text-zinc-300 hover:bg-white/10 sm:h-9"
                 >
                   取消
                 </button>
+                {allCandidates.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={e => handleCustomKeywordSearch(e, 'reset')}
+                    className="h-10 rounded-lg border border-white/12 bg-white/[0.05] px-3.5 text-xs text-zinc-200 hover:bg-white/10 sm:h-9"
+                  >
+                    清空重搜
+                  </button>
+                )}
                 <button
                   type="submit"
                   className="h-10 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300 sm:h-9"
                 >
-                  重新查找
+                  {allCandidates.length > 0 ? '增量补搜（保留现有）' : '开始查找'}
                 </button>
               </div>
             </form>

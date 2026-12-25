@@ -765,6 +765,24 @@ export interface SiteScopeCounts {
   jarReady: boolean;
 }
 
+export interface PanSouSettings {
+  enabled: boolean;
+  baseUrl: string;
+  token: string;
+  username: string;
+  password: string;
+  cloudTypes: string[];
+}
+
+export interface ExpandScanInfo {
+  backupWorkingCount: number;
+  backupPanCount: number;
+  cooldownCount: number;
+  untestedCount: number;
+  panSouEnabled: boolean;
+  totalExpandable: number;
+}
+
 export type SiteCleanAction =
   | 'disable_failed'
   | 'disable_slow'

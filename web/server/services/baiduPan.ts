@@ -41,6 +41,44 @@ interface BaiduListItem {
   server_mtime?: number;
 }
 
+const VIDEO_EXT_RE = /\.(mp4|mkv|mov|m4v|ts|webm|flv|avi|rmvb|wmv|mpg|mpeg)$/i;
+const AD_VIDEO_NAME_RE = /(?:扫码|关注|公众号|加群|防失联|广告|推广|免责声明|解压密码)/i;
+
+function formatBytesCompact(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
+  const gb = bytes / (1024 ** 3);
+  if (gb >= 1) return `${gb.toFixed(gb >= 10 ? 1 : 2)}GB`;
+  const mb = bytes / (1024 ** 2);
+  if (mb >= 1) return `${Math.round(mb)}MB`;
+  return '';
+}
+
+export function parseBaiduShareUrl(
+  rawUrl: string,
+  fallbackPwd?: string,
+): { surl: string; pwd?: string } | null {
+  const trimmed = rawUrl.trim();
+  let surl = '';
+  const m = trimmed.match(/pan\.baidu\.com\/s\/([a-zA-Z0-9_-]+)/i);
+  if (m?.[1]) {
+    surl = m[1];
+  } else {
+    const sm = trimmed.match(/[?&]surl=([a-zA-Z0-9_-]+)/i);
+    if (sm?.[1]) surl = sm[1];
+  }
+  if (!surl) return null;
+  let pwd = fallbackPwd?.trim() || undefined;
+  try {
+    const parsed = new URL(trimmed);
+    const qPwd = parsed.searchParams.get('pwd')?.trim();
+    if (qPwd) pwd = qPwd;
+  } catch {
+    const pm = trimmed.match(/[?&#]pwd=([a-zA-Z0-9]+)/i);
+    if (pm?.[1]) pwd = pm[1];
+  }
+  return { surl, pwd };
+}
+
 function safeDecode(text: string): string {
   try {
     return decodeURIComponent(text);
@@ -791,6 +829,169 @@ class BaiduPanService {
     const { url, headers } = await this.locateDownloadUrl(cookie, remotePath, savedFsId);
     console.log(`[baidu-pan] 直连解析成功 (${flag}): ${path.posix.basename(remotePath)}`);
     return buildResult(url, headers, remotePath);
+  }
+
+  /**
+   * 递归列出百度网盘分享链接内的视频文件（最多 2 层子目录），产出可供 resolveShareToPlay 播放的剧集列表
+   */
+  async listShareVideos(
+    shareUrl: string,
+    pwd?: string,
+    options?: { maxDepth?: number; maxDirs?: number; maxVideos?: number },
+  ): Promise<{
+    surl: string;
+    folderTitle?: string;
+    files: Array<{ name: string; rawName: string; size?: number; playId: string }>;
+  }> {
+    const parsed = parseBaiduShareUrl(shareUrl, pwd);
+    if (!parsed) {
+      throw new Error('无效的百度网盘分享链接');
+    }
+    const cookie = this.readCookie();
+    const shortSurl = parsed.surl.startsWith('1') ? parsed.surl.slice(1) : parsed.surl;
+    let randsk = '';
+    if (parsed.pwd) {
+      randsk = (await this.verifySharePwd(cookie, parsed.surl, parsed.pwd)) ?? '';
+    }
+
+    const reqCookie = [cookie, randsk ? `BDCLND=${encodeURIComponent(randsk)}` : '']
+      .filter(Boolean)
+      .join('; ');
+
+    const maxDepth = options?.maxDepth ?? 2;
+    const maxDirs = options?.maxDirs ?? 8;
+    const maxVideos = options?.maxVideos ?? 160;
+    let visitedDirs = 0;
+    let rootFolderTitle: string | undefined;
+    let uk = '';
+    let shareId = '';
+    const collected: Array<{ rawName: string; path: string; size?: number; fsId: string }> = [];
+
+    const fetchWxList = async (dirPath?: string) => {
+      const params = new URLSearchParams({
+        channel: 'weixin',
+        version: '2.2.2',
+        clienttype: '25',
+        web: '1',
+        shorturl: shortSurl,
+        page: '1',
+        num: '100',
+        order: 'name',
+        root: dirPath ? '0' : '1',
+      });
+      if (dirPath) params.set('dir', dirPath);
+      if (parsed.pwd) params.set('pwd', parsed.pwd);
+
+      const res = await fetch(`https://pan.baidu.com/share/wxlist?${params.toString()}`, {
+        method: 'POST',
+        headers: {
+          Cookie: reqCookie,
+          'User-Agent': 'netdisk',
+          Referer: 'https://pan.baidu.com/disk/home',
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      return (await res.json()) as {
+        errno?: number;
+        data?: {
+          uk?: number | string;
+          shareid?: number | string;
+          seckey?: string;
+          list?: Array<{
+            fs_id?: number | string;
+            server_filename?: string;
+            path?: string;
+            size?: number | string;
+            isdir?: number | string;
+          }>;
+        };
+      };
+    };
+
+    const walk = async (dirPath: string | undefined, depth: number) => {
+      if (collected.length >= maxVideos) return;
+      const res = await fetchWxList(dirPath);
+      if (res.errno !== 0 || !res.data) {
+        if (depth === 0) {
+          throw new Error(`读取百度分享目录失败 (errno=${res.errno ?? 'unknown'})`);
+        }
+        return;
+      }
+      if (!uk && res.data.uk != null) uk = String(res.data.uk);
+      if (!shareId && res.data.shareid != null) shareId = String(res.data.shareid);
+      if (!randsk && res.data.seckey) randsk = String(res.data.seckey);
+
+      const list = Array.isArray(res.data.list) ? res.data.list : [];
+      const dirs: Array<{ name: string; path: string }> = [];
+      for (const item of list) {
+        const fname = (item.server_filename || '').trim();
+        const fpath = (item.path || '').trim();
+        const isDir = Number(item.isdir ?? 0) === 1;
+        if (!fname || !fpath) continue;
+        if (isDir) {
+          dirs.push({ name: fname, path: fpath });
+        } else if (VIDEO_EXT_RE.test(fname) && !AD_VIDEO_NAME_RE.test(fname) && item.fs_id != null) {
+          const sizeNum = Number(item.size ?? 0);
+          if (Number.isFinite(sizeNum) && sizeNum > 0 && sizeNum < 5 * 1024 * 1024) {
+            continue;
+          }
+          collected.push({
+            rawName: fname,
+            path: fpath,
+            size: Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : undefined,
+            fsId: String(item.fs_id),
+          });
+          if (collected.length >= maxVideos) break;
+        }
+      }
+
+      if (depth === 0 && dirs.length === 1 && collected.length === 0) {
+        rootFolderTitle = dirs[0].name;
+      }
+
+      if (depth < maxDepth && collected.length < maxVideos) {
+        for (const d of dirs) {
+          if (visitedDirs >= maxDirs || collected.length >= maxVideos) break;
+          visitedDirs += 1;
+          await walk(d.path, depth + 1);
+        }
+      }
+    };
+
+    await walk(undefined, 0);
+
+    collected.sort((a, b) =>
+      a.rawName.localeCompare(b.rawName, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' }),
+    );
+
+    const files = collected.map(item => {
+      const sizeStr = formatBytesCompact(item.size);
+      const displayName = sizeStr ? `${item.rawName} [${sizeStr}]` : item.rawName;
+      const playId = JSON.stringify({
+        share_id: shareId,
+        uk,
+        surl: parsed.surl,
+        fs_id: item.fsId,
+        seKey: randsk || undefined,
+        pwd: parsed.pwd,
+        path: item.path,
+        server_filename: item.rawName,
+        size: item.size,
+        flag: '百度原画',
+      });
+      return {
+        name: displayName,
+        rawName: item.rawName,
+        size: item.size,
+        playId,
+      };
+    });
+
+    return {
+      surl: parsed.surl,
+      folderTitle: rootFolderTitle,
+      files,
+    };
   }
 }
 

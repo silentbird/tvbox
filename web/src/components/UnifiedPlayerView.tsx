@@ -7,6 +7,7 @@ import { loadHls, loadMpegts } from '../lib/loadMediaEngines';
 import {
   Activity,
   ArrowLeft,
+  FastForward,
   Loader2,
   Maximize,
   MessageSquareText,
@@ -16,10 +17,13 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  Rewind,
   RotateCcw,
   RotateCw,
   SkipForward,
+  Sun,
   Tv,
+  Volume1,
   Volume2,
   VolumeX,
   X,
@@ -30,6 +34,12 @@ import { isMobileDevice } from '../lib/mobile';
 import {
   getDesktopMiniWindow,
   getEmbeddedNativePlayer,
+  getNativeSystemBrightness,
+  getNativeSystemVolume,
+  hasNativeSystemBrightness,
+  hasNativeSystemVolume,
+  setNativeSystemBrightness,
+  setNativeSystemVolume,
   type EmbeddedNativePlayerBounds,
 } from '../lib/nativeShellBridge';
 import { formatDuration } from '../lib/player';
@@ -836,6 +846,11 @@ export function UnifiedPlayerView({
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [volume, setVolume] = useState(0.9);
   const [muted, setMuted] = useState(false);
+  const [brightness, setBrightness] = useState(1);
+  const brightnessRef = useRef(1);
+  brightnessRef.current = brightness;
+  const nativeHardwareBrightnessRef = useRef(0.6);
+  const nativeHardwareVolumeRef = useRef(0.6);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [fitMode, setFitMode] = useState<VideoFitMode>('contain');
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -843,6 +858,18 @@ export function UnifiedPlayerView({
   const [hoverTime, setHoverTime] = useState<{ ratio: number; sec: number } | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [gestureSeek, setGestureSeek] = useState<{ targetSec: number; deltaSec: number } | null>(null);
+  const [gestureAdjust, setGestureAdjust] = useState<{
+    kind: 'brightness' | 'volume';
+    value: number;
+    hint?: string;
+  } | null>(null);
+  const gestureAdjustTimerRef = useRef<number | null>(null);
+  const [doubleTapFeedback, setDoubleTapFeedback] = useState<{
+    dir: 'back' | 'fwd';
+    totalSec: number;
+    seq: number;
+  } | null>(null);
+  const doubleTapFeedbackTimerRef = useRef<number | null>(null);
   const [portraitSwipeHint, setPortraitSwipeHint] = useState<{
     dir: 'next' | 'prev';
     dy: number;
@@ -890,11 +917,16 @@ export function UnifiedPlayerView({
     startAt: number;
     lastDy: number;
     startTimeSec: number;
-    mode: 'none' | 'pending' | 'seek' | 'vswipe' | 'longpress';
+    startBrightness: number;
+    startVolume: number;
+    mode: 'none' | 'pending' | 'seek' | 'vswipe' | 'brightness' | 'volume' | 'longpress';
     longPressTimer: number | null;
     savedRate: number;
     lastTapAt: number;
     lastTapZone: 'left' | 'center' | 'right' | null;
+    comboDir: 'back' | 'fwd' | null;
+    comboTotalSec: number;
+    comboExpiresAt: number;
     singleTapTimer: number | null;
     targetSec: number;
     lastTouchAt: number;
@@ -907,11 +939,16 @@ export function UnifiedPlayerView({
     startAt: 0,
     lastDy: 0,
     startTimeSec: 0,
+    startBrightness: 1,
+    startVolume: 0.9,
     mode: 'none',
     longPressTimer: null,
     savedRate: 1,
     lastTapAt: 0,
     lastTapZone: null,
+    comboDir: null,
+    comboTotalSec: 0,
+    comboExpiresAt: 0,
     singleTapTimer: null,
     targetSec: 0,
     lastTouchAt: 0,
@@ -3370,6 +3407,10 @@ export function UnifiedPlayerView({
       const g = touchGestureRef.current;
       if (g.longPressTimer !== null) window.clearTimeout(g.longPressTimer);
       if (g.singleTapTimer !== null) window.clearTimeout(g.singleTapTimer);
+      if (gestureAdjustTimerRef.current !== null) window.clearTimeout(gestureAdjustTimerRef.current);
+      if (doubleTapFeedbackTimerRef.current !== null) {
+        window.clearTimeout(doubleTapFeedbackTimerRef.current);
+      }
       g.cleanupWindowListeners?.();
       g.cleanupWindowListeners = null;
       scrubCleanupRef.current?.();
@@ -3399,9 +3440,30 @@ export function UnifiedPlayerView({
     if (prevMode === 'vswipe') {
       setPortraitSwipeHint(null);
     }
+    if (prevMode === 'brightness' || prevMode === 'volume') {
+      setGestureAdjust(null);
+    }
   }, [applyRate]);
 
-  // 触控舞台手势：轻触显隐控制栏（不误暂停）、双击左右±10s/中间播停、长按2x倍速、左右滑寻址
+  const showDoubleTapRipple = useCallback((dir: 'back' | 'fwd', totalSec: number) => {
+    setDoubleTapFeedback(prev => ({
+      dir,
+      totalSec,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+    if (doubleTapFeedbackTimerRef.current !== null) {
+      window.clearTimeout(doubleTapFeedbackTimerRef.current);
+    }
+    doubleTapFeedbackTimerRef.current = window.setTimeout(() => {
+      setDoubleTapFeedback(null);
+      doubleTapFeedbackTimerRef.current = null;
+    }, 650);
+  }, []);
+
+  // 触控舞台手势：
+  // - 左侧上下滑动调节亮度，右侧上下滑动调节音量（竖屏短剧模式保留中部上下滑切集）
+  // - 左右滑动寻址、长按 2x 倍速
+  // - 双击左侧快退 10s / 双击右侧快进 10s（支持连续点击累加）/ 双击中间播停 / 单击显隐控制栏
   // 避开在 <video> 上调用 setPointerCapture，改用 window 级监听以兼容 iOS WKWebView / Safari
   const handleStagePointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
@@ -3427,7 +3489,62 @@ export function UnifiedPlayerView({
       g.lastDy = 0;
       g.startTimeSec = currentTimeRef.current;
       g.targetSec = currentTimeRef.current;
+      const useNativeB = hasNativeSystemBrightness();
+      const useNativeV = hasNativeSystemVolume();
+      g.startBrightness = useNativeB ? nativeHardwareBrightnessRef.current : brightnessRef.current;
+      g.startVolume = useNativeV
+        ? nativeHardwareVolumeRef.current
+        : mutedRef.current
+          ? 0
+          : volumeRef.current;
+      if (useNativeB) {
+        void getNativeSystemBrightness().then(val => {
+          if (val !== null) {
+            nativeHardwareBrightnessRef.current = val;
+            if (g.pointerId === e.pointerId && g.mode === 'pending') {
+              g.startBrightness = val;
+            }
+          }
+        });
+      }
+      if (useNativeV) {
+        void getNativeSystemVolume().then(val => {
+          if (val !== null) {
+            nativeHardwareVolumeRef.current = val;
+            if (g.pointerId === e.pointerId && g.mode === 'pending') {
+              g.startVolume = val;
+            }
+          }
+        });
+      }
       g.mode = 'pending';
+
+      const getStageMetrics = (clientX: number, clientY: number) => {
+        const rect = stageRef.current?.getBoundingClientRect();
+        const rot = simRotationDegRef.current;
+        let relX = 0.5;
+        let visualW = rect?.width || stageRef.current?.clientWidth || 360;
+        let visualH = rect?.height || stageRef.current?.clientHeight || 220;
+        if (rect) {
+          if (rot === 90 && rect.height > 0) {
+            relX = (clientY - rect.top) / rect.height;
+            visualW = rect.height;
+            visualH = rect.width || visualH;
+          } else if (rot === -90 && rect.height > 0) {
+            relX = (rect.bottom - clientY) / rect.height;
+            visualW = rect.height;
+            visualH = rect.width || visualH;
+          } else if (rect.width > 0) {
+            relX = (clientX - rect.left) / rect.width;
+          }
+        }
+        return {
+          relX: Math.max(0, Math.min(1, relX)),
+          visualW: Math.max(200, visualW),
+          visualH: Math.max(150, visualH),
+          rot,
+        };
+      };
 
       const onWindowMove = (ev: PointerEvent) => {
         if (ev.pointerId !== g.pointerId) return;
@@ -3438,26 +3555,30 @@ export function UnifiedPlayerView({
         const dx = rot === 90 ? rawDy : rot === -90 ? -rawDy : rawDx;
         const dy = rot === 90 ? -rawDx : rot === -90 ? rawDx : rawDy;
         if (g.mode === 'pending') {
-          if (Math.abs(dx) > 18 && Math.abs(dx) > Math.abs(dy) * 1.4 && durationRef.current > 0) {
+          if (Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy) * 1.35 && durationRef.current > 0) {
             if (g.longPressTimer !== null) {
               window.clearTimeout(g.longPressTimer);
               g.longPressTimer = null;
             }
             g.mode = 'seek';
-          } else if (Math.abs(dy) > 14) {
+          } else if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx) * 1.35) {
             if (g.longPressTimer !== null) {
               window.clearTimeout(g.longPressTimer);
               g.longPressTimer = null;
             }
+            const startMetrics = getStageMetrics(g.startX, g.startY);
             if (
               portraitModeRef.current &&
               rot === 0 &&
-              Math.abs(dy) > Math.abs(dx) * 1.25 &&
+              startMetrics.relX >= 0.28 &&
+              startMetrics.relX <= 0.72 &&
               (callbacksRef.current.onNextEpisode || callbacksRef.current.onPrevEpisode)
             ) {
               g.mode = 'vswipe';
+            } else if (startMetrics.relX < 0.5) {
+              g.mode = 'brightness';
             } else {
-              g.mode = 'none';
+              g.mode = 'volume';
             }
           }
         }
@@ -3472,12 +3593,65 @@ export function UnifiedPlayerView({
           setPortraitSwipeHint({ dir, dy, ready, available });
           return;
         }
+        if (g.mode === 'brightness') {
+          const { visualH } = getStageMetrics(ev.clientX, ev.clientY);
+          const spanH = Math.min(340, Math.max(150, visualH * 0.68));
+          if (hasNativeSystemBrightness()) {
+            const nextB =
+              Math.round(Math.max(0.02, Math.min(1, g.startBrightness - dy / spanH)) * 100) / 100;
+            nativeHardwareBrightnessRef.current = nextB;
+            setNativeSystemBrightness(nextB);
+            if (gestureAdjustTimerRef.current !== null) {
+              window.clearTimeout(gestureAdjustTimerRef.current);
+              gestureAdjustTimerRef.current = null;
+            }
+            setGestureAdjust({ kind: 'brightness', value: nextB });
+            return;
+          }
+          const nextB = Math.round(Math.max(0.12, Math.min(1, g.startBrightness - dy / spanH)) * 100) / 100;
+          brightnessRef.current = nextB;
+          setBrightness(nextB);
+          if (gestureAdjustTimerRef.current !== null) {
+            window.clearTimeout(gestureAdjustTimerRef.current);
+            gestureAdjustTimerRef.current = null;
+          }
+          setGestureAdjust({ kind: 'brightness', value: nextB });
+          return;
+        }
+        if (g.mode === 'volume') {
+          const { visualH } = getStageMetrics(ev.clientX, ev.clientY);
+          const spanH = Math.min(340, Math.max(150, visualH * 0.68));
+          const nextV = Math.round(Math.max(0, Math.min(1, g.startVolume - dy / spanH)) * 100) / 100;
+          if (hasNativeSystemVolume()) {
+            nativeHardwareVolumeRef.current = nextV;
+            setNativeSystemVolume(nextV);
+            if (gestureAdjustTimerRef.current !== null) {
+              window.clearTimeout(gestureAdjustTimerRef.current);
+              gestureAdjustTimerRef.current = null;
+            }
+            setGestureAdjust({ kind: 'volume', value: nextV });
+            return;
+          }
+          applyVolume(nextV);
+          const iosWebVolumeLocked =
+            engineRef.current === 'native' &&
+            Boolean(videoRef.current) &&
+            nextV > 0 &&
+            nextV < 0.95 &&
+            Math.abs((videoRef.current?.volume ?? 1) - 1) < 0.01;
+          if (gestureAdjustTimerRef.current !== null) {
+            window.clearTimeout(gestureAdjustTimerRef.current);
+            gestureAdjustTimerRef.current = null;
+          }
+          setGestureAdjust({
+            kind: 'volume',
+            value: nextV,
+            hint: iosWebVolumeLocked ? 'iOS 网页版请使用侧键调音量' : undefined,
+          });
+          return;
+        }
         if (g.mode === 'seek' && durationRef.current > 0) {
-          const rect = stageRef.current?.getBoundingClientRect();
-          const visualW =
-            rot !== 0
-              ? rect?.height || stageRef.current?.clientWidth || 360
-              : rect?.width || stageRef.current?.clientWidth || 360;
+          const { visualW } = getStageMetrics(ev.clientX, ev.clientY);
           const stageW = Math.max(240, visualW);
           const maxSpan = Math.min(180, Math.max(60, durationRef.current * 0.25));
           const deltaSec = (dx / stageW) * maxSpan;
@@ -3512,6 +3686,16 @@ export function UnifiedPlayerView({
           setLongPress2x(false);
           return;
         }
+        if (mode === 'brightness' || mode === 'volume') {
+          if (gestureAdjustTimerRef.current !== null) {
+            window.clearTimeout(gestureAdjustTimerRef.current);
+          }
+          gestureAdjustTimerRef.current = window.setTimeout(() => {
+            setGestureAdjust(null);
+            gestureAdjustTimerRef.current = null;
+          }, 550);
+          return;
+        }
         if (mode === 'seek') {
           setGestureSeek(null);
           seekTo(g.targetSec);
@@ -3541,38 +3725,49 @@ export function UnifiedPlayerView({
         }
         if (mode !== 'pending') return;
 
-        const rect = stageRef.current?.getBoundingClientRect();
-        const rot = simRotationDegRef.current;
-        let relX = 0.5;
-        if (rect) {
-          if (rot === 90 && rect.height > 0) {
-            relX = (ev.clientY - rect.top) / rect.height;
-          } else if (rot === -90 && rect.height > 0) {
-            relX = (rect.bottom - ev.clientY) / rect.height;
-          } else if (rect.width > 0) {
-            relX = (ev.clientX - rect.left) / rect.width;
-          }
-        }
+        const { relX } = getStageMetrics(ev.clientX, ev.clientY);
         const zone: 'left' | 'center' | 'right' =
-          relX < 0.3 ? 'left' : relX > 0.7 ? 'right' : 'center';
+          relX < 0.35 ? 'left' : relX > 0.65 ? 'right' : 'center';
         const now = Date.now();
 
-        if (now - g.lastTapAt < 280 && g.lastTapZone === zone) {
+        // 连续多击快进/快退累加（触发双击后 580ms 内再点同侧立即继续 ±10s，不误切控制栏）
+        if (
+          zone !== 'center' &&
+          now < g.comboExpiresAt &&
+          g.comboDir === (zone === 'left' ? 'back' : 'fwd')
+        ) {
           if (g.singleTapTimer !== null) {
             window.clearTimeout(g.singleTapTimer);
             g.singleTapTimer = null;
           }
           g.lastTapAt = 0;
           g.lastTapZone = null;
-          if (zone === 'left') {
-            seekTo(currentTimeRef.current - 10);
-            showToast('快退 10 秒', 900);
-            bumpControls();
-          } else if (zone === 'right') {
-            seekTo(currentTimeRef.current + 10);
-            showToast('快进 10 秒', 900);
-            bumpControls();
+          const dir: 'back' | 'fwd' = zone === 'left' ? 'back' : 'fwd';
+          g.comboTotalSec += 10;
+          g.comboExpiresAt = now + 580;
+          seekTo(currentTimeRef.current + (dir === 'back' ? -10 : 10));
+          showDoubleTapRipple(dir, g.comboTotalSec);
+          return;
+        }
+
+        if (now - g.lastTapAt < 320 && g.lastTapZone === zone) {
+          if (g.singleTapTimer !== null) {
+            window.clearTimeout(g.singleTapTimer);
+            g.singleTapTimer = null;
+          }
+          g.lastTapAt = 0;
+          g.lastTapZone = null;
+          if (zone === 'left' || zone === 'right') {
+            const dir: 'back' | 'fwd' = zone === 'left' ? 'back' : 'fwd';
+            g.comboDir = dir;
+            g.comboTotalSec = 10;
+            g.comboExpiresAt = now + 580;
+            seekTo(currentTimeRef.current + (dir === 'back' ? -10 : 10));
+            showDoubleTapRipple(dir, 10);
           } else {
+            g.comboDir = null;
+            g.comboTotalSec = 0;
+            g.comboExpiresAt = 0;
             togglePlay();
           }
           return;
@@ -3593,7 +3788,7 @@ export function UnifiedPlayerView({
           } else {
             bumpControls();
           }
-        }, 240);
+        }, 260);
       };
 
       const onWindowCancel = (ev: PointerEvent) => {
@@ -3620,7 +3815,16 @@ export function UnifiedPlayerView({
         setLongPress2x(true);
       }, 400);
     },
-    [applyRate, seekTo, bumpControls, showToast, togglePlay, cancelActiveStageTouchGesture],
+    [
+      applyRate,
+      applyVolume,
+      seekTo,
+      bumpControls,
+      showToast,
+      showDoubleTapRipple,
+      togglePlay,
+      cancelActiveStageTouchGesture,
+    ],
   );
 
   const markTouchInteraction = useCallback(() => {
@@ -4072,6 +4276,15 @@ export function UnifiedPlayerView({
         </div>
       </div>
 
+      {/* 移动端亮度调节遮罩（覆盖视频与弹幕，位于交互舞台与控制栏之下，兼容原生/WASM/iOS壳） */}
+      {brightness < 0.999 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-[4] bg-black transition-opacity duration-75"
+          style={{ opacity: Math.max(0, Math.min(0.88, 1 - brightness)) }}
+        />
+      )}
+
       {/* 统一透明交互舞台层：位于媒体层之上、控制栏与居中播放按钮之下，规避 iOS WKWebView 在 <video> 上捕获指针异常 */}
       <div
         onClick={handleMouseStageClick}
@@ -4079,9 +4292,7 @@ export function UnifiedPlayerView({
         onPointerDown={handleStagePointerDown}
         onTouchStart={markTouchInteraction}
         onTouchEnd={markTouchInteraction}
-        className={`absolute inset-0 z-[5] cursor-pointer overscroll-none bg-transparent ${
-          isExpandedStage || (portraitMode && fillHeight) ? 'touch-none' : 'touch-pan-y'
-        }`}
+        className="absolute inset-0 z-[5] cursor-pointer touch-none overscroll-none bg-transparent"
       />
 
       {/* Document PiP 开启时在主窗口展示置顶小窗占位引导 */}
@@ -4146,6 +4357,60 @@ export function UnifiedPlayerView({
           <div className="mt-0.5 text-[11px] font-medium text-amber-300">
             {gestureSeek.deltaSec >= 0 ? '+' : ''}
             {Math.round(gestureSeek.deltaSec)} 秒
+          </div>
+        </div>
+      )}
+
+      {/* 左侧滑亮度 / 右侧滑音量中央进度胶囊 */}
+      {gestureAdjust && (
+        <div className="pointer-events-none absolute left-1/2 top-1/2 z-30 flex min-w-[168px] -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-1.5 rounded-xl border border-white/15 bg-[#0d0e11]/90 px-4 py-2.5 backdrop-blur-md tabular-nums">
+          <div className="flex w-full items-center gap-2.5">
+            {gestureAdjust.kind === 'brightness' ? (
+              <Sun className="h-4 w-4 shrink-0 text-amber-300" strokeWidth={2} />
+            ) : gestureAdjust.value <= 0.001 ? (
+              <VolumeX className="h-4 w-4 shrink-0 text-zinc-400" strokeWidth={2} />
+            ) : gestureAdjust.value < 0.5 ? (
+              <Volume1 className="h-4 w-4 shrink-0 text-sky-300" strokeWidth={2} />
+            ) : (
+              <Volume2 className="h-4 w-4 shrink-0 text-sky-300" strokeWidth={2} />
+            )}
+            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/15">
+              <div
+                className={`h-full rounded-full transition-[width] duration-75 ${
+                  gestureAdjust.kind === 'brightness' ? 'bg-amber-400' : 'bg-sky-400'
+                }`}
+                style={{ width: `${Math.round(gestureAdjust.value * 100)}%` }}
+              />
+            </div>
+            <span className="w-8 text-right font-mono text-xs font-semibold text-white">
+              {Math.round(gestureAdjust.value * 100)}%
+            </span>
+          </div>
+          {gestureAdjust.hint && (
+            <span className="text-[10px] text-zinc-400">{gestureAdjust.hint}</span>
+          )}
+        </div>
+      )}
+
+      {/* 双击左/右侧快退快进视觉反馈层（支持连击累加） */}
+      {doubleTapFeedback && (
+        <div
+          key={doubleTapFeedback.seq}
+          className={`pointer-events-none absolute inset-y-0 z-30 flex w-[38%] items-center justify-center bg-white/[0.08] backdrop-blur-[1px] ${
+            doubleTapFeedback.dir === 'back'
+              ? 'left-0 rounded-r-full'
+              : 'right-0 rounded-l-full'
+          }`}
+        >
+          <div className="flex flex-col items-center gap-1 rounded-2xl bg-[#0d0e11]/75 px-3.5 py-2 text-white shadow-lg backdrop-blur-sm tabular-nums">
+            {doubleTapFeedback.dir === 'back' ? (
+              <Rewind className="h-5 w-5 text-amber-300" strokeWidth={2} />
+            ) : (
+              <FastForward className="h-5 w-5 text-amber-300" strokeWidth={2} />
+            )}
+            <span className="text-xs font-semibold">
+              {doubleTapFeedback.dir === 'back' ? '快退' : '快进'} {doubleTapFeedback.totalSec} 秒
+            </span>
           </div>
         </div>
       )}

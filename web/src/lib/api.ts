@@ -40,6 +40,8 @@ import type {
   TMDBFilterParams,
   TMDBMediaType,
   OnlineSubtitleSearchResponse,
+  PanSouSettings,
+  ExpandScanInfo,
   SubtitleLangFilter,
   SubtitleProviderId,
   TMDBPersonDetail,
@@ -840,13 +842,16 @@ export const api = {
     request<{ job: TmdbScanJobSummary | null }>(
       `/api/tmdb/scan/status?type=${encodeURIComponent(type)}&id=${encodeURIComponent(String(id))}`,
     ),
+  getTmdbExpandInfo: () => request<ExpandScanInfo>('/api/tmdb/scan/expand-info'),
   startTmdbScan: (params: {
     type: TMDBMediaType;
     id: number;
     season: number;
     title: string;
     keyword: string;
-    mode: 'full' | 'jar';
+    extraKeywords?: string[];
+    includePage2?: boolean;
+    mode: 'full' | 'jar' | 'deep' | 'supplement';
     tier?: 'curated' | 'rest' | 'full';
     force?: boolean;
   }) =>
@@ -859,6 +864,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ workKey }),
     }),
+
+  // PanSou 独立网盘聚合搜索设置
+  getPanSouSettings: () => request<PanSouSettings>('/api/settings/pansou'),
+  updatePanSouSettings: (patch: Partial<PanSouSettings>) =>
+    request<PanSouSettings>('/api/settings/pansou', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  testPanSou: (override?: Partial<PanSouSettings>) =>
+    request<{ ok: boolean; message: string; pluginsCount?: number; channelsCount?: number }>(
+      '/api/settings/pansou/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(override ?? {}),
+      },
+    ),
 
   // 在线字幕搜索
   searchSubtitles: (params: {
@@ -959,7 +980,8 @@ export interface TmdbScanJobSummary {
   season: number;
   title: string;
   keyword: string;
-  mode: 'full' | 'jar';
+  extraKeywords?: string[];
+  mode: 'full' | 'jar' | 'deep' | 'supplement';
   tier?: SiteSearchTier;
   state: 'starting' | 'searching' | 'done' | 'error' | 'cancelled';
   finished: number;

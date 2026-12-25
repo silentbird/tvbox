@@ -1,3 +1,5 @@
+import AVFoundation
+import MediaPlayer
 import SwiftUI
 import UIKit
 import WebKit
@@ -32,6 +34,8 @@ final class WebShellViewController: UIViewController {
 
     private let floatingSettingsButton = UIButton(type: .system)
     private var isWebFullscreen = false
+    /// Hidden system volume slider so WebView right-side vertical swipe controls real iOS volume
+    private let hiddenVolumeView = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
 
     init(
         configStore: ServerConfigStore,
@@ -73,6 +77,8 @@ final class WebShellViewController: UIViewController {
         setupEmbeddedPlayer()
         setupOverlays()
         setupFloatingButton()
+        hiddenVolumeView.alpha = 0.01
+        view.addSubview(hiddenVolumeView)
 
         NotificationCenter.default.addObserver(
             self,
@@ -125,7 +131,7 @@ final class WebShellViewController: UIViewController {
         wv.backgroundColor = .clear
         wv.scrollView.backgroundColor = .clear
         wv.scrollView.delegate = self
-        wv.scrollView.contentInsetAdjustmentBehavior = .automatic
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -236,6 +242,20 @@ final class WebShellViewController: UIViewController {
             },
             setWebFullscreen: function(enabled) {
               return callNative('setWebFullscreen', { enabled: Boolean(enabled) });
+            },
+            getSystemBrightness: function() {
+              return callNative('getSystemBrightness', {});
+            },
+            setSystemBrightness: function(val01) {
+              var clamped = Math.max(0.01, Math.min(1, Number(val01)));
+              return callNative('setSystemBrightness', { val01: isFinite(clamped) ? clamped : 0.5 });
+            },
+            getSystemVolume: function() {
+              return callNative('getSystemVolume', {});
+            },
+            setSystemVolume: function(val01) {
+              var clamped = Math.max(0, Math.min(1, Number(val01)));
+              return callNative('setSystemVolume', { val01: isFinite(clamped) ? clamped : 0.5 });
             },
             player: {
               load: function(opts) {
@@ -722,6 +742,32 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
             let enabled = (payload["enabled"] as? Bool) ?? false
             applyWebFullscreen(enabled)
             replyHandler(true, nil)
+
+        case "getSystemBrightness":
+            replyHandler(Double(UIScreen.main.brightness), nil)
+
+        case "setSystemBrightness":
+            let raw = (payload["val01"] as? NSNumber)?.doubleValue ?? 0.5
+            let clamped = CGFloat(min(max(raw.isFinite ? raw : 0.5, 0.01), 1.0))
+            UIScreen.main.brightness = clamped
+            replyHandler(Double(clamped), nil)
+
+        case "getSystemVolume":
+            let vol: Float
+            if let slider = hiddenVolumeView.subviews.first(where: { $0 is UISlider }) as? UISlider {
+                vol = slider.value
+            } else {
+                vol = AVAudioSession.sharedInstance().outputVolume
+            }
+            replyHandler(Double(vol), nil)
+
+        case "setSystemVolume":
+            let raw = (payload["val01"] as? NSNumber)?.floatValue ?? 0.5
+            let clamped = min(max(raw.isFinite ? raw : 0.5, 0.0), 1.0)
+            if let slider = hiddenVolumeView.subviews.first(where: { $0 is UISlider }) as? UISlider {
+                slider.value = clamped
+            }
+            replyHandler(Double(clamped), nil)
 
         case "playerLoad":
             let url = (payload["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

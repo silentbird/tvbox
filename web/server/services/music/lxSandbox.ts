@@ -36,10 +36,16 @@ interface LoadedLxInstance {
 }
 
 const lxInstanceCache = new Map<string, LoadedLxInstance>();
+const lxLoadingPromises = new Map<string, Promise<LoadedLxInstance>>();
+const lxLoadFailCache = new Map<string, number>();
 const LX_SCRIPT_TTL_MS = 6 * 60 * 60_000;
+const LX_LOAD_FAIL_TTL_MS = 2 * 60_000;
 
 const resolvedUrlCache = new Map<string, { expiresAt: number; data: MusicResolvedAudio }>();
 const RESOLVED_TTL_MS = 8 * 60_000;
+
+const alternativesCache = new Map<string, { expiresAt: number; items: MusicAlternativeResult[] }>();
+const ALTERNATIVES_TTL_MS = 2 * 60_000;
 
 const kuwoCrossCache = new Map<string, { expiresAt: number; track: MusicTrack | null }>();
 
@@ -100,7 +106,198 @@ let cachedBuvid3: { value: string; expiresAt: number } | null = null;
 const biliMatchCache = new Map<string, { expiresAt: number; bvid: string; cid: number }>();
 
 const BILI_BAD_RE =
-  /翻唱|cover|翻自|伴奏|纯音乐版|钢琴版|吉他|教学|教程|翻跳|舞蹈|reaction|片段|cut|串烧|鬼畜|改编|remix|dj版|女声版|男声版|练习|合集|试听|1小时|循环|instrumental|karaoke|sped ?up|slowed|nightcore/iu;
+  /翻唱|cover|翻自|伴奏|纯音乐版|钢琴版|吉他|教学|教程|翻跳|舞蹈|reaction|片段|cut|串烧|鬼畜|改编|remix|\bdj\b|dj[\s·._-]*[\u4e00-\u9fa5a-z0-9]{0,10}版?|女声版|男声版|练习|合集|试听|1小时|循环|instrumental|karaoke|sped ?up|slowed|nightcore/iu;
+
+const CROSS_VARIANT_CHECKS: RegExp[] = [
+  /(?:\bdj\b|dj[\s·._-]*[\u4e00-\u9fa5a-z0-9]{0,10}版?|dj舞曲|热播版|电音版|慢摇|蹦迪)/iu,
+  /(?:remix|bootleg|mashup|rework|\bmix\b|混音)/iu,
+  /(?:翻唱|cover|翻自|翻弹|吉他弹唱|弹唱|女声版|男声版|烟嗓版|戏腔版|童声版|唢呐版|合唱版|钢琴版|吉他版|古筝版|二胡版|萨克斯|纯音乐|纯伴奏|伴奏|消音|instrumental|karaoke|acoustic|unplugged)/iu,
+  /(?:live|现场|演唱会|音乐节|巡演|巡回|音乐会)/iu,
+  /(?:片段|\bcut\b|试听|铃声|串烧|降调|升调|加速|变速|sped\s*up|slowed|nightcore|0\.8x|1\.2x|节目|朗诵|有声|合集|1小时|循环)/iu,
+];
+
+function stripTitleParens(title: string): string {
+  return title.replace(/\s*[([（【《][^)\]）】》]*[)\]）】》]/g, '').trim();
+}
+
+function hasUnwantedKuwoVariant(
+  candTitle: string,
+  candAlbum: string,
+  origTitle: string,
+  origAlbum: string,
+): boolean {
+  const origText = `${origTitle} ${origAlbum}`;
+  for (const re of CROSS_VARIANT_CHECKS) {
+    if ((re.test(candTitle) || re.test(candAlbum)) && !re.test(origText)) {
+      return true;
+    }
+  }
+  const baseCand = normKey(stripTitleParens(candTitle));
+  const baseOrig = normKey(stripTitleParens(origTitle));
+  if (!baseCand || !baseOrig || baseCand !== baseOrig) {
+    return true;
+  }
+  const extra = candTitle.slice(stripTitleParens(candTitle).length);
+  if (
+    /版/.test(extra) &&
+    !/版/.test(origTitle) &&
+    !/(?:原版|正式版|完整版|专辑版|国语版|粤语版|日语版|英文版|录音室版|重制版|hd版|母带版)/iu.test(extra)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** 优先采用原平台解析结果（保证为所选原曲），若原平台超时或失败则平滑回落到跨源结果 */
+function racePreferPrimary<T>(
+  primary: Promise<T | null>,
+  fallback: Promise<T | null>,
+  graceMs: number,
+): Promise<T | null> {
+  return new Promise<T | null>(resolve => {
+    let settled = false;
+    let primaryDone = false;
+    let fallbackDone = false;
+    let fallbackVal: T | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (val: T | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(val);
+    };
+
+    primary.then(
+      val => {
+        primaryDone = true;
+        if (val !== null) finish(val);
+        else if (fallbackVal !== null) finish(fallbackVal);
+        else if (fallbackDone) finish(null);
+      },
+      () => {
+        primaryDone = true;
+        if (fallbackVal !== null) finish(fallbackVal);
+        else if (fallbackDone) finish(null);
+      },
+    );
+
+    fallback.then(
+      val => {
+        fallbackDone = true;
+        fallbackVal = val;
+        if (val !== null) {
+          if (primaryDone) finish(val);
+          else timer = setTimeout(() => finish(val), graceMs);
+        } else if (primaryDone) {
+          finish(null);
+        }
+      },
+      () => {
+        fallbackDone = true;
+        if (primaryDone) finish(null);
+      },
+    );
+  });
+}
+
+function inferActualQuality(
+  requestedQ: string,
+  format: string,
+  sizeBytes: number | null,
+  durationSec: number,
+): string {
+  if (format === 'FLAC') return 'FLAC';
+  if (sizeBytes !== null && durationSec >= 30) {
+    const kbps = (sizeBytes * 8) / durationSec / 1000;
+    if (kbps >= 240) return '320K';
+    if (kbps >= 160) return '192K';
+    return '128K';
+  }
+  if (requestedQ.toLowerCase() === 'flac') {
+    return format !== 'AUDIO' && format !== 'unknown' ? format : '320K';
+  }
+  return requestedQ.toUpperCase();
+}
+
+/** 校验上游返回的音频链接是否存在明显错歌特征（如网易云外链返回了另一首曲目的 ID） */
+function isMismatchedAudioUrl(rawUrl: string, track: MusicTrack): boolean {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    // 网易云外链 /song/media/outer/url?id=xxx.mp3 常被第三方聚合接口在无版权时兜底成另一首歌（如 id=186064 刀马旦）
+    if (host === 'music.163.com' && u.pathname.includes('/song/media/outer/url')) {
+      const idParam = (u.searchParams.get('id') || '').replace(/\.mp3$/i, '').trim();
+      if (track.platform !== 'wy') return true;
+      const expectedMid = String(track.songmid || '').trim();
+      const expectedId = track.songId !== undefined ? String(track.songId).trim() : '';
+      if (!idParam || (idParam !== expectedMid && idParam !== expectedId)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function qualityRank(audio: MusicResolvedAudio): number {
+  if (audio.format === 'FLAC' || audio.actualQuality === 'FLAC') return 3;
+  if (audio.actualQuality === '320K') return 2;
+  if (audio.actualQuality === '192K' || audio.actualQuality === 'AAC 192k') return 1.5;
+  return 1;
+}
+
+function meetsPreferredQuality(audio: MusicResolvedAudio, preferred: MusicQuality): boolean {
+  if (preferred === 'flac') return audio.format === 'FLAC' || audio.actualQuality === 'FLAC';
+  if (preferred === '320k') return qualityRank(audio) >= 2;
+  return true;
+}
+
+/** 并发竞速并优先满足目标音质：命中真无损立即返回；若先拿到被降级的有损流，最多等待 graceMs 优先等真无损 */
+function racePreferQuality(
+  tasks: Array<Promise<MusicResolvedAudio | null>>,
+  preferred: MusicQuality,
+  graceMs = 900,
+): Promise<MusicResolvedAudio | null> {
+  if (tasks.length === 0) return Promise.resolve(null);
+  return new Promise<MusicResolvedAudio | null>(resolve => {
+    let remaining = tasks.length;
+    let settled = false;
+    let bestFallback: MusicResolvedAudio | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (val: MusicResolvedAudio | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(val);
+    };
+
+    const onTaskDone = (val: MusicResolvedAudio | null) => {
+      remaining--;
+      if (!settled && val !== null) {
+        if (meetsPreferredQuality(val, preferred)) {
+          finish(val);
+          return;
+        }
+        if (!bestFallback || qualityRank(val) > qualityRank(bestFallback)) {
+          bestFallback = val;
+        }
+        if (!timer && remaining > 0) {
+          timer = setTimeout(() => finish(bestFallback), graceMs);
+        }
+      }
+      if (!settled && remaining === 0) {
+        finish(bestFallback);
+      }
+    };
+
+    for (const p of tasks) {
+      p.then(onTaskDone, () => onTaskDone(null));
+    }
+  });
+}
 const BILI_HIRES_RE = /无损|Hi-?Res|FLAC|24 ?bit|母带|SQ|杜比全景声/iu;
 const BILI_HQ_RE = /高音质|高品质|320 ?k|HQ|录音室|官方|CD音质/iu;
 const BILI_LIVE_RE = /现场|live|演唱会/i;
@@ -213,7 +410,7 @@ async function fetchLxScriptCode(source: MusicSourceConfig): Promise<string> {
 
   const res = await fetch(source.url, {
     headers: { 'User-Agent': BILI_UA },
-    signal: AbortSignal.timeout(12_000),
+    signal: AbortSignal.timeout(6_500),
   });
   if (!res.ok) throw new Error(`拉取音源脚本失败 HTTP ${res.status}`);
   const code = await res.text();
@@ -230,13 +427,18 @@ async function fetchLxScriptCode(source: MusicSourceConfig): Promise<string> {
 }
 
 export function invalidateLxSourceCache(sourceId?: string): void {
+  alternativesCache.clear();
   if (sourceId) {
     lxInstanceCache.delete(sourceId);
+    lxLoadingPromises.delete(sourceId);
+    lxLoadFailCache.delete(sourceId);
     for (const k of sourcePlatFailMap.keys()) {
       if (k.startsWith(`${sourceId}:`)) sourcePlatFailMap.delete(k);
     }
   } else {
     lxInstanceCache.clear();
+    lxLoadingPromises.clear();
+    lxLoadFailCache.clear();
     sourcePlatFailMap.clear();
   }
 }
@@ -247,157 +449,178 @@ async function loadLxInstance(source: MusicSourceConfig): Promise<LoadedLxInstan
     return cached;
   }
 
-  const code = await fetchLxScriptCode(source);
-  let requestHandler: LxRequestHandler | null = null;
-  let initedData: { sources?: Record<string, { qualitys?: string[] }> } | null = null;
-  let resolveInit!: () => void;
-  const initPromise = new Promise<void>(r => {
-    resolveInit = r;
-  });
+  const failUntil = lxLoadFailCache.get(source.id);
+  if (failUntil && failUntil > Date.now()) {
+    throw new Error('音源脚本加载冷却中');
+  }
 
-  const EVENT_NAMES = {
-    inited: 'inited',
-    request: 'request',
-    updateAlert: 'updateAlert',
-  };
+  const inflight = lxLoadingPromises.get(source.id);
+  if (inflight) return inflight;
 
-  const lx = {
-    EVENT_NAMES,
-    version: '2.0.0',
-    env: 'desktop',
-    currentScriptInfo: {
-      name: source.name,
-      description: '',
-      version: '1.0.0',
-      author: '',
-      homepage: '',
-      rawScript: code,
-    },
-    request: makeLxRequest(),
-    on(eventName: string, handler: LxRequestHandler) {
-      if (eventName === EVENT_NAMES.request) requestHandler = handler;
-    },
-    send(eventName: string, data: unknown) {
-      if (eventName === EVENT_NAMES.inited) {
-        initedData = data as { sources?: Record<string, { qualitys?: string[] }> };
-        resolveInit();
+  const loadPromise = (async () => {
+    try {
+      const code = await fetchLxScriptCode(source);
+      let requestHandler: LxRequestHandler | null = null;
+      let initedData: { sources?: Record<string, { qualitys?: string[] }> } | null = null;
+      let resolveInit!: () => void;
+      const initPromise = new Promise<void>(r => {
+        resolveInit = r;
+      });
+
+      const EVENT_NAMES = {
+        inited: 'inited',
+        request: 'request',
+        updateAlert: 'updateAlert',
+      };
+
+      const lx = {
+        EVENT_NAMES,
+        version: '2.0.0',
+        env: 'desktop',
+        currentScriptInfo: {
+          name: source.name,
+          description: '',
+          version: '1.0.0',
+          author: '',
+          homepage: '',
+          rawScript: code,
+        },
+        request: makeLxRequest(),
+        on(eventName: string, handler: LxRequestHandler) {
+          if (eventName === EVENT_NAMES.request) requestHandler = handler;
+        },
+        send(eventName: string, data: unknown) {
+          if (eventName === EVENT_NAMES.inited) {
+            initedData = data as { sources?: Record<string, { qualitys?: string[] }> };
+            resolveInit();
+          }
+          return Promise.resolve();
+        },
+        utils: {
+          crypto: {
+            aesEncrypt(buffer: Buffer, mode: string, key: Buffer | string, iv: Buffer | string) {
+              const cipher = crypto.createCipheriv(mode, key, iv);
+              return Buffer.concat([cipher.update(buffer), cipher.final()]);
+            },
+            rsaEncrypt(buffer: Buffer, key: string) {
+              return crypto.publicEncrypt({ key, padding: crypto.constants.RSA_NO_PADDING }, buffer);
+            },
+            randomBytes(size: number) {
+              return crypto.randomBytes(size);
+            },
+            md5(str: string) {
+              return crypto.createHash('md5').update(str).digest('hex');
+            },
+          },
+          buffer: {
+            from: (...args: Parameters<typeof Buffer.from>) => Buffer.from(...args),
+            bufToString: (buf: Buffer | Uint8Array, format: BufferEncoding) =>
+              Buffer.from(buf).toString(format),
+          },
+          zlib: {
+            inflate: (buf: Buffer) =>
+              new Promise<Buffer>((res, rej) => zlib.inflate(buf, (e, d) => (e ? rej(e) : res(d)))),
+            deflate: (buf: Buffer) =>
+              new Promise<Buffer>((res, rej) => zlib.deflate(buf, (e, d) => (e ? rej(e) : res(d)))),
+          },
+        },
+      };
+
+      // 安全隔离：绝不暴露 process / require / fs / child_process，且忽略脚本内部泄漏的长期定时器
+      const noop = () => {};
+      const sandbox: Record<string, unknown> = {
+        lx,
+        console: {
+          log: noop,
+          warn: noop,
+          error: noop,
+          info: noop,
+          debug: noop,
+          group: noop,
+          groupEnd: noop,
+          groupCollapsed: noop,
+        },
+        setTimeout: (fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+          const t = setTimeout(() => {
+            try {
+              fn(...args);
+            } catch {
+              // 吞掉沙盒异步异常，避免影响主进程
+            }
+          }, Math.min(Number(ms) || 0, 15_000));
+          t.unref?.();
+          return t;
+        },
+        clearTimeout,
+        setInterval: () => 0,
+        clearInterval: noop,
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        TextDecoder,
+        Buffer,
+        atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+        btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+        Promise,
+        Date,
+        Math,
+        JSON,
+        Object,
+        Array,
+        String,
+        Number,
+        Boolean,
+        RegExp,
+        Error,
+        TypeError,
+        Map,
+        Set,
+        Uint8Array,
+        encodeURIComponent,
+        decodeURIComponent,
+        parseInt,
+        parseFloat,
+        isNaN,
+        isFinite,
+      };
+      sandbox.globalThis = sandbox;
+      sandbox.window = sandbox;
+      sandbox.self = sandbox;
+
+      vm.runInNewContext(code, sandbox, { timeout: 3000 });
+      await Promise.race([initPromise, new Promise<void>(r => setTimeout(r, 3000))]);
+
+      if (!initedData || !requestHandler) {
+        throw new Error('音源脚本初始化超时或未触发 inited 事件');
       }
-      return Promise.resolve();
-    },
-    utils: {
-      crypto: {
-        aesEncrypt(buffer: Buffer, mode: string, key: Buffer | string, iv: Buffer | string) {
-          const cipher = crypto.createCipheriv(mode, key, iv);
-          return Buffer.concat([cipher.update(buffer), cipher.final()]);
-        },
-        rsaEncrypt(buffer: Buffer, key: string) {
-          return crypto.publicEncrypt({ key, padding: crypto.constants.RSA_NO_PADDING }, buffer);
-        },
-        randomBytes(size: number) {
-          return crypto.randomBytes(size);
-        },
-        md5(str: string) {
-          return crypto.createHash('md5').update(str).digest('hex');
-        },
-      },
-      buffer: {
-        from: (...args: Parameters<typeof Buffer.from>) => Buffer.from(...args),
-        bufToString: (buf: Buffer | Uint8Array, format: BufferEncoding) =>
-          Buffer.from(buf).toString(format),
-      },
-      zlib: {
-        inflate: (buf: Buffer) =>
-          new Promise<Buffer>((res, rej) => zlib.inflate(buf, (e, d) => (e ? rej(e) : res(d)))),
-        deflate: (buf: Buffer) =>
-          new Promise<Buffer>((res, rej) => zlib.deflate(buf, (e, d) => (e ? rej(e) : res(d)))),
-      },
-    },
-  };
 
-  // 安全隔离：绝不暴露 process / require / fs / child_process，且忽略脚本内部泄漏的长期定时器
-  const noop = () => {};
-  const sandbox: Record<string, unknown> = {
-    lx,
-    console: {
-      log: noop,
-      warn: noop,
-      error: noop,
-      info: noop,
-      debug: noop,
-      group: noop,
-      groupEnd: noop,
-      groupCollapsed: noop,
-    },
-    setTimeout: (fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-      const t = setTimeout(() => {
-        try {
-          fn(...args);
-        } catch {
-          // 吞掉沙盒异步异常，避免影响主进程
+      const platforms: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries((initedData as { sources?: Record<string, { qualitys?: string[] }> }).sources || {})) {
+        if (Array.isArray(v?.qualitys) && v.qualitys.length > 0) {
+          platforms[k] = v.qualitys;
         }
-      }, Math.min(Number(ms) || 0, 15_000));
-      t.unref?.();
-      return t;
-    },
-    clearTimeout,
-    setInterval: () => 0,
-    clearInterval: noop,
-    URL,
-    URLSearchParams,
-    TextEncoder,
-    TextDecoder,
-    Buffer,
-    atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
-    btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
-    Promise,
-    Date,
-    Math,
-    JSON,
-    Object,
-    Array,
-    String,
-    Number,
-    Boolean,
-    RegExp,
-    Error,
-    TypeError,
-    Map,
-    Set,
-    Uint8Array,
-    encodeURIComponent,
-    decodeURIComponent,
-    parseInt,
-    parseFloat,
-    isNaN,
-    isFinite,
-  };
-  sandbox.globalThis = sandbox;
-  sandbox.window = sandbox;
-  sandbox.self = sandbox;
+      }
 
-  vm.runInNewContext(code, sandbox, { timeout: 3000 });
-  await Promise.race([initPromise, new Promise<void>(r => setTimeout(r, 3000))]);
-
-  if (!initedData || !requestHandler) {
-    throw new Error('音源脚本初始化超时或未触发 inited 事件');
-  }
-
-  const platforms: Record<string, string[]> = {};
-  for (const [k, v] of Object.entries((initedData as { sources?: Record<string, { qualitys?: string[] }> }).sources || {})) {
-    if (Array.isArray(v?.qualitys) && v.qualitys.length > 0) {
-      platforms[k] = v.qualitys;
+      const inst: LoadedLxInstance = {
+        sourceId: source.id,
+        url: source.url,
+        loadedAt: Date.now(),
+        platforms,
+        handler: requestHandler,
+      };
+      lxLoadFailCache.delete(source.id);
+      lxInstanceCache.set(source.id, inst);
+      return inst;
+    } catch (err) {
+      lxLoadFailCache.set(source.id, Date.now() + LX_LOAD_FAIL_TTL_MS);
+      throw err;
+    } finally {
+      lxLoadingPromises.delete(source.id);
     }
-  }
+  })();
 
-  const inst: LoadedLxInstance = {
-    sourceId: source.id,
-    url: source.url,
-    loadedAt: Date.now(),
-    platforms,
-    handler: requestHandler,
-  };
-  lxInstanceCache.set(source.id, inst);
-  return inst;
+  lxLoadingPromises.set(source.id, loadPromise);
+  return loadPromise;
 }
 
 export interface AudioProbeResult {
@@ -414,6 +637,7 @@ export async function probeAudioStream(
   url: string,
   durationSec = 0,
   extraHeaders: Record<string, string> = {},
+  timeoutMs = 3500,
 ): Promise<AudioProbeResult> {
   if (!url || !/^https?:\/\//i.test(url)) {
     return { ok: false, format: 'unknown', sizeBytes: null, latencyMs: 0, reason: '无效 URL' };
@@ -428,7 +652,7 @@ export async function probeAudioStream(
         ...extraHeaders,
       },
       redirect: 'follow',
-      signal: AbortSignal.timeout(3500),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const latencyMs = Date.now() - t0;
     if (res.status !== 200 && res.status !== 206) {
@@ -550,17 +774,18 @@ export function buildPlayableUrl(rawUrl: string, forceProxy = false, referer?: s
 async function probeWithOptionalHttpsUpgrade(
   rawUrl: string,
   durationSec: number,
+  probeTimeoutMs = 3500,
 ): Promise<{ url: string; probe: AudioProbeResult }> {
   if (rawUrl.startsWith('http://') && /kuwo\.cn|qqmusic\.qq\.com|126\.net/i.test(rawUrl)) {
     const httpsTry = rawUrl.replace(/^http:\/\//i, 'https://');
     const [httpsRes, httpRes] = await Promise.all([
-      probeAudioStream(httpsTry, durationSec),
-      probeAudioStream(rawUrl, durationSec),
+      probeAudioStream(httpsTry, durationSec, {}, probeTimeoutMs),
+      probeAudioStream(rawUrl, durationSec, {}, probeTimeoutMs),
     ]);
     if (httpsRes.ok) return { url: httpsTry, probe: httpsRes };
     return { url: rawUrl, probe: httpRes };
   }
-  const probe = await probeAudioStream(rawUrl, durationSec);
+  const probe = await probeAudioStream(rawUrl, durationSec, {}, probeTimeoutMs);
   return { url: rawUrl, probe };
 }
 
@@ -570,6 +795,8 @@ async function resolveLxAtQuality(
   q: string,
   preferredQuality: MusicQuality,
   timeoutMs = 4500,
+  probeTimeoutMs = 3500,
+  expectedDurationSec?: number,
 ): Promise<MusicResolvedAudio | null> {
   const inst = await loadLxInstance(source);
   const supported = inst.platforms[track.platform];
@@ -577,6 +804,7 @@ async function resolveLxAtQuality(
 
   const musicInfo = buildLxMusicInfo(track);
   const t0 = Date.now();
+  const checkDuration = expectedDurationSec && expectedDurationSec > 0 ? expectedDurationSec : track.durationSec;
   try {
     const rawUrl = await Promise.race([
       inst.handler({
@@ -586,12 +814,16 @@ async function resolveLxAtQuality(
       }),
       new Promise<string>((_, rej) => setTimeout(() => rej(new Error('timeout')), timeoutMs)),
     ]);
-    if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) {
+    if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl) || isMismatchedAudioUrl(rawUrl, track)) {
       recordSourcePlatformResult(source.id, track.platform, false, false);
       return null;
     }
 
-    const { url: candidateUrl, probe } = await probeWithOptionalHttpsUpgrade(rawUrl, track.durationSec);
+    const { url: candidateUrl, probe } = await probeWithOptionalHttpsUpgrade(
+      rawUrl,
+      checkDuration,
+      probeTimeoutMs,
+    );
     if (!probe.ok) {
       recordSourcePlatformResult(source.id, track.platform, false, false);
       return null;
@@ -605,7 +837,7 @@ async function resolveLxAtQuality(
       sourceId: source.id,
       sourceName: source.name,
       requestedQuality: preferredQuality,
-      actualQuality: probe.format === 'FLAC' ? 'FLAC' : q.toUpperCase(),
+      actualQuality: inferActualQuality(q, probe.format, probe.sizeBytes, checkDuration),
       format: probe.format,
       sizeBytes: probe.sizeBytes,
       latencyMs: Date.now() - t0,
@@ -643,6 +875,8 @@ async function resolveViaHttpSource(
   source: MusicSourceConfig,
   track: MusicTrack,
   preferredQuality: MusicQuality,
+  timeoutMs = 8000,
+  probeTimeoutMs = 3500,
 ): Promise<MusicResolvedAudio | null> {
   const t0 = Date.now();
   const base = source.url.replace(/\/+$/, '');
@@ -654,12 +888,12 @@ async function resolveViaHttpSource(
     if (source.kind === 'gd') {
       const br = preferredQuality === 'flac' ? '999' : preferredQuality === '320k' ? '320' : '128';
       const url = `${base}${base.includes('?') ? '&' : '?'}types=url&source=${serverName}&id=${encodeURIComponent(track.songmid)}&br=${br}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
       const json = (await res.json()) as { url?: string };
       candidateUrl = String(json?.url || '');
     } else if (source.kind === 'meting') {
       const url = `${base}${base.includes('?') ? '&' : '?'}type=url&server=${serverName}&id=${encodeURIComponent(track.songmid)}`;
-      const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(8000) });
+      const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
       const ct = res.headers.get('content-type') || '';
       if (/json/i.test(ct)) {
         const json = (await res.json()) as { url?: string };
@@ -672,8 +906,10 @@ async function resolveViaHttpSource(
     return null;
   }
 
-  if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl)) return null;
-  const probe = await probeAudioStream(candidateUrl, track.durationSec);
+  if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl) || isMismatchedAudioUrl(candidateUrl, track)) {
+    return null;
+  }
+  const probe = await probeAudioStream(candidateUrl, track.durationSec, {}, probeTimeoutMs);
   if (!probe.ok) return null;
   const { playUrl, needsProxy } = buildPlayableUrl(candidateUrl, false);
   return {
@@ -682,7 +918,7 @@ async function resolveViaHttpSource(
     sourceId: source.id,
     sourceName: source.name,
     requestedQuality: preferredQuality,
-    actualQuality: probe.format === 'FLAC' ? 'FLAC' : preferredQuality.toUpperCase(),
+    actualQuality: inferActualQuality(preferredQuality, probe.format, probe.sizeBytes, track.durationSec),
     format: probe.format,
     sizeBytes: probe.sizeBytes,
     latencyMs: Date.now() - t0,
@@ -691,31 +927,54 @@ async function resolveViaHttpSource(
   };
 }
 
-/** 跨平台同名匹配到酷我（用于 QQ/网易上游收紧时，利用酷我高可用无损 CDN 自动接管） */
+/** 跨平台同名匹配到酷我（严格过滤 DJ / 翻唱 / Remix / 现场 / 时长偏差，宁缺毋滥，避免误放魔改版） */
 async function findKuwoCounterpart(track: MusicTrack): Promise<MusicTrack | null> {
   if (track.platform === 'kw') return track;
-  const key = `${normKey(track.title)}|${normKey(track.artist.split(' / ')[0] || '')}`;
+  const primaryArtist = track.artist.split(/\s*[/、,&，]\s*/)[0]?.trim() || '';
+  const key = `${normKey(track.title)}|${normKey(primaryArtist)}|${track.durationSec}`;
   const cached = kuwoCrossCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.track;
 
   try {
-    const primaryArtist = track.artist.split(' / ')[0] || '';
-    const hits = await searchKuwoTracks(`${track.title} ${primaryArtist}`.trim(), 1, 8);
+    const hits = await searchKuwoTracks(`${track.title} ${primaryArtist}`.trim(), 1, 15);
     const wantedTitle = normKey(track.title);
     const wantedArtist = normKey(primaryArtist);
-    const best =
-      hits.find(h => {
-        const titleOk = normKey(h.title) === wantedTitle;
-        const artistOk = !wantedArtist || normKey(h.artist).includes(wantedArtist);
-        const durOk = !track.durationSec || !h.durationSec || Math.abs(h.durationSec - track.durationSec) <= 10;
-        return titleOk && artistOk && durOk;
-      }) ||
-      hits.find(h => {
-        const titleOk = normKey(h.title).includes(wantedTitle) || wantedTitle.includes(normKey(h.title));
-        const artistOk = !wantedArtist || normKey(h.artist).includes(wantedArtist);
-        return titleOk && artistOk;
-      }) ||
-      null;
+    const wantedAlbum = normKey(track.album || '');
+
+    let best: MusicTrack | null = null;
+    let bestScore = -Infinity;
+
+    for (const h of hits) {
+      if (hasUnwantedKuwoVariant(h.title, h.album || '', track.title, track.album || '')) {
+        continue;
+      }
+      const candArtist = normKey(h.artist);
+      if (wantedArtist && !candArtist.includes(wantedArtist)) {
+        continue;
+      }
+      if (track.durationSec > 0 && h.durationSec > 0) {
+        const maxDiff = Math.max(12, Math.round(track.durationSec * 0.08));
+        if (Math.abs(h.durationSec - track.durationSec) > maxDiff) {
+          continue;
+        }
+      }
+
+      let score = 0;
+      if (normKey(h.title) === wantedTitle) score += 10;
+      else score += 6;
+      if (wantedAlbum && h.album && normKey(h.album).includes(wantedAlbum)) score += 5;
+      if (h.album && h.album.trim()) score += 1;
+      if (track.durationSec > 0 && h.durationSec > 0) {
+        const diff = Math.abs(h.durationSec - track.durationSec);
+        if (diff <= 3) score += 3;
+        else if (diff <= 8) score += 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = h;
+      }
+    }
+
     kuwoCrossCache.set(key, { expiresAt: Date.now() + 60 * 60_000, track: best });
     return best;
   } catch {
@@ -885,7 +1144,30 @@ async function resolveWithSingleSource(
   return resolveViaHttpSource(source, track, preferredQuality);
 }
 
-/** 音乐总调度器：多源并发竞速（原平台 + 酷我跨源无损同时起跑，谁先通过真实音频校验用谁）→ 降级音质/B站兜底 */
+/** 有限并发执行器，避免 20+ 音源同时启动拖垮事件循环或触发上游限流 */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      if (signal?.aborted) break;
+      const idx = nextIdx++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+const ROUND1_SOURCE_LIMIT = 6;
+const BACKUP_BATCH_SIZE = 6;
+
+/** 音乐总调度器：按优质排序分梯队并发竞速（前 6 优质源 + 酷我跨源无损优先）→ 其余备用源分批竞速 → 降级音质/B站兜底 */
 export async function resolveTrackAudio(
   track: MusicTrack,
   opts: { sourceId?: string; quality?: MusicQuality; bypassCache?: boolean } = {},
@@ -915,101 +1197,285 @@ export async function resolveTrackAudio(
   const primarySources = enabled.filter(s => s.kind !== 'bilibili');
   const biliSource = enabled.find(s => s.kind === 'bilibili');
 
-  // 第一轮：全音源在目标音质并发竞速 + 同步跨源匹配酷我无损，谁先通过音频头与体积体检即刻返回（通常 0.2~0.8s）
+  // 第一轮：优先取排序最靠前且未冷却的 6 个优质源并发竞速 + 同步跨源匹配酷我无损（通常 0.2~0.8s）
   const activeOriginal = primarySources.filter(s => !isSourcePlatformCooledDown(s.id, track.platform));
-  const round1OriginalSources = activeOriginal.length > 0 ? activeOriginal : primarySources;
+  const orderedCandidates = activeOriginal.length > 0 ? activeOriginal : primarySources;
+  const tier1Sources = orderedCandidates.slice(0, ROUND1_SOURCE_LIMIT);
+  const tier2Sources = orderedCandidates.slice(ROUND1_SOURCE_LIMIT);
 
-  const round1Tasks: Array<Promise<MusicResolvedAudio | null>> = round1OriginalSources.map(src =>
-    src.kind === 'lx'
-      ? resolveLxAtQuality(src, track, quality, quality, 4500).catch(() => null)
-      : resolveViaHttpSource(src, track, quality).catch(() => null),
+  const round1OrigPromise = racePreferQuality(
+    tier1Sources.map(src =>
+      src.kind === 'lx'
+        ? resolveLxAtQuality(src, track, quality, quality, 4500).catch(() => null)
+        : resolveViaHttpSource(src, track, quality).catch(() => null),
+    ),
+    quality,
+    900,
   );
 
-  // 非酷我曲目：并行查找酷我同名曲并参与首轮无损竞速（解决网易云/QQ 源超时卡顿）
+  // 非酷我曲目：后台并行查找严格匹配的酷我同版曲目；优先采用原平台解析结果（1.2s 内原平台优先，不让跨源抢跑覆盖原曲）
   let kwTrackPromise: Promise<MusicTrack | null> | null = null;
+  let round1Hit: MusicResolvedAudio | null = null;
   if (track.platform !== 'kw' && primarySources.length > 0) {
     kwTrackPromise = findKuwoCounterpart(track);
     const activeKwSources = primarySources.filter(s => !isSourcePlatformCooledDown(s.id, 'kw'));
-    const kwCandidates = (activeKwSources.length > 0 ? activeKwSources : primarySources).slice(0, 3);
-    round1Tasks.push(
-      kwTrackPromise.then(kwTrack => {
-        if (!kwTrack) return null;
-        return raceFirstValid(
-          kwCandidates.map(src =>
-            src.kind === 'lx'
-              ? resolveLxAtQuality(src, kwTrack, quality, quality, 4000).catch(() => null)
-              : resolveViaHttpSource(src, kwTrack, quality).catch(() => null),
-          ),
-        );
-      }),
-    );
+    const kwCandidates = (activeKwSources.length > 0 ? activeKwSources : primarySources).slice(0, 4);
+    const round1KwPromise = kwTrackPromise.then(kwTrack => {
+      if (!kwTrack) return null;
+      return racePreferQuality(
+        kwCandidates.map(src =>
+          src.kind === 'lx'
+            ? resolveLxAtQuality(src, kwTrack, quality, quality, 4000, 3500, track.durationSec).catch(() => null)
+            : resolveViaHttpSource(src, kwTrack, quality).catch(() => null),
+        ),
+        quality,
+        700,
+      );
+    });
+    round1Hit = await racePreferPrimary(round1OrigPromise, round1KwPromise, 1200);
+  } else {
+    round1Hit = await round1OrigPromise;
   }
-
-  const round1Hit = await raceFirstValid(round1Tasks);
   if (round1Hit) {
     resolvedUrlCache.set(cacheKey, { expiresAt: Date.now() + RESOLVED_TTL_MS, data: round1Hit });
     return round1Hit;
   }
 
-  // 第二轮：降级音质（如 flac → 320k）+ B 站 DASH 纯音频并发竞速兜底
-  const fallbackQual: MusicQuality = quality === 'flac' ? '320k' : quality === '320k' ? '128k' : '320k';
+  // 第二轮：第一轮未命中时，按质量顺序分批调用其余备用源（避免一次性打爆 20+ 沙盒）
   const kwTrack = kwTrackPromise ? await kwTrackPromise : null;
-  const round2Tasks: Array<Promise<MusicResolvedAudio | null>> = [];
+  for (let i = 0; i < tier2Sources.length; i += BACKUP_BATCH_SIZE) {
+    const batch = tier2Sources.slice(i, i + BACKUP_BATCH_SIZE);
+    const origBatchTasks = batch.map(src =>
+      src.kind === 'lx'
+        ? resolveLxAtQuality(src, track, quality, quality, 4000).catch(() => null)
+        : resolveViaHttpSource(src, track, quality).catch(() => null),
+    );
+    const kwBatchTasks = kwTrack
+      ? batch
+          .filter(src => src.kind === 'lx' && !isSourcePlatformCooledDown(src.id, 'kw'))
+          .map(src =>
+            resolveLxAtQuality(src, kwTrack, quality, quality, 3800, 3500, track.durationSec).catch(() => null),
+          )
+      : [];
+    const batchHit =
+      kwBatchTasks.length > 0
+        ? await racePreferPrimary(
+            racePreferQuality(origBatchTasks, quality, 700),
+            racePreferQuality(kwBatchTasks, quality, 700),
+            800,
+          )
+        : await racePreferQuality(origBatchTasks, quality, 700);
+    if (batchHit) {
+      resolvedUrlCache.set(cacheKey, { expiresAt: Date.now() + RESOLVED_TTL_MS, data: batchHit });
+      return batchHit;
+    }
+  }
 
-  for (const src of primarySources) {
+  // 第三轮：降级音质（如 flac → 320k，取前 8 个优质源）+ B 站 DASH 纯音频并发竞速兜底
+  const fallbackQual: MusicQuality = quality === 'flac' ? '320k' : quality === '320k' ? '128k' : '320k';
+  const round3Tasks: Array<Promise<MusicResolvedAudio | null>> = [];
+
+  for (const src of primarySources.slice(0, 8)) {
     if (src.kind === 'lx') {
-      round2Tasks.push(resolveLxAtQuality(src, track, fallbackQual, quality, 4200).catch(() => null));
+      round3Tasks.push(resolveLxAtQuality(src, track, fallbackQual, quality, 4000).catch(() => null));
       if (kwTrack) {
-        round2Tasks.push(resolveLxAtQuality(src, kwTrack, fallbackQual, quality, 4200).catch(() => null));
+        round3Tasks.push(
+          resolveLxAtQuality(src, kwTrack, fallbackQual, quality, 4000, 3500, track.durationSec).catch(() => null),
+        );
       }
     }
   }
   if (biliSource) {
-    round2Tasks.push(resolveViaBilibiliDash(biliSource, track, quality).catch(() => null));
+    round3Tasks.push(resolveViaBilibiliDash(biliSource, track, quality).catch(() => null));
   }
 
-  const round2Hit = await raceFirstValid(round2Tasks);
-  if (round2Hit) {
-    resolvedUrlCache.set(cacheKey, { expiresAt: Date.now() + RESOLVED_TTL_MS, data: round2Hit });
-    return round2Hit;
+  const round3Hit = await raceFirstValid(round3Tasks);
+  if (round3Hit) {
+    resolvedUrlCache.set(cacheKey, { expiresAt: Date.now() + RESOLVED_TTL_MS, data: round3Hit });
+    return round3Hit;
   }
 
   throw new Error(`全部音源均未能解析「${track.title}」，请在音源管理中检查或添加新音源`);
 }
 
-/** 并发探测当前曲目的全部候选音源，供播放页「音源切换」实时展示 */
+export interface ResolveAlternativesOptions {
+  quality?: MusicQuality;
+  refresh?: boolean;
+  signal?: AbortSignal;
+  onItem?: (item: MusicAlternativeResult, completed: number, total: number) => void;
+}
+
+function getCachedResolvedForSource(
+  trackId: string,
+  sourceId: string,
+  quality: MusicQuality,
+): MusicResolvedAudio | null {
+  const now = Date.now();
+  const exact = resolvedUrlCache.get(`${trackId}:${sourceId}:${quality}`);
+  if (exact && exact.expiresAt > now) return exact.data;
+  const auto = resolvedUrlCache.get(`${trackId}:auto:${quality}`);
+  if (auto && auto.expiresAt > now && auto.data.sourceId === sourceId) return auto.data;
+  return null;
+}
+
+function toAlternativeResult(
+  src: MusicSourceConfig,
+  res: MusicResolvedAudio,
+  trackPlatform: MusicPlatform,
+): MusicAlternativeResult {
+  let host = '';
+  try {
+    host = new URL(res.url).host;
+  } catch {
+    host = '';
+  }
+  const crossNote =
+    res.resolvedPlatform === 'kw' && trackPlatform !== 'kw'
+      ? res.actualQuality === 'FLAC'
+        ? '跨源无损匹配'
+        : '跨源匹配'
+      : '';
+  return {
+    sourceId: src.id,
+    sourceName: src.name,
+    ok: true,
+    quality: res.actualQuality,
+    format: res.format,
+    sizeBytes: res.sizeBytes,
+    latencyMs: res.latencyMs,
+    host,
+    note: crossNote || (res.needsProxy ? '服务端代理' : '浏览器直连'),
+    playUrl: res.playUrl,
+    rawUrl: res.url,
+    needsProxy: res.needsProxy,
+  };
+}
+
+function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    promise.finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise<T>(resolve => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    }),
+  ]);
+}
+
+const ALT_PROBE_CONCURRENCY = 10;
+const ALT_PER_SOURCE_DEADLINE_MS = 5200;
+
+/** 并发探测当前曲目的全部候选音源，支持流式逐条回调与短时缓存，供播放页「音源切换」实时展示 */
 export async function resolveTrackAlternatives(
   track: MusicTrack,
-  preferredQuality?: MusicQuality,
+  qualityOrOpts?: MusicQuality | ResolveAlternativesOptions,
 ): Promise<MusicAlternativeResult[]> {
-  const quality = preferredQuality ?? musicStore.getPreferredQuality();
-  const enabled = musicStore.getEnabledSourcesOrdered();
-  const kwTrack = track.platform !== 'kw' ? await findKuwoCounterpart(track) : null;
+  const opts: ResolveAlternativesOptions =
+    typeof qualityOrOpts === 'string' || qualityOrOpts === undefined
+      ? { quality: qualityOrOpts }
+      : qualityOrOpts;
+  const quality = opts.quality ?? musicStore.getPreferredQuality();
+  const cacheKey = `${track.id}:${quality}`;
 
-  return Promise.all(
-    enabled.map(async src => {
-      const t0 = Date.now();
+  if (!opts.refresh) {
+    const cached = alternativesCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      const total = cached.items.length;
+      if (opts.onItem) {
+        for (let i = 0; i < total; i++) {
+          if (opts.signal?.aborted) break;
+          opts.onItem(cached.items[i], i + 1, total);
+        }
+      }
+      return cached.items;
+    }
+  }
+
+  const enabled = musicStore.getEnabledSourcesOrdered();
+  const total = enabled.length;
+  // 后台异步查找酷我同名曲，不阻塞各音源首轮探测启动
+  const kwTrackPromise =
+    track.platform !== 'kw' ? findKuwoCounterpart(track).catch(() => null) : Promise.resolve(null);
+  let completed = 0;
+
+  const probeOneSource = async (src: MusicSourceConfig): Promise<MusicAlternativeResult> => {
+    // 命中已解析缓存（如当前正在播放的音源），0ms 秒出
+    if (!opts.refresh) {
+      const cachedAudio = getCachedResolvedForSource(track.id, src.id, quality);
+      if (cachedAudio) {
+        const cachedItem = toAlternativeResult(src, cachedAudio, track.platform);
+        if (!opts.signal?.aborted) {
+          completed++;
+          opts.onItem?.(cachedItem, completed, total);
+        }
+        return cachedItem;
+      }
+    }
+
+    const t0 = Date.now();
+    const run = async (): Promise<MusicAlternativeResult> => {
       try {
         let res: MusicResolvedAudio | null = null;
-        let note = '';
         if (src.kind === 'bilibili') {
           res = await resolveViaBilibiliDash(src, track, quality);
         } else if (src.kind === 'lx') {
-          const tryOrig = resolveLxAtQuality(src, track, quality, quality, 4000).catch(() => null);
-          const tryKw = kwTrack
-            ? resolveLxAtQuality(src, kwTrack, quality, quality, 4000).catch(() => null)
-            : Promise.resolve(null);
-          const [origRes, kwRes] = await Promise.all([tryOrig, tryKw]);
-          if (origRes) {
-            res = origRes;
-          } else if (kwRes) {
-            res = kwRes;
-            note = '跨源无损匹配';
-          } else if (quality === 'flac') {
-            res = await resolveLxAtQuality(src, kwTrack ?? track, '320k', quality, 3500).catch(() => null);
+          const origTimeout = isSourcePlatformCooledDown(src.id, track.platform) ? 1600 : 2800;
+          const kwTimeout = isSourcePlatformCooledDown(src.id, 'kw') ? 1600 : 2800;
+          const probeTimeout = 2200;
+
+          const tryOrig = resolveLxAtQuality(
+            src,
+            track,
+            quality,
+            quality,
+            origTimeout,
+            probeTimeout,
+          ).catch(() => null);
+
+          if (track.platform !== 'kw') {
+            const tryKw = kwTrackPromise.then(kw =>
+              kw
+                ? resolveLxAtQuality(
+                    src,
+                    kw,
+                    quality,
+                    quality,
+                    kwTimeout,
+                    probeTimeout,
+                    track.durationSec,
+                  ).catch(() => null)
+                : null,
+            );
+            // 原平台优先（500ms 宽限窗口），避免跨源抢跑覆盖原曲，同时不拖慢失败回落
+            res = await racePreferPrimary(tryOrig, tryKw, 500);
+          } else {
+            res = await tryOrig;
+          }
+
+          // 仅在首轮快速明确无损未命中（非超时卡死）时尝试降级 320k，避免慢源二次翻倍超时
+          if (!res && quality === 'flac' && !opts.signal?.aborted && Date.now() - t0 < 2200) {
+            const kwTrack = await withDeadline(kwTrackPromise, 300, null);
+            const fallbackOrig = resolveLxAtQuality(src, track, '320k', quality, 2200, 2000).catch(
+              () => null,
+            );
+            if (kwTrack) {
+              const fallbackKw = resolveLxAtQuality(
+                src,
+                kwTrack,
+                '320k',
+                quality,
+                2200,
+                2000,
+                track.durationSec,
+              ).catch(() => null);
+              res = await racePreferPrimary(fallbackOrig, fallbackKw, 400);
+            } else {
+              res = await fallbackOrig;
+            }
           }
         } else {
-          res = await resolveViaHttpSource(src, track, quality);
+          res = await resolveViaHttpSource(src, track, quality, 3500, 2200);
         }
 
         if (!res) {
@@ -1021,26 +1487,12 @@ export async function resolveTrackAlternatives(
             note: '无可用完整音频',
           } satisfies MusicAlternativeResult;
         }
-        let host = '';
-        try {
-          host = new URL(res.url).host;
-        } catch {
-          host = '';
-        }
-        return {
-          sourceId: src.id,
-          sourceName: src.name,
-          ok: true,
-          quality: res.actualQuality,
-          format: res.format,
-          sizeBytes: res.sizeBytes,
-          latencyMs: res.latencyMs,
-          host,
-          note: note || (res.needsProxy ? '服务端代理' : '浏览器直连'),
-          playUrl: res.playUrl,
-          rawUrl: res.url,
-          needsProxy: res.needsProxy,
-        } satisfies MusicAlternativeResult;
+
+        resolvedUrlCache.set(`${track.id}:${src.id}:${quality}`, {
+          expiresAt: Date.now() + RESOLVED_TTL_MS,
+          data: res,
+        });
+        return toAlternativeResult(src, res, track.platform);
       } catch (err) {
         return {
           sourceId: src.id,
@@ -1050,8 +1502,38 @@ export async function resolveTrackAlternatives(
           note: err instanceof Error ? err.message.slice(0, 40) : '解析异常',
         } satisfies MusicAlternativeResult;
       }
-    }),
+    };
+
+    const result = await withDeadline(run(), ALT_PER_SOURCE_DEADLINE_MS, {
+      sourceId: src.id,
+      sourceName: src.name,
+      ok: false,
+      latencyMs: ALT_PER_SOURCE_DEADLINE_MS,
+      note: '探测超时',
+    } satisfies MusicAlternativeResult);
+
+    if (!opts.signal?.aborted) {
+      completed++;
+      opts.onItem?.(result, completed, total);
+    }
+    return result;
+  };
+
+  const results = await mapWithConcurrency(
+    enabled,
+    ALT_PROBE_CONCURRENCY,
+    probeOneSource,
+    opts.signal,
   );
+  const finalItems = results.filter((item): item is MusicAlternativeResult => Boolean(item));
+
+  if (!opts.signal?.aborted && finalItems.length === total) {
+    alternativesCache.set(cacheKey, {
+      expiresAt: Date.now() + ALTERNATIVES_TTL_MS,
+      items: finalItems,
+    });
+  }
+  return finalItems;
 }
 
 /** 一键体检全部音源：用固定 VIP 测试曲目验证初始化与真实音频体积 */
@@ -1082,8 +1564,7 @@ const PROBE_TRACK_KW: MusicTrack = {
 
 export async function probeAllMusicSources(): Promise<MusicSourceConfig[]> {
   const sources = musicStore.getSources().map(s => musicStore.getSourceRaw(s.id)!).filter(Boolean);
-  await Promise.all(
-    sources.map(async src => {
+  await mapWithConcurrency(sources, 8, async src => {
       const t0 = Date.now();
       try {
         let platforms = src.platforms;
@@ -1129,7 +1610,6 @@ export async function probeAllMusicSources(): Promise<MusicSourceConfig[]> {
           lastCheckedAt: Date.now(),
         });
       }
-    }),
-  );
+    });
   return musicStore.getSources();
 }

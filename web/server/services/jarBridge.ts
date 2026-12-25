@@ -229,6 +229,10 @@ class JarBridgeService {
   private lastError: string | null = null;
   private lastHealth: BridgeHealthPayload | null = null;
   private startPromise: Promise<JarBridgeStatus> | null = null;
+  /** 单站爬虫实例被半初始化污染（如 AppV7 init incomplete）时递增代数以绕过 Android JarLoader 坏缓存 */
+  private spiderKeyEpoch = new Map<string, number>();
+  private spiderRecoverLocks = new Map<string, Promise<void>>();
+  private lastGlobalClearAt = 0;
   private idleTimer: NodeJS.Timeout | null = null;
   private activeSerial: string | null = null;
 
@@ -1002,37 +1006,186 @@ class JarBridgeService {
     );
   }
 
+  private isTransientBridgeFetchError(err: unknown): boolean {
+    if (!(err instanceof Error)) return false;
+    const cause = (err as Error & { cause?: { code?: string; message?: string } }).cause;
+    const text = `${err.name} ${err.message} ${cause?.code ?? ''} ${cause?.message ?? ''}`.toLowerCase();
+    return (
+      text.includes('fetch failed') ||
+      text.includes('econnreset') ||
+      text.includes('econnrefused') ||
+      text.includes('epipe') ||
+      text.includes('und_err_socket') ||
+      text.includes('other side closed') ||
+      text.includes('socket hang up')
+    );
+  }
+
+  private isSpiderInitIncompleteError(msg?: string): boolean {
+    if (!msg) return false;
+    return /init incomplete|远程配置未初始化|config not found|not initialized|配置未初始化/i.test(msg);
+  }
+
+  private getEffectiveSpiderKey(siteKey: string): string {
+    const epoch = this.spiderKeyEpoch.get(siteKey) ?? 0;
+    return epoch > 0 ? `${siteKey}#r${epoch}` : siteKey;
+  }
+
+  private async recoverPoisonedSpider(
+    bridgeUrl: string,
+    siteKey: string,
+    needFullClear: boolean,
+  ): Promise<void> {
+    const lockKey = `${siteKey}|${needFullClear ? 'clear' : 'bump'}`;
+    const existing = this.spiderRecoverLocks.get(lockKey);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const work = (async () => {
+      if (needFullClear) {
+        const now = Date.now();
+        if (now - this.lastGlobalClearAt > 30_000) {
+          this.lastGlobalClearAt = now;
+          try {
+            await fetch(`${bridgeUrl}/bridge/spider`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                Connection: 'close',
+              },
+              body: JSON.stringify({ method: 'clear' }),
+              signal: AbortSignal.timeout(8_000),
+            });
+            this.spiderKeyEpoch.clear();
+          } catch {
+            // ignore clear failure
+          }
+          await new Promise(r => setTimeout(r, 1500));
+        } else {
+          await new Promise(r => setTimeout(r, 1000));
+        }
+      } else {
+        const prev = this.spiderKeyEpoch.get(siteKey) ?? 0;
+        this.spiderKeyEpoch.set(siteKey, prev + 1);
+        await new Promise(r => setTimeout(r, 800));
+      }
+    })().finally(() => {
+      this.spiderRecoverLocks.delete(lockKey);
+    });
+    this.spiderRecoverLocks.set(lockKey, work);
+    await work;
+  }
+
   async callSpider(
     site: SiteBean,
     method: 'home' | 'category' | 'detail' | 'search' | 'play',
     args: Record<string, unknown>,
   ): Promise<{ data: Record<string, unknown>; bridgeUrl: string; proxyPort: number }> {
-    const bridgeUrl = await this.ensureReady();
+    let bridgeUrl = await this.ensureReady();
     this.lastUsedAt = Date.now();
 
-    const res = await fetch(`${bridgeUrl}/bridge/spider`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({
+    const buildBody = () =>
+      JSON.stringify({
         method,
         site: {
-          key: site.key,
+          key: this.getEffectiveSpiderKey(site.key),
           api: site.api,
           ext: this.normalizeJarExt(site.ext),
           jar: site.jar ?? '',
         },
         args,
-      }),
-      signal: AbortSignal.timeout(45_000),
-    });
+      });
 
-    const payload = (await res.json()) as {
-      ok?: boolean;
-      data?: Record<string, unknown>;
-      raw?: string;
-      proxyPort?: number;
-      error?: string;
+    const doRequest = async (url: string) =>
+      fetch(`${url}/bridge/spider`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          // Android NanoHTTPD 闲置后会主动关闭 keep-alive 连接，显式短连接可避免 Node undici 复用死 socket 报 fetch failed
+          Connection: 'close',
+        },
+        body: buildBody(),
+        signal: AbortSignal.timeout(45_000),
+      });
+
+    const executeWithSocketRetry = async (): Promise<{
+      res: Response;
+      payload: {
+        ok?: boolean;
+        data?: Record<string, unknown>;
+        raw?: string;
+        proxyPort?: number;
+        error?: string;
+      };
+    }> => {
+      let res: Response;
+      try {
+        res = await doRequest(bridgeUrl);
+      } catch (firstErr) {
+        if (!this.isTransientBridgeFetchError(firstErr)) {
+          throw firstErr;
+        }
+        const errDetail = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        console.warn(
+          `[jar-bridge] callSpider(${site.name}/${method}) 连接异常 (${errDetail})，自检桥接并自动重试`,
+        );
+        const healthy = await this.probeHealth(bridgeUrl, 2500);
+        if (!healthy) {
+          this.state = 'stopped';
+          this.lastHealth = null;
+          this.spiderKeyEpoch.clear();
+          try {
+            await this.start();
+            bridgeUrl = await this.ensureReady();
+          } catch (reviveErr) {
+            console.warn(
+              `[jar-bridge] 桥接自动拉起失败: ${reviveErr instanceof Error ? reviveErr.message : String(reviveErr)}`,
+            );
+            throw new Error('Android JAR 桥接连接中断且自动恢复失败，请稍后重试');
+          }
+          await new Promise(r => setTimeout(r, 400));
+        } else {
+          await new Promise(r => setTimeout(r, 300));
+        }
+        try {
+          res = await doRequest(bridgeUrl);
+        } catch (retryErr) {
+          if (this.isTransientBridgeFetchError(retryErr)) {
+            throw new Error('Android JAR 桥接连接中断，请点击「重试」或稍后再试');
+          }
+          throw retryErr;
+        }
+      }
+      const payload = (await res.json()) as {
+        ok?: boolean;
+        data?: Record<string, unknown>;
+        raw?: string;
+        proxyPort?: number;
+        error?: string;
+      };
+      return { res, payload };
     };
+
+    let { res, payload } = await executeWithSocketRetry();
+
+    // Wex AppV7 等 JAR 爬虫在冷启动时可能因远程配置尚未加载完而缓存了半初始化坏实例（报 AppV7 init incomplete），
+    // 自动递增单站实例 key 绕过坏缓存重建；若仍未就绪再执行一次全局 JarLoader clear 重载 JAR 兜底。
+    if ((!res.ok || !payload.ok) && this.isSpiderInitIncompleteError(payload.error)) {
+      console.warn(
+        `[jar-bridge] 检测到半初始化坏缓存 (${site.name}/${method}: ${payload.error})，重建爬虫实例并重试`,
+      );
+      await this.recoverPoisonedSpider(bridgeUrl, site.key, false);
+      ({ res, payload } = await executeWithSocketRetry());
+
+      if ((!res.ok || !payload.ok) && this.isSpiderInitIncompleteError(payload.error)) {
+        console.warn(
+          `[jar-bridge] 单实例重建仍未就绪 (${site.name}/${method})，清理 JarLoader 重新加载远程配置`,
+        );
+        await this.recoverPoisonedSpider(bridgeUrl, site.key, true);
+        ({ res, payload } = await executeWithSocketRetry());
+      }
+    }
 
     if (!res.ok || !payload.ok) {
       throw new Error(payload.error || `Android JAR Bridge 请求失败 (HTTP ${res.status})`);

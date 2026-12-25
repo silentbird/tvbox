@@ -38,6 +38,9 @@ final class NativePlayerViewController: UIViewController {
     private var pendingSeekTarget: Double?
     private var isBoostSpeedActive = false
     private var preBoostSpeed: Float = 1.0
+    private var doubleTapComboDir: Int = 0 // -1: back, 1: forward
+    private var doubleTapComboTotalSec: Int = 0
+    private var doubleTapComboExpiresAt: TimeInterval = 0
 
     private var hideOsdWorkItem: DispatchWorkItem?
     private var hideHudWorkItem: DispatchWorkItem?
@@ -591,11 +594,11 @@ final class NativePlayerViewController: UIViewController {
     // MARK: - Gestures
 
     private func setupGestures() {
-        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
         singleTap.numberOfTapsRequired = 1
         singleTap.delegate = self
 
-        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap))
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         doubleTap.delegate = self
         singleTap.require(toFail: doubleTap)
@@ -613,13 +616,59 @@ final class NativePlayerViewController: UIViewController {
         view.addGestureRecognizer(longPress)
     }
 
-    @objc private func handleSingleTap() {
+    private func triggerDoubleTapSeek(direction: Int) {
+        let now = CACurrentMediaTime()
+        if doubleTapComboDir == direction && now < doubleTapComboExpiresAt {
+            doubleTapComboTotalSec += 10
+        } else {
+            doubleTapComboDir = direction
+            doubleTapComboTotalSec = 10
+        }
+        doubleTapComboExpiresAt = now + 0.65
+        let delta = Double(direction * 10)
+        let target: Double
+        if totalDuration > 0 {
+            target = min(max(currentPosition + delta, 0), totalDuration)
+        } else {
+            target = max(0, currentPosition + delta)
+        }
+        currentPosition = target
+        engine?.seek(to: target)
+        updateTransportUi()
+        let label = direction < 0
+            ? "« 快退 \(doubleTapComboTotalSec) 秒"
+            : "快进 \(doubleTapComboTotalSec) 秒 »"
+        showHud(label)
+    }
+
+    @objc private func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
+        let now = CACurrentMediaTime()
+        if doubleTapComboDir != 0 && now < doubleTapComboExpiresAt {
+            let width = max(view.bounds.width, 1)
+            let relX = recognizer.location(in: view).x / width
+            let tapDir = relX < 0.35 ? -1 : (relX > 0.65 ? 1 : 0)
+            if tapDir == doubleTapComboDir {
+                triggerDoubleTapSeek(direction: tapDir)
+                return
+            }
+        }
         setOsdVisible(!isOsdVisible)
     }
 
-    @objc private func handleDoubleTap() {
-        handlePlayPause()
-        showHud((engine?.isPlaying ?? false) ? "继续播放" : "已暂停")
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        let width = max(view.bounds.width, 1)
+        let relX = recognizer.location(in: view).x / width
+        if relX < 0.35 {
+            triggerDoubleTapSeek(direction: -1)
+        } else if relX > 0.65 {
+            triggerDoubleTapSeek(direction: 1)
+        } else {
+            doubleTapComboDir = 0
+            doubleTapComboTotalSec = 0
+            doubleTapComboExpiresAt = 0
+            handlePlayPause()
+            showHud((engine?.isPlaying ?? false) ? "继续播放" : "已暂停")
+        }
     }
 
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {

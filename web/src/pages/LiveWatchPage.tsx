@@ -27,14 +27,17 @@ import {
   MessageSquareOff,
   Minimize2,
   Monitor,
+  MoreHorizontal,
   PanelRightClose,
   PanelRightOpen,
   Pause,
   PictureInPicture2,
   Play,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Volume2,
@@ -158,6 +161,7 @@ export function LiveWatchPage() {
   const [hudVisible, setHudVisible] = useState(true);
   const [activePopover, setActivePopover] = useState<'quality' | 'line' | null>(null);
   const [dmPopoverOpen, setDmPopoverOpen] = useState(false);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
 
   const [showStageDanmaku, setShowStageDanmaku] = useState(true);
   const {
@@ -354,16 +358,19 @@ export function LiveWatchPage() {
     lastScrollTopRef.current = el.scrollTop;
   }, []);
 
-  // Close quality/line popover on outside pointerdown or Escape
+  // Close quality/line popover or mobile sheet on outside pointerdown / Escape
   useEffect(() => {
-    if (!activePopover) return;
+    if (!activePopover && !mobileSheetOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (hudPopRootRef.current && !hudPopRootRef.current.contains(e.target as Node)) {
+      if (activePopover && hudPopRootRef.current && !hudPopRootRef.current.contains(e.target as Node)) {
         setActivePopover(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setActivePopover(null);
+      if (e.key === 'Escape') {
+        setActivePopover(null);
+        setMobileSheetOpen(false);
+      }
     };
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -371,7 +378,7 @@ export function LiveWatchPage() {
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [activePopover]);
+  }, [activePopover, mobileSheetOpen]);
 
   // Track fullscreen state
   useEffect(() => {
@@ -387,6 +394,7 @@ export function LiveWatchPage() {
     playerState !== 'playing' ||
     activePopover !== null ||
     dmPopoverOpen ||
+    mobileSheetOpen ||
     Boolean(error) ||
     Boolean(resolved && !resolved.isLive);
 
@@ -426,7 +434,10 @@ export function LiveWatchPage() {
   }, [pinnedHud, revealHud]);
 
   const webFs = useMobileLandscapeFullscreen({
-    onEnter: () => revealHud(3600),
+    onEnter: () => {
+      setMobileSheetOpen(false);
+      revealHud(3600);
+    },
     onExit: () => revealHud(2600),
   });
   const isWebFullscreen = webFs.active && !isFullscreen;
@@ -703,6 +714,7 @@ export function LiveWatchPage() {
   return (
     <LiveShell
       fullBleed
+      hideSubbarOnMobile
       leftSlot={
         <button
           type="button"
@@ -763,16 +775,21 @@ export function LiveWatchPage() {
       }
     >
       <div
-        className={`mx-auto grid max-w-[1680px] grid-cols-1 bg-[#08090c] lg:h-[calc(100dvh-108px)] lg:min-h-[540px] ${
+        className={`mx-auto flex h-[100dvh] max-w-[1680px] flex-col overflow-hidden bg-[#08090c] sm:h-auto sm:overflow-visible lg:grid lg:h-[calc(100dvh-108px)] lg:min-h-[540px] lg:overflow-hidden ${
           theaterMode ? 'lg:grid-cols-1' : 'lg:grid-cols-[minmax(0,1fr)_344px]'
         }`}
       >
         {/* 左侧：一屏完整视频舞台（含悬浮磨砂播控 HUD） + 紧凑主播信息条 */}
         <section
-          className={`flex min-h-0 min-w-0 flex-col bg-[#050608] ${
+          className={`flex shrink-0 flex-col bg-[#050608] lg:min-h-0 lg:min-w-0 lg:shrink ${
             theaterMode ? '' : 'border-b border-white/[0.08] lg:border-b-0 lg:border-r'
           }`}
         >
+          {/* 手机竖屏顶部状态栏纯黑安全区（与沉浸式视频无缝衔接，杜绝刘海/灵动岛遮挡） */}
+          {!isAnyFullscreen && (
+            <div aria-hidden="true" className="safe-top shrink-0 bg-[#050608] sm:hidden" />
+          )}
+
           {/* 直播模拟横屏全屏沉浸黑幕 */}
           {webFs.active && !isFullscreen && (
             <div
@@ -783,7 +800,7 @@ export function LiveWatchPage() {
             />
           )}
 
-          {/* 直播画布舞台：桌面端 flex-1 铺满视口剩余高度不裁底栏，手机端 16:9 吸顶；全屏态丝滑旋转铺满 */}
+          {/* 直播画布舞台：手机竖屏锁定顶部 16:9，桌面端 flex-1 铺满视口剩余高度；全屏态丝滑旋转铺满 */}
           <div
             ref={stageContainerRef}
             style={effectiveStageStyle}
@@ -813,7 +830,7 @@ export function LiveWatchPage() {
             className={
               webFs.active && !isFullscreen
                 ? 'group overflow-hidden bg-[#050608] select-none'
-                : 'group sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-20 aspect-video w-full overflow-hidden bg-[#050608] sm:top-[calc(3.75rem+env(safe-area-inset-top))] lg:relative lg:top-0 lg:aspect-auto lg:min-h-0 lg:flex-1'
+                : 'group relative aspect-video w-full shrink-0 overflow-hidden bg-[#050608] sm:sticky sm:top-[calc(3.75rem+max(env(safe-area-inset-top),var(--cb-safe-top-fallback,0px)))] sm:z-20 lg:relative lg:top-0 lg:aspect-auto lg:min-h-0 lg:flex-1'
             }
           >
             {/* 持久化媒体层容器（供 Document PiP 零断流搬移至置顶小窗，直播流与弹幕层不断连） */}
@@ -857,7 +874,7 @@ export function LiveWatchPage() {
             </div>
 
             {error && (
-              <div className="absolute inset-0 z-10 flex h-full flex-col items-center justify-center gap-3 bg-[#050608] p-6 text-center">
+              <div className="absolute inset-0 z-20 flex h-full flex-col items-center justify-center gap-3 bg-[#050608] px-6 pt-4 pb-12 text-center sm:pb-10">
                 <p className="text-sm text-red-400">
                   {error instanceof Error ? error.message : '直播间解析失败'}
                 </p>
@@ -865,7 +882,7 @@ export function LiveWatchPage() {
                   type="button"
                   data-hud-interactive="true"
                   onClick={() => void refetch()}
-                  className="h-9 rounded-lg border border-white/10 bg-[#171a24] px-3.5 text-xs text-zinc-200 hover:bg-[#202433] sm:h-8"
+                  className="h-8 rounded-lg border border-white/10 bg-[#171a24] px-3.5 text-xs text-zinc-200 hover:bg-[#202433]"
                 >
                   重试解析
                 </button>
@@ -873,7 +890,7 @@ export function LiveWatchPage() {
             )}
 
             {!error && resolved && !resolved.isLive && (
-              <div className="absolute inset-0 z-10 flex h-full flex-col items-center justify-center gap-2 bg-[#050608] p-6 text-center">
+              <div className="absolute inset-0 z-20 flex h-full flex-col items-center justify-center gap-2 bg-[#050608] px-6 pt-4 pb-12 text-center sm:pb-10">
                 <p className="text-sm font-medium text-zinc-200">主播当前未开播</p>
                 <p className="text-xs text-zinc-500">
                   可先收藏该主播，开播后会在大厅「收藏主播」栏自动亮起绿点
@@ -919,34 +936,42 @@ export function LiveWatchPage() {
                 pipHudContainer,
               )}
 
-            {/* 顶部轻浮状态条（随 HUD 显隐，全屏态提供返回与手动翻转方向，剧场模式提供一键展开弹幕栏） */}
+            {/* 顶部轻浮状态条（随 HUD 显隐，移动端/全屏态提供左上角返回，剧场模式提供一键展开弹幕栏） */}
             <div
               style={webFs.active && !isFullscreen ? webFs.safePaddingStyle.topBar : undefined}
-              className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/70 via-black/25 to-transparent pb-6 transition-opacity duration-200 ${
-                webFs.active && !isFullscreen ? '' : 'px-3.5 pt-3 sm:px-4'
+              className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/75 via-black/25 to-transparent pb-5 transition-opacity duration-200 sm:pb-6 ${
+                webFs.active && !isFullscreen ? '' : 'px-2.5 pt-2 sm:px-4 sm:pt-3'
               } ${effectiveHudVisible ? 'opacity-100' : 'opacity-0'}`}
             >
-              <div className="flex min-w-0 items-center gap-2">
-                {isAnyFullscreen && (
-                  <button
-                    type="button"
-                    data-hud-interactive="true"
-                    onClick={() => {
-                      if (isWebFullscreen) {
-                        webFs.exit();
-                      } else {
-                        handleFullscreen();
-                      }
-                    }}
-                    aria-label={isWebFullscreen ? '退出窗口内全屏' : '退出全屏'}
-                    className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/12 bg-[#0a0c10]/65 text-zinc-100 backdrop-blur-md transition-colors hover:bg-white/15 ${
-                      effectiveHudVisible ? 'pointer-events-auto' : 'pointer-events-none'
-                    }`}
-                  >
-                    <ArrowLeft className="h-4 w-4" strokeWidth={2} />
-                  </button>
-                )}
-                <div className="inline-flex min-w-0 items-center gap-2 rounded-full border border-white/12 bg-[#0a0c10]/65 px-2.5 py-1 text-[11px] text-zinc-100 backdrop-blur-md">
+              <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+                <button
+                  type="button"
+                  data-hud-interactive="true"
+                  onClick={() => {
+                    if (isWebFullscreen) {
+                      webFs.exit();
+                    } else if (isFullscreen) {
+                      handleFullscreen();
+                    } else {
+                      navigate(platform === 'iptv' ? '/live/iptv' : '/live');
+                    }
+                  }}
+                  aria-label={
+                    isAnyFullscreen
+                      ? isWebFullscreen
+                        ? '退出窗口内全屏'
+                        : '退出全屏'
+                      : platform === 'iptv'
+                        ? '返回 IPTV 频道页'
+                        : '返回直播大厅'
+                  }
+                  className={`h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/12 bg-[#0a0c10]/65 text-zinc-100 backdrop-blur-md transition-colors hover:bg-white/15 ${
+                    isAnyFullscreen ? 'inline-flex' : 'inline-flex md:hidden'
+                  } ${effectiveHudVisible ? 'pointer-events-auto' : 'pointer-events-none'}`}
+                >
+                  <ArrowLeft className="h-4 w-4" strokeWidth={2} />
+                </button>
+                <div className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-white/12 bg-[#0a0c10]/65 px-2 py-0.5 text-[10.5px] text-zinc-100 backdrop-blur-md sm:gap-2 sm:px-2.5 sm:py-1 sm:text-[11px]">
                 <span
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                     resolved?.isLive
@@ -957,8 +982,8 @@ export function LiveWatchPage() {
                 <span className="font-mono font-semibold tracking-wide">
                   {resolved?.isLive ? 'LIVE' : isLoading ? 'LOADING' : 'OFFLINE'}
                 </span>
-                <span className="text-white/25">|</span>
-                <span className="truncate text-zinc-200">{meta.name}</span>
+                <span className="hidden text-white/25 sm:inline">|</span>
+                <span className="hidden truncate text-zinc-200 sm:inline">{meta.name}</span>
                 {activeSource?.type && (
                   <>
                     <span className="hidden text-white/25 sm:inline">·</span>
@@ -1036,18 +1061,111 @@ export function LiveWatchPage() {
               </button>
             )}
 
-            {/* 底部悬浮磨砂播控 HUD（全屏态同样内嵌可用） */}
+            {/* 底部悬浮磨砂播控 HUD（手机竖屏采用极简单行渐变条，桌面端及横屏全屏保留完整磨砂胶囊） */}
             <div
               ref={hudPopRootRef}
               data-hud-interactive="true"
               style={webFs.active && !isFullscreen ? webFs.safePaddingStyle.bottomBar : undefined}
-              className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-9 transition-opacity duration-200 ${
-                webFs.active && !isFullscreen ? '' : 'px-2.5 pb-2.5 sm:px-3.5 sm:pb-3'
+              className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-8 transition-opacity duration-200 sm:pt-9 ${
+                webFs.active && !isFullscreen ? '' : 'px-2 pb-1.5 sm:px-3.5 sm:pb-3'
               } ${
                 effectiveHudVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
               }`}
             >
-              <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-white/12 bg-[#10121a]/82 px-2 py-1.5 shadow-[0_10px_30px_rgba(0,0,0,0.5)] backdrop-blur-md sm:flex-nowrap sm:gap-2 sm:px-2.5">
+              {/* 手机竖屏单行精简播控条：杜绝双行折行遮挡视频，画质/线路/弹幕样式收入底部抽屉不裁切 */}
+              {!webFs.isRotated && (
+                <div className="flex h-9 items-center justify-between gap-1 sm:hidden">
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setPaused(p => !p)}
+                      aria-label={paused ? '继续播放' : '暂停'}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-100 active:bg-white/15"
+                    >
+                      {paused ? (
+                        <Play className="ml-0.5 h-4 w-4 fill-current" />
+                      ) : (
+                        <Pause className="h-4 w-4 fill-current" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleRefreshStream}
+                      aria-label="刷新流"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-200 active:bg-white/15"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${reloading ? 'animate-spin text-amber-300' : ''}`}
+                        strokeWidth={1.8}
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setMuted(m => !m)}
+                      aria-label={muted ? '取消静音' : '静音'}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-200 active:bg-white/15"
+                    >
+                      {muted || volume === 0 ? (
+                        <VolumeX className="h-4 w-4 text-zinc-400" strokeWidth={1.75} />
+                      ) : (
+                        <Volume2 className="h-4 w-4" strokeWidth={1.75} />
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    {platform !== 'iptv' && (
+                      <button
+                        type="button"
+                        onClick={() => setShowStageDanmaku(v => !v)}
+                        aria-label={showStageDanmaku ? '关闭画内弹幕' : '开启画内弹幕'}
+                        className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+                          showStageDanmaku ? 'text-amber-300' : 'text-zinc-400'
+                        }`}
+                      >
+                        {showStageDanmaku ? (
+                          <MessageSquare className="h-4 w-4" strokeWidth={1.75} />
+                        ) : (
+                          <MessageSquareOff className="h-4 w-4" strokeWidth={1.75} />
+                        )}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setMobileSheetOpen(true)}
+                      aria-label="画质、线路与播放设置"
+                      className="inline-flex h-7 items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 text-[11px] font-medium text-zinc-100 backdrop-blur-md active:bg-white/15"
+                    >
+                      <SlidersHorizontal className="h-3 w-3 text-amber-300/90" strokeWidth={1.8} />
+                      <span className="max-w-[72px] truncate">
+                        {currentQualityLabel || currentLineLabel || '设置'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleFullscreen}
+                      aria-label={isFullscreen || isWebFullscreen ? '退出全屏' : '全屏'}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-100 active:bg-white/15"
+                    >
+                      {isFullscreen || isWebFullscreen ? (
+                        <Minimize2 className="h-4 w-4" strokeWidth={1.8} />
+                      ) : (
+                        <Maximize2 className="h-4 w-4" strokeWidth={1.8} />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div
+                className={`items-center justify-between gap-2 rounded-xl border border-white/12 bg-[#10121a]/82 px-2.5 py-1.5 shadow-[0_10px_30px_rgba(0,0,0,0.5)] backdrop-blur-md ${
+                  webFs.isRotated ? 'flex flex-nowrap' : 'hidden sm:flex sm:flex-nowrap'
+                }`}
+              >
                 {/* 左侧：播放控制 + 低延迟状态 + 音量 */}
                 <div className="flex items-center gap-1">
                   <button
@@ -1400,11 +1518,11 @@ export function LiveWatchPage() {
             </div>
           </div>
 
-          {/* 紧凑主播信息条（位于画布下方，释放顶部垂直空间让视频一屏完整展示） */}
-          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/[0.08] bg-[#0f1117] px-3.5 py-2.5 sm:px-4">
-            <div className="flex min-w-0 items-center gap-3">
+          {/* 紧凑主播信息条（位于画布下方，移动端集成收藏与更多设置，桌面端保留清晰流态胶囊） */}
+          <div className="flex shrink-0 items-center justify-between gap-2.5 border-t border-white/[0.08] bg-[#0f1117] px-3 py-2 sm:gap-3 sm:px-4 sm:py-2.5">
+            <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
               <div
-                className="relative h-10 w-10 shrink-0 rounded-full p-[2px]"
+                className="relative h-9 w-9 shrink-0 rounded-full p-[2px] sm:h-10 sm:w-10"
                 style={{
                   background: resolved?.isLive
                     ? `linear-gradient(135deg, ${meta.dotColor}, #f5b841)`
@@ -1425,19 +1543,19 @@ export function LiveWatchPage() {
                   )}
                 </div>
                 {displayIsLive && (
-                  <span className="absolute -bottom-0.5 left-1/2 -translate-x-1/2 rounded border border-[#0f1117] bg-red-500 px-1 font-mono text-[8.5px] font-bold leading-tight text-white">
+                  <span className="absolute -bottom-0.5 left-1/2 -translate-x-1/2 rounded border border-[#0f1117] bg-red-500 px-1 font-mono text-[8px] font-bold leading-tight text-white sm:text-[8.5px]">
                     LIVE
                   </span>
                 )}
               </div>
 
               <div className="min-w-0">
-                <h1 className="truncate text-sm font-semibold text-zinc-100">
+                <h1 className="truncate text-[13.5px] font-semibold leading-snug text-zinc-100 sm:text-sm">
                   {displayTitle || `${meta.name} ${roomId}`}
                 </h1>
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400">
+                <div className="mt-0.5 flex items-center gap-x-1.5 text-[11.5px] text-zinc-400 sm:flex-wrap sm:gap-x-2 sm:text-xs">
                   <span
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium"
+                    className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium sm:text-[11px]"
                     style={{
                       backgroundColor: `${meta.dotColor}22`,
                       color: meta.dotColor,
@@ -1452,10 +1570,10 @@ export function LiveWatchPage() {
                   <span className="truncate font-medium text-zinc-200">
                     {displayAnchorName}
                   </span>
-                  <span className="text-zinc-600">·</span>
-                  <span className="font-mono tabular-nums text-zinc-400">
+                  <span className="shrink-0 text-zinc-600">·</span>
+                  <span className="shrink-0 font-mono tabular-nums text-zinc-400">
                     {displayIsLive
-                      ? `在线 ${formatOnlineCount(displayOnline)}`
+                      ? formatOnlineCount(displayOnline)
                       : isLoading
                         ? '解析中'
                         : '未开播'}
@@ -1477,8 +1595,8 @@ export function LiveWatchPage() {
               </div>
             </div>
 
-            {/* 右侧：直连状态胶囊 */}
-            <div className="flex shrink-0 items-center gap-2">
+            {/* 右侧：移动端为收藏 + 更多抽屉；桌面端为直连状态胶囊 */}
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
               <div className="hidden items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-zinc-400 md:inline-flex">
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
@@ -1497,14 +1615,28 @@ export function LiveWatchPage() {
               </div>
               <button
                 type="button"
-                onClick={handleRefreshStream}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#171a24] px-2.5 text-xs text-zinc-300 transition-colors hover:border-white/15 hover:bg-[#202433] md:hidden"
+                onClick={() => toggleFavMut.mutate()}
+                className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors md:hidden ${
+                  isFav
+                    ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
+                    : 'border-white/[0.08] bg-[#171a24] text-zinc-200 active:bg-[#202433]'
+                }`}
               >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${reloading ? 'animate-spin' : ''}`}
+                <Bookmark
+                  className="h-3.5 w-3.5"
                   strokeWidth={1.6}
+                  fill={isFav ? 'currentColor' : 'none'}
                 />
-                <span>刷新流</span>
+                <span>{isFav ? '已收藏' : '收藏'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileSheetOpen(true)}
+                aria-label="更多房间与播放选项"
+                title="画质、线路、弹幕与更多操作"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-[#171a24] text-zinc-300 transition-colors active:bg-[#202433] md:hidden"
+              >
+                <MoreHorizontal className="h-4 w-4" strokeWidth={1.8} />
               </button>
             </div>
           </div>
@@ -1516,7 +1648,7 @@ export function LiveWatchPage() {
             className={
               showWebFsChat
                 ? 'fixed inset-y-0 right-0 z-[61] hidden w-[344px] flex-col overflow-hidden border-l border-white/[0.08] bg-[#0f1117] shadow-2xl shadow-black/70 md:flex'
-                : 'flex h-[calc(100dvh-390px)] min-h-[280px] flex-col overflow-hidden bg-[#0f1117] lg:h-full lg:min-h-0'
+                : 'flex min-h-0 flex-1 flex-col overflow-hidden bg-[#0f1117] sm:h-[420px] sm:flex-none lg:h-full lg:min-h-0'
             }
           >
             {platform === 'iptv' ? (
@@ -1741,110 +1873,213 @@ export function LiveWatchPage() {
               )}
             </div>
 
-            {/* 底部只读实用工具坞：关键词/用户筛选 + 滚屏锁定 + 仅看 SC + 清屏 */}
-            <div className="flex shrink-0 flex-col gap-2 border-t border-white/[0.08] bg-[#0c0e14] px-2.5 py-2.5">
-              <div className="relative flex items-center">
-                <Search
-                  className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-zinc-500"
-                  strokeWidth={1.8}
-                />
-                <input
-                  type="text"
-                  value={chatFilter}
-                  onChange={e => setChatFilter(e.target.value)}
-                  placeholder="筛选弹幕关键词或用户名…"
-                  className="h-8 w-full rounded-lg border border-white/[0.08] bg-[#171a24] pl-8 pr-7 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/45 focus:outline-none"
-                />
-                {chatFilter && (
-                  <button
-                    type="button"
-                    onClick={() => setChatFilter('')}
-                    aria-label="清除筛选"
-                    className="absolute right-1.5 inline-flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
-                  >
-                    <X className="h-3 w-3" strokeWidth={2} />
-                  </button>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <div className="flex flex-wrap items-center gap-1">
+            {/* 底部只读实用工具坞：移动端单行紧凑排布适配底部安全区，桌面端完整两行 */}
+            <div className="safe-bottom flex shrink-0 flex-col gap-1.5 border-t border-white/[0.08] bg-[#0c0e14] px-2.5 pt-2 pb-2 lg:gap-2 lg:py-2.5">
+              {blockedUsers.length > 0 && (
+                <div className="flex items-center justify-between lg:hidden">
                   <button
                     type="button"
                     onClick={() => {
-                      if (scrollLocked) {
-                        jumpToBottom();
-                      } else {
-                        setScrollLocked(true);
-                      }
+                      setBlockedUsers([]);
+                      showToast('已恢复全部被屏蔽用户');
                     }}
-                    className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors ${
-                      scrollLocked
-                        ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
-                        : 'border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200'
-                    }`}
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-rose-400/30 bg-rose-400/10 px-2 text-[11px] text-rose-300"
                   >
-                    {scrollLocked ? (
-                      <>
-                        <Play className="h-2.5 w-2.5 fill-current" />
-                        <span>恢复滚屏</span>
-                      </>
-                    ) : (
-                      <>
-                        <Pause className="h-2.5 w-2.5 fill-current" />
-                        <span>锁定滚屏</span>
-                      </>
-                    )}
+                    <span>已屏蔽 {blockedUsers.length} 人（点击恢复）</span>
+                    <X className="h-2.5 w-2.5" />
                   </button>
+                  <span className="font-mono text-[10.5px] tabular-nums text-zinc-500">
+                    {visibleMessages.length} 条
+                  </span>
+                </div>
+              )}
 
-                  <button
-                    type="button"
-                    onClick={() => setOnlySc(v => !v)}
-                    className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors ${
-                      onlySc
-                        ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
-                        : 'border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200'
-                    }`}
-                  >
-                    <Sparkles className="h-2.5 w-2.5" strokeWidth={1.8} />
-                    <span>仅看SC</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      stickToBottomRef.current = true;
-                      lastScrollTopRef.current = 0;
-                      setMessages([]);
-                      setActiveSuperchats([]);
-                      setUnreadCount(0);
-                    }}
-                    title="清空当前弹幕列表"
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 text-[11px] text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-200"
-                  >
-                    <Trash2 className="h-2.5 w-2.5" strokeWidth={1.8} />
-                    <span>清屏</span>
-                  </button>
-
-                  {blockedUsers.length > 0 && (
+              {/* 移动端单行紧凑工具栏 */}
+              <div className="flex items-center gap-1.5 lg:hidden">
+                <div className="relative flex min-w-0 flex-1 items-center">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-zinc-500"
+                    strokeWidth={1.8}
+                  />
+                  <input
+                    type="text"
+                    value={chatFilter}
+                    onChange={e => setChatFilter(e.target.value)}
+                    placeholder="筛选弹幕…"
+                    className="h-9 w-full rounded-lg border border-white/[0.08] bg-[#171a24] pl-8 pr-7 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/45 focus:outline-none"
+                  />
+                  {chatFilter && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setBlockedUsers([]);
-                        showToast('已恢复全部被屏蔽用户');
-                      }}
-                      title="点击取消屏蔽全部用户"
-                      className="inline-flex h-6 items-center gap-1 rounded-md border border-rose-400/30 bg-rose-400/10 px-2 text-[11px] text-rose-300 transition-colors hover:bg-rose-400/20"
+                      onClick={() => setChatFilter('')}
+                      aria-label="清除筛选"
+                      className="absolute right-1.5 inline-flex h-6 w-6 items-center justify-center rounded text-zinc-400 active:bg-white/10"
                     >
-                      <span>已屏蔽 {blockedUsers.length}</span>
-                      <X className="h-2.5 w-2.5" />
+                      <X className="h-3.5 w-3.5" strokeWidth={2} />
                     </button>
                   )}
                 </div>
 
-                <span className="font-mono text-[10.5px] tabular-nums text-zinc-500">
-                  {visibleMessages.length} 条
-                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (scrollLocked) {
+                      jumpToBottom();
+                    } else {
+                      setScrollLocked(true);
+                    }
+                  }}
+                  aria-label={scrollLocked ? '恢复滚屏' : '锁定滚屏'}
+                  title={scrollLocked ? '恢复滚屏' : '锁定滚屏'}
+                  className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                    scrollLocked
+                      ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
+                      : 'border-white/[0.08] bg-[#171a24] text-zinc-400 active:bg-white/10'
+                  }`}
+                >
+                  {scrollLocked ? (
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                  ) : (
+                    <Pause className="h-3.5 w-3.5 fill-current" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setOnlySc(v => !v)}
+                  aria-label="仅看醒目留言"
+                  className={`inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors ${
+                    onlySc
+                      ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
+                      : 'border-white/[0.08] bg-[#171a24] text-zinc-400 active:bg-white/10'
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" strokeWidth={1.8} />
+                  <span>SC</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    stickToBottomRef.current = true;
+                    lastScrollTopRef.current = 0;
+                    setMessages([]);
+                    setActiveSuperchats([]);
+                    setUnreadCount(0);
+                  }}
+                  aria-label="清空弹幕"
+                  title="清空当前弹幕列表"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-[#171a24] text-zinc-400 transition-colors active:bg-white/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+                </button>
+              </div>
+
+              {/* 桌面端完整两行工具栏 */}
+              <div className="hidden lg:flex lg:flex-col lg:gap-2">
+                <div className="relative flex items-center">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-zinc-500"
+                    strokeWidth={1.8}
+                  />
+                  <input
+                    type="text"
+                    value={chatFilter}
+                    onChange={e => setChatFilter(e.target.value)}
+                    placeholder="筛选弹幕关键词或用户名…"
+                    className="h-8 w-full rounded-lg border border-white/[0.08] bg-[#171a24] pl-8 pr-7 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/45 focus:outline-none"
+                  />
+                  {chatFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setChatFilter('')}
+                      aria-label="清除筛选"
+                      className="absolute right-1.5 inline-flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+                    >
+                      <X className="h-3 w-3" strokeWidth={2} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (scrollLocked) {
+                          jumpToBottom();
+                        } else {
+                          setScrollLocked(true);
+                        }
+                      }}
+                      className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors ${
+                        scrollLocked
+                          ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
+                          : 'border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200'
+                      }`}
+                    >
+                      {scrollLocked ? (
+                        <>
+                          <Play className="h-2.5 w-2.5 fill-current" />
+                          <span>恢复滚屏</span>
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="h-2.5 w-2.5 fill-current" />
+                          <span>锁定滚屏</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setOnlySc(v => !v)}
+                      className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] transition-colors ${
+                        onlySc
+                          ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
+                          : 'border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200'
+                      }`}
+                    >
+                      <Sparkles className="h-2.5 w-2.5" strokeWidth={1.8} />
+                      <span>仅看SC</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stickToBottomRef.current = true;
+                        lastScrollTopRef.current = 0;
+                        setMessages([]);
+                        setActiveSuperchats([]);
+                        setUnreadCount(0);
+                      }}
+                      title="清空当前弹幕列表"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 text-[11px] text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-200"
+                    >
+                      <Trash2 className="h-2.5 w-2.5" strokeWidth={1.8} />
+                      <span>清屏</span>
+                    </button>
+
+                    {blockedUsers.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBlockedUsers([]);
+                          showToast('已恢复全部被屏蔽用户');
+                        }}
+                        title="点击取消屏蔽全部用户"
+                        className="inline-flex h-6 items-center gap-1 rounded-md border border-rose-400/30 bg-rose-400/10 px-2 text-[11px] text-rose-300 transition-colors hover:bg-rose-400/20"
+                      >
+                        <span>已屏蔽 {blockedUsers.length}</span>
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <span className="font-mono text-[10.5px] tabular-nums text-zinc-500">
+                    {visibleMessages.length} 条
+                  </span>
+                </div>
               </div>
             </div>
               </>
@@ -1852,6 +2087,311 @@ export function LiveWatchPage() {
           </aside>
         )}
       </div>
+
+      {mobileSheetOpen &&
+        !webFs.isRotated &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[75] flex items-end justify-center bg-black/65 backdrop-blur-[2px] md:hidden"
+            onClick={() => setMobileSheetOpen(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="播放与房间设置"
+              onClick={e => e.stopPropagation()}
+              className="cb-sheet-in safe-bottom-sheet flex max-h-[82dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141c] text-zinc-100 shadow-2xl"
+            >
+              <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] px-4 py-3">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold">播放与房间设置</span>
+                  {activeSource?.type && (
+                    <span className="rounded border border-white/10 bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400">
+                      {activeSource.type}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMobileSheetOpen(false)}
+                  aria-label="关闭设置面板"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 active:bg-white/10"
+                >
+                  <X className="h-4 w-4" strokeWidth={2} />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4">
+                {/* 快捷房间操作 */}
+                <div className="space-y-2">
+                  <div className="text-xs font-medium text-zinc-400">快捷操作</div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileSheetOpen(false);
+                        handleRefreshStream();
+                      }}
+                      className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2 py-2.5 text-xs text-zinc-200 active:bg-white/10"
+                    >
+                      <RefreshCw className="h-4 w-4 text-amber-300" strokeWidth={1.75} />
+                      <span>刷新流</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileSheetOpen(false);
+                        addRoomToMultiSlots(currentRef);
+                        navigate('/live/multi');
+                      }}
+                      className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2 py-2.5 text-xs text-zinc-200 active:bg-white/10"
+                    >
+                      <LayoutGrid className="h-4 w-4 text-zinc-300" strokeWidth={1.75} />
+                      <span>加入多屏</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileSheetOpen(false);
+                        assignDualSlot(platform === 'iptv' ? 'b' : 'a', currentRef);
+                        navigate('/live/studio');
+                      }}
+                      className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2 py-2.5 text-xs text-[#67c2ff] active:bg-white/10"
+                    >
+                      <PictureInPicture2 className="h-4 w-4" strokeWidth={1.75} />
+                      <span>双房合并</span>
+                    </button>
+                    {canPip && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileSheetOpen(false);
+                          void handleTogglePip();
+                        }}
+                        className={`flex flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-2.5 text-xs active:bg-white/10 ${
+                          isPip
+                            ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
+                            : 'border-white/[0.08] bg-white/[0.04] text-zinc-200'
+                        }`}
+                      >
+                        <PictureInPicture2 className="h-4 w-4" strokeWidth={1.75} />
+                        <span>{isPip ? '退出画中画' : '画中画'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextToClipboard(resolved?.roomId || roomId).then(() => {
+                          setMobileSheetOpen(false);
+                          showToast(`已复制房间号 ${resolved?.roomId || roomId}`);
+                        });
+                      }}
+                      className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2 py-2.5 text-xs text-zinc-200 active:bg-white/10"
+                    >
+                      <Copy className="h-4 w-4 text-zinc-300" strokeWidth={1.75} />
+                      <span>复制房号</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 画质选择 */}
+                {resolved && resolved.qualities.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-zinc-400">画质选择</div>
+                    <div className="flex flex-wrap gap-2">
+                      {resolved.qualities.map(q => {
+                        const selected = q.value === currentQualityValue;
+                        return (
+                          <button
+                            key={q.value}
+                            type="button"
+                            onClick={() => {
+                              setQuality(q.value);
+                              setSourceIdx(0);
+                              setMobileSheetOpen(false);
+                              showToast(`已切换画质：${q.label}`);
+                            }}
+                            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                              selected
+                                ? 'border-amber-400/45 bg-amber-400/18 text-amber-200'
+                                : 'border-white/[0.08] bg-white/[0.04] text-zinc-200 active:bg-white/10'
+                            }`}
+                          >
+                            <span>{q.label}</span>
+                            {selected && <Check className="h-3.5 w-3.5" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* 直播线路 */}
+                {resolved && resolved.lines.length > 1 && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-zinc-400">直播线路</div>
+                    <div className="flex flex-wrap gap-2">
+                      {resolved.lines.map(l => {
+                        const selected = l.value === currentLineValue;
+                        return (
+                          <button
+                            key={l.value}
+                            type="button"
+                            onClick={() => {
+                              if (platform === 'douyu') {
+                                setLine(l.value);
+                              } else {
+                                setSourceIdx(Number(l.value));
+                              }
+                              setMobileSheetOpen(false);
+                              showToast(`已切换线路：${l.label}`);
+                            }}
+                            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                              selected
+                                ? 'border-amber-400/45 bg-amber-400/18 text-amber-200'
+                                : 'border-white/[0.08] bg-white/[0.04] text-zinc-200 active:bg-white/10'
+                            }`}
+                          >
+                            <span className="max-w-[140px] truncate">{l.label}</span>
+                            {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* 画内弹幕样式 */}
+                {platform !== 'iptv' && (
+                  <div className="space-y-3 rounded-xl border border-white/[0.08] bg-white/[0.03] p-3.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-zinc-200">画内弹幕样式</span>
+                      <button
+                        type="button"
+                        onClick={resetDanmakuSettings}
+                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-zinc-400 active:bg-white/10"
+                      >
+                        <RotateCcw className="h-3 w-3" strokeWidth={1.6} />
+                        <span>重置</span>
+                      </button>
+                    </div>
+
+                    <label className="block space-y-1">
+                      <div className="flex items-center justify-between text-[11.5px]">
+                        <span className="text-zinc-400">字号</span>
+                        <span className="font-mono tabular-nums text-zinc-200">
+                          {danmakuSettings.fontSize}px
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={16}
+                        max={32}
+                        step={1}
+                        value={danmakuSettings.fontSize}
+                        onChange={e => updateDanmakuSettings({ fontSize: Number(e.target.value) })}
+                        className="h-1.5 w-full accent-amber-400"
+                      />
+                    </label>
+
+                    <label className="block space-y-1">
+                      <div className="flex items-center justify-between text-[11.5px]">
+                        <span className="text-zinc-400">不透明度</span>
+                        <span className="font-mono tabular-nums text-zinc-200">
+                          {Math.round(danmakuSettings.opacity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={30}
+                        max={100}
+                        step={5}
+                        value={Math.round(danmakuSettings.opacity * 100)}
+                        onChange={e =>
+                          updateDanmakuSettings({ opacity: Number(e.target.value) / 100 })
+                        }
+                        className="h-1.5 w-full accent-amber-400"
+                      />
+                    </label>
+
+                    <label className="block space-y-1">
+                      <div className="flex items-center justify-between text-[11.5px]">
+                        <span className="text-zinc-400">滚动速度</span>
+                        <span className="font-mono tabular-nums text-zinc-200">
+                          {danmakuSettings.speed <= 3
+                            ? '较慢'
+                            : danmakuSettings.speed <= 6
+                              ? '适中'
+                              : '较快'}{' '}
+                          ({danmakuSettings.speed})
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1}
+                        max={10}
+                        step={1}
+                        value={danmakuSettings.speed}
+                        onChange={e => updateDanmakuSettings({ speed: Number(e.target.value) })}
+                        className="h-1.5 w-full accent-amber-400"
+                      />
+                    </label>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[11.5px] text-zinc-400">显示区域</div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {(
+                          [
+                            { value: 25, label: '1/4 屏' },
+                            { value: 50, label: '半屏' },
+                            { value: 75, label: '3/4 屏' },
+                            { value: 100, label: '全屏' },
+                          ] as const
+                        ).map(opt => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => updateDanmakuSettings({ area: opt.value })}
+                            className={`rounded-lg border py-1.5 text-[11px] font-medium transition-colors ${
+                              danmakuSettings.area === opt.value
+                                ? 'border-amber-400/45 bg-amber-400/18 text-amber-200'
+                                : 'border-white/8 bg-white/[0.03] text-zinc-400'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-0.5">
+                      <span className="text-[11.5px] text-zinc-400">画内 SC 停留卡片</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={danmakuSettings.showStageSc}
+                        onClick={() =>
+                          updateDanmakuSettings({ showStageSc: !danmakuSettings.showStageSc })
+                        }
+                        className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                          danmakuSettings.showStageSc ? 'bg-amber-400' : 'bg-white/15'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-zinc-950 transition-transform ${
+                            danmakuSettings.showStageSc ? 'translate-x-4.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {toast && (
         <div className="safe-toast-play fixed left-1/2 z-[70] -translate-x-1/2 rounded-lg border border-amber-400/30 bg-[#14161f]/95 px-3.5 py-2 text-xs text-zinc-100 shadow-xl backdrop-blur-md">

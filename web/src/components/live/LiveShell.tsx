@@ -10,6 +10,8 @@ interface LiveShellProps {
   rightSlot?: ReactNode;
   children: ReactNode;
   fullBleed?: boolean;
+  /** 移动端观看单房间时隐藏二级导航栏，释放垂直空间给视频与弹幕 */
+  hideSubbarOnMobile?: boolean;
 }
 
 export function LiveShell({
@@ -17,6 +19,7 @@ export function LiveShell({
   rightSlot,
   children,
   fullBleed = false,
+  hideSubbarOnMobile = false,
 }: LiveShellProps) {
   const queryClient = useQueryClient();
   const multiCount = loadMultiSlots().length;
@@ -29,9 +32,17 @@ export function LiveShell({
     }`;
 
   return (
-    <div className="min-h-[calc(100dvh-56px)] bg-[#0b0c10] text-zinc-100">
+    <div
+      className={`bg-[#0b0c10] text-zinc-100 ${
+        hideSubbarOnMobile ? 'md:min-h-[calc(100dvh-56px)]' : 'min-h-[calc(100dvh-56px)]'
+      }`}
+    >
       {/* 统一直播二级导播栏：随页面自然滚动，手机端自动分两行且可横向滑，杜绝 rightSlot 挤扁导航 Tab */}
-      <div className="cinebox-live-subbar relative z-20 border-b border-white/[0.08] bg-[#0b0c10]/95 backdrop-blur-md">
+      <div
+        className={`cinebox-live-subbar relative z-20 border-b border-white/[0.08] bg-[#0b0c10]/95 backdrop-blur-md ${
+          hideSubbarOnMobile ? 'hidden md:block' : ''
+        }`}
+      >
         <div className="mx-auto flex max-w-[1480px] flex-col md:h-12 md:flex-row md:items-center md:justify-between md:gap-4 md:px-6">
           <div className="flex min-w-0 items-center">
             {leftSlot && (
@@ -95,7 +106,7 @@ export function LiveShell({
           </div>
 
           {rightSlot && (
-            <div className="no-scrollbar flex shrink-0 items-center gap-2 overflow-x-auto border-t border-white/[0.06] px-3 py-2 sm:px-4 md:border-t-0 md:px-0 md:py-0">
+            <div className="no-scrollbar flex shrink-0 items-center gap-2 overflow-x-auto border-t border-white/[0.06] px-3 py-2 sm:px-4 md:border-t-0 md:px-0 md:py-0 [&:has(>.hidden:only-child)]:hidden sm:[&:has(>.hidden:only-child)]:flex">
               {rightSlot}
             </div>
           )}

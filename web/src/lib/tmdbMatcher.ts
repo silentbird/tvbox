@@ -104,6 +104,8 @@ export interface SourceMatchTarget {
   season: number | null;
   year: number | null;
   episodeCount: number | null;
+  /** 当前季 TMDB 正片分集标题（用于区分剧集单集名与系列电影合集副标题） */
+  episodeNames?: string[];
   /** 用户手动输入的自定义检索关键词（精确命中时放宽未标季数限制，避免独立译名续季被误杀） */
   customKeyword?: string;
 }
@@ -307,10 +309,258 @@ function splitMatchReasons(reason: string | null): string[] {
     .filter(Boolean);
 }
 
+const MOVIE_TYPE_NAME_RE =
+  /(?:电影|剧情片|动作片|喜剧片|爱情片|科幻片|恐怖片|惊悚片|悬疑片|战争片|奇幻片|灾难片|犯罪片|武侠片|伦理片|院线|微电影)/;
+const TV_TYPE_NAME_RE =
+  /(?:电视剧|连续剧|国产剧|欧美剧|美剧|英剧|韩剧|日剧|港剧|台剧|泰剧|海外剧|陆剧|大陆剧|台湾剧|香港剧|剧集|短剧|综艺)/;
+const EXTRA_FLAG_NAME_RE = /花絮|预告|彩蛋|特辑|片花/;
+
+const MOVIE_EDITION_TOKEN_RE =
+  /^(?:4k|2k|2160p?|1080p?|720p?|540p?|480p?|60fps|120fps|60帧|120帧|hdr\d*\+?|dv|sdr|imax|3d|remux|blu-?ray|bdrip|web-?rip|web-?dl|hdrip|dvdrip|dvd|bd|hd|tc|ts|cam|mp4|mkv|正片|全片|完整版?|未删减版?|无删减版?|加长版?|导剪版?|导演剪辑版?|重映版?|公映版?|院线版?|剧场版?|影院版?|蓝光|超清|高清|标清|普清|极速|流畅|原画|臻彩|杜比视界?|杜比|抢先版?|抢鲜版?|尝鲜版?|枪版|清晰版?|修复版?|典藏版?|高码率?|原声版?|原音版?|国语版?|粤语版?|英语版?|英文版?|日语版?|日文版?|韩语版?|韩文版?|法语版?|德语版?|俄语版?|泰语版?|台配版?|港配版?|普通话|中文字幕|双语字幕|中英双?字幕?|特效字幕|字幕|中字|双字|英字|双语|三语|3语|国英|国粤|国粤英|中英|英语|国语|粤语|日语|韩语|原声|配音|备用|主线|线路|默认)+$/i;
+
+/** 判断一条分集名称是否为纯电影版本/清晰度/音轨标签（如 "HD中字"、"HD国语"、"正片"、"BD双语双字"、"英语"） */
+export function isMovieEditionLabel(name: string): boolean {
+  const cleaned = name
+    .trim()
+    .replace(/[\s[\]()（）【】{}·•\-_/|+.,:：]+/g, '');
+  if (!cleaned) return false;
+  return MOVIE_EDITION_TOKEN_RE.test(cleaned);
+}
+
+/** 从网盘/分集文件名中提取一致的年份（例如 "...2001.Bluray.1080p.mkv" -> 2001），跳过日期与片名自带年份 */
+function extractConsensusEpisodeYear(
+  sources: VodInfo['sources'] | undefined,
+  targetTitles?: string[],
+): number | null {
+  if (!sources || sources.length === 0) return null;
+  const ignoredYears = new Set<number>();
+  if (targetTitles) {
+    for (const t of targetTitles) {
+      for (const m of t.matchAll(/(?<!\d)(19\d{2}|20\d{2})(?!\d)/g)) {
+        const y = parsePlausibleYear(m[1]);
+        if (y !== null) ignoredYears.add(y);
+      }
+    }
+  }
+
+  const foundYears = new Set<number>();
+  let checked = 0;
+  for (const src of sources.slice(0, 2)) {
+    for (const ep of src.episodes.slice(0, 4)) {
+      if (checked >= 6) break;
+      checked += 1;
+      const text = ep.name.replace(/(?<!\d)(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}(?!\d)/g, ' ');
+      for (const m of text.matchAll(/(?:^|[\s._(\[【（-])((?:19|20)\d{2})(?=$|[\s._)\]】）-])/g)) {
+        const y = parsePlausibleYear(m[1]);
+        if (y !== null && !ignoredYears.has(y)) {
+          foundYears.add(y);
+        }
+      }
+    }
+    if (checked >= 6) break;
+  }
+
+  return foundYears.size === 1 ? [...foundYears][0] : null;
+}
+
+/** 统一提取片源详情年份：依次取 vod_year、片名内嵌年份、分集/网盘文件名一致年份 */
+export function extractSourceYear(
+  vodInfo: Pick<VodInfo, 'vod_name' | 'vod_year' | 'sources'>,
+  target?: Pick<SourceMatchTarget, 'titles'>,
+): number | null {
+  const direct = parsePlausibleYear(vodInfo.vod_year);
+  if (direct !== null) return direct;
+  const effectiveName = getEffectiveVodName(vodInfo);
+  if (isUsableDetailTitle(effectiveName)) {
+    const bracketYear = extractBracketYear(effectiveName);
+    if (bracketYear !== null) return bracketYear;
+    const stripped = effectiveName
+      .replace(SEO_DETAIL_TAIL_RE, '')
+      .replace(PAN_UPDATE_TAIL_RE, '')
+      .replace(PAN_TAG_TAIL_RE, '')
+      .trim();
+    const trailing = stripped.match(/^(.+?)[\s._-]*(19\d{2}|20\d{2})$/);
+    if (trailing && trailing[1].trim()) {
+      const y = parsePlausibleYear(trailing[2]);
+      if (y !== null) return y;
+    }
+  }
+  return extractConsensusEpisodeYear(vodInfo.sources, target?.titles);
+}
+
+const EXPLICIT_TV_EP_MARKER_RE =
+  /(?:S\d{1,2}\s*E\d{1,3}|(?<![a-zA-Z0-9])EP?\s*0*\d{1,3}(?![a-zA-Z0-9])|第\s*[0-9一二三四五六七八九十两百]+\s*[集期话話])/i;
+
+const MOVIE_COLLECTION_TITLE_RE =
+  /(?:电影合集|电影全集|系列合集|剧场版合集|全\s*\d+\s*部|\d+\s*部合集|\d+\s*部全集|三部曲|四部曲|五部曲|六部曲|七部曲|八部曲|九部曲|十部曲|第\s*[0-9一二三四五六七八九十两]+\s*部)/i;
+
+const VIDEO_FILE_NOISE_RE =
+  /(?:\.(?:mp4|mkv|avi|mov|m4v|ts|webm|flv|rmvb|wmv|mpg|mpeg|iso)$|(?:^|[\s._(\[【（-])(?:4k|2k|2160p|1080p|720p|480p|hdr\d*\+?|dv|sdr|bluray|blu-ray|bdrip|web-dl|webrip|remux|x264|x265|h264|h265|hevc|avc|aac|ac3|dts|atmos|60fps|60帧|中英双字|中英字幕|双语双字|中字|国英双语|国语|英语|粤语|日语|韩语|原画|蓝光|超清|高清|未删减|加长版|导演剪辑版|完整版|重映版)(?=$|[\s._)\]】）-]))/gi;
+
+/**
+ * 识别把「系列电影合集」误当成剧集多集的网盘/采集源：
+ * 例如 移动|4K 中 8 个文件分别是：
+ * `[911.5MB]1、哈利波特与魔法石.mp4`、`[1001.0MB]2、哈利波特与密室.mp4`、`3、哈利波特与阿兹卡班的囚徒.mp4`...
+ */
+export function isMovieCollectionEpisodes(
+  episodes: Array<{ name: string }>,
+  target: SourceMatchTarget,
+  vodName?: string,
+): boolean {
+  if (target.mediaType !== 'tv' || episodes.length < 3) return false;
+
+  const sample = episodes.slice(0, 16);
+  let tvMarkerCount = 0;
+  for (const ep of sample) {
+    if (EXPLICIT_TV_EP_MARKER_RE.test(ep.name)) {
+      tvMarkerCount += 1;
+    }
+  }
+  // 存在明确 S01E01 / E01 / 第1集 等剧集编号时视为正规剧集
+  if (tvMarkerCount >= Math.max(2, Math.ceil(sample.length * 0.25))) {
+    return false;
+  }
+
+  // 信号 A：片名或分集名明确标明「系列合集 / 全8部 / 第1部..第8部」
+  if (vodName && MOVIE_COLLECTION_TITLE_RE.test(vodName)) {
+    return true;
+  }
+  let explicitPartCount = 0;
+  for (const ep of sample) {
+    if (MOVIE_COLLECTION_TITLE_RE.test(ep.name)) explicitPartCount += 1;
+  }
+  if (explicitPartCount >= 2) return true;
+
+  // 信号 C：同一目录下包含 >= 3 个跨越 >= 3 年的不同发行年份（如 2001/2002/2004/2005 电影系列合集）
+  const epYears = new Set<number>();
+  for (const ep of sample) {
+    const cleanedDate = ep.name.replace(/(?<!\d)(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}(?!\d)/g, ' ');
+    for (const m of cleanedDate.matchAll(/(?:^|[\s._(\[【（-])((?:19|20)\d{2})(?=$|[\s._)\]】）-])/g)) {
+      const y = parsePlausibleYear(m[1]);
+      if (y !== null && y !== 2160 && y !== 1080) epYears.add(y);
+    }
+  }
+  if (epYears.size >= 3) {
+    const sortedYears = [...epYears].sort((a, b) => a - b);
+    if (sortedYears[sortedYears.length - 1] - sortedYears[0] >= 3) {
+      return true;
+    }
+  }
+
+  // 信号 B：无剧集编号，且多数文件呈现「序号 + 系列片名 + 互不相同的电影副标题」形态
+  const baseKeys = Array.from(
+    new Set(
+      target.titles
+        .map(t => normalize(parseTitle(stripVersion(t)).query))
+        .filter(k => k.length >= 2),
+    ),
+  ).sort((a, b) => a.length - b.length);
+  if (baseKeys.length === 0) return false;
+
+  // 仅取较短的核心系列名（如 哈利波特 / harrypotter），避免把季名 "哈利波特与魔法石" 当作前缀吞掉副标题
+  const shortestCjk = baseKeys.find(k => /[\u4e00-\u9fff]/.test(k));
+  const shortestLatin = baseKeys.find(k => /^[a-z0-9]+$/.test(k));
+  const coreBases = [shortestCjk, shortestLatin].filter((k): k is string => Boolean(k));
+  if (coreBases.length === 0) return false;
+
+  const tmdbEpNameNorms = new Set(
+    (target.episodeNames ?? []).map(n => normalize(n)).filter(k => k.length >= 2),
+  );
+
+  const distinctSubtitles = new Set<string>();
+  let franchiseSubtitledCount = 0;
+
+  for (const ep of sample) {
+    // 去掉开头体积标签 [911.5MB]、末尾目录标注「哈利波特」、扩展名与画质词、前导序号 1、/01.
+    const stripped = ep.name
+      .replace(/^\s*[\[【(（]\s*\d+(?:\.\d+)?\s*[KMGT]?B\s*[\]】)）]\s*/i, '')
+      .replace(/\s*[\[【(（]\s*\d+(?:\.\d+)?\s*[KMGT]?B\s*[\]】)）]\s*$/i, '')
+      .replace(/\s*[「『【][^」』】]{1,24}[」』】]\s*$/g, '')
+      .replace(VIDEO_FILE_NOISE_RE, ' ')
+      .replace(/^\s*(?:0?\d{1,2})\s*[、.．\-_\s]+/, '')
+      .trim();
+
+    const norm = normalize(stripped);
+    if (!norm) continue;
+
+    let matchedSub = '';
+    for (const base of coreBases) {
+      if (norm.startsWith(base) && norm.length > base.length) {
+        const rest = norm.slice(base.length).replace(/^\d+/, '');
+        if (rest.length >= 2 && !/^\d+$/.test(rest)) {
+          matchedSub = rest;
+          break;
+        }
+      }
+    }
+    if (!matchedSub) continue;
+
+    // 若副标题恰好命中 TMDB 真实分集名，不计入电影合集误判
+    if (
+      tmdbEpNameNorms.size > 0 &&
+      [...tmdbEpNameNorms].some(epNorm => matchedSub.includes(epNorm) || epNorm.includes(matchedSub))
+    ) {
+      continue;
+    }
+
+    franchiseSubtitledCount += 1;
+    distinctSubtitles.add(matchedSub);
+  }
+
+  if (
+    distinctSubtitles.size >= 3 &&
+    franchiseSubtitledCount >= Math.max(3, Math.ceil(sample.length * 0.6))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * 校验片源详情的分类与分集形态是否与 TMDB 媒体类型（剧集 vs 电影）冲突：
+ * - 剧集目标却落到明确电影分类（剧情片/科幻片/电影/院线），或全线路均为电影版本标签（HD中字/HD国语/正片等），或为系列电影合集（如 8 部哈利波特电影）
+ * - 电影目标却落到明确剧集分类（美剧/国产剧/电视剧/连续剧等）
+ */
+export function checkMediaTypeMismatch(
+  vodInfo: Pick<VodInfo, 'type_name' | 'sources'> & { vod_name?: string },
+  target: SourceMatchTarget,
+): string | null {
+  const typeName = (vodInfo.type_name ?? '').trim();
+  if (target.mediaType === 'tv') {
+    if (typeName && MOVIE_TYPE_NAME_RE.test(typeName) && !TV_TYPE_NAME_RE.test(typeName)) {
+      return '电影分类';
+    }
+    if ((target.episodeCount ?? 2) > 1 && vodInfo.sources.length > 0) {
+      const regularRoutes = vodInfo.sources.filter(
+        s => !EXTRA_FLAG_NAME_RE.test(s.flag) && s.episodes.length > 0,
+      );
+      if (
+        regularRoutes.length > 0 &&
+        regularRoutes.every(s => s.episodes.every(ep => isMovieEditionLabel(ep.name)))
+      ) {
+        return '疑似电影版';
+      }
+      if (
+        regularRoutes.length > 0 &&
+        regularRoutes.every(s => isMovieCollectionEpisodes(s.episodes, target, vodInfo.vod_name))
+      ) {
+        return '疑似电影合集';
+      }
+    }
+    return null;
+  }
+
+  if (typeName && TV_TYPE_NAME_RE.test(typeName) && !/(?:电影|剧场版|院线)/.test(typeName)) {
+    return '剧集分类';
+  }
+  return null;
+}
+
 /**
  * 拉取站点详情后进行二次校验：
  * 1. 核对真实详情片名（百度网盘优先取分享根目录名，防止外部爬虫并发串名）是否仍匹配 TMDB 片名与季数；
- * 2. 补检详情页返回（或目录名内嵌）的年份，修复搜索列表缺年份导致老片/错片进入精准匹配的问题。
+ * 2. 补检详情页返回（或目录名/文件名内嵌）的年份，修复搜索列表缺年份导致老片/错片进入精准匹配的问题。
  * 返回 null 表示详情片名/季数明确不符，应彻底排除。
  */
 export function verifyResolvedSourceMatch(
@@ -323,16 +573,19 @@ export function verifyResolvedSourceMatch(
 
   const effectiveName = getEffectiveVodName(vodInfo);
   const detailYear = parsePlausibleYear(vodInfo.vod_year);
+  const episodeFileYear =
+    detailYear === null ? extractConsensusEpisodeYear(vodInfo.sources, target.titles) : null;
   const checksYear = target.mediaType === 'movie' || target.season !== null;
   const hitReasons = splitMatchReasons(hitMatch.reason);
   const hitHadUnmarkedSeason = hitReasons.includes('未标季数');
   const hitYearMismatch = hitReasons.find(r => r.startsWith('年份不符')) ?? null;
 
   if (!isUsableDetailTitle(effectiveName)) {
-    if (checksYear && target.year && detailYear !== null) {
+    const resolvedYear = detailYear ?? episodeFileYear;
+    if (checksYear && target.year && resolvedYear !== null) {
       const nextReasons = hitReasons.filter(r => !r.startsWith('年份不符'));
-      if (Math.abs(detailYear - target.year) > 1) {
-        nextReasons.push(`年份不符 · ${detailYear}`);
+      if (Math.abs(resolvedYear - target.year) > 1) {
+        nextReasons.push(`年份不符 · ${resolvedYear}`);
       } else if (nextReasons.length === 1 && nextReasons[0] === '未标季数') {
         nextReasons.length = 0;
       }
@@ -348,7 +601,7 @@ export function verifyResolvedSourceMatch(
   let bestYearUsed: number | null = null;
 
   for (const cand of candidates) {
-    const yearToCheck = detailYear ?? cand.embeddedYear;
+    const yearToCheck = detailYear ?? cand.embeddedYear ?? episodeFileYear;
     const m = matchSource(
       cand.name,
       yearToCheck !== null ? String(yearToCheck) : undefined,
@@ -1121,7 +1374,10 @@ export function extractOverflowEpisodeNumber(
 }
 
 export function shouldNumberByOrder(episodeNames: string[]): boolean {
-  return !episodeNames.some(n => /\d/.test(n));
+  if (episodeNames.length === 0) return false;
+  if (episodeNames.some(n => /\d/.test(n))) return false;
+  if (episodeNames.every(isMovieEditionLabel)) return false;
+  return true;
 }
 
 export function matchEpisodesBatch(
@@ -1431,4 +1687,96 @@ export function groupEpisodesByTmdb(
     byEpisodeIndex,
     byRef,
   };
+}
+
+const STRIP_SEARCH_PUNCT_RE = /[·•・‧∙：:‐‑‒–—\-_]+/g;
+
+/**
+ * 去除片名中的中点/冒号/连字符等易导致国内站精确检索失败的标点（如 哈利·波特 -> 哈利波特）
+ */
+export function stripSearchPunctuation(keyword: string): string {
+  const trimmed = keyword.trim();
+  if (!trimmed) return '';
+  // 英文词组保留空格，仅清理中文/中点标点
+  const hasCjk = /[\u4e00-\u9fff]/.test(trimmed);
+  const cleaned = hasCjk
+    ? trimmed.replace(STRIP_SEARCH_PUNCT_RE, '').replace(/\s+/g, ' ').trim()
+    : trimmed.replace(/[·•・‧∙：:]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned;
+}
+
+/**
+ * 根据 TMDB 元数据自动生成多关键词扩展变体：
+ * 1. 去标点中文名（哈利·波特 -> 哈利波特）
+ * 2. 原语种/英文原名（Harry Potter）
+ * 3. 去标点中文名 + 年份（哈利波特 2026，适合盘搜与网盘新剧）
+ * 4. 英文原名 + 季数/年份（Harry Potter S01 / Harry Potter 2026）
+ * 5. TMDB 简洁别名（最多 2 个）
+ */
+export function buildSmartSearchVariants(
+  meta: Pick<VodMetadata, 'title' | 'originalTitle' | 'alternativeTitles' | 'releaseDate' | 'mediaType'> | null,
+  season: number,
+  primaryKeyword: string,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const primaryNorm = primaryKeyword.trim().toLowerCase();
+  if (primaryNorm) seen.add(primaryNorm);
+
+  const push = (raw?: string | null) => {
+    const t = (raw ?? '').trim().replace(/\s+/g, ' ');
+    if (!t || t.length < 2 || t.length > 42) return;
+    const lower = t.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    out.push(t);
+  };
+
+  const baseTitle = (meta?.title || primaryKeyword || '').trim();
+  const strippedPrimary = stripSearchPunctuation(primaryKeyword);
+  if (strippedPrimary) push(strippedPrimary);
+  const strippedBase = stripSearchPunctuation(baseTitle);
+  if (strippedBase) push(strippedBase);
+
+  const orig = meta?.originalTitle?.trim() || '';
+  if (orig) push(orig);
+
+  const yearMatch = meta?.releaseDate?.match(/^(19\d{2}|20\d{2})/);
+  const year = yearMatch?.[1] ?? '';
+  if (year && strippedBase) {
+    push(`${strippedBase} ${year}`);
+  }
+
+  if (orig && /[a-zA-Z]/.test(orig)) {
+    if (meta?.mediaType === 'tv') {
+      push(`${orig} S${String(Math.max(1, season)).padStart(2, '0')}`);
+    } else if (year) {
+      push(`${orig} ${year}`);
+    }
+  } else if (meta?.mediaType === 'tv' && strippedBase && season > 1) {
+    push(`${strippedBase} 第${season}季`);
+  }
+
+  let altAdded = 0;
+  for (const alt of meta?.alternativeTitles ?? []) {
+    if (altAdded >= 2) break;
+    const cleanAlt = alt.trim();
+    if (!cleanAlt || cleanAlt.length > 24) continue;
+    const before = out.length;
+    push(cleanAlt);
+    if (out.length > before) altAdded += 1;
+  }
+
+  return out;
+}
+
+/**
+ * 识别网盘/盘搜/4K 原盘优先站点，用于在自动拉取详情时预留配额避免被老电影挤出
+ */
+export function isPanOrPrioritySite(siteKey?: string, siteName?: string): boolean {
+  const combined = `${siteKey ?? ''} ${siteName ?? ''}`;
+  if (!combined.trim()) return false;
+  return /builtin_pansou|pansou|盘搜|网盘|夸克|阿里|uc|百度|迅雷|115|云盘|原盘|4k|团长|观影|玩偶|蜡笔|木偶|闪电|虎斑|欧哥|快映|立播|盘库|盘迷|剧透|聚剧|盘他|米搜|抠抠/i.test(
+    combined,
+  );
 }

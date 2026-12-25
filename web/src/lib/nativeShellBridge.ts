@@ -235,6 +235,10 @@ export interface CineBoxAndroidBridge {
   openServerSettings(): void;
   openExternalUrl?(url: string): Promise<boolean> | boolean | void;
   setWebFullscreen?(enabled: boolean): void;
+  getSystemBrightness?(): Promise<number> | number;
+  setSystemBrightness?(val01: number): Promise<number> | void;
+  getSystemVolume?(): Promise<number> | number;
+  setSystemVolume?(val01: number): Promise<number> | void;
   updater?: ShellUpdaterApi;
   dlna?: NativeDlnaApi;
 }
@@ -260,6 +264,10 @@ export interface CineBoxIosBridge {
   openExternalUrl?(url: string): Promise<boolean> | void;
   openServerSettings(): Promise<void> | void;
   setWebFullscreen?(enabled: boolean): Promise<boolean> | void;
+  getSystemBrightness?(): Promise<number>;
+  setSystemBrightness?(val01: number): Promise<number>;
+  getSystemVolume?(): Promise<number>;
+  setSystemVolume?(val01: number): Promise<number>;
   player?: EmbeddedNativePlayerApi;
   dlna?: NativeDlnaApi;
 }
@@ -322,6 +330,94 @@ export function getIosShell(): CineBoxIosBridge | null {
   const bridge = window.__CINEBOX_IOS__;
   if (!bridge || bridge.platform !== 'ios') return null;
   return bridge;
+}
+
+export function hasNativeSystemBrightness(): boolean {
+  const ios = getIosShell();
+  if (ios && typeof ios.setSystemBrightness === 'function') return true;
+  const android = getAndroidShell();
+  return Boolean(android && typeof android.setSystemBrightness === 'function');
+}
+
+export async function getNativeSystemBrightness(): Promise<number | null> {
+  const ios = getIosShell();
+  if (ios && typeof ios.getSystemBrightness === 'function') {
+    try {
+      const v = Number(await ios.getSystemBrightness());
+      return Number.isFinite(v) ? Math.max(0.01, Math.min(1, v)) : null;
+    } catch {
+      return null;
+    }
+  }
+  const android = getAndroidShell();
+  if (android && typeof android.getSystemBrightness === 'function') {
+    try {
+      const v = Number(await android.getSystemBrightness());
+      return Number.isFinite(v) ? Math.max(0.02, Math.min(1, v)) : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function setNativeSystemBrightness(val01: number): boolean {
+  const clamped = Math.max(0.02, Math.min(1, val01));
+  const ios = getIosShell();
+  if (ios && typeof ios.setSystemBrightness === 'function') {
+    void Promise.resolve(ios.setSystemBrightness(clamped)).catch(() => {});
+    return true;
+  }
+  const android = getAndroidShell();
+  if (android && typeof android.setSystemBrightness === 'function') {
+    void Promise.resolve(android.setSystemBrightness(clamped)).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
+export function hasNativeSystemVolume(): boolean {
+  const ios = getIosShell();
+  if (ios && typeof ios.setSystemVolume === 'function') return true;
+  const android = getAndroidShell();
+  return Boolean(android && typeof android.setSystemVolume === 'function');
+}
+
+export async function getNativeSystemVolume(): Promise<number | null> {
+  const ios = getIosShell();
+  if (ios && typeof ios.getSystemVolume === 'function') {
+    try {
+      const v = Number(await ios.getSystemVolume());
+      return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : null;
+    } catch {
+      return null;
+    }
+  }
+  const android = getAndroidShell();
+  if (android && typeof android.getSystemVolume === 'function') {
+    try {
+      const v = Number(await android.getSystemVolume());
+      return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function setNativeSystemVolume(val01: number): boolean {
+  const clamped = Math.max(0, Math.min(1, val01));
+  const ios = getIosShell();
+  if (ios && typeof ios.setSystemVolume === 'function') {
+    void Promise.resolve(ios.setSystemVolume(clamped)).catch(() => {});
+    return true;
+  }
+  const android = getAndroidShell();
+  if (android && typeof android.setSystemVolume === 'function') {
+    void Promise.resolve(android.setSystemVolume(clamped)).catch(() => {});
+    return true;
+  }
+  return false;
 }
 
 export function getEmbeddedNativePlayer(): {

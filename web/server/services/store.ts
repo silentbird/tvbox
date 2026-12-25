@@ -17,6 +17,7 @@ import type {
   DanmakuSourceConfig,
   FavoriteItem,
   JarBridgeSettings,
+  PanSouSettings,
   RatingsSettings,
   SitePrefs,
   SiteSearchPolicy,
@@ -141,6 +142,18 @@ const DEFAULT_JAR_BRIDGE_SETTINGS: JarBridgeSettings = {
   memoryMb: 1024,
   idleShutdownMinutes: 20,
   autoStart: true,
+};
+
+const ENV_PANSOU_URL = (process.env.PANSOU_URL || '').trim().replace(/\/+$/, '');
+const ALLOWED_PANSOU_CLOUDS = new Set(['quark', 'baidu', 'uc', 'aliyun', 'xunlei', '115', '123']);
+
+const DEFAULT_PANSOU_SETTINGS: PanSouSettings = {
+  enabled: Boolean(ENV_PANSOU_URL),
+  baseUrl: ENV_PANSOU_URL,
+  token: (process.env.PANSOU_TOKEN || '').trim(),
+  username: (process.env.PANSOU_USERNAME || '').trim(),
+  password: (process.env.PANSOU_PASSWORD || '').trim(),
+  cloudTypes: ['quark', 'baidu'],
 };
 
 const DEFAULT_DANMAKU_SETTINGS: DanmakuSettings = {
@@ -356,6 +369,7 @@ const DEFAULT_STATE: StoredState = {
     searchPolicy: { ...DEFAULT_SITE_SEARCH_POLICY },
   },
   jarBridge: { ...DEFAULT_JAR_BRIDGE_SETTINGS },
+  panSou: { ...DEFAULT_PANSOU_SETTINGS, cloudTypes: [...DEFAULT_PANSOU_SETTINGS.cloudTypes] },
   danmaku: { ...DEFAULT_DANMAKU_SETTINGS },
   skipConfigs: {},
   watchStatusSettings: { ...DEFAULT_WATCH_STATUS_SETTINGS },
@@ -387,6 +401,38 @@ function normalizeJarBridgeSettings(
     memoryMb: Number.isFinite(mem) ? Math.min(4096, Math.max(768, Math.round(mem))) : 1024,
     idleShutdownMinutes: Number.isFinite(idle) ? Math.min(240, Math.max(0, Math.round(idle))) : 20,
     autoStart: typeof raw?.autoStart === 'boolean' ? raw.autoStart : DEFAULT_JAR_BRIDGE_SETTINGS.autoStart,
+  };
+}
+
+function normalizePanSouSettings(raw: Partial<PanSouSettings> | undefined): PanSouSettings {
+  if (!raw) {
+    return {
+      ...DEFAULT_PANSOU_SETTINGS,
+      cloudTypes: [...DEFAULT_PANSOU_SETTINGS.cloudTypes],
+    };
+  }
+  const baseUrl =
+    typeof raw.baseUrl === 'string'
+      ? raw.baseUrl.trim().replace(/\/+$/, '')
+      : DEFAULT_PANSOU_SETTINGS.baseUrl;
+  const rawClouds = Array.isArray(raw.cloudTypes) ? raw.cloudTypes : DEFAULT_PANSOU_SETTINGS.cloudTypes;
+  const cloudTypes: string[] = [];
+  for (const c of rawClouds) {
+    const key = String(c ?? '').trim().toLowerCase();
+    if (ALLOWED_PANSOU_CLOUDS.has(key) && !cloudTypes.includes(key)) {
+      cloudTypes.push(key);
+    }
+  }
+  return {
+    enabled:
+      typeof raw.enabled === 'boolean'
+        ? raw.enabled
+        : Boolean(baseUrl || DEFAULT_PANSOU_SETTINGS.enabled),
+    baseUrl: baseUrl || ENV_PANSOU_URL,
+    token: typeof raw.token === 'string' ? raw.token.trim() : DEFAULT_PANSOU_SETTINGS.token,
+    username: typeof raw.username === 'string' ? raw.username.trim() : DEFAULT_PANSOU_SETTINGS.username,
+    password: typeof raw.password === 'string' ? raw.password.trim() : DEFAULT_PANSOU_SETTINGS.password,
+    cloudTypes: cloudTypes.length > 0 ? cloudTypes : ['quark', 'baidu'],
   };
 }
 
@@ -849,6 +895,7 @@ class StoreService {
           searchPolicy: normalizeSiteSearchPolicy(rawSitePrefs.searchPolicy),
         },
         jarBridge: normalizeJarBridgeSettings(parsed.jarBridge),
+        panSou: normalizePanSouSettings(parsed.panSou),
         danmaku: normalizeDanmakuSettings(rawDanmaku),
         skipConfigs: sanitizeSkipConfigs(parsed.skipConfigs),
         watchStatusSettings: normalizeWatchStatusSettings(parsed.watchStatusSettings),
@@ -1396,6 +1443,22 @@ class StoreService {
     return this.getJarBridgeSettings();
   }
 
+  getPanSouSettings(): PanSouSettings {
+    return {
+      ...this.state.panSou,
+      cloudTypes: [...this.state.panSou.cloudTypes],
+    };
+  }
+
+  updatePanSouSettings(patch: Partial<PanSouSettings>): PanSouSettings {
+    this.state.panSou = normalizePanSouSettings({
+      ...this.state.panSou,
+      ...patch,
+    });
+    this.save();
+    return this.getPanSouSettings();
+  }
+
   // Danmaku Settings
   getDanmakuSettings(): DanmakuSettings {
     return {
@@ -1551,6 +1614,7 @@ class StoreService {
           searchPolicy: normalizeSiteSearchPolicy(rawSitePrefs.searchPolicy),
         },
         jarBridge: normalizeJarBridgeSettings(incomingRaw.jarBridge),
+        panSou: normalizePanSouSettings(incomingRaw.panSou),
         danmaku: normalizeDanmakuSettings(incomingRaw.danmaku),
         skipConfigs: sanitizeSkipConfigs(incomingRaw.skipConfigs),
         watchStatusSettings: normalizeWatchStatusSettings(incomingRaw.watchStatusSettings),
@@ -1657,6 +1721,12 @@ class StoreService {
         this.state.jarBridge = normalizeJarBridgeSettings({
           ...this.state.jarBridge,
           ...incomingRaw.jarBridge,
+        });
+      }
+      if (incomingRaw.panSou) {
+        this.state.panSou = normalizePanSouSettings({
+          ...this.state.panSou,
+          ...incomingRaw.panSou,
         });
       }
       if (incomingRaw.danmaku) {

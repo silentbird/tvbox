@@ -691,6 +691,21 @@ export interface DanmakuItem {
   mode: 0 | 1 | 2;
 }
 
+export interface PanSouSettings {
+  /** 是否启用独立 PanSou 网盘聚合搜索 */
+  enabled: boolean;
+  /** PanSou 服务地址（如 http://pansou:8888 或 https://your-pansou.example.com） */
+  baseUrl: string;
+  /** 可选：静态 Bearer Token（若 PanSou 开启认证也可使用下方账号密码自动换取） */
+  token: string;
+  /** 可选：PanSou AUTH_USERS 用户名 */
+  username: string;
+  /** 可选：PanSou AUTH_USERS 密码 */
+  password: string;
+  /** 启用的网盘类型（默认 quark, baidu，对应本站 0 流量直连解析） */
+  cloudTypes: string[];
+}
+
 export interface StoredState {
   siteName: string;
   apiUrl: string;
@@ -705,6 +720,7 @@ export interface StoredState {
   aiMatch: AIMatchSettings;
   sitePrefs: SitePrefs;
   jarBridge: JarBridgeSettings;
+  panSou: PanSouSettings;
   danmaku: DanmakuSettings;
   skipConfigs: Record<string, SkipConfig>;
   watchStatusSettings: WatchStatusSettings;

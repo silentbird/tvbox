@@ -135,7 +135,7 @@
 }
 
 .safe-top {
-  padding-top: env(safe-area-inset-top);
+  padding-top: max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px));
 }
 
 .safe-bottom {
@@ -174,12 +174,12 @@
 }
 
 .safe-sticky-live {
-  top: calc(3.5rem + env(safe-area-inset-top));
+  top: calc(3.5rem + max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px)));
 }
 
 @media (min-width: 640px) {
   .safe-sticky-live {
-    top: calc(3.75rem + env(safe-area-inset-top));
+    top: calc(3.75rem + max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px)));
   }
 }
 

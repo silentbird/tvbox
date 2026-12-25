@@ -1,5 +1,5 @@
 import type { MouseEvent, PointerEvent, WheelEvent } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   ChevronUp,
   Heart,
@@ -7,6 +7,7 @@ import {
   Loader2,
   Pause,
   Play,
+  Radio,
   Repeat,
   Repeat1,
   Shuffle,
@@ -18,9 +19,15 @@ import {
 } from 'lucide-react';
 import { useMusicPlayer } from '../../lib/musicPlayerContext';
 import { formatMusicTime, MusicCover } from './MusicCover';
+import {
+  buildMusicAlbumUrl,
+  buildMusicArtistUrl,
+  MusicArtistLinks,
+} from './MusicArtistLinks';
 
 export function MusicPlayerBar() {
   const { pathname } = useLocation();
+  const navigate = useNavigate();
   const {
     currentTrack,
     resolved,
@@ -32,6 +39,7 @@ export function MusicPlayerBar() {
     muted,
     repeatMode,
     nowPlayingOpen,
+    roamingMode,
     togglePlay,
     nextTrack,
     prevTrack,
@@ -120,19 +128,63 @@ export function MusicPlayerBar() {
             className="h-10 w-10 rounded-lg sm:h-11 sm:w-11"
           />
           <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] font-medium text-[#ededf0]">
-              {currentTrack.title}
+            <div className="flex items-center gap-1.5">
+              <span className="truncate text-[13px] font-medium text-[#ededf0]">
+                {currentTrack.title}
+              </span>
+              {roamingMode !== 'off' && (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[#d9a441]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#d9a441]">
+                  <Radio className="h-2.5 w-2.5 animate-pulse" strokeWidth={1.8} />
+                  漫游
+                </span>
+              )}
             </div>
             <div
               className={`truncate text-xs ${
                 status === 'error' ? 'text-[#e5484d]' : 'text-[#6c707a]'
               }`}
             >
-              {status === 'error'
-                ? error || '加载失败'
-                : status === 'loading'
-                  ? '正在解析无损音源…'
-                  : [currentTrack.artist, currentTrack.album].filter(Boolean).join(' · ')}
+              {status === 'error' ? (
+                error || '加载失败'
+              ) : status === 'loading' ? (
+                '正在解析无损音源…'
+              ) : (
+                <>
+                  <MusicArtistLinks
+                    artist={currentTrack.artist}
+                    artists={currentTrack.artists}
+                    platform={currentTrack.platform}
+                    onArtistClick={artist => navigate(buildMusicArtistUrl(artist))}
+                  />
+                  {currentTrack.album && (
+                    <>
+                      <span className="mx-1 opacity-60">·</span>
+                      <button
+                        type="button"
+                        title={`查看专辑：${currentTrack.album}`}
+                        onClick={e => {
+                          e.stopPropagation();
+                          navigate(
+                            buildMusicAlbumUrl({
+                              platform: currentTrack.platform,
+                              id:
+                                currentTrack.albumMid ||
+                                (currentTrack.albumId !== undefined
+                                  ? String(currentTrack.albumId)
+                                  : undefined),
+                              title: currentTrack.album,
+                              artist: currentTrack.artist,
+                            }),
+                          );
+                        }}
+                        className="inline cursor-pointer transition-colors hover:text-[#ededf0] hover:underline"
+                      >
+                        {currentTrack.album}
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -209,15 +261,17 @@ export function MusicPlayerBar() {
             <button
               type="button"
               onClick={() => openNowPlaying('sources')}
-              title="点击切换当前曲目音源"
-              className="inline-flex h-6 items-center gap-1.5 rounded-md border border-white/8 bg-[#13151c] px-2 font-mono text-[11px] tabular-nums text-[#9b9fa8] transition-colors hover:border-white/16 hover:text-[#ededf0]"
+              title={`${resolved.actualQuality} · ${resolved.sourceName}（点击切换当前曲目音源）`}
+              className="inline-flex h-6 min-w-0 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/8 bg-[#13151c] px-2 font-mono text-[11px] leading-none tabular-nums text-[#9b9fa8] transition-colors hover:border-white/16 hover:text-[#ededf0]"
             >
               <span
                 className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                   isFlac ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'
                 }`}
               />
-              <span className="font-medium text-[#ededf0]">{resolved.actualQuality}</span>
+              <span className="shrink-0 whitespace-nowrap font-medium text-[#ededf0]">
+                {resolved.actualQuality}
+              </span>
               <span className="max-w-[96px] truncate">{resolved.sourceName}</span>
             </button>
           )}

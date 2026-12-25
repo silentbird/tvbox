@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, type MouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   ChevronDown,
@@ -7,6 +8,7 @@ import {
   Loader2,
   Pause,
   Play,
+  Radio,
   RefreshCw,
   Repeat,
   Repeat1,
@@ -19,10 +21,28 @@ import {
 } from 'lucide-react';
 import { musicApi } from '../../lib/musicApi';
 import { MUSIC_EQ_PRESETS, useMusicPlayer } from '../../lib/musicPlayerContext';
-import type { MusicAlternativeResult } from '../../lib/musicTypes';
+import type { MusicAlternativeResult, MusicArtistRef } from '../../lib/musicTypes';
 import { formatAudioSize, formatMusicTime, MusicCover } from './MusicCover';
+import {
+  buildMusicAlbumUrl,
+  buildMusicArtistUrl,
+  MusicArtistLinks,
+} from './MusicArtistLinks';
+
+const ALT_CLIENT_CACHE_TTL_MS = 2 * 60_000;
+const altClientCache = new Map<string, { expiresAt: number; items: MusicAlternativeResult[] }>();
+
+function getHostFromUrl(url?: string): string {
+  if (!url) return '';
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+}
 
 export function MusicNowPlayingOverlay() {
+  const navigate = useNavigate();
   const {
     queue,
     queueIndex,
@@ -42,7 +62,10 @@ export function MusicNowPlayingOverlay() {
     preferredQuality,
     nowPlayingOpen,
     nowPlayingTab,
+    roamingMode,
+    roamingLoading,
     playQueue,
+    startRoaming,
     togglePlay,
     nextTrack,
     prevTrack,
@@ -89,17 +112,148 @@ export function MusicNowPlayingOverlay() {
     staleTime: 24 * 60 * 60_000,
   });
 
-  // 候选音源实时探测（仅切到「音源切换」Tab 时并发拉取）
+  // 候选音源流式探测（切到「音源切换」Tab 时逐条实时展示，无需等全部音源超时）
+  const [altItems, setAltItems] = useState<MusicAlternativeResult[]>([]);
+  const [altTotal, setAltTotal] = useState(0);
+  const [altCompleted, setAltCompleted] = useState(0);
+  const [altFetching, setAltFetching] = useState(false);
+  const [altError, setAltError] = useState<string | null>(null);
+  const [altRefreshNonce, setAltRefreshNonce] = useState(0);
+  const altForceRefreshRef = useRef(false);
+  const resolvedRef = useRef(resolved);
+  resolvedRef.current = resolved;
+
+  const refetchAlts = useCallback(() => {
+    if (!currentTrack) return;
+    altClientCache.delete(`${currentTrack.id}:${preferredQuality}`);
+    altForceRefreshRef.current = true;
+    setAltRefreshNonce(n => n + 1);
+  }, [currentTrack, preferredQuality]);
+
+  useEffect(() => {
+    if (!nowPlayingOpen || nowPlayingTab !== 'sources' || !currentTrack) return;
+    const cacheKey = `${currentTrack.id}:${preferredQuality}`;
+    const forceRefresh = altForceRefreshRef.current;
+    altForceRefreshRef.current = false;
+
+    if (!forceRefresh) {
+      const cached = altClientCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        setAltItems(cached.items);
+        setAltTotal(cached.items.length);
+        setAltCompleted(cached.items.length);
+        setAltFetching(false);
+        setAltError(null);
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    const curResolved = resolvedRef.current;
+    const seedItems: MusicAlternativeResult[] =
+      !forceRefresh && curResolved
+        ? [
+            {
+              sourceId: curResolved.sourceId,
+              sourceName: curResolved.sourceName,
+              ok: true,
+              quality: curResolved.actualQuality,
+              format: curResolved.format,
+              sizeBytes: curResolved.sizeBytes,
+              latencyMs: curResolved.latencyMs,
+              host: getHostFromUrl(curResolved.url),
+              note: curResolved.needsProxy ? '服务端代理' : '当前使用中',
+              playUrl: curResolved.playUrl,
+              rawUrl: curResolved.url,
+              needsProxy: curResolved.needsProxy,
+            },
+          ]
+        : [];
+
+    setAltItems(seedItems);
+    setAltTotal(0);
+    setAltCompleted(0);
+    setAltFetching(true);
+    setAltError(null);
+
+    musicApi
+      .streamAlternatives(currentTrack, {
+        quality: preferredQuality,
+        refresh: forceRefresh,
+        signal: controller.signal,
+        onStart: ({ total }) => {
+          if (controller.signal.aborted) return;
+          setAltTotal(total);
+        },
+        onItem: (item, completed, total) => {
+          if (controller.signal.aborted) return;
+          if (total > 0) setAltTotal(total);
+          setAltCompleted(completed);
+          setAltItems(prev => {
+            const idx = prev.findIndex(x => x.sourceId === item.sourceId);
+            if (idx >= 0) {
+              const next = prev.slice();
+              next[idx] = item;
+              return next;
+            }
+            return [...prev, item];
+          });
+        },
+      })
+      .then(finalItems => {
+        if (controller.signal.aborted) return;
+        altClientCache.set(cacheKey, {
+          expiresAt: Date.now() + ALT_CLIENT_CACHE_TTL_MS,
+          items: finalItems,
+        });
+        if (altClientCache.size > 24) {
+          const oldest = altClientCache.keys().next().value;
+          if (oldest) altClientCache.delete(oldest);
+        }
+        setAltTotal(finalItems.length);
+        setAltCompleted(finalItems.length);
+        setAltFetching(false);
+      })
+      .catch(err => {
+        if (controller.signal.aborted) return;
+        setAltFetching(false);
+        setAltError(err instanceof Error ? err.message : '探测失败');
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [nowPlayingOpen, nowPlayingTab, currentTrack, preferredQuality, altRefreshNonce]);
+
+  const { okAltItems, failedAltItems } = useMemo(() => {
+    const ok: MusicAlternativeResult[] = [];
+    const failed: MusicAlternativeResult[] = [];
+    for (const item of altItems) {
+      if (item.ok) ok.push(item);
+      else failed.push(item);
+    }
+    const activeId = resolved?.sourceId;
+    if (activeId) {
+      const idx = ok.findIndex(x => x.sourceId === activeId);
+      if (idx > 0) {
+        const [picked] = ok.splice(idx, 1);
+        ok.unshift(picked);
+      }
+    }
+    return { okAltItems: ok, failedAltItems: failed };
+  }, [altItems, resolved?.sourceId]);
+
+  // 相似推荐（仅切到「相似推荐」Tab 时拉取）
   const {
-    data: altData,
-    isLoading: altLoading,
-    refetch: refetchAlts,
-    isFetching: altFetching,
+    data: similarData,
+    isLoading: similarLoading,
+    refetch: refetchSimilar,
+    isFetching: similarFetching,
   } = useQuery({
-    queryKey: ['music', 'alternatives', currentTrack?.id, preferredQuality],
-    queryFn: () => musicApi.getAlternatives(currentTrack!, preferredQuality),
-    enabled: Boolean(nowPlayingOpen && nowPlayingTab === 'sources' && currentTrack),
-    staleTime: 2 * 60_000,
+    queryKey: ['music', 'similar', currentTrack?.id],
+    queryFn: () => musicApi.getSimilarTracks(currentTrack!, { limit: 18 }),
+    enabled: Boolean(nowPlayingOpen && nowPlayingTab === 'similar' && currentTrack),
+    staleTime: 20 * 60_000,
   });
 
   const lyricsLines = lyricsData?.lines ?? [];
@@ -147,6 +301,26 @@ export function MusicNowPlayingOverlay() {
     setVolume(ratio);
   };
 
+  const handleOpenArtistFromOverlay = (artist: MusicArtistRef) => {
+    closeNowPlaying();
+    navigate(buildMusicArtistUrl(artist));
+  };
+
+  const handleOpenAlbumFromOverlay = () => {
+    if (!currentTrack.album) return;
+    closeNowPlaying();
+    navigate(
+      buildMusicAlbumUrl({
+        platform: currentTrack.platform,
+        id:
+          currentTrack.albumMid ||
+          (currentTrack.albumId !== undefined ? String(currentTrack.albumId) : undefined),
+        title: currentTrack.album,
+        artist: currentTrack.artist,
+      }),
+    );
+  };
+
   const handlePickAlternative = (item: MusicAlternativeResult) => {
     if (!item.ok) return;
     if (item.playUrl && item.rawUrl) {
@@ -186,18 +360,26 @@ export function MusicNowPlayingOverlay() {
         </button>
 
         <div className="flex min-w-0 items-center gap-2.5 text-xs text-[#9b9fa8]">
+          {roamingMode !== 'off' && (
+            <span className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-[#d9a441]/30 bg-[#d9a441]/10 px-2 text-[11px] font-medium text-[#d9a441]">
+              <Radio className="h-3 w-3 animate-pulse" strokeWidth={1.75} />
+              <span>漫游续播中</span>
+            </span>
+          )}
           <span className="hidden truncate sm:inline">来自{queueContext}</span>
           {resolved && (
             <button
               type="button"
               onClick={() => setNowPlayingTab('sources')}
-              title="切换当前曲目音源"
-              className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-white/8 bg-[#13151c] px-2 font-mono text-[11px] tabular-nums text-[#9b9fa8] transition-colors hover:border-white/16 hover:text-[#ededf0]"
+              title={`${resolved.actualQuality} · ${resolved.sourceName}（点击切换当前曲目音源）`}
+              className="inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/8 bg-[#13151c] px-2 font-mono text-[11px] leading-none tabular-nums text-[#9b9fa8] transition-colors hover:border-white/16 hover:text-[#ededf0]"
             >
               <span
-                className={`h-1.5 w-1.5 rounded-full ${isFlac ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'}`}
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${isFlac ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'}`}
               />
-              <span className="font-medium text-[#ededf0]">{resolved.actualQuality}</span>
+              <span className="shrink-0 whitespace-nowrap font-medium text-[#ededf0]">
+                {resolved.actualQuality}
+              </span>
               <span className="max-w-[110px] truncate">{resolved.sourceName}</span>
             </button>
           )}
@@ -275,7 +457,25 @@ export function MusicNowPlayingOverlay() {
               {currentTrack.title}
             </h2>
             <p className="mt-1 truncate text-[13px] text-[#9b9fa8]">
-              {[currentTrack.artist, currentTrack.album].filter(Boolean).join(' · ')}
+              <MusicArtistLinks
+                artist={currentTrack.artist}
+                artists={currentTrack.artists}
+                platform={currentTrack.platform}
+                onArtistClick={handleOpenArtistFromOverlay}
+              />
+              {currentTrack.album && (
+                <>
+                  <span className="mx-1.5 opacity-60">·</span>
+                  <button
+                    type="button"
+                    title={`查看专辑：${currentTrack.album}`}
+                    onClick={handleOpenAlbumFromOverlay}
+                    className="inline cursor-pointer transition-colors hover:text-[#ededf0] hover:underline"
+                  >
+                    {currentTrack.album}
+                  </button>
+                </>
+              )}
             </p>
             {status === 'error' && error && (
               <p className="mt-2 text-xs text-[#e5484d]">{error}</p>
@@ -290,7 +490,8 @@ export function MusicNowPlayingOverlay() {
               {(
                 [
                   ['lyrics', '歌词'],
-                  ['queue', `播放队列 (${queue.length})`],
+                  ['similar', '相似推荐'],
+                  ['queue', `队列 (${queue.length})`],
                   ['sources', '音源切换'],
                 ] as const
               ).map(([tabId, label]) => (
@@ -375,6 +576,102 @@ export function MusicNowPlayingOverlay() {
             </div>
           )}
 
+          {/* 相似推荐面板 */}
+          {nowPlayingTab === 'similar' && (
+            <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
+              <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs text-[#6c707a]">
+                <span>基于《{currentTrack.title}》的多路召回推荐</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={roamingLoading}
+                    onClick={() => void startRoaming({ seedTrack: currentTrack })}
+                    className="inline-flex items-center gap-1 rounded-md border border-[#d9a441]/35 bg-[#d9a441]/10 px-2.5 py-1 text-[11px] font-medium text-[#d9a441] transition-colors hover:bg-[#d9a441]/18 disabled:opacity-50"
+                  >
+                    {roamingLoading ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Radio className="h-3 w-3" strokeWidth={1.6} />
+                    )}
+                    <span>以此歌开启漫游</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void refetchSimilar()}
+                    disabled={similarFetching}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[#9b9fa8] hover:bg-white/6 hover:text-[#ededf0]"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${similarFetching ? 'animate-spin' : ''}`}
+                      strokeWidth={1.5}
+                    />
+                    <span>换一批</span>
+                  </button>
+                </div>
+              </div>
+              {similarLoading ? (
+                <div className="flex flex-1 items-center justify-center gap-2 text-sm text-[#6c707a]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>正在多路召回相似曲目…</span>
+                </div>
+              ) : (similarData?.tracks ?? []).length === 0 ? (
+                <div className="flex flex-1 items-center justify-center text-sm text-[#6c707a]">
+                  暂未找到相似曲目，可点击「换一批」重试
+                </div>
+              ) : (
+                (similarData?.tracks ?? []).map((item, idx) => {
+                  const isCur = item.id === currentTrack.id;
+                  return (
+                    <button
+                      key={`${item.id}-${idx}`}
+                      type="button"
+                      onClick={() =>
+                        playQueue(
+                          similarData?.tracks ?? [item],
+                          idx,
+                          `相似推荐 · ${currentTrack.title}`,
+                        )
+                      }
+                      className={`flex shrink-0 items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                        isCur ? 'bg-[#1f232e]' : 'hover:bg-white/5'
+                      }`}
+                    >
+                      <MusicCover src={item.cover} alt={item.title} className="h-9 w-9 rounded-md" />
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`truncate text-[13px] font-medium ${
+                            isCur ? 'text-[#d9a441]' : 'text-[#ededf0]'
+                          }`}
+                        >
+                          {item.title}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-2 truncate text-xs text-[#6c707a]">
+                          <span className="truncate">
+                            <MusicArtistLinks
+                              artist={item.artist}
+                              artists={item.artists}
+                              platform={item.platform}
+                              onArtistClick={handleOpenArtistFromOverlay}
+                              asSpan
+                            />
+                          </span>
+                          {item.reason && (
+                            <span className="hidden shrink-0 rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-[#9b9fa8] sm:inline">
+                              {item.reason}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <span className="font-mono text-xs tabular-nums text-[#6c707a]">
+                        {formatMusicTime(item.durationSec)}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+
           {/* 队列面板 */}
           {nowPlayingTab === 'queue' && (
             <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-1">
@@ -384,7 +681,9 @@ export function MusicNowPlayingOverlay() {
                   <button
                     key={`${item.id}-${idx}`}
                     type="button"
-                    onClick={() => playQueue(queue, idx, queueContext)}
+                    onClick={() =>
+                      playQueue(queue, idx, queueContext, { keepRoaming: roamingMode !== 'off' })
+                    }
                     className={`flex h-12 shrink-0 items-center gap-3 rounded-lg px-2.5 text-left transition-colors ${
                       isCur ? 'bg-[#1f232e]' : 'hover:bg-white/5'
                     }`}
@@ -405,7 +704,15 @@ export function MusicNowPlayingOverlay() {
                       >
                         {item.title}
                       </div>
-                      <div className="truncate text-xs text-[#6c707a]">{item.artist}</div>
+                      <div className="truncate text-xs text-[#6c707a]">
+                        <MusicArtistLinks
+                          artist={item.artist}
+                          artists={item.artists}
+                          platform={item.platform}
+                          onArtistClick={handleOpenArtistFromOverlay}
+                          asSpan
+                        />
+                      </div>
                     </div>
                     <span className="font-mono text-xs tabular-nums text-[#6c707a]">
                       {formatMusicTime(item.durationSec)}
@@ -419,83 +726,117 @@ export function MusicNowPlayingOverlay() {
           {/* 音源切换面板 */}
           {nowPlayingTab === 'sources' && (
             <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
-              <div className="mb-1 flex items-center justify-between text-xs text-[#6c707a]">
-                <span>实时探测当前已启用的音源，自动过滤试听切片与提示音</span>
+              <div className="mb-1 flex items-center justify-between gap-2 text-xs text-[#6c707a]">
+                <span className="flex min-w-0 items-center gap-1.5 truncate">
+                  {altFetching ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#d9a441]" />
+                      <span className="truncate">
+                        {altTotal > 0
+                          ? `正在实时探测 ${altCompleted}/${altTotal} · 已发现 ${okAltItems.length} 个可用音源`
+                          : '正在并发探测各音源音频头与体积…'}
+                      </span>
+                    </>
+                  ) : altError ? (
+                    <span className="truncate text-[#e5484d]">{altError}</span>
+                  ) : (
+                    <span className="truncate">
+                      {altTotal > 0
+                        ? `共探测 ${altTotal} 个音源 · ${okAltItems.length} 个可用，自动过滤试听切片与提示音`
+                        : '实时探测当前已启用的音源，自动过滤试听切片与提示音'}
+                    </span>
+                  )}
+                </span>
                 <button
                   type="button"
-                  onClick={() => void refetchAlts()}
-                  disabled={altFetching}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[#9b9fa8] hover:bg-white/6 hover:text-[#ededf0]"
+                  onClick={refetchAlts}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[#9b9fa8] hover:bg-white/6 hover:text-[#ededf0]"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${altFetching ? 'animate-spin' : ''}`} strokeWidth={1.5} />
                   <span>重新探测</span>
                 </button>
               </div>
-              {altLoading ? (
+              {altFetching && altItems.length === 0 ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-sm text-[#6c707a]">
                   <Loader2 className="h-4 w-4 animate-spin" />
                   <span>正在并发校验各音源音频头与体积…</span>
                 </div>
               ) : (
-                (altData?.items ?? []).map(item => {
-                  const isSelected = resolved?.sourceId === item.sourceId;
-                  return (
-                    <button
-                      key={item.sourceId}
-                      type="button"
-                      disabled={!item.ok}
-                      onClick={() => handlePickAlternative(item)}
-                      className={`flex w-full items-center justify-between rounded-[10px] border px-3.5 py-3 text-left transition-colors ${
-                        isSelected
-                          ? 'border-[#d9a441] bg-[#1f232e]'
-                          : item.ok
-                            ? 'border-white/8 bg-[#171a22] hover:border-white/16'
-                            : 'cursor-not-allowed border-white/6 bg-[#13151c] opacity-55'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-[13px] font-medium text-[#ededf0]">
-                          <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                              !item.ok
-                                ? 'bg-[#e5484d]'
-                                : item.quality === 'FLAC'
-                                  ? 'bg-[#4cc38a]'
-                                  : 'bg-[#d9a441]'
-                            }`}
-                          />
-                          <span className="truncate">{item.sourceName}</span>
-                          {item.quality && (
-                            <span className="font-mono text-[11px] text-[#d9a441]">
-                              {item.quality}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1 truncate font-mono text-[11px] tabular-nums text-[#6c707a]">
-                          {[
-                            formatAudioSize(item.sizeBytes),
-                            item.host,
-                            item.note,
-                            `${item.latencyMs} ms`,
-                          ]
-                            .filter(Boolean)
-                            .join(' · ')}
-                        </div>
-                      </div>
-                      <span
-                        className={`ml-3 shrink-0 text-xs ${
+                <>
+                  {okAltItems.map(item => {
+                    const isSelected = resolved?.sourceId === item.sourceId;
+                    return (
+                      <button
+                        key={item.sourceId}
+                        type="button"
+                        onClick={() => handlePickAlternative(item)}
+                        className={`flex w-full shrink-0 items-center justify-between rounded-[10px] border px-3.5 py-3 text-left transition-colors ${
                           isSelected
-                            ? 'text-[#d9a441]'
-                            : item.ok
-                              ? 'text-[#9b9fa8]'
-                              : 'text-[#6c707a]'
+                            ? 'border-[#d9a441] bg-[#1f232e]'
+                            : 'border-white/8 bg-[#171a22] hover:border-white/16'
                         }`}
                       >
-                        {isSelected ? '使用中' : item.ok ? '切换' : '不可用'}
-                      </span>
-                    </button>
-                  );
-                })
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-[13px] font-medium text-[#ededf0]">
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                item.quality === 'FLAC' ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'
+                              }`}
+                            />
+                            <span className="truncate">{item.sourceName}</span>
+                            {item.quality && (
+                              <span className="font-mono text-[11px] text-[#d9a441]">
+                                {item.quality}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 truncate font-mono text-[11px] tabular-nums text-[#6c707a]">
+                            {[
+                              formatAudioSize(item.sizeBytes),
+                              item.host,
+                              item.note,
+                              `${item.latencyMs} ms`,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        </div>
+                        <span
+                          className={`ml-3 shrink-0 text-xs ${
+                            isSelected ? 'text-[#d9a441]' : 'text-[#9b9fa8]'
+                          }`}
+                        >
+                          {isSelected ? '使用中' : '切换'}
+                        </span>
+                      </button>
+                    );
+                  })}
+
+                  {failedAltItems.length > 0 && (
+                    <>
+                      <div className="mt-1 px-1 text-[11px] text-[#6c707a]">
+                        暂不可用 ({failedAltItems.length})
+                      </div>
+                      {failedAltItems.map(item => (
+                        <div
+                          key={item.sourceId}
+                          className="flex w-full shrink-0 cursor-not-allowed items-center justify-between rounded-[10px] border border-white/6 bg-[#13151c] px-3.5 py-2.5 text-left opacity-55"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 text-[13px] font-medium text-[#ededf0]">
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#e5484d]" />
+                              <span className="truncate">{item.sourceName}</span>
+                            </div>
+                            <div className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-[#6c707a]">
+                              {[item.note, `${item.latencyMs} ms`].filter(Boolean).join(' · ')}
+                            </div>
+                          </div>
+                          <span className="ml-3 shrink-0 text-xs text-[#6c707a]">不可用</span>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </>
               )}
             </div>
           )}

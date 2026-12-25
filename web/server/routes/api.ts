@@ -43,6 +43,7 @@ import { siteProbeJobService } from '../services/siteProbeJob.js';
 import { runSitePoolSearch } from '../services/siteSearchRunner.js';
 import { sourceStore, type SourceStoreEntry } from '../services/sourceStore.js';
 import { spiderService } from '../services/spider.js';
+import { BUILTIN_PANSOU_SITE_KEY, BUILTIN_PANSOU_SITE_NAME, pansouService } from '../services/pansou.js';
 import { tmdbScanJobService, type ScanJobMode } from '../services/tmdbScanJob.js';
 import { store } from '../services/store.js';
 import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
@@ -55,6 +56,7 @@ import type {
   DanmakuSettings,
   DoubanSortBy,
   JarBridgeSettings,
+  PanSouSettings,
   SiteCleanAction,
   SitePrefs,
   SiteProbeMode,
@@ -880,9 +882,13 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
           ]);
           if (info.sources.length > 0) {
             const site = configService.getSite(target.siteKey);
+            const fallbackName =
+              target.siteKey === BUILTIN_PANSOU_SITE_KEY
+                ? BUILTIN_PANSOU_SITE_NAME
+                : target.siteKey;
             results.push({
               siteKey: target.siteKey,
-              siteName: site?.name ?? target.siteKey,
+              siteName: site?.name ?? fallbackName,
               vodId: target.vodId,
               info,
             });
@@ -1782,6 +1788,20 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     return { job: tmdbScanJobService.getJobSummary(`${mediaType}_${id}`) };
   });
 
+  app.get('/api/tmdb/scan/expand-info', async () => {
+    const allExec = spiderService.getAllExecutableSearchableSites();
+    const sel = siteHealthService.selectDeepExpandSites(allExec);
+    const panSouEnabled = pansouService.isEnabled();
+    return {
+      backupWorkingCount: sel.backupWorkingCount,
+      backupPanCount: sel.backupPanCount,
+      cooldownCount: sel.cooldownCount,
+      untestedCount: sel.untestedCount,
+      panSouEnabled,
+      totalExpandable: sel.sites.length + (panSouEnabled ? 1 : 0),
+    };
+  });
+
   app.post('/api/tmdb/scan/start', async (req, reply) => {
     const body = (req.body ?? {}) as {
       type?: TMDBMediaType;
@@ -1789,6 +1809,8 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       season?: number;
       title?: string;
       keyword?: string;
+      extraKeywords?: string[];
+      includePage2?: boolean;
       mode?: ScanJobMode;
       tier?: SearchTier;
       force?: boolean;
@@ -1802,7 +1824,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       reply.code(400).send({ error: '缺少有效的检索参数' });
       return;
     }
-    const mode: ScanJobMode = body.mode === 'jar' ? 'jar' : 'full';
+    const mode: ScanJobMode =
+      body.mode === 'jar' || body.mode === 'deep' || body.mode === 'supplement'
+        ? body.mode
+        : 'full';
     const tier: SearchTier | undefined =
       body.tier === 'curated' || body.tier === 'rest' || body.tier === 'full'
         ? body.tier
@@ -1813,6 +1838,8 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       season: Math.max(1, Number(body.season || 1) || 1),
       title: (body.title || keyword).trim(),
       keyword,
+      extraKeywords: Array.isArray(body.extraKeywords) ? body.extraKeywords : undefined,
+      includePage2: Boolean(body.includePage2),
       mode,
       tier,
       force: Boolean(body.force),
@@ -2402,6 +2429,20 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   // 站点管理偏好、持久化健康评分与服务端托管后台体检
   app.get('/api/sites/prefs', async () => store.getSitePrefs());
+
+  app.get('/api/settings/pansou', async () => {
+    return store.getPanSouSettings();
+  });
+
+  app.put('/api/settings/pansou', async req => {
+    const body = (req.body ?? {}) as Partial<PanSouSettings>;
+    return store.updatePanSouSettings(body);
+  });
+
+  app.post('/api/settings/pansou/test', async req => {
+    const body = (req.body ?? {}) as Partial<PanSouSettings>;
+    return pansouService.testConnection(body);
+  });
 
   app.post('/api/sites/prefs', async req => {
     const body = (req.body ?? {}) as Partial<SitePrefs>;

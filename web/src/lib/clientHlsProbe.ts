@@ -146,6 +146,32 @@ function parseAttr(line: string, name: string): string {
   return m ? m[1].replace(/^"|"$/g, '').trim() : '';
 }
 
+/** 从 HLS 媒体清单的所有 #EXTINF 累加总时长（秒） */
+export function estimateHlsDurationSec(playlistText: string): number | undefined {
+  let total = 0;
+  let hasEndList = false;
+  for (const raw of playlistText.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^#EXT-X-ENDLIST\b/i.test(line)) {
+      hasEndList = true;
+      continue;
+    }
+    if (line.startsWith('#EXTINF:') || line.startsWith('#extinf:')) {
+      const m = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(line);
+      if (m) {
+        const sec = Number.parseFloat(m[1]);
+        if (Number.isFinite(sec) && sec > 0 && sec <= 3600) {
+          total += sec;
+        }
+      }
+    }
+  }
+  if (total <= 0) return undefined;
+  if (!hasEndList && total < 120) return undefined;
+  return Math.round(total);
+}
+
 function pickMainContentSegments(playlistText: string, maxCount = 2): MediaSegRef[] {
   const blocks: MediaSegRef[][] = [[]];
   let keyLine = '';
@@ -682,7 +708,7 @@ export async function probeHlsStreamInBrowser(
         return fail;
       }
 
-      // 1) 主清单带 RESOLUTION=WxH 时零字节直接出结果
+      // 1) 主清单带 RESOLUTION=WxH 时直接出分辨率，顺便拉取子清单文本统计总时长（零视频字节）
       if (/#EXT-X-STREAM-INF/i.test(text)) {
         let bestW = 0;
         let bestNorm = 0;
@@ -695,7 +721,29 @@ export async function probeHlsStreamInBrowser(
             bestW = w;
           }
         }
+
+        const subRef = text
+          .split(/\r?\n/)
+          .map(l => l.trim())
+          .find(l => l.length > 0 && !l.startsWith('#'));
+
         if (bestNorm > 0) {
+          let durationSec: number | undefined;
+          if (subRef) {
+            try {
+              const subUrl = new URL(subRef, baseUrl).href;
+              const subRes = await fetch(subUrl, {
+                credentials: 'omit',
+                referrerPolicy: 'no-referrer',
+                signal: ac.signal,
+              });
+              if (subRes.ok) {
+                durationSec = estimateHlsDurationSec(await subRes.text());
+              }
+            } catch {
+              // ignore duration sub-playlist error
+            }
+          }
           const result: HlsProbeResult = {
             url: m3u8Url,
             ok: true,
@@ -703,6 +751,7 @@ export async function probeHlsStreamInBrowser(
             width: bestW,
             height: bestNorm,
             label: heightToQualityLabel(bestNorm),
+            durationSec,
             probedAt: Date.now(),
           };
           setCache(m3u8Url, result);
@@ -710,10 +759,6 @@ export async function probeHlsStreamInBrowser(
         }
 
         // 无 RESOLUTION 标签则跟进首个子清单
-        const subRef = text
-          .split(/\r?\n/)
-          .map(l => l.trim())
-          .find(l => l.length > 0 && !l.startsWith('#'));
         if (subRef) {
           const subUrl = new URL(subRef, baseUrl).href;
           const subRes = await fetch(subUrl, {
@@ -728,6 +773,7 @@ export async function probeHlsStreamInBrowser(
         }
       }
 
+      const durationSec = estimateHlsDurationSec(text);
       // 2) 拉取最长非广告块的首个分片前 128KB 并解析真实像素分辨率
       let width = 0;
       let normHeight = 0;
@@ -797,6 +843,7 @@ export async function probeHlsStreamInBrowser(
         width,
         height: normHeight,
         label: heightToQualityLabel(normHeight),
+        durationSec,
         probedAt: Date.now(),
       };
       setCache(m3u8Url, result);

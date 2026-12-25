@@ -1,11 +1,12 @@
 import type { MovieItem } from '../types.js';
 import { jarBridgeService } from './jarBridge.js';
+import { BUILTIN_PANSOU_SITE_KEY, BUILTIN_PANSOU_SITE_NAME, pansouService } from './pansou.js';
 import { siteHealthService, type SearchTier } from './siteHealth.js';
 import { runSitePoolSearch } from './siteSearchRunner.js';
 import { spiderService } from './spider.js';
 import { store } from './store.js';
 
-export type ScanJobMode = 'full' | 'jar';
+export type ScanJobMode = 'full' | 'jar' | 'deep' | 'supplement';
 export type ScanJobState = 'starting' | 'searching' | 'done' | 'error' | 'cancelled';
 
 export interface TmdbScanJobSummary {
@@ -15,6 +16,7 @@ export interface TmdbScanJobSummary {
   season: number;
   title: string;
   keyword: string;
+  extraKeywords?: string[];
   mode: ScanJobMode;
   tier: SearchTier;
   state: ScanJobState;
@@ -51,6 +53,8 @@ interface ScanJobInternal {
   season: number;
   title: string;
   keyword: string;
+  extraKeywords: string[];
+  includePage2: boolean;
   mode: ScanJobMode;
   requestedTier?: SearchTier;
   tier: SearchTier;
@@ -81,6 +85,7 @@ function toSummary(job: ScanJobInternal): TmdbScanJobSummary {
     season: job.season,
     title: job.title,
     keyword: job.keyword,
+    extraKeywords: job.extraKeywords.length > 0 ? [...job.extraKeywords] : undefined,
     mode: job.mode,
     tier: job.tier,
     state: job.state,
@@ -120,15 +125,29 @@ class TmdbScanJobService {
     season: number;
     title: string;
     keyword: string;
+    extraKeywords?: string[];
+    includePage2?: boolean;
     mode: ScanJobMode;
     tier?: SearchTier;
     force?: boolean;
   }): TmdbScanJobSummary {
     const workKey = `${params.mediaType}_${params.tmdbId}`;
     const keyword = params.keyword.trim();
+    const extraKeywords: string[] = [];
+    const seenKw = new Set([keyword.toLowerCase()]);
+    for (const rawKw of params.extraKeywords ?? []) {
+      const k = String(rawKw ?? '').trim();
+      if (!k) continue;
+      const lower = k.toLowerCase();
+      if (seenKw.has(lower)) continue;
+      seenKw.add(lower);
+      extraKeywords.push(k);
+      if (extraKeywords.length >= 4) break;
+    }
+
     const existing = this.jobs.get(workKey);
     const requestedTier: SearchTier | undefined =
-      params.mode === 'jar' ? 'full' : params.tier;
+      params.mode === 'full' ? params.tier : 'full';
 
     if (
       existing &&
@@ -136,6 +155,7 @@ class TmdbScanJobService {
       (existing.state === 'starting' || existing.state === 'searching') &&
       existing.mode === params.mode &&
       existing.keyword === keyword &&
+      existing.extraKeywords.join('\u0000') === extraKeywords.join('\u0000') &&
       (!requestedTier || existing.requestedTier === requestedTier || existing.tier === requestedTier)
     ) {
       if (params.title) existing.title = params.title;
@@ -143,7 +163,13 @@ class TmdbScanJobService {
       return toSummary(existing);
     }
 
-    // 如果是续搜剩余站点，保留同关键词旧任务已搜过的站点集合与已有命中，防止刷新丢结果
+    // 续搜/增量模式保留已有命中，防止中途刷新丢失结果
+    const shouldCarryPrevious =
+      existing &&
+      (params.mode === 'deep' ||
+        params.mode === 'supplement' ||
+        (requestedTier === 'rest' && existing.mode === 'full' && existing.keyword === keyword));
+
     const carryExcludeKeys =
       requestedTier === 'rest' &&
       existing &&
@@ -152,19 +178,13 @@ class TmdbScanJobService {
       existing.searchedKeys.size > 0
         ? new Set(existing.searchedKeys)
         : undefined;
-    const carryItems =
-      requestedTier === 'rest' &&
-      existing &&
-      existing.mode === 'full' &&
-      existing.keyword === keyword
-        ? [...existing.items]
-        : [];
+    const carryItems = shouldCarryPrevious ? [...existing.items] : [];
 
     if (existing) {
       this.cancelJobInternal(existing);
     }
 
-    if (params.mode === 'full' && requestedTier !== 'rest' && keyword) {
+    if ((params.mode === 'full' || params.mode === 'supplement') && requestedTier !== 'rest' && keyword) {
       store.addSearchHistory(keyword);
     }
 
@@ -177,6 +197,8 @@ class TmdbScanJobService {
       season: params.season,
       title: params.title || keyword,
       keyword,
+      extraKeywords,
+      includePage2: Boolean(params.includePage2 || params.mode === 'deep'),
       mode: params.mode,
       requestedTier,
       tier: defaultTier,
@@ -266,9 +288,52 @@ class TmdbScanJobService {
     job.cleanupTimer.unref();
   }
 
+  private async runPanSouForKeywords(job: ScanJobInternal, keywords: string[]): Promise<void> {
+    if (!pansouService.isEnabled() || job.cancelled || keywords.length === 0) return;
+    const seen = new Set<string>();
+    const merged: MovieItem[] = [];
+    let lastError: string | undefined;
+
+    await Promise.all(
+      keywords.map(async kw => {
+        if (job.cancelled) return;
+        try {
+          const list = await pansouService.search(kw, { limit: 24, timeoutMs: 12_000 });
+          for (const item of list) {
+            const k = `${item.sourceKey}|${item.vod_id}`;
+            if (!seen.has(k)) {
+              seen.add(k);
+              merged.push(item);
+            }
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
+        }
+      }),
+    );
+
+    if (job.cancelled) return;
+    job.finished += 1;
+    job.searchedKeys.add(BUILTIN_PANSOU_SITE_KEY);
+    if (merged.length > 0) {
+      job.items.push(...merged);
+    }
+    this.broadcast(job, {
+      type: 'site',
+      job: toSummary(job),
+      siteKey: BUILTIN_PANSOU_SITE_KEY,
+      siteName: BUILTIN_PANSOU_SITE_NAME,
+      items: merged,
+      error: merged.length === 0 ? lastError : undefined,
+    });
+  }
+
   private async runJob(job: ScanJobInternal): Promise<void> {
     try {
       const onlyJar = job.mode === 'jar';
+      const isDeep = job.mode === 'deep';
+      const isSupplement = job.mode === 'supplement';
+      const panSouEnabled = !onlyJar && pansouService.isEnabled();
 
       if (onlyJar) {
         const status = await jarBridgeService.getStatus(true);
@@ -284,6 +349,123 @@ class TmdbScanJobService {
         }
       }
 
+      const emitSiteOutcome = ({
+        site,
+        items,
+        error,
+      }: {
+        site: { key: string; name: string };
+        items: MovieItem[];
+        error?: string;
+      }) => {
+        if (job.cancelled) return;
+        job.finished += 1;
+        job.searchedKeys.add(site.key);
+        if (items.length > 0) {
+          job.items.push(...items);
+        }
+        this.broadcast(job, {
+          type: 'site',
+          job: toSummary(job),
+          siteKey: site.key,
+          siteName: site.name,
+          items,
+          error,
+        });
+      };
+
+      if (isDeep) {
+        const allExec = spiderService.getAllExecutableSearchableSites();
+        const deepSel = siteHealthService.selectDeepExpandSites(allExec);
+        const extraKwSites =
+          job.extraKeywords.length > 0
+            ? siteHealthService.selectMultiKeywordSites(allExec, 48)
+            : [];
+        // 深度扩搜也会对已启用的网盘/高分站用主关键词补拉第 2 页，防止老 IP 挤出新剧
+        const enabledPanPage2Sites = spiderService
+          .getSearchableSites()
+          .filter(s => siteHealthService.isPanOrPriorityExpandSite(s))
+          .slice(0, 24);
+
+        const totalUnits =
+          deepSel.sites.length +
+          enabledPanPage2Sites.length +
+          extraKwSites.length * job.extraKeywords.length +
+          (panSouEnabled ? 1 : 0);
+
+        job.tier = 'full';
+        job.total = totalUnits;
+        job.totalEligible = totalUnits;
+        job.remainingCount = 0;
+        job.skippedCooldownCount = 0;
+        job.state = 'searching';
+        this.broadcast(job, { type: 'state', job: toSummary(job) });
+
+        if (totalUnits === 0) {
+          job.state = 'done';
+          job.finishedAt = Date.now();
+          this.broadcast(job, { type: 'done', job: toSummary(job) });
+          job.subscribers.clear();
+          this.scheduleCleanup(job);
+          return;
+        }
+
+        const tasks: Array<Promise<void>> = [];
+        if (panSouEnabled) {
+          tasks.push(this.runPanSouForKeywords(job, [job.keyword, ...job.extraKeywords]));
+        }
+        if (deepSel.sites.length > 0) {
+          tasks.push(
+            runSitePoolSearch({
+              sites: deepSel.sites,
+              keyword: job.keyword,
+              includePage2: true,
+              page2MinHits: 8,
+              isCancelled: () => job.cancelled,
+              onSiteDone: emitSiteOutcome,
+            }),
+          );
+        }
+        if (enabledPanPage2Sites.length > 0) {
+          tasks.push(
+            runSitePoolSearch({
+              sites: enabledPanPage2Sites,
+              keyword: job.keyword,
+              includePage2: true,
+              page2MinHits: 4,
+              isCancelled: () => job.cancelled,
+              onSiteDone: emitSiteOutcome,
+            }),
+          );
+        }
+        if (extraKwSites.length > 0 && job.extraKeywords.length > 0) {
+          tasks.push(
+            (async () => {
+              for (const extraKw of job.extraKeywords) {
+                if (job.cancelled) return;
+                await runSitePoolSearch({
+                  sites: extraKwSites,
+                  keyword: extraKw,
+                  includePage2: false,
+                  isCancelled: () => job.cancelled,
+                  onSiteDone: emitSiteOutcome,
+                });
+              }
+            })(),
+          );
+        }
+
+        await Promise.all(tasks);
+        if (job.cancelled) return;
+
+        job.state = 'done';
+        job.finishedAt = Date.now();
+        this.broadcast(job, { type: 'done', job: toSummary(job) });
+        job.subscribers.clear();
+        this.scheduleCleanup(job);
+        return;
+      }
+
       const allSites = onlyJar
         ? spiderService.getJarSearchableSites()
         : spiderService.getSearchableSites();
@@ -293,18 +475,26 @@ class TmdbScanJobService {
         : siteHealthService.selectSearchSites(allSites, {
             tier: job.requestedTier,
             excludeKeys: job.excludeKeys,
+            includeCooldown: isSupplement,
           });
 
       const sites = selection.sites;
+      const panSouUnit = panSouEnabled ? 1 : 0;
+      const multiKwSites =
+        job.extraKeywords.length > 0
+          ? sites.filter(s => siteHealthService.isPanOrPriorityExpandSite(s)).slice(0, 32)
+          : [];
+      const extraUnits = multiKwSites.length * job.extraKeywords.length;
+
       job.tier = selection.effectiveTier;
-      job.total = sites.length;
-      job.totalEligible = selection.totalEligible;
+      job.total = sites.length + extraUnits + panSouUnit;
+      job.totalEligible = selection.totalEligible + panSouUnit;
       job.remainingCount = selection.remainingCount;
       job.skippedCooldownCount = selection.skippedCooldownCount;
       job.state = 'searching';
       this.broadcast(job, { type: 'state', job: toSummary(job) });
 
-      if (sites.length === 0) {
+      if (job.total === 0) {
         job.state = 'done';
         job.finishedAt = Date.now();
         this.broadcast(job, { type: 'done', job: toSummary(job) });
@@ -313,27 +503,39 @@ class TmdbScanJobService {
         return;
       }
 
-      await runSitePoolSearch({
-        sites,
-        keyword: job.keyword,
-        isCancelled: () => job.cancelled,
-        onSiteDone: ({ site, items, error }) => {
-          if (job.cancelled) return;
-          job.finished += 1;
-          job.searchedKeys.add(site.key);
-          if (items.length > 0) {
-            job.items.push(...items);
-          }
-          this.broadcast(job, {
-            type: 'site',
-            job: toSummary(job),
-            siteKey: site.key,
-            siteName: site.name,
-            items,
-            error,
-          });
-        },
-      });
+      const tasks: Array<Promise<void>> = [];
+      if (panSouEnabled) {
+        tasks.push(this.runPanSouForKeywords(job, [job.keyword, ...job.extraKeywords]));
+      }
+      if (sites.length > 0) {
+        tasks.push(
+          runSitePoolSearch({
+            sites,
+            keyword: job.keyword,
+            includePage2: job.includePage2,
+            isCancelled: () => job.cancelled,
+            onSiteDone: emitSiteOutcome,
+          }),
+        );
+      }
+      if (multiKwSites.length > 0 && job.extraKeywords.length > 0) {
+        tasks.push(
+          (async () => {
+            for (const extraKw of job.extraKeywords) {
+              if (job.cancelled) return;
+              await runSitePoolSearch({
+                sites: multiKwSites,
+                keyword: extraKw,
+                includePage2: false,
+                isCancelled: () => job.cancelled,
+                onSiteDone: emitSiteOutcome,
+              });
+            }
+          })(),
+        );
+      }
+
+      await Promise.all(tasks);
       if (job.cancelled) return;
 
       job.state = 'done';

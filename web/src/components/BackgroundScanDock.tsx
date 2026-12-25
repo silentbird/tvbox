@@ -16,11 +16,15 @@ function formatStatusLine(snap: TmdbScanSnapshot): string {
   }
   if (snap.searchingSites) {
     const prefix =
-      snap.searchTier === 'curated'
-        ? '后台精选检索'
-        : snap.searchTier === 'rest'
-          ? '后台扩展检索'
-          : '后台检索站点';
+      snap.activeScanMode === 'deep'
+        ? '后台深度扩搜'
+        : snap.activeScanMode === 'supplement'
+          ? '后台增量补搜'
+          : snap.searchTier === 'curated'
+            ? '后台精选检索'
+            : snap.searchTier === 'rest'
+              ? '后台扩展检索'
+              : '后台检索站点';
     return `${prefix} ${snap.searchProgress.finished}/${snap.searchProgress.total || '…'}`;
   }
   if (snap.loadingDetailBatches > 0) {

@@ -4,10 +4,12 @@ import {
   type HlsProbeResult,
 } from './clientHlsProbe';
 import {
+  extractSourceYear,
   isAmbiguousMixedVariety,
   isEpisodeSeasonMismatch,
   matchEpisodeRef,
   mixedVarietyRefs,
+  parsePlausibleYear,
   shouldNumberByOrder,
 } from './tmdbMatcher';
 import type { SiteHealthRecord, TMDBMediaType, VodInfo, VodMetadata, VodPlaySource } from './types';
@@ -69,6 +71,14 @@ export interface CompletenessInfo {
   tmdbMatched?: boolean;
 }
 
+export interface DurationMismatchInfo {
+  actualMin: number;
+  expectedMin: number;
+  kind: 'too_long' | 'too_short';
+  reason: string;
+  shortLabel: string;
+}
+
 export interface RankedFlag {
   flagIdx: number;
   source: VodPlaySource;
@@ -83,6 +93,8 @@ export interface RankedFlag {
   probeMs: number | null;
   /** 256KB 实测结果（如有） */
   probe: HlsProbeResult | null;
+  /** 实测时长与 TMDB 预期时长严重不符（如 62 分钟剧集测出 152 分钟电影，或正片测出 2 分钟预告） */
+  durationMismatch: DurationMismatchInfo | null;
   hasAdWarning: boolean;
   isExtraFlag: boolean;
   rawCount: number;
@@ -92,6 +104,14 @@ export interface SourceRankMeta {
   isNonVideo: boolean;
   /** 短剧/漫剧专站匹配到常规长片/非动画长剧，应降权至“可能相关”避免抢占默认首选 */
   isShortDramaMismatch: boolean;
+  /** 全部线路均为预告/花絮/特辑，无正片线路 */
+  isExtraOnly: boolean;
+  /** 实测时长全部不符时的原因（用于将整站降级为“可能相关”并展示提示） */
+  durationMismatchReason: string | null;
+  /** 片源年份与 TMDB 上映/首播年份的匹配状态 */
+  yearMatchState: 'exact' | 'unknown' | 'mismatch';
+  /** 与 TMDB 目标年份的绝对差值（年），任一缺失时为 null */
+  yearDiff: number | null;
   isPinned: boolean;
   healthScore: number;
   healthLatencyMs: number | null;
@@ -711,6 +731,132 @@ function detectCompleteness(source: VodPlaySource, ctx: RankContext): Completene
   };
 }
 
+export function detectDurationMismatch(
+  source: VodPlaySource,
+  probe: HlsProbeResult | null,
+  ctx: RankContext,
+): DurationMismatchInfo | null {
+  if (!probe?.ok || !probe.durationSec || probe.durationSec <= 0 || !ctx.metadata) {
+    return null;
+  }
+  const firstEpName = source.episodes[0]?.name ?? '';
+  if (firstEpName && TRAILER_ONLY_RE.test(firstEpName)) {
+    return null;
+  }
+
+  const actualMinFloat = probe.durationSec / 60;
+  const actualMin = Math.max(1, Math.round(actualMinFloat));
+
+  if (ctx.mediaType === 'movie') {
+    const refMin = ctx.metadata.runtime ?? 0;
+    if (refMin < 40) return null;
+    if (actualMinFloat < refMin * 0.55 && refMin - actualMinFloat >= 30) {
+      return {
+        actualMin,
+        expectedMin: refMin,
+        kind: 'too_short',
+        reason:
+          actualMinFloat < 15
+            ? `疑似预告 · 实测${actualMin}分钟`
+            : `时长不符 · 实测${actualMin}分钟`,
+        shortLabel: `${actualMin}分(不符)`,
+      };
+    }
+    if (actualMinFloat > refMin * 1.9 && actualMinFloat - refMin >= 50) {
+      return {
+        actualMin,
+        expectedMin: refMin,
+        kind: 'too_long',
+        reason: `时长不符 · 实测${actualMin}分钟`,
+        shortLabel: `${actualMin}分(不符)`,
+      };
+    }
+    return null;
+  }
+
+  // 剧集：优先对齐首条对应的 TMDB 分集时长，并结合当季正片时长区间避免误伤长短集
+  let matchedEpRuntime = 0;
+  if (firstEpName) {
+    const ref = matchEpisodeRef(firstEpName, 0, false, ctx.metadata);
+    if (ref && ref.startsWith('E')) {
+      const epNum = Number.parseInt(ref.slice(1), 10);
+      const ep = ctx.metadata.episodes.find(e => e.number === epNum);
+      if (ep?.runtime && ep.runtime >= 10 && ep.runtime <= 240) {
+        matchedEpRuntime = ep.runtime;
+      }
+    }
+  }
+
+  const epRuntimes = (ctx.metadata.episodes ?? [])
+    .map(ep => ep.runtime ?? 0)
+    .filter(rt => rt >= 10 && rt <= 240);
+  const metaRuntime =
+    ctx.metadata.runtime && ctx.metadata.runtime >= 10 && ctx.metadata.runtime <= 240
+      ? ctx.metadata.runtime
+      : 0;
+
+  let minEpMin = epRuntimes.length > 0 ? Math.min(...epRuntimes) : metaRuntime;
+  let maxEpMin = epRuntimes.length > 0 ? Math.max(...epRuntimes) : metaRuntime;
+  if (matchedEpRuntime > 0) {
+    minEpMin = minEpMin > 0 ? Math.min(minEpMin, matchedEpRuntime) : matchedEpRuntime;
+    maxEpMin = maxEpMin > 0 ? Math.max(maxEpMin, matchedEpRuntime) : matchedEpRuntime;
+  }
+  if (minEpMin <= 0 && maxEpMin <= 0) return null;
+
+  const expectedMin =
+    matchedEpRuntime ||
+    (ctx.metadata.episodes[0]?.runtime ?? 0) ||
+    metaRuntime ||
+    Math.round((minEpMin + maxEpMin) / 2);
+
+  // 综艺/访谈（TMDB genre 10764 / 10767）常在 TMDB 标注偏短时长而正片长达 2 小时以上，仅检测过短不判电影版
+  const isVarietyOrTalk = Boolean(
+    ctx.metadata.genreIds?.some(id => id === 10764 || id === 10767),
+  );
+
+  if (!isVarietyOrTalk && maxEpMin >= 20 && actualMinFloat >= maxEpMin * 1.85 && actualMinFloat - maxEpMin >= 40) {
+    return {
+      actualMin,
+      expectedMin,
+      kind: 'too_long',
+      reason: `疑似电影版 · 实测${actualMin}分钟`,
+      shortLabel: `${actualMin}分(疑似电影)`,
+    };
+  }
+
+  if (minEpMin >= 20 && actualMinFloat < minEpMin * 0.35 && minEpMin - actualMinFloat >= 20) {
+    return {
+      actualMin,
+      expectedMin,
+      kind: 'too_short',
+      reason:
+        actualMinFloat < 15
+          ? `疑似预告 · 实测${actualMin}分钟`
+          : `时长过短 · 实测${actualMin}分钟`,
+      shortLabel: `${actualMin}分(过短)`,
+    };
+  }
+
+  return null;
+}
+
+export function isHardSourceMismatch(
+  matchReason: string | null | undefined,
+  rank: SourceRankMeta,
+): boolean {
+  if (
+    rank.isNonVideo ||
+    rank.isShortDramaMismatch ||
+    rank.isExtraOnly ||
+    Boolean(rank.durationMismatchReason) ||
+    (rank.yearDiff !== null && rank.yearDiff >= 3)
+  ) {
+    return true;
+  }
+  if (!matchReason) return false;
+  return /疑似电影版|疑似电影合集|电影分类|剧集分类|时长不符|时长过短|疑似预告/.test(matchReason);
+}
+
 export function compareRankedFlags(
   a: RankedFlag,
   b: RankedFlag,
@@ -722,6 +868,12 @@ export function compareRankedFlags(
   }
   if (a.isExtraFlag !== b.isExtraFlag) {
     return a.isExtraFlag ? 1 : -1;
+  }
+  // 实测时长严重不符（例如 62 分钟剧集测出 152 分钟电影版）排在正常线路之后
+  const aDurBad = Boolean(a.durationMismatch);
+  const bDurBad = Boolean(b.durationMismatch);
+  if (aDurBad !== bDurBad) {
+    return aDurBad ? 1 : -1;
   }
 
   const panA = a.pan?.priority ?? 0;
@@ -860,6 +1012,7 @@ export function evaluateSourceRank(
     const completeness = detectCompletenessCached(source, ctx);
     const hasAdWarning = AD_WARNING_RE.test(source.flag);
     const isExtraFlag = EXTRA_FLAG_RE.test(source.flag);
+    const durationMismatch = !pan && !isExtraFlag ? detectDurationMismatch(source, probe, ctx) : null;
     return {
       flagIdx,
       source,
@@ -870,6 +1023,7 @@ export function evaluateSourceRank(
       isDead: Boolean(probe?.dead),
       probeMs: probe?.ok && probe.latencyMs > 0 ? probe.latencyMs : null,
       probe,
+      durationMismatch,
       hasAdWarning,
       isExtraFlag,
       rawCount: source.episodes.length,
@@ -882,6 +1036,9 @@ export function evaluateSourceRank(
   let totalNonPanCount = 0;
   let probedCount = 0;
   let deadCount = 0;
+  let probedDurationCount = 0;
+  let durationMatchOkCount = 0;
+  let firstDurationMismatch: DurationMismatchInfo | null = null;
   for (const rf of rankedFlags) {
     if (rf.pan) {
       if (!panMap.has(rf.pan.provider)) {
@@ -891,6 +1048,14 @@ export function evaluateSourceRank(
       totalNonPanCount += 1;
       if (rf.probe) probedCount += 1;
       if (rf.isDead) deadCount += 1;
+      if (!rf.isDead && !rf.isExtraFlag && rf.probe?.ok && rf.probe.durationSec && rf.probe.durationSec > 0) {
+        probedDurationCount += 1;
+        if (rf.durationMismatch) {
+          if (!firstDurationMismatch) firstDurationMismatch = rf.durationMismatch;
+        } else {
+          durationMatchOkCount += 1;
+        }
+      }
     }
   }
   const panLabels = [...panMap.values()]
@@ -898,10 +1063,39 @@ export function evaluateSourceRank(
     .map(p => p.label);
   const allDead =
     panLabels.length === 0 && totalNonPanCount > 0 && deadCount === totalNonPanCount;
+  const isExtraOnly = rankedFlags.length > 0 && rankedFlags.every(rf => rf.isExtraFlag);
+  const durationMismatchReason =
+    probedDurationCount > 0 && durationMatchOkCount === 0 && firstDurationMismatch
+      ? firstDurationMismatch.reason
+      : null;
+
+  const targetYear = parsePlausibleYear(ctx.metadata?.releaseDate);
+  const sourceYear = extractSourceYear(
+    vodInfo,
+    ctx.metadata
+      ? {
+          titles: [
+            ctx.metadata.title,
+            ctx.metadata.originalTitle ?? '',
+            ...(ctx.metadata.alternativeTitles ?? []),
+          ].filter(Boolean),
+        }
+      : undefined,
+  );
+  let yearMatchState: 'exact' | 'unknown' | 'mismatch' = 'unknown';
+  let yearDiff: number | null = null;
+  if (targetYear !== null && sourceYear !== null) {
+    yearDiff = Math.abs(sourceYear - targetYear);
+    yearMatchState = yearDiff <= 1 ? 'exact' : 'mismatch';
+  }
 
   return {
     isNonVideo: nonVideo,
     isShortDramaMismatch: shortDramaMismatch,
+    isExtraOnly,
+    durationMismatchReason,
+    yearMatchState,
+    yearDiff,
     isPinned,
     healthScore,
     healthLatencyMs,
@@ -930,6 +1124,26 @@ export function compareRankedSources(
   if (a.rank.isPinned !== b.rank.isPinned) {
     return a.rank.isPinned ? -1 : 1;
   }
+  // 同为可能相关时，优先把年份/时长正常与正片源排在错年份/错时长/纯预告源之前
+  if (a.confidence === 'possible' && b.confidence === 'possible') {
+    const aDurBad = Boolean(a.rank.durationMismatchReason);
+    const bDurBad = Boolean(b.rank.durationMismatchReason);
+    if (aDurBad !== bDurBad) return aDurBad ? 1 : -1;
+    if (a.rank.isExtraOnly !== b.rank.isExtraOnly) return a.rank.isExtraOnly ? 1 : -1;
+    const yearWeight = (s: 'exact' | 'unknown' | 'mismatch') =>
+      s === 'exact' ? 0 : s === 'unknown' ? 1 : 2;
+    const ywDiff = yearWeight(a.rank.yearMatchState) - yearWeight(b.rank.yearMatchState);
+    if (ywDiff !== 0) return ywDiff;
+    if (
+      a.rank.yearMatchState === 'mismatch' &&
+      b.rank.yearMatchState === 'mismatch' &&
+      a.rank.yearDiff !== null &&
+      b.rank.yearDiff !== null &&
+      a.rank.yearDiff !== b.rank.yearDiff
+    ) {
+      return a.rank.yearDiff - b.rank.yearDiff;
+    }
+  }
   if (!a.rank.bestFlag && !b.rank.bestFlag) return 0;
   if (!a.rank.bestFlag) return 1;
   if (!b.rank.bestFlag) return -1;
@@ -941,6 +1155,12 @@ export function compareRankedSources(
     mode,
   );
   if (flagDiff !== 0) return flagDiff;
+
+  // 同梯队站点优先选明确年份匹配的片源（如 2026 明确匹配 > 无年份 > 年份不符）
+  const yearRank = (s: 'exact' | 'unknown' | 'mismatch') =>
+    s === 'exact' ? 0 : s === 'unknown' ? 1 : 2;
+  const yrDiff = yearRank(a.rank.yearMatchState) - yearRank(b.rank.yearMatchState);
+  if (yrDiff !== 0) return yrDiff;
 
   // 同梯队站点按健康分与实测响应延迟排序（替代原有的随机返回顺序）
   if (a.rank.healthScore !== b.rank.healthScore) {

@@ -21,7 +21,9 @@ import type {
 
 export type MusicPlayStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
-export type NowPlayingTab = 'lyrics' | 'queue' | 'sources';
+export type MusicRoamingMode = 'off' | 'taste' | 'track';
+
+export type NowPlayingTab = 'lyrics' | 'similar' | 'queue' | 'sources';
 
 export const MUSIC_EQ_PRESETS: Array<{
   id: MusicEqPresetId;
@@ -65,9 +67,18 @@ interface MusicPlayerContextValue {
   favoriteIds: Set<string>;
   nowPlayingOpen: boolean;
   nowPlayingTab: NowPlayingTab;
+  roamingMode: MusicRoamingMode;
+  roamingLoading: boolean;
 
-  playQueue: (tracks: MusicTrack[], index?: number, contextLabel?: string) => void;
+  playQueue: (
+    tracks: MusicTrack[],
+    index?: number,
+    contextLabel?: string,
+    opts?: { keepRoaming?: boolean },
+  ) => void;
   playTrack: (track: MusicTrack, contextLabel?: string) => void;
+  startRoaming: (opts?: { seedTrack?: MusicTrack; openOverlay?: boolean }) => Promise<void>;
+  stopRoaming: () => void;
   togglePlay: () => void;
   pause: () => void;
   nextTrack: () => void;
@@ -217,6 +228,8 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   const [favoriteIds, setFavoriteIds] = useState<Set<string>>(() => new Set());
   const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
   const [nowPlayingTab, setNowPlayingTab] = useState<NowPlayingTab>('lyrics');
+  const [roamingMode, setRoamingMode] = useState<MusicRoamingMode>('off');
+  const [roamingLoading, setRoamingLoading] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -227,6 +240,9 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   const prefetchRef = useRef<{ trackId: string; audio: MusicResolvedAudio } | null>(null);
   const nextShuffleIdxRef = useRef<number | null>(null);
   const prefetchTimerRef = useRef<number | null>(null);
+  const roamingModeRef = useRef<MusicRoamingMode>('off');
+  const roamingSeedRef = useRef<MusicTrack | null>(null);
+  const roamingFetchingRef = useRef(false);
   const queueRef = useRef(queue);
   const queueIndexRef = useRef(queueIndex);
   const queueContextRef = useRef(queueContext);
@@ -248,6 +264,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   durationSecRef.current = durationSec;
   repeatModeRef.current = repeatMode;
   sleepAfterRef.current = sleepAfterTrack;
+  roamingModeRef.current = roamingMode;
   preferredQualityRef.current = preferredQuality;
   volumeRef.current = volume;
   mutedRef.current = muted;
@@ -498,6 +515,40 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
 
         setStatus('playing');
         scheduleNextPrefetch(idx, list);
+        // 私人漫游模式下，当队列剩余 <= 2 首时自动静默续播下一批推荐曲目
+        if (
+          roamingModeRef.current !== 'off' &&
+          !roamingFetchingRef.current &&
+          list.length - 1 - idx <= 2
+        ) {
+          roamingFetchingRef.current = true;
+          const activeMode = roamingModeRef.current;
+          const excludeIds = list.slice(-60).map(t => t.id);
+          const seedForNext =
+            activeMode === 'track' ? (roamingSeedRef.current ?? track) : track;
+          void musicApi
+            .getRoamBatch({
+              mode: activeMode === 'track' ? 'track' : 'taste',
+              seedTrack: seedForNext,
+              excludeIds,
+              limit: 10,
+            })
+            .then(batch => {
+              if (roamingModeRef.current === 'off') return;
+              const existingIds = new Set(queueRef.current.map(t => t.id));
+              const fresh = batch.tracks.filter(t => !existingIds.has(t.id));
+              if (fresh.length === 0) return;
+              const merged = [...queueRef.current, ...fresh];
+              queueRef.current = merged;
+              setQueue(merged);
+            })
+            .catch(() => {
+              // 静默忽略续播网络异常
+            })
+            .finally(() => {
+              roamingFetchingRef.current = false;
+            });
+        }
         void musicApi
           .recordRecent(track)
           .then(() => {
@@ -689,8 +740,18 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   }, [applyEqGraph, eqPreset, resolved?.needsProxy]);
 
   const playQueue = useCallback(
-    (tracks: MusicTrack[], index = 0, contextLabel = '播放列表') => {
+    (
+      tracks: MusicTrack[],
+      index = 0,
+      contextLabel = '播放列表',
+      opts?: { keepRoaming?: boolean },
+    ) => {
       if (tracks.length === 0) return;
+      if (!opts?.keepRoaming) {
+        setRoamingMode('off');
+        roamingModeRef.current = 'off';
+        roamingSeedRef.current = null;
+      }
       const safeIndex = Math.max(0, Math.min(index, tracks.length - 1));
       setQueue(tracks);
       queueRef.current = tracks;
@@ -699,6 +760,64 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     },
     [startIndex],
   );
+
+  const startRoaming = useCallback(
+    async (opts?: { seedTrack?: MusicTrack; openOverlay?: boolean }) => {
+      if (roamingFetchingRef.current) return;
+      roamingFetchingRef.current = true;
+      setRoamingLoading(true);
+      try {
+        const mode: MusicRoamingMode = opts?.seedTrack ? 'track' : 'taste';
+        const batch = await musicApi.getRoamBatch({
+          mode: mode === 'track' ? 'track' : 'taste',
+          seedTrack: opts?.seedTrack,
+          excludeIds: opts?.seedTrack ? [opts.seedTrack.id] : [],
+          limit: 12,
+        });
+        const nextTracks: MusicTrack[] = opts?.seedTrack
+          ? [opts.seedTrack, ...batch.tracks.filter(t => t.id !== opts.seedTrack!.id)]
+          : batch.tracks;
+        if (nextTracks.length === 0) {
+          throw new Error('暂时没有匹配到漫游曲目，请稍后再试');
+        }
+        setRoamingMode(mode);
+        roamingModeRef.current = mode;
+        roamingSeedRef.current = opts?.seedTrack ?? null;
+        setRepeatMode('all');
+        repeatModeRef.current = 'all';
+
+        const cur = queueRef.current[queueIndexRef.current];
+        const keepPlayingCurrent =
+          Boolean(opts?.seedTrack && cur?.id === opts.seedTrack.id && audioRef.current?.src);
+
+        setQueue(nextTracks);
+        queueRef.current = nextTracks;
+        setQueueContext(batch.seedLabel || '私人漫游');
+
+        if (keepPlayingCurrent) {
+          setQueueIndex(0);
+          queueIndexRef.current = 0;
+          scheduleNextPrefetch(0, nextTracks);
+        } else {
+          void startIndex(0, { listOverride: nextTracks });
+        }
+
+        if (opts?.openOverlay) {
+          setNowPlayingOpen(true);
+        }
+      } finally {
+        roamingFetchingRef.current = false;
+        setRoamingLoading(false);
+      }
+    },
+    [scheduleNextPrefetch, startIndex],
+  );
+
+  const stopRoaming = useCallback(() => {
+    setRoamingMode('off');
+    roamingModeRef.current = 'off';
+    roamingSeedRef.current = null;
+  }, []);
 
   const playTrack = useCallback(
     (track: MusicTrack, contextLabel = '单曲播放') => {
@@ -900,6 +1019,9 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     setPositionSec(0);
     setDurationSec(0);
     setNowPlayingOpen(false);
+    setRoamingMode('off');
+    roamingModeRef.current = 'off';
+    roamingSeedRef.current = null;
     writeStoredSession(null);
   }, []);
 
@@ -924,8 +1046,12 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       favoriteIds,
       nowPlayingOpen,
       nowPlayingTab,
+      roamingMode,
+      roamingLoading,
       playQueue,
       playTrack,
+      startRoaming,
+      stopRoaming,
       togglePlay,
       pause,
       nextTrack: () => stepTrack(1),
@@ -971,15 +1097,19 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       queueIndex,
       repeatMode,
       resolved,
+      roamingLoading,
+      roamingMode,
       seek,
       setPreferredQuality,
       setSleepMinutes,
       setVolume,
       sleepAfterTrack,
       sleepAt,
+      startRoaming,
       status,
       stepTrack,
       stopAndClear,
+      stopRoaming,
       switchSource,
       toggleFavorite,
       toggleMute,

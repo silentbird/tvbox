@@ -898,14 +898,38 @@ export function PlayPage() {
       try {
         const shouldForceRefresh = forceRefreshNextRef.current;
         forceRefreshNextRef.current = false;
-        const res = await api.resolvePlay(
-          decodedSiteKey,
-          currentSourceFlag,
-          currentEpisodeUrl,
-          false,
-          selectedParseName || undefined,
-          shouldForceRefresh,
-        );
+        let res: PlayResolveResponse;
+        try {
+          res = await api.resolvePlay(
+            decodedSiteKey,
+            currentSourceFlag,
+            currentEpisodeUrl,
+            false,
+            selectedParseName || undefined,
+            shouldForceRefresh,
+          );
+        } catch (firstErr) {
+          const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+          const isTransient =
+            msg.includes('fetch failed') ||
+            msg.includes('failed to fetch') ||
+            msg.includes('load failed') ||
+            msg.includes('networkerror') ||
+            msg.includes('桥接连接中断') ||
+            msg.includes('502') ||
+            msg.includes('504');
+          if (!isTransient || cancelled) throw firstErr;
+          await new Promise(r => setTimeout(r, 900));
+          if (cancelled) return;
+          res = await api.resolvePlay(
+            decodedSiteKey,
+            currentSourceFlag,
+            currentEpisodeUrl,
+            false,
+            selectedParseName || undefined,
+            true,
+          );
+        }
         if (cancelled) return;
         preconnectOrigin(res.rawUrl);
         setResolved(res);

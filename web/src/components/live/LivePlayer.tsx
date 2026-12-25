@@ -510,15 +510,20 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
       )}
 
       {status === 'error' && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#06070a]/85 p-4 text-center">
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 bg-[#06070a]/88 px-4 pt-4 pb-12 text-center sm:gap-3 sm:pb-11">
           <AlertCircle className="h-5 w-5 text-red-400" strokeWidth={1.5} />
-          <div className="max-w-xs text-xs text-zinc-300">{errorText || '直播流连接中断'}</div>
+          <div className="max-w-xs text-xs leading-relaxed text-zinc-300">
+            {errorText === 'Exception'
+              ? '直播流加载异常，请重试或切换线路'
+              : errorText || '直播流连接中断'}
+          </div>
           <div className="flex flex-wrap items-center justify-center gap-2">
             {extSupported && !isNativeShell() && (!extInstalled || extNeedsUpdate) && (
               <button
                 type="button"
+                data-hud-interactive="true"
                 onClick={() => setExtGuideOpen(true)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition-colors hover:bg-white sm:h-8"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition-colors hover:bg-white"
               >
                 <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{extNeedsUpdate ? '更新插件' : '前往安装插件'}</span>
@@ -526,13 +531,14 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
             )}
             <button
               type="button"
+              data-hud-interactive="true"
               onClick={() => {
                 retryAttemptRef.current = 0;
                 setSourceIdx(0);
                 onRefreshRef.current?.();
                 setReloadNonce(n => n + 1);
               }}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#191c24] px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#212530] sm:h-8"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/12 bg-[#191c24] px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#212530]"
             >
               <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>重新连接</span>

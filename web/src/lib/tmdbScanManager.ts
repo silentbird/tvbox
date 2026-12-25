@@ -7,7 +7,11 @@ import {
 import { buildRankContext, compareRankedSources, evaluateSourceRank } from './sourceRanking';
 import {
   checkEpisodeMismatch,
+  checkMediaTypeMismatch,
+  isPanOrPrioritySite,
   matchSource,
+  parsePlausibleYear,
+  stripSearchPunctuation,
   verifyResolvedSourceMatch,
   type SourceMatchResult,
   type SourceMatchTarget,
@@ -44,9 +48,11 @@ export interface TmdbScanSnapshot {
   title: string;
   keyword: string;
   customKeyword: string | null;
+  extraMatchedKeywords: string[];
   cacheHydrated: boolean;
 
   searchingSites: boolean;
+  activeScanMode: 'full' | 'jar' | 'deep' | 'supplement' | null;
   searchProgress: { finished: number; total: number };
   searchTier: SiteSearchTier;
   remainingSites: number;
@@ -59,6 +65,7 @@ export interface TmdbScanSnapshot {
   jarPhase: 'idle' | 'starting' | 'searching';
   jarProgress: { finished: number; total: number };
   jarMsg: { type: 'ok' | 'err'; text: string } | null;
+  expandMsg: { type: 'ok' | 'err'; text: string } | null;
 
   loadingDetailBatches: number;
   candidates: MovieItem[];
@@ -110,11 +117,14 @@ interface SessionInternal {
   jarProgress: { finished: number; total: number };
   jarMsg: { type: 'ok' | 'err'; text: string } | null;
   jarAddedCount: number;
+  expandMsg: { type: 'ok' | 'err'; text: string } | null;
+  expandAddedCount: number;
+  extraMatchedKeywords: string[];
 
   streamUnsub: (() => void) | null;
   streamToken: number;
   attachedJobStartedAt: number | null;
-  attachedJobMode: 'full' | 'jar' | null;
+  attachedJobMode: 'full' | 'jar' | 'deep' | 'supplement' | null;
   onBridgeStatus?: (status: JarBridgeStatus) => void;
 
   dirtyForCache: boolean;
@@ -199,6 +209,127 @@ function getCachedSeasonResolvedCount(session: SessionInternal): number {
   return count;
 }
 
+function getEffectiveMatchTarget(session: SessionInternal): SourceMatchTarget | null {
+  if (!session.matchTarget) return null;
+  if (session.extraMatchedKeywords.length === 0) return session.matchTarget;
+  const seen = new Set(session.matchTarget.titles.map(t => t.toLowerCase()));
+  const merged = [...session.matchTarget.titles];
+  for (const kw of session.extraMatchedKeywords) {
+    const clean = kw.trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      merged.push(clean);
+    }
+  }
+  if (merged.length === session.matchTarget.titles.length) return session.matchTarget;
+  return {
+    ...session.matchTarget,
+    titles: merged,
+  };
+}
+
+/**
+ * 为自动拉取详情排队：
+ * 1) 优先处理年份匹配（±1年）的候选
+ * 2) 为网盘/盘搜/4K 站点预留保底配额（panReserve），避免被大量无年份老电影挤出
+ * 3) 第一轮限制单站无年份条目数（maxPerSiteUnyeared），避免单个多条站点吃光网盘配额
+ */
+export function prioritizePendingDetails<T extends { movie: MovieItem }>(
+  pending: T[],
+  options: {
+    targetYear: number | null;
+    quota: number;
+    panReserve?: number;
+    maxPerSiteUnyeared?: number;
+  },
+): T[] {
+  const { targetYear, quota, panReserve = 28, maxPerSiteUnyeared = 4 } = options;
+  if (quota <= 0 || pending.length === 0) return [];
+
+  const yearPriority = (movie: MovieItem): number => {
+    if (!targetYear) return 1;
+    const y = parsePlausibleYear(movie.vod_year);
+    if (y === null) return 1;
+    const diff = Math.abs(y - targetYear);
+    return diff <= 1 ? 0 : 2 + diff;
+  };
+
+  const panItems: T[] = [];
+  const otherItems: T[] = [];
+  const yearMatched: T[] = [];
+
+  for (const item of pending) {
+    const yp = yearPriority(item.movie);
+    if (yp === 0) {
+      yearMatched.push(item);
+    } else if (isPanOrPrioritySite(item.movie.sourceKey, item.movie.sourceName)) {
+      panItems.push(item);
+    } else {
+      otherItems.push(item);
+    }
+  }
+
+  yearMatched.sort((a, b) => {
+    const pa = isPanOrPrioritySite(a.movie.sourceKey, a.movie.sourceName) ? 0 : 1;
+    const pb = isPanOrPrioritySite(b.movie.sourceKey, b.movie.sourceName) ? 0 : 1;
+    return pa - pb;
+  });
+
+  panItems.sort((a, b) => {
+    const aBuilt = a.movie.sourceKey === 'builtin_pansou' ? 0 : 1;
+    const bBuilt = b.movie.sourceKey === 'builtin_pansou' ? 0 : 1;
+    if (aBuilt !== bBuilt) return aBuilt - bBuilt;
+    return yearPriority(a.movie) - yearPriority(b.movie);
+  });
+
+  otherItems.sort((a, b) => yearPriority(a.movie) - yearPriority(b.movie));
+
+  const picked: T[] = [];
+  const pickedSet = new Set<T>();
+  const siteCounts = new Map<string, number>();
+
+  const tryPush = (item: T, enforceSiteCap: boolean): boolean => {
+    if (picked.length >= quota || pickedSet.has(item)) return false;
+    const sk = item.movie.sourceKey || '';
+    if (enforceSiteCap && sk && yearPriority(item.movie) > 0) {
+      const cnt = siteCounts.get(sk) ?? 0;
+      if (cnt >= maxPerSiteUnyeared) return false;
+      siteCounts.set(sk, cnt + 1);
+    }
+    picked.push(item);
+    pickedSet.add(item);
+    return true;
+  };
+
+  for (const item of yearMatched) {
+    if (picked.length >= quota) break;
+    tryPush(item, false);
+  }
+
+  const panCap = Math.min(quota - picked.length, Math.max(0, panReserve));
+  let panAdded = 0;
+  for (const item of panItems) {
+    if (panAdded >= panCap) break;
+    if (tryPush(item, true)) panAdded += 1;
+  }
+
+  for (const item of otherItems) {
+    if (picked.length >= quota) break;
+    tryPush(item, true);
+  }
+
+  if (picked.length < quota) {
+    for (const item of [...panItems, ...otherItems]) {
+      if (picked.length >= quota) break;
+      tryPush(item, false);
+    }
+  }
+
+  return picked;
+}
+
 function buildSnapshot(session: SessionInternal): TmdbScanSnapshot {
   const isActive =
     session.searchingSites || session.jarPhase !== 'idle' || session.loadingDetailBatches > 0;
@@ -211,8 +342,10 @@ function buildSnapshot(session: SessionInternal): TmdbScanSnapshot {
     title: session.title,
     keyword: session.keyword,
     customKeyword: session.customKeyword,
+    extraMatchedKeywords: [...session.extraMatchedKeywords],
     cacheHydrated: session.cacheHydrated,
     searchingSites: session.searchingSites,
+    activeScanMode: session.searchingSites || session.jarPhase !== 'idle' ? session.attachedJobMode : null,
     searchProgress: { ...session.searchProgress },
     searchTier: session.searchTier,
     remainingSites: session.remainingSites,
@@ -224,6 +357,7 @@ function buildSnapshot(session: SessionInternal): TmdbScanSnapshot {
     jarPhase: session.jarPhase,
     jarProgress: { ...session.jarProgress },
     jarMsg: session.jarMsg ? { ...session.jarMsg } : null,
+    expandMsg: session.expandMsg ? { ...session.expandMsg } : null,
     loadingDetailBatches: session.loadingDetailBatches,
     candidates: session.candidates,
     detailCacheVersion: session.detailCacheVersion,
@@ -415,6 +549,9 @@ class TmdbScanManager {
       jarProgress: { finished: 0, total: 0 },
       jarMsg: null,
       jarAddedCount: 0,
+      expandMsg: null,
+      expandAddedCount: 0,
+      extraMatchedKeywords: [],
       streamUnsub: null,
       streamToken: 0,
       attachedJobStartedAt: null,
@@ -487,13 +624,18 @@ class TmdbScanManager {
     return true;
   }
 
-  private ingestRawItems(session: SessionInternal, rawItems: MovieItem[], countAsJar: boolean): boolean {
+  private ingestRawItems(
+    session: SessionInternal,
+    rawItems: MovieItem[],
+    trackMode: 'full' | 'jar' | 'deep' | 'supplement' | null = null,
+  ): boolean {
     if (rawItems.length === 0) return false;
-    if (!session.matchTarget) {
+    const effectiveTarget = getEffectiveMatchTarget(session);
+    if (!effectiveTarget) {
       session.pendingRawItems.push(...rawItems);
       return false;
     }
-    const anySeasonTarget: SourceMatchTarget = { ...session.matchTarget, season: null };
+    const anySeasonTarget: SourceMatchTarget = { ...effectiveTarget, season: null };
     const seen = new Set(session.candidates.map(p => `${p.sourceKey}|${p.vod_id}`));
     const fresh: MovieItem[] = [];
     for (const item of rawItems) {
@@ -505,8 +647,10 @@ class TmdbScanManager {
       }
     }
     if (fresh.length === 0) return false;
-    if (countAsJar) {
+    if (trackMode === 'jar') {
       session.jarAddedCount += fresh.length;
+    } else if (trackMode === 'deep' || trackMode === 'supplement') {
+      session.expandAddedCount += fresh.length;
     }
     session.candidates = [...session.candidates, ...fresh];
     session.dirtyForCache = true;
@@ -517,7 +661,7 @@ class TmdbScanManager {
     if (!session.matchTarget || session.pendingRawItems.length === 0) return false;
     const pending = session.pendingRawItems;
     session.pendingRawItems = [];
-    const added = this.ingestRawItems(session, pending, session.attachedJobMode === 'jar');
+    const added = this.ingestRawItems(session, pending, session.attachedJobMode);
     if (added && session.attachedJobMode === 'jar' && session.jarPhase === 'idle' && session.jarAddedCount > 0) {
       session.jarMsg = {
         type: 'ok',
@@ -713,7 +857,7 @@ class TmdbScanManager {
         if (job.totalEligible && job.totalEligible > 0) {
           session.siteCount = job.totalEligible;
         }
-      } else if (job.total > 0) {
+      } else if (job.mode === 'full' && job.total > 0) {
         session.siteCount = job.total;
       }
       session.searchingSites = job.state === 'starting' || job.state === 'searching';
@@ -733,6 +877,10 @@ class TmdbScanManager {
     if (initialJob.mode === 'jar' && !isSameJob) {
       session.jarAddedCount = 0;
       session.jarMsg = null;
+    }
+    if ((initialJob.mode === 'deep' || initialJob.mode === 'supplement') && !isSameJob) {
+      session.expandAddedCount = 0;
+      session.expandMsg = null;
     }
     session.finishedAt = null;
     session.lastFinishedSummary = null;
@@ -761,7 +909,7 @@ class TmdbScanManager {
 
         if (evt.type === 'snapshot') {
           this.applyJobStateToSession(session, evt.job);
-          const added = this.ingestRawItems(session, evt.items, evt.job.mode === 'jar');
+          const added = this.ingestRawItems(session, evt.items, evt.job.mode);
           if (evt.job.state === 'done') {
             session.streamUnsub = null;
             this.handleJobDone(session, evt.job);
@@ -798,7 +946,7 @@ class TmdbScanManager {
 
         if (evt.type === 'site') {
           this.applyJobStateToSession(session, evt.job);
-          const added = this.ingestRawItems(session, evt.items, evt.job.mode === 'jar');
+          const added = this.ingestRawItems(session, evt.items, evt.job.mode);
           this.emit(session);
           if (added) {
             this.schedulePendingDetails(session);
@@ -884,6 +1032,18 @@ class TmdbScanManager {
       // 立即落盘最新检索时间与候选（不等后续详情批次全部跑完，避免中途刷新丢记录）
       this.persistCacheNow(session);
       this.onScanFinished(session, 'jar');
+    } else if (job.mode === 'deep' || job.mode === 'supplement') {
+      session.searchingSites = false;
+      const modeLabel = job.mode === 'deep' ? '深度扩搜' : `增量补搜「${job.keyword}」`;
+      session.expandMsg = {
+        type: 'ok',
+        text:
+          session.expandAddedCount > 0
+            ? `${modeLabel}完成，新增 ${session.expandAddedCount} 个候选（正自动拉取线路并缓存）`
+            : `${modeLabel}完成（共检测 ${job.total} 项），暂未发现新增匹配候选`,
+      };
+      this.persistCacheNow(session);
+      this.onScanFinished(session, job.mode);
     } else {
       session.searchingSites = false;
       this.persistCacheNow(session);
@@ -897,6 +1057,8 @@ class TmdbScanManager {
     session.jarPhase = 'idle';
     if (job.mode === 'jar') {
       session.jarMsg = { type: 'err', text: error || 'JAR 补搜失败' };
+    } else if (job.mode === 'deep' || job.mode === 'supplement') {
+      session.expandMsg = { type: 'err', text: error || '扩展检索失败' };
     }
     this.emit(session);
     this.scheduleEvictIfIdle(session);
@@ -976,7 +1138,13 @@ class TmdbScanManager {
       session.skippedCooldownSites = 0;
       session.detailCacheVersion += 1;
       session.jarMsg = null;
+      session.expandMsg = null;
+      session.extraMatchedKeywords = [];
     }
+
+    const strippedKw = stripSearchPunctuation(keyword);
+    const autoExtraKeywords =
+      strippedKw && strippedKw.toLowerCase() !== keyword.toLowerCase() ? [strippedKw] : undefined;
 
     session.cacheHydrated = true;
     session.searchingSites = true;
@@ -1000,6 +1168,7 @@ class TmdbScanManager {
       season: params.season,
       title: session.title,
       keyword,
+      extraKeywords: autoExtraKeywords,
       mode: 'full',
       tier: params.tier,
       force: Boolean(params.reset || params.tier === 'rest'),
@@ -1082,10 +1251,167 @@ class TmdbScanManager {
     }
   }
 
+  /**
+   * 详情页「深度扩搜」：临时解锁备选/网盘/慢速/熔断站 + 多关键词变体 + 第2页补漏 + PanSou 网盘聚合，结果增量合并
+   */
+  startDeepExpand(params: {
+    mediaType: TMDBMediaType;
+    tmdbId: number;
+    season: number;
+    title: string;
+    keyword: string;
+    extraKeywords?: string[];
+    matchTarget: SourceMatchTarget;
+    meta: VodMetadata | null;
+  }): void {
+    const keyword = params.keyword.trim();
+    if (!keyword || !Number.isFinite(params.tmdbId)) return;
+
+    const session = this.getOrCreateSession(params.mediaType, params.tmdbId, params.season);
+    if (session.searchingSites) return;
+
+    this.stopLocalStream(session);
+
+    session.title = params.title || session.title;
+    session.keyword = keyword;
+    session.season = params.season;
+    session.seasonKey = params.mediaType === 'tv' ? String(params.season) : '0';
+    session.matchTarget = params.matchTarget;
+    session.meta = params.meta;
+    session.expandMsg = null;
+    session.expandAddedCount = 0;
+    for (const kw of params.extraKeywords ?? []) {
+      const clean = kw.trim();
+      if (clean && !session.extraMatchedKeywords.includes(clean)) {
+        session.extraMatchedKeywords.push(clean);
+      }
+    }
+
+    session.cacheHydrated = true;
+    session.searchingSites = true;
+    session.attachedJobMode = 'deep';
+    session.searchProgress = { finished: 0, total: 0 };
+    session.finishedAt = null;
+    session.lastFinishedSummary = null;
+    session.dismissedToast = false;
+    session.dirtyForCache = true;
+    this.emit(session);
+
+    const token = ++session.streamToken;
+    void this.startScanWithRetry({
+      type: params.mediaType,
+      id: params.tmdbId,
+      season: params.season,
+      title: session.title,
+      keyword,
+      extraKeywords: params.extraKeywords,
+      includePage2: true,
+      mode: 'deep',
+      force: true,
+    })
+      .then(({ job }) => {
+        if (session.streamToken !== token) return;
+        this.attachServerJob(session, job);
+      })
+      .catch(err => {
+        if (session.streamToken !== token) return;
+        session.searchingSites = false;
+        session.expandMsg = {
+          type: 'err',
+          text: err instanceof Error ? err.message : '深度扩搜启动失败',
+        };
+        this.emit(session);
+        this.scheduleEvictIfIdle(session);
+      });
+  }
+
+  /**
+   * 多关键词「增量补搜」：使用新关键词检索已启用站点与 PanSou，并将命中增量合并到现有结果中（不清空旧片源）
+   */
+  startSupplementScan(params: {
+    mediaType: TMDBMediaType;
+    tmdbId: number;
+    season: number;
+    title: string;
+    keyword: string;
+    extraKeywords?: string[];
+    matchTarget: SourceMatchTarget;
+    meta: VodMetadata | null;
+  }): void {
+    const keyword = params.keyword.trim();
+    if (!keyword || !Number.isFinite(params.tmdbId)) return;
+
+    const session = this.getOrCreateSession(params.mediaType, params.tmdbId, params.season);
+    if (session.searchingSites) return;
+
+    this.stopLocalStream(session);
+
+    session.title = params.title || session.title;
+    session.season = params.season;
+    session.seasonKey = params.mediaType === 'tv' ? String(params.season) : '0';
+    session.matchTarget = params.matchTarget;
+    session.meta = params.meta;
+    session.expandMsg = null;
+    session.expandAddedCount = 0;
+    if (!session.extraMatchedKeywords.includes(keyword)) {
+      session.extraMatchedKeywords.push(keyword);
+    }
+    for (const kw of params.extraKeywords ?? []) {
+      const clean = kw.trim();
+      if (clean && !session.extraMatchedKeywords.includes(clean)) {
+        session.extraMatchedKeywords.push(clean);
+      }
+    }
+
+    session.cacheHydrated = true;
+    session.searchingSites = true;
+    session.attachedJobMode = 'supplement';
+    session.searchProgress = { finished: 0, total: 0 };
+    session.finishedAt = null;
+    session.lastFinishedSummary = null;
+    session.dismissedToast = false;
+    session.dirtyForCache = true;
+    this.emit(session);
+
+    const token = ++session.streamToken;
+    void this.startScanWithRetry({
+      type: params.mediaType,
+      id: params.tmdbId,
+      season: params.season,
+      title: session.title,
+      keyword,
+      extraKeywords: params.extraKeywords,
+      includePage2: false,
+      mode: 'supplement',
+      force: true,
+    })
+      .then(({ job }) => {
+        if (session.streamToken !== token) return;
+        this.attachServerJob(session, job);
+      })
+      .catch(err => {
+        if (session.streamToken !== token) return;
+        session.searchingSites = false;
+        session.expandMsg = {
+          type: 'err',
+          text: err instanceof Error ? err.message : '增量补搜启动失败',
+        };
+        this.emit(session);
+        this.scheduleEvictIfIdle(session);
+      });
+  }
+
   clearJarMsg(workKey: string): void {
     const session = this.sessions.get(workKey);
     if (!session || !session.jarMsg) return;
     session.jarMsg = null;
+    this.emit(session);
+  }
+
+  clearExpandMsg(workKey: string): void {
+    const session = this.sessions.get(workKey);
+    if (!session || !session.expandMsg) return;
+    session.expandMsg = null;
     this.emit(session);
   }
 
@@ -1163,7 +1489,8 @@ class TmdbScanManager {
   }
 
   private schedulePendingDetails(session: SessionInternal): void {
-    if (!session.cacheHydrated || !session.matchTarget) return;
+    const effectiveTarget = getEffectiveMatchTarget(session);
+    if (!session.cacheHydrated || !effectiveTarget) return;
 
     const matched: Array<{ movie: MovieItem; match: SourceMatchResult }> = [];
     const seen = new Set<string>();
@@ -1171,7 +1498,7 @@ class TmdbScanManager {
       if (!movie.sourceKey) continue;
       const key = `${movie.sourceKey}|${movie.vod_id}`;
       if (seen.has(key)) continue;
-      let m = matchSource(movie.vod_name, movie.vod_year, session.matchTarget);
+      let m = matchSource(movie.vod_name, movie.vod_year, effectiveTarget);
       if (!m && session.preferKey && key === session.preferKey) {
         m = { confidence: 'sure', reason: null };
       }
@@ -1180,8 +1507,8 @@ class TmdbScanManager {
       matched.push({ movie, match: m });
     }
 
-    const MAX_AUTO_DETAIL_SURE = 60;
-    const MAX_AUTO_DETAIL_POSSIBLE = 12;
+    const MAX_AUTO_DETAIL_SURE = 80;
+    const MAX_AUTO_DETAIL_POSSIBLE = 20;
 
     let sureExistingCount = 0;
     let possibleExistingCount = 0;
@@ -1207,7 +1534,8 @@ class TmdbScanManager {
           ({ movie }) => `${movie.sourceKey}|${movie.vod_id}` === session.preferKey,
         )
       : [];
-    const restSurePending = session.preferKey
+    const targetYear = effectiveTarget.year;
+    const restSureCandidates = session.preferKey
       ? surePendingAll.filter(
           ({ movie }) => `${movie.sourceKey}|${movie.vod_id}` !== session.preferKey,
         )
@@ -1215,9 +1543,19 @@ class TmdbScanManager {
 
     const surePending = [
       ...preferPending,
-      ...restSurePending.slice(0, Math.max(0, sureQuota - preferPending.length)),
+      ...prioritizePendingDetails(restSureCandidates, {
+        targetYear,
+        quota: Math.max(0, sureQuota - preferPending.length),
+        panReserve: 28,
+        maxPerSiteUnyeared: 4,
+      }),
     ];
-    const possiblePending = possiblePendingAll.slice(0, possibleQuota);
+    const possiblePending = prioritizePendingDetails(possiblePendingAll, {
+      targetYear,
+      quota: possibleQuota,
+      panReserve: 8,
+      maxPerSiteUnyeared: 3,
+    });
 
     const queue = [...surePending, ...possiblePending];
     if (queue.length === 0) return;
@@ -1276,13 +1614,19 @@ class TmdbScanManager {
     void runBatches();
   }
 
-  private onScanFinished(session: SessionInternal, kind: 'full' | 'jar'): void {
+  private onScanFinished(session: SessionInternal, kind: 'full' | 'jar' | 'deep' | 'supplement'): void {
     const resolved = computeSeasonResolvedCount(session);
     if (kind === 'jar') {
       session.lastFinishedSummary =
         session.jarAddedCount > 0
           ? `JAR 补搜新增 ${session.jarAddedCount} 个候选`
           : `JAR 补搜完成，共 ${resolved} 个片源`;
+    } else if (kind === 'deep' || kind === 'supplement') {
+      const label = kind === 'deep' ? '深度扩搜' : '增量补搜';
+      session.lastFinishedSummary =
+        session.expandAddedCount > 0
+          ? `${label}新增 ${session.expandAddedCount} 个候选`
+          : `${label}完成，共 ${resolved} 个片源`;
     } else {
       session.lastFinishedSummary =
         resolved > 0 ? `共找到 ${resolved} 个片源，已缓存` : '检索完成，暂未匹配到片源';
@@ -1395,9 +1739,18 @@ class TmdbScanManager {
       );
       const maxEp = Math.max(0, ...cached.info.sources.map(s => s.episodes.length));
       const mismatch = checkEpisodeMismatch(maxEp, session.matchTarget);
+      const mediaTypeMismatch = checkMediaTypeMismatch(cached.info, session.matchTarget);
+      const durReason = rank.durationMismatchReason;
+      const effectiveMediaMismatch =
+        mediaTypeMismatch === '疑似电影版' && durReason?.startsWith('疑似电影版')
+          ? null
+          : mediaTypeMismatch;
       const reasons = [
         detailMatch.reason,
         mismatch,
+        effectiveMediaMismatch,
+        durReason,
+        rank.isExtraOnly ? '仅预告/花絮' : null,
         rank.isNonVideo ? '非影视站点' : null,
         rank.isShortDramaMismatch ? '短剧/漫剧站点' : null,
       ].filter((r): r is string => Boolean(r));

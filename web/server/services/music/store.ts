@@ -12,19 +12,47 @@ import type {
 
 const MAX_RECENT = 100;
 const MAX_FAVORITES = 1000;
+const MUSIC_DEFAULTS_VERSION = 2;
 
 export function buildDefaultMusicSources(): MusicSourceConfig[] {
-  return [
+  const checkedAt = Date.parse('2026-12-23T08:37:00Z');
+  const raw: Array<Omit<MusicSourceConfig, 'order'>> = [
+    // T1: 三平台全通 + 4/4 真 FLAC
     {
-      id: 'xinglan',
-      name: '星澜聚合 v4.0.2',
+      id: 'liuyunss-xingchen',
+      name: '星尘音乐源 v1.1.0',
       kind: 'lx',
-      url: 'https://lx-ms.pages.dev/src/xinglan/latest.js',
+      url: 'https://gcore.jsdelivr.net/gh/liuyunss/LX-source@master/xingchen.js',
       enabled: true,
-      order: 0,
-      platforms: ['tx', 'wy', 'kw', 'kg', 'mg'],
+      platforms: ['tx', 'wy', 'kg', 'kw', 'mg'],
       lastStatus: 'ok',
-      lastNote: 'QQ 官方真 FLAC',
+      lastLatencyMs: 466,
+      lastNote: '3/3平台 · 4/4真FLAC (38~53MB)',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'liuyunss-juhe',
+      name: '多源聚合 v2.0.0',
+      kind: 'lx',
+      url: 'https://gcore.jsdelivr.net/gh/liuyunss/LX-source@master/juhe.js',
+      enabled: true,
+      platforms: ['kw', 'wy', 'kg', 'tx', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 914,
+      lastNote: '3/3平台 · 4/4真FLAC · 四源并发',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'qixian',
+      name: '栖弦 Dev1.1.2 蛊',
+      kind: 'lx',
+      url: 'https://raw.githubusercontent.com/Macrohard0001/lx-ikun-music-sources/main/V261204/A%E7%BA%A7/003_%5BA%5D%E6%A0%96%E5%BC%A6Dev1.1.2%E8%9B%8A_%E6%A9%98%E5%AD%90%C2%B7%E6%9C%80%E5%90%8E%E6%9B%B4%E6%96%B0%C2%B72026-11.js',
+      enabled: true,
+      platforms: ['tx', 'wy', 'kg', 'kw', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 1001,
+      lastNote: '3/3平台 · 4/4真FLAC (38~53MB)',
+      lastCheckedAt: checkedAt,
     },
     {
       id: 'doubao',
@@ -32,21 +60,73 @@ export function buildDefaultMusicSources(): MusicSourceConfig[] {
       kind: 'lx',
       url: 'https://lx-ms.pages.dev/src/doubao/latest.js',
       enabled: true,
-      order: 1,
-      platforms: ['tx', 'wy', 'kw', 'kg', 'mg'],
+      platforms: ['wy', 'tx', 'kw', 'kg', 'mg'],
       lastStatus: 'ok',
-      lastNote: 'FLAC 三平台跨源全通',
+      lastLatencyMs: 663,
+      lastNote: '3/3平台 · 4/4 FLAC',
+      lastCheckedAt: checkedAt,
     },
+    // T2: 三平台全通 + 3/4 命中
     {
       id: 'qingliang',
       name: '轻量音源 v2.1.0',
       kind: 'lx',
-      url: 'https://lx-ms.pages.dev/src/qingliang/latest.js',
+      url: 'https://gcore.jsdelivr.net/gh/liuyunss/LX-source@master/qingliang.js',
       enabled: true,
-      order: 2,
-      platforms: ['kw', 'tx', 'wy', 'kg'],
+      platforms: ['tx', 'wy', 'kw', 'kg'],
       lastStatus: 'ok',
-      lastNote: '酷我多线路并发 FLAC',
+      lastLatencyMs: 1372,
+      lastNote: '3/3平台 · 2 FLAC + 128k',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'huibi',
+      name: '回避聚合 v0.0.1',
+      kind: 'lx',
+      url: 'https://raw.githubusercontent.com/Macrohard0001/lx-ikun-music-sources/main/V261204/A%E7%BA%A7/005_%5BA%5D%E5%9B%9E%E9%81%BF%E8%81%9A%E5%90%88%20(HuiBi%20Aggregate)_0.0.1.js',
+      enabled: true,
+      platforms: ['tx', 'wy', 'kw', 'kg', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 1092,
+      lastNote: '3/3平台 · 2 FLAC + 320k',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'six-in-one',
+      name: '六源合一 v1.7.0',
+      kind: 'lx',
+      url: 'https://gh-proxy.org/https://raw.githubusercontent.com/hebijunge/musicfree-plugins/master/plugins/lx.plugin.js',
+      enabled: true,
+      platforms: ['tx', 'wy', 'kg', 'kw', 'mg', 'qs'],
+      lastStatus: 'ok',
+      lastLatencyMs: 2993,
+      lastNote: '3/3平台 · 2 FLAC + 320k · 含汽水',
+      lastCheckedAt: checkedAt,
+    },
+    // T3: 2/3 平台 + 2~3 FLAC
+    {
+      id: 'xinghai',
+      name: '星海音乐源 v3.2.23',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/xinghai/latest.js',
+      enabled: true,
+      platforms: ['wy', 'tx', 'kg', 'kw', 'mg', 'qs'],
+      lastStatus: 'ok',
+      lastLatencyMs: 897,
+      lastNote: '网易/酷我 · 3/4真FLAC (38~53MB)',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'liuyunss-fish',
+      name: 'fish_music v1.9.0',
+      kind: 'lx',
+      url: 'https://gcore.jsdelivr.net/gh/liuyunss/LX-source@master/fish-music.js',
+      enabled: true,
+      platforms: ['kw', 'wy', 'kg', 'tx', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 492,
+      lastNote: '网易/酷我 · 3/4 FLAC',
+      lastCheckedAt: checkedAt,
     },
     {
       id: 'hyw',
@@ -54,23 +134,203 @@ export function buildDefaultMusicSources(): MusicSourceConfig[] {
       kind: 'lx',
       url: 'https://lx-ms.pages.dev/src/hyw/latest.js',
       enabled: true,
-      order: 3,
-      platforms: ['tx', 'kw', 'wy', 'kg', 'mg'],
-      lastStatus: 'warn',
-      lastNote: 'QQ 官方 320k 备用',
+      platforms: ['kw', 'tx', 'kg', 'wy', 'mg', 'xm', 'ytb', 'bili', 'qs'],
+      lastStatus: 'ok',
+      lastLatencyMs: 1543,
+      lastNote: 'QQ/网易 · 3/4 FLAC (全HTTPS)',
+      lastCheckedAt: checkedAt,
     },
+    {
+      id: 'liuyunss-dialen',
+      name: 'Dialen 音源 v1.0.11',
+      kind: 'lx',
+      url: 'https://gcore.jsdelivr.net/gh/liuyunss/LX-source@master/dialen.js',
+      enabled: true,
+      platforms: ['wy', 'tx', 'kw', 'kg', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 498,
+      lastNote: '网易/酷我 · 2 FLAC + 320k',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'helloworld',
+      name: 'HelloWorld 260925',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/helloworld/latest.js',
+      enabled: true,
+      platforms: ['kw', 'kg', 'tx', 'wy', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 1533,
+      lastNote: '网易/酷我 · 3/4真FLAC (38~53MB)',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'fish',
+      name: 'fish_music v1.10.0',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/fish/latest.js',
+      enabled: true,
+      platforms: ['kw', 'wy', 'kg', 'tx', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 1279,
+      lastNote: '网易/酷我 · 2 FLAC + 320k',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'yuxi',
+      name: '屿溪-终章 v0.1.0',
+      kind: 'lx',
+      url: 'https://raw.githubusercontent.com/Macrohard0001/lx-ikun-music-sources/main/V261204/A%E7%BA%A7/010_%5BA%5D%E5%B1%BF%E6%BA%AA-%E7%BB%88%E7%AB%A0%EF%BC%88%E4%BF%AE%E5%A4%8D%E7%89%88%EF%BC%89_0.1.0.js',
+      enabled: true,
+      platforms: ['wy', 'tx', 'kg', 'kw'],
+      lastStatus: 'ok',
+      lastLatencyMs: 176,
+      lastNote: '网易/酷我 · 极速 2/4 FLAC',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'xinglan',
+      name: '星澜聚合 v4.0.2',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/xinglan/latest.js',
+      enabled: true,
+      platforms: ['tx', 'wy', 'kw', 'kg', 'mg', 'qs'],
+      lastStatus: 'ok',
+      lastLatencyMs: 742,
+      lastNote: 'QQ/网易 · 2/4 FLAC',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'jiexiang',
+      name: '杰翔聚合 v2.4.8',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/jiexiang/latest.js',
+      enabled: true,
+      platforms: ['tx', 'wy', 'kw', 'kg', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 208,
+      lastNote: '网易FLAC/酷我320k · 极速',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'xigua',
+      name: '西瓜聚合源 v1.40',
+      kind: 'lx',
+      url: 'https://raw.githubusercontent.com/Macrohard0001/lx-ikun-music-sources/main/V261204/A%E7%BA%A7/012_%5BA%5D%E8%A5%BF%E7%93%9C%E8%81%9A%E5%90%88%E6%BA%90_v1.40.js',
+      enabled: true,
+      platforms: ['wy', 'tx', 'kw', 'kg', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 2979,
+      lastNote: 'QQ/酷我 · FLAC + 320k',
+      lastCheckedAt: checkedAt,
+    },
+    // T4: 单平台酷我备用
+    {
+      id: 'qdy',
+      name: '全豆要 v9.7',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/qdy/latest.js',
+      enabled: true,
+      platforms: ['wy', 'tx', 'kw', 'kg', 'mg', 'qsvip'],
+      lastStatus: 'ok',
+      lastLatencyMs: 302,
+      lastNote: '酷我 FLAC (HTTPS)',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'kulao',
+      name: '裤佬 SVIP v3.1.0',
+      kind: 'lx',
+      url: 'https://raw.githubusercontent.com/Macrohard0001/lx-ikun-music-sources/main/V261204/A%E7%BA%A7/006_%5BA%5D%F0%9F%91%96%E8%A3%A4%E4%BD%ACSVIP%E9%9F%B3%E6%BA%90(%E4%BA%8C%E6%94%B9%E6%95%B4%E5%90%88%E7%89%88)_v3.1.0.js',
+      enabled: true,
+      platforms: ['wy', 'tx', 'kw', 'kg', 'mg'],
+      lastStatus: 'ok',
+      lastLatencyMs: 125,
+      lastNote: '酷我 FLAC · 极速备用',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'molan',
+      name: '墨澜聚合 v2.4.0',
+      kind: 'lx',
+      url: 'https://raw.githubusercontent.com/firely26710/molan-latest/main/latest.js',
+      enabled: true,
+      platforms: ['tx', 'wy', 'kw', 'kg', 'mg', 'qs', 'sd', 'joox'],
+      lastStatus: 'ok',
+      lastLatencyMs: 1512,
+      lastNote: '酷我 FLAC · 备用',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'feichangdao',
+      name: '非常刀 v5',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/feichangdao/latest.js',
+      enabled: true,
+      platforms: ['wy', 'tx', 'kw', 'kg', 'mg', 'qs'],
+      lastStatus: 'ok',
+      lastLatencyMs: 102,
+      lastNote: '酷我 320k · 极速备用',
+      lastCheckedAt: checkedAt,
+    },
+    // T5: 候补备用（本机测曲未命中，可能随节点/曲目/上游波动恢复）
+    {
+      id: 'liuyunss-kh',
+      name: 'K×H 源 v1.7.17',
+      kind: 'lx',
+      url: 'https://gcore.jsdelivr.net/gh/liuyunss/LX-source@master/kh.js',
+      enabled: true,
+      platforms: ['wy', 'tx', 'kw', 'kg', 'mg'],
+      lastStatus: 'warn',
+      lastNote: '网易/酷狗候补（Actions 实测可用）',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'changqing',
+      name: '长青 SVIP v1.3.0',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/changqing/latest.js',
+      enabled: true,
+      platforms: ['kg', 'tx', 'wy', 'kw', 'mg'],
+      lastStatus: 'warn',
+      lastNote: '本机测曲暂未命中 · 备用',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'suyin',
+      name: '溯音音源 v1',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/suyin/latest.js',
+      enabled: true,
+      platforms: ['tx', 'wy', 'kw', 'mg'],
+      lastStatus: 'warn',
+      lastNote: '本机测曲暂未命中 · 备用',
+      lastCheckedAt: checkedAt,
+    },
+    {
+      id: 'huanyin',
+      name: '幻音音源 v3',
+      kind: 'lx',
+      url: 'https://lx-ms.pages.dev/src/huanyin/latest.js',
+      enabled: true,
+      platforms: ['tx', 'kw', 'wy', 'mg'],
+      lastStatus: 'warn',
+      lastNote: '本机测曲暂未命中 · 备用',
+      lastCheckedAt: checkedAt,
+    },
+    // 内置兜底
     {
       id: 'bilibili-dash',
       name: 'B 站 DASH 纯音频',
       kind: 'bilibili',
       url: 'builtin://bilibili-dash-audio',
       enabled: true,
-      order: 4,
       platforms: ['tx', 'wy', 'kw', 'bili'],
       lastStatus: 'ok',
       lastNote: '外部音源失效时自动兜底',
     },
   ];
+  return raw.map((s, order) => ({ ...s, order }));
 }
 
 function normalizeQuality(raw: unknown): MusicQuality {
@@ -125,6 +385,7 @@ class MusicStoreService {
 
   private load(): MusicStoredState {
     const fallback: MusicStoredState = {
+      defaultsVersion: MUSIC_DEFAULTS_VERSION,
       preferredQuality: 'flac',
       sources: buildDefaultMusicSources(),
       favorites: [],
@@ -134,20 +395,49 @@ class MusicStoreService {
     try {
       if (!fs.existsSync(this.stateFile)) return fallback;
       const parsed = JSON.parse(fs.readFileSync(this.stateFile, 'utf8')) as Partial<MusicStoredState>;
-      const sources = Array.isArray(parsed.sources) && parsed.sources.length > 0
-        ? parsed.sources
-            .filter(s => s && typeof s.id === 'string' && typeof s.url === 'string')
-            .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-            .map((s, idx) => ({ ...s, order: idx }))
-        : buildDefaultMusicSources();
-      // 确保内置 B 站兜底源始终存在
-      if (!sources.some(s => s.kind === 'bilibili')) {
-        sources.push({
-          ...buildDefaultMusicSources().find(s => s.kind === 'bilibili')!,
-          order: sources.length,
-        });
+      const storedVersion = Number(parsed.defaultsVersion) || 0;
+      const defaults = buildDefaultMusicSources();
+      const defaultIds = new Set(defaults.map(s => s.id));
+      let needsSave = false;
+      let sources: MusicSourceConfig[];
+
+      if (storedVersion < MUSIC_DEFAULTS_VERSION) {
+        // 升级默认音源库：写入最新实测排序的内置源，并保留用户自建的自定义源
+        const existingCustom = Array.isArray(parsed.sources)
+          ? parsed.sources.filter(
+              s =>
+                s &&
+                typeof s.id === 'string' &&
+                typeof s.url === 'string' &&
+                !defaultIds.has(s.id) &&
+                s.kind !== 'bilibili',
+            )
+          : [];
+        const biliIdx = defaults.findIndex(s => s.kind === 'bilibili');
+        sources = [...defaults];
+        if (existingCustom.length > 0) {
+          sources.splice(biliIdx >= 0 ? biliIdx : sources.length, 0, ...existingCustom);
+        }
+        sources = sources.map((s, idx) => ({ ...s, order: idx }));
+        needsSave = true;
+      } else {
+        sources = Array.isArray(parsed.sources) && parsed.sources.length > 0
+          ? parsed.sources
+              .filter(s => s && typeof s.id === 'string' && typeof s.url === 'string')
+              .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+              .map((s, idx) => ({ ...s, order: idx }))
+          : defaults;
+        // 确保内置 B 站兜底源始终存在
+        if (!sources.some(s => s.kind === 'bilibili')) {
+          sources.push({
+            ...defaults.find(s => s.kind === 'bilibili')!,
+            order: sources.length,
+          });
+        }
       }
-      return {
+
+      const loaded: MusicStoredState = {
+        defaultsVersion: MUSIC_DEFAULTS_VERSION,
         preferredQuality: normalizeQuality(parsed.preferredQuality),
         sources,
         favorites: Array.isArray(parsed.favorites)
@@ -173,6 +463,11 @@ class MusicStoreService {
               }))
           : [],
       };
+      if (needsSave) {
+        this.state = loaded;
+        this.save();
+      }
+      return loaded;
     } catch (err) {
       console.warn('[music-store] 读取 music-state.json 失败，使用默认配置:', err);
       return fallback;
@@ -313,6 +608,7 @@ class MusicStoreService {
   }
 
   resetDefaultSources(): MusicSourceConfig[] {
+    this.state.defaultsVersion = MUSIC_DEFAULTS_VERSION;
     this.state.sources = buildDefaultMusicSources();
     this.save();
     return this.getSources();

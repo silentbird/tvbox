@@ -7,6 +7,7 @@ import { readSwrCache, wrapSwrQuery } from './lib/swrCache';
 import { lazyWithRetry } from './lib/chunkReload';
 import { routeLoaders, scheduleIdleRoutePrefetch } from './lib/routePrefetch';
 import { useOnlineStatus } from './lib/mobile';
+import { getIosShell } from './lib/nativeShellBridge';
 import { AppUpdateManager } from './components/AppUpdateModal';
 import { AuthGate } from './components/AuthGate';
 import { BackgroundScanDock } from './components/BackgroundScanDock';
@@ -51,15 +52,48 @@ function AppShell() {
   useEffect(() => {
     scheduleIdleRoutePrefetch();
   }, []);
+
+  // 兼容旧版 iOS 壳（contentInsetAdjustmentBehavior=.automatic 导致 env(safe-area-inset-top) 为 0）
+  useEffect(() => {
+    const syncIosSafeTopFallback = () => {
+      const root = document.documentElement;
+      const iosShell = getIosShell();
+      if (!iosShell || iosShell.isPad || window.innerWidth > window.innerHeight) {
+        root.style.removeProperty('--cb-safe-top-fallback');
+        return;
+      }
+      const probe = document.createElement('div');
+      probe.style.cssText =
+        'position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top)';
+      document.body.appendChild(probe);
+      const nativeTop = parseFloat(window.getComputedStyle(probe).paddingTop) || 0;
+      probe.remove();
+      if (nativeTop > 0) {
+        root.style.removeProperty('--cb-safe-top-fallback');
+      } else {
+        const longSide = Math.max(window.screen.height || 0, window.screen.width || 0);
+        root.style.setProperty('--cb-safe-top-fallback', longSide >= 812 ? '54px' : '22px');
+      }
+    };
+    syncIosSafeTopFallback();
+    window.addEventListener('resize', syncIosSafeTopFallback, { passive: true });
+    window.addEventListener('orientationchange', syncIosSafeTopFallback, { passive: true });
+    return () => {
+      window.removeEventListener('resize', syncIosSafeTopFallback);
+      window.removeEventListener('orientationchange', syncIosSafeTopFallback);
+    };
+  }, []);
+
+  const isLiveWatchRoute = pathname.startsWith('/live/watch/');
   const isPlayRoute =
     pathname.startsWith('/play/') ||
-    pathname.startsWith('/live/watch/') ||
+    isLiveWatchRoute ||
     pathname.startsWith('/live/studio');
-  const isVodPlayRoute = pathname.startsWith('/play/');
+  const hideMobileNavbar = pathname.startsWith('/play/') || isLiveWatchRoute;
 
   return (
     <div className="cinebox-app-shell min-h-[100dvh] bg-[#0b0c10] text-zinc-100">
-      <div className={isVodPlayRoute ? 'hidden sm:block' : undefined}>
+      <div className={hideMobileNavbar ? 'hidden sm:block' : undefined}>
         <Navbar />
       </div>
       {!isOnline && (
@@ -71,7 +105,7 @@ function AppShell() {
           <span>当前网络已断开，恢复连接后将自动继续</span>
         </div>
       )}
-      <main className={isPlayRoute ? 'safe-bottom' : 'pb-mobile-nav'}>
+      <main className={isLiveWatchRoute ? '' : isPlayRoute ? 'safe-bottom' : 'pb-mobile-nav'}>
         <Suspense fallback={<RouteFallback />}>
           <Routes>
             <Route path="/" element={<HomePage />} />

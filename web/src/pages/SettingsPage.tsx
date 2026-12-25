@@ -69,6 +69,12 @@ export function SettingsPage() {
     staleTime: 60_000,
   });
 
+  const { data: panSouSettings } = useQuery({
+    queryKey: ['settings', 'pansou'],
+    queryFn: api.getPanSouSettings,
+    staleTime: 60_000,
+  });
+
   const { data: danmakuSettings } = useQuery({
     queryKey: ['danmaku', 'settings'],
     queryFn: api.getDanmakuSettings,
@@ -177,6 +183,16 @@ export function SettingsPage() {
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMsg, setAiMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  // PanSou 独立网盘聚合搜索表单状态
+  const [panSouEnabled, setPanSouEnabled] = useState(false);
+  const [panSouBaseUrl, setPanSouBaseUrl] = useState('');
+  const [panSouToken, setPanSouToken] = useState('');
+  const [panSouUsername, setPanSouUsername] = useState('');
+  const [panSouPassword, setPanSouPassword] = useState('');
+  const [panSouClouds, setPanSouClouds] = useState<string[]>(['quark', 'baidu']);
+  const [panSouBusy, setPanSouBusy] = useState(false);
+  const [panSouMsg, setPanSouMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
   // 弹幕默认设置表单状态
   const [dmEnabled, setDmEnabled] = useState(true);
   const [dmActiveSourceId, setDmActiveSourceId] = useState('auto');
@@ -228,6 +244,16 @@ export function SettingsPage() {
     setAiApiKey(aiSettings.apiKey);
     setAiModel(aiSettings.model);
   }, [aiSettings]);
+
+  useEffect(() => {
+    if (!panSouSettings) return;
+    setPanSouEnabled(panSouSettings.enabled);
+    setPanSouBaseUrl(panSouSettings.baseUrl);
+    setPanSouToken(panSouSettings.token);
+    setPanSouUsername(panSouSettings.username);
+    setPanSouPassword(panSouSettings.password);
+    setPanSouClouds(panSouSettings.cloudTypes?.length ? panSouSettings.cloudTypes : ['quark', 'baidu']);
+  }, [panSouSettings]);
 
   useEffect(() => {
     if (!danmakuSettings) return;
@@ -533,6 +559,57 @@ export function SettingsPage() {
       setAiMsg({ type: 'err', text: err instanceof Error ? err.message : '清空失败' });
     } finally {
       setAiBusy(false);
+    }
+  };
+
+  const handleTogglePanSouCloud = (cloud: string) => {
+    setPanSouClouds(prev => {
+      if (prev.includes(cloud)) {
+        const next = prev.filter(c => c !== cloud);
+        return next.length > 0 ? next : prev;
+      }
+      return [...prev, cloud];
+    });
+  };
+
+  const handleSavePanSou = async (e: FormEvent) => {
+    e.preventDefault();
+    setPanSouBusy(true);
+    setPanSouMsg(null);
+    try {
+      await api.updatePanSouSettings({
+        enabled: panSouEnabled,
+        baseUrl: panSouBaseUrl,
+        token: panSouToken,
+        username: panSouUsername,
+        password: panSouPassword,
+        cloudTypes: panSouClouds,
+      });
+      await queryClient.invalidateQueries({ queryKey: ['settings', 'pansou'] });
+      await queryClient.invalidateQueries({ queryKey: ['tmdb', 'expand-info'] });
+      setPanSouMsg({ type: 'ok', text: 'PanSou 网盘聚合搜索设置已保存' });
+    } catch (err) {
+      setPanSouMsg({ type: 'err', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setPanSouBusy(false);
+    }
+  };
+
+  const handleTestPanSou = async () => {
+    setPanSouBusy(true);
+    setPanSouMsg(null);
+    try {
+      const res = await api.testPanSou({
+        baseUrl: panSouBaseUrl,
+        token: panSouToken,
+        username: panSouUsername,
+        password: panSouPassword,
+      });
+      setPanSouMsg({ type: res.ok ? 'ok' : 'err', text: res.message });
+    } catch (err) {
+      setPanSouMsg({ type: 'err', text: err instanceof Error ? err.message : '测试失败' });
+    } finally {
+      setPanSouBusy(false);
     }
   };
 
@@ -1459,6 +1536,124 @@ export function SettingsPage() {
               }`}
             >
               {ratingsMsg.text}
+            </div>
+          )}
+        </form>
+      </section>
+
+      {/* PanSou 独立网盘聚合搜索设置 */}
+      <section className="rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-sky-400" />
+            <div>
+              <h2 className="text-base font-medium text-white">PanSou 独立网盘聚合搜索（追新剧推荐）</h2>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                对接自建或外部 PanSou API，聚合夸克/百度网盘资源并直接复用本站 0 流量网盘直连解析，当天新剧往往最快出片。
+              </p>
+            </div>
+          </div>
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
+            <input
+              type="checkbox"
+              checked={panSouEnabled}
+              onChange={e => setPanSouEnabled(e.target.checked)}
+              className="h-4 w-4 accent-amber-400"
+            />
+            启用 PanSou 搜索
+          </label>
+        </div>
+
+        <form onSubmit={handleSavePanSou} className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block text-xs text-zinc-400">PanSou 服务地址</span>
+              <input
+                type="text"
+                value={panSouBaseUrl}
+                onChange={e => setPanSouBaseUrl(e.target.value)}
+                placeholder="http://pansou:8888"
+                className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs text-zinc-400">Bearer Token（可选，未开认证可留空）</span>
+              <input
+                type="password"
+                value={panSouToken}
+                onChange={e => setPanSouToken(e.target.value)}
+                placeholder="留空或填写 JWT Token"
+                className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              />
+            </label>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block text-xs text-zinc-400">认证用户名（可选）</span>
+              <input
+                type="text"
+                value={panSouUsername}
+                onChange={e => setPanSouUsername(e.target.value)}
+                placeholder="AUTH_ENABLED=true 时填写"
+                className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs text-zinc-400">认证密码（可选）</span>
+              <input
+                type="password"
+                value={panSouPassword}
+                onChange={e => setPanSouPassword(e.target.value)}
+                placeholder="AUTH_ENABLED=true 时填写"
+                className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-400/60 focus:outline-none"
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-300">
+              <span className="text-zinc-400">直连网盘：</span>
+              {[
+                { id: 'quark', label: '夸克网盘' },
+                { id: 'baidu', label: '百度网盘' },
+              ].map(opt => (
+                <label key={opt.id} className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={panSouClouds.includes(opt.id)}
+                    onChange={() => handleTogglePanSouCloud(opt.id)}
+                    className="h-3.5 w-3.5 accent-amber-400"
+                  />
+                  {opt.label}
+                </label>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={panSouBusy}
+                onClick={() => void handleTestPanSou()}
+                className="rounded-xl border border-white/10 bg-white/[0.06] px-3.5 py-1.5 text-xs text-zinc-200 hover:bg-white/12 disabled:opacity-50"
+              >
+                测试连接
+              </button>
+              <button
+                type="submit"
+                disabled={panSouBusy}
+                className="rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
+              >
+                保存 PanSou 设置
+              </button>
+            </div>
+          </div>
+          {panSouMsg && (
+            <div
+              className={`rounded-xl border px-3.5 py-2 text-xs ${
+                panSouMsg.type === 'ok'
+                  ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200'
+                  : 'border-rose-400/30 bg-rose-400/10 text-rose-200'
+              }`}
+            >
+              {panSouMsg.text}
             </div>
           )}
         </form>

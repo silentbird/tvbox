@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -87,6 +89,9 @@ class NativePlayerActivity : AppCompatActivity() {
     private var gestureStartVolume = 0
     private var gestureStartPositionMs = 0L
     private var pendingSeekMs = -1L
+    private var doubleTapComboDir = 0 // -1: rewind, 1: forward
+    private var doubleTapComboTotalSec = 0
+    private var doubleTapComboExpiresAtMs = 0L
 
     private val speedOptions = floatArrayOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
     private val resizeModes = intArrayOf(
@@ -266,17 +271,80 @@ class NativePlayerActivity : AppCompatActivity() {
         })
     }
 
+    private fun currentScreenBrightness01(): Float {
+        val current = window.attributes.screenBrightness
+        if (current in 0f..1f) return current
+        return try {
+            val sys = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+            (sys / 255f).coerceIn(0.05f, 1.0f)
+        } catch (_: Exception) {
+            0.5f
+        }
+    }
+
+    private fun triggerDoubleTapSeek(direction: Int) {
+        val now = SystemClock.uptimeMillis()
+        if (doubleTapComboDir == direction && now < doubleTapComboExpiresAtMs) {
+            doubleTapComboTotalSec += 10
+        } else {
+            doubleTapComboDir = direction
+            doubleTapComboTotalSec = 10
+        }
+        doubleTapComboExpiresAtMs = now + 650L
+        val exo = player ?: return
+        val dur = currentDurationMs()
+        val deltaMs = direction * 10_000L
+        val target = if (dur > 0) {
+            (exo.currentPosition + deltaMs).coerceIn(0L, dur)
+        } else {
+            (exo.currentPosition + deltaMs).coerceAtLeast(0L)
+        }
+        exo.seekTo(target)
+        val label = if (direction < 0) {
+            "« 快退 ${doubleTapComboTotalSec} 秒"
+        } else {
+            "快进 ${doubleTapComboTotalSec} 秒 »"
+        }
+        showHud(label)
+        emitProgressNow()
+    }
+
     private fun setupGestures() {
         gestureDetector = GestureDetector(
             this,
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    val now = SystemClock.uptimeMillis()
+                    val width = binding.gestureOverlay.width.coerceAtLeast(1)
+                    if (doubleTapComboDir != 0 && now < doubleTapComboExpiresAtMs) {
+                        val relX = e.x / width
+                        val tapDir = when {
+                            relX < 0.35f -> -1
+                            relX > 0.65f -> 1
+                            else -> 0
+                        }
+                        if (tapDir == doubleTapComboDir) {
+                            triggerDoubleTapSeek(tapDir)
+                            return true
+                        }
+                    }
                     if (osdVisible) hideOsd() else showOsd(autoHide = true)
                     return true
                 }
 
                 override fun onDoubleTap(e: MotionEvent): Boolean {
-                    togglePlayPause()
+                    val width = binding.gestureOverlay.width.coerceAtLeast(1)
+                    val relX = e.x / width
+                    when {
+                        relX < 0.35f -> triggerDoubleTapSeek(-1)
+                        relX > 0.65f -> triggerDoubleTapSeek(1)
+                        else -> {
+                            doubleTapComboDir = 0
+                            doubleTapComboTotalSec = 0
+                            doubleTapComboExpiresAtMs = 0L
+                            togglePlayPause()
+                        }
+                    }
                     return true
                 }
             }
@@ -299,9 +367,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 gestureMode = GestureMode.NONE
                 gestureStartX = event.x
                 gestureStartY = event.y
-                gestureStartBrightness = window.attributes.screenBrightness.let {
-                    if (it < 0f) 0.5f else it
-                }
+                gestureStartBrightness = currentScreenBrightness01()
                 gestureStartVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                 gestureStartPositionMs = player?.currentPosition ?: 0L
                 pendingSeekMs = -1L

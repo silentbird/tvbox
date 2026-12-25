@@ -1,24 +1,42 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildSmartSearchVariants,
+  checkMediaTypeMismatch,
   extractBaiduShareFolderTitle,
+  extractSourceYear,
   getEffectiveVodName,
   groupEpisodesByTmdb,
   isAmbiguousMixedVariety,
+  isMovieEditionLabel,
+  isPanOrPrioritySite,
   matchEpisodesBatch,
   matchSource,
   parsePlausibleYear,
   parseTitle,
+  shouldNumberByOrder,
+  stripSearchPunctuation,
   verifyResolvedSourceMatch,
   type SourceMatchTarget,
 } from '../src/lib/tmdbMatcher';
+import { prioritizePendingDetails } from '../src/lib/tmdbScanManager';
+import { cleanPanSouNoteTitle, extractExplicitYearFromText } from '../server/services/pansou';
+import { parseQuarkShareUrl } from '../server/services/quarkPan';
+import { parseBaiduShareUrl } from '../server/services/baiduPan';
 import {
   buildRankContext,
   compareRankedSources,
+  detectDurationMismatch,
   evaluateSourceRank,
+  isHardSourceMismatch,
   isShortDramaMismatch,
 } from '../src/lib/sourceRanking';
-import { makeRouteProbeKey, type HlsProbeResult } from '../src/lib/clientHlsProbe';
+import {
+  estimateHlsDurationSec,
+  makeRouteProbeKey,
+  type HlsProbeResult,
+} from '../src/lib/clientHlsProbe';
+import { estimateHlsDurationSec as estimateServerHlsDurationSec } from '../server/services/hlsProbe';
 import type { VodInfo, VodMetadata } from '../src/lib/types';
 
 const meta: VodMetadata = {
@@ -426,4 +444,420 @@ test('大样本综艺多源排序复用完整性缓存且实测探针更新即�
   assert.equal(rank2.bestFlag?.quality.label, '1080P');
   assert.equal(rank2.deadCount, 1);
   assert.equal(rank2.probedCount, 2);
+});
+
+test('哈利·波特 2026 剧集防错配 2001 电影版：电影标签/分类/网盘年份/实测时长全面拦截', () => {
+  const hpTvMeta: VodMetadata = {
+    title: '哈利·波特',
+    originalTitle: 'Harry Potter',
+    tmdbID: 224377,
+    mediaType: 'tv',
+    season: 1,
+    releaseDate: '2026-12-25',
+    runtime: 62,
+    episodeCount: 8,
+    genreIds: [10765, 10759],
+    genres: ['Sci-Fi & Fantasy', '动作冒险'],
+    cast: [],
+    seasons: [{ number: 1, name: '哈利·波特与魔法石', episodeCount: 8, airDate: '2026-12-25' }],
+    episodes: [
+      { number: 1, name: '大难不死的男孩', airDate: '2026-12-25', runtime: 62 },
+      { number: 2, name: '分院帽', airDate: '2026-12-25', runtime: 66 },
+      { number: 3, name: '第3集', airDate: '2027-01-03', runtime: 54 },
+    ],
+    specials: [],
+    imageBase: '',
+  };
+  const hpTarget: SourceMatchTarget = {
+    mediaType: 'tv',
+    titles: ['哈利·波特', 'Harry Potter', '哈利·波特与魔法石'],
+    season: 1,
+    year: 2026,
+    episodeCount: 8,
+  };
+
+  // 1) 纯电影版本标签不再被 shouldNumberByOrder 误映射为 E01/E02，并被 checkMediaTypeMismatch 识别为疑似电影版
+  assert.equal(isMovieEditionLabel('HD中字'), true);
+  assert.equal(isMovieEditionLabel('HD国语'), true);
+  assert.equal(isMovieEditionLabel('BD双语双字'), true);
+  assert.equal(isMovieEditionLabel('英语高清正片'), true);
+  assert.equal(isMovieEditionLabel('第01集'), false);
+  assert.equal(isMovieEditionLabel('大难不死的男孩'), false);
+  assert.equal(shouldNumberByOrder(['HD中字', 'HD国语']), false);
+  assert.equal(shouldNumberByOrder(['英语', '国语']), false);
+  assert.equal(shouldNumberByOrder(['大难不死的男孩', '分院帽']), true);
+
+  const rrMovieInfo: VodInfo = {
+    vod_id: 'rr_420514',
+    vod_name: '哈利·波特与魔法石 剧情简介',
+    vod_year: '',
+    sources: [
+      {
+        flag: '高清②',
+        episodes: [
+          { name: 'HD中字', url: 'https://cdn.example.com/hp2001_sub.m3u8' },
+          { name: 'HD国语', url: 'https://cdn.example.com/hp2001_dub.m3u8' },
+        ],
+      },
+      {
+        flag: '极速④',
+        episodes: [{ name: 'HD中字', url: 'https://cdn.example.com/hp2001_fast.m3u8' }],
+      },
+    ],
+  };
+  assert.equal(checkMediaTypeMismatch(rrMovieInfo, hpTarget), '疑似电影版');
+
+  // 2) 电影分类（剧情片/科幻电影）直接拦截
+  assert.equal(
+    checkMediaTypeMismatch(
+      {
+        type_name: '剧情片',
+        sources: [{ flag: 'ffm3u8', episodes: [{ name: 'HD中字', url: 'u1' }] }],
+      },
+      hpTarget,
+    ),
+    '电影分类',
+  );
+
+  // 3) 网盘片名和 vod_year 均无年份，但文件名内嵌 2001 -> 提取年份并标记年份不符
+  const quarkMovie2001: VodInfo = {
+    vod_id: 'q1',
+    vod_name: '哈利波特与魔法石',
+    sources: [
+      {
+        flag: '夸父原',
+        episodes: [
+          {
+            name: '[3.48GB] 哈利波特与魔法石 Top141.Harry.Potter.2001.Bluray.1080p.mkv',
+            url: 'u1',
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(extractSourceYear(quarkMovie2001, hpTarget), 2001);
+  assert.deepEqual(
+    verifyResolvedSourceMatch(quarkMovie2001, { confidence: 'sure', reason: null }, hpTarget),
+    { confidence: 'possible', reason: '年份不符 · 2001' },
+  );
+
+  // 4) 实测时长比对：62分钟 HBO 剧集测出 152 分钟电影 -> 标记疑似电影版并降权，不触发综艺误判
+  const probes = new Map<string, HlsProbeResult>();
+  const movieUrl = 'https://cdn.example.com/hp2001_sub.m3u8';
+  const tvUrl = 'https://cdn.example.com/hp2026_e01.m3u8';
+  probes.set(makeRouteProbeKey('drjs_人人影视', '高清②', movieUrl), {
+    url: movieUrl,
+    ok: true,
+    dead: false,
+    latencyMs: 687,
+    width: 1080,
+    height: 608,
+    label: '608P',
+    durationSec: 152 * 60,
+    probedAt: Date.now(),
+  });
+  probes.set(makeRouteProbeKey('site_2026', '极速①', tvUrl), {
+    url: tvUrl,
+    ok: true,
+    dead: false,
+    latencyMs: 420,
+    width: 1920,
+    height: 1080,
+    label: '1080P',
+    durationSec: 62 * 60,
+    probedAt: Date.now(),
+  });
+
+  const ctx = buildRankContext('tv', hpTvMeta, { hlsProbes: probes });
+  const rrRank = evaluateSourceRank('drjs_人人影视', '雷蒙影视 | 人人影视', rrMovieInfo, ctx);
+  assert.equal(rrRank.durationMismatchReason, '疑似电影版 · 实测152分钟');
+  assert.equal(isHardSourceMismatch('疑似电影版 · 实测152分钟', rrRank), true);
+
+  const realTvInfo: VodInfo = {
+    vod_id: 'tv2026',
+    vod_name: '哈利·波特',
+    vod_year: '2026',
+    type_name: '欧美剧',
+    sources: [
+      {
+        flag: '极速①',
+        episodes: [
+          { name: '第01集', url: tvUrl },
+          { name: '第02集', url: 'https://cdn.example.com/hp2026_e02.m3u8' },
+        ],
+      },
+    ],
+  };
+  assert.equal(checkMediaTypeMismatch(realTvInfo, hpTarget), null);
+  const tvRank = evaluateSourceRank('site_2026', '测试2026站', realTvInfo, ctx);
+  assert.equal(tvRank.durationMismatchReason, null);
+  assert.equal(tvRank.yearMatchState, 'exact');
+  assert.equal(isHardSourceMismatch(null, tvRank), false);
+
+  // 反向测试：152 分钟电影测出 62 分钟剧集 -> 标记时长不符
+  const hpMovieMeta: VodMetadata = {
+    ...hpTvMeta,
+    mediaType: 'movie',
+    releaseDate: '2001-11-16',
+    runtime: 152,
+    episodes: [],
+  };
+  const movieCtx = buildRankContext('movie', hpMovieMeta);
+  const movieMismatch = detectDurationMismatch(
+    { flag: 'm3u8', episodes: [{ name: '正片', url: 'u' }] },
+    {
+      url: 'u',
+      ok: true,
+      latencyMs: 100,
+      width: 1920,
+      height: 1080,
+      label: '1080P',
+      durationSec: 62 * 60,
+      probedAt: Date.now(),
+    },
+    movieCtx,
+  );
+  assert.equal(movieMismatch?.reason, '时长不符 · 实测62分钟');
+
+  // 综艺正片长达 140 分钟不应被 TMDB 60 分钟误判为电影版
+  const varietyMeta: VodMetadata = {
+    ...hpTvMeta,
+    genreIds: [10764],
+    runtime: 60,
+    episodes: [{ number: 1, name: '第1期', runtime: 60 }],
+  };
+  const varietyCtx = buildRankContext('tv', varietyMeta);
+  assert.equal(
+    detectDurationMismatch(
+      { flag: 'm3u8', episodes: [{ name: '第1期', url: 'u' }] },
+      {
+        url: 'u',
+        ok: true,
+        latencyMs: 100,
+        width: 1920,
+        height: 1080,
+        label: '1080P',
+        durationSec: 140 * 60,
+        probedAt: Date.now(),
+      },
+      varietyCtx,
+    ),
+    null,
+  );
+
+  // 同为可能相关时，年份更接近的片源排在 25 年前老片之前
+  const source2025Rank = evaluateSourceRank(
+    's2025',
+    '近邻年份站',
+    { ...realTvInfo, vod_year: '2024' },
+    buildRankContext('tv', hpTvMeta),
+  );
+  const source2001Rank = evaluateSourceRank(
+    's2001',
+    '老电影站',
+    { ...realTvInfo, vod_year: '2001' },
+    buildRankContext('tv', hpTvMeta),
+  );
+  assert.ok(
+    compareRankedSources(
+      { confidence: 'possible', rank: source2025Rank },
+      { confidence: 'possible', rank: source2001Rank },
+    ) < 0,
+  );
+});
+
+test('HLS M3U8 清单时长统计：准确累加 #EXTINF 并忽略短窗直播流', () => {
+  const vodM3u8 = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:10',
+    '#EXTINF:600.5,',
+    'seg1.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:15.0,',
+    'ad.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:3104.5,',
+    'seg2.ts',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+  assert.equal(estimateHlsDurationSec(vodM3u8), 3720);
+  assert.equal(estimateServerHlsDurationSec(vodM3u8), 3720);
+
+  const liveM3u8 = ['#EXTM3U', '#EXTINF:6.0,', 'live1.ts', '#EXTINF:6.0,', 'live2.ts'].join('\n');
+  assert.equal(estimateHlsDurationSec(liveM3u8), undefined);
+  assert.equal(estimateServerHlsDurationSec(liveM3u8), undefined);
+});
+
+test('扩展搜索：智能去标点/原名/年份变体、网盘详情配额保底与 PanSou 链接解析', () => {
+  // 1. 去标点与多词变体生成
+  assert.equal(stripSearchPunctuation('哈利·波特'), '哈利波特');
+  assert.equal(stripSearchPunctuation('蜘蛛侠：英雄无归'), '蜘蛛侠英雄无归');
+
+  const variants = buildSmartSearchVariants(
+    {
+      title: '哈利·波特',
+      originalTitle: 'Harry Potter',
+      alternativeTitles: ['哈利波特剧版', '魔法世界'],
+      releaseDate: '2026-12-25',
+      mediaType: 'tv',
+    },
+    1,
+    '哈利·波特',
+  );
+  assert.ok(variants.includes('哈利波特'));
+  assert.ok(variants.includes('Harry Potter'));
+  assert.ok(variants.includes('哈利波特 2026'));
+  assert.ok(variants.includes('Harry Potter S01'));
+
+  // 2. 网盘详情配额保底：100 条无年份老电影不会挤掉 builtin_pansou / pansou / 观影|4K，单站 10 条无年份也不会独占
+  assert.equal(isPanOrPrioritySite('builtin_pansou', 'PanSou┃网盘聚合'), true);
+  assert.equal(isPanOrPrioritySite('pansou', '盘搜|集合'), true);
+  assert.equal(isPanOrPrioritySite('generic_cms', '普通影视站'), false);
+
+  const pending = [
+    ...Array.from({ length: 100 }, (_, i) => ({
+      movie: {
+        vod_id: `old_${i}`,
+        vod_name: '哈利·波特与魔法石',
+        sourceKey: `cms_${i}`,
+        sourceName: `普通采集站${i}`,
+      },
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      movie: {
+        vod_id: `tz_${i}`,
+        vod_name: '哈利·波特',
+        sourceKey: 'drjs_tzfile_PG',
+        sourceName: '雷蒙影视 | 📀团长资源(DRPY)',
+      },
+    })),
+    {
+      movie: {
+        vod_id: 'ps_q1',
+        vod_name: '哈利·波特',
+        sourceKey: 'pansou',
+        sourceName: '盘搜|集合',
+      },
+    },
+    {
+      movie: {
+        vod_id: 'builtin_1',
+        vod_name: '哈利波特 2026 S01E01 4K',
+        sourceKey: 'builtin_pansou',
+        sourceName: 'PanSou┃网盘聚合',
+      },
+    },
+    {
+      movie: {
+        vod_id: 'new_2026',
+        vod_name: '哈利·波特',
+        vod_year: '2026',
+        sourceKey: 'cms_new',
+        sourceName: '新剧直链站',
+      },
+    },
+  ];
+
+  const picked = prioritizePendingDetails(pending, {
+    targetYear: 2026,
+    quota: 20,
+    panReserve: 10,
+    maxPerSiteUnyeared: 4,
+  });
+  const pickedKeys = picked.map(x => `${x.movie.sourceKey}|${x.movie.vod_id}`);
+  assert.equal(pickedKeys[0], 'cms_new|new_2026', '年份匹配(2026)必须排第一位');
+  assert.equal(pickedKeys[1], 'builtin_pansou|builtin_1', 'PanSou 聚合网盘优先入队');
+  assert.ok(pickedKeys.includes('pansou|ps_q1'), '盘搜|集合不被 100 条老电影或 10 条团长资源挤出');
+  const tzCount = picked.filter(x => x.movie.sourceKey === 'drjs_tzfile_PG').length;
+  assert.equal(tzCount, 4, '单站无年份条目首轮上限 4 条');
+
+  // 3. PanSou 标题清洗、年份提取与夸克/百度分享链接解析
+  assert.equal(
+    cleanPanSouNoteTitle('【美剧】🔥名称：《哈利·波特 (2026) S01E01》\n简介：HBO新版剧集'),
+    '哈利·波特 (2026) S01E01',
+  );
+  assert.equal(extractExplicitYearFromText('哈利波特(2026) 4K 2160p 中英双字'), '2026');
+  assert.equal(extractExplicitYearFromText('哈利波特 1080p 2160p 无年份'), undefined);
+  assert.deepEqual(parseQuarkShareUrl('https://pan.quark.cn/s/ab12cd34ef56?pwd=8899'), {
+    pwdId: 'ab12cd34ef56',
+    passcode: '8899',
+  });
+  assert.deepEqual(parseBaiduShareUrl('https://pan.baidu.com/s/1abcDEF_234?pwd=xyzw'), {
+    surl: '1abcDEF_234',
+    pwd: 'xyzw',
+  });
+});
+
+test('系列电影合集防误判剧集：拦截 8 部哈利波特电影合集与多年份合集，放行正规剧集', () => {
+  const hpTarget: SourceMatchTarget = {
+    mediaType: 'tv',
+    titles: ['哈利·波特', 'Harry Potter', '哈利·波特与魔法石'],
+    season: 1,
+    year: 2026,
+    episodeCount: 8,
+    episodeNames: ['大难不死的男孩', '消失的玻璃', '猫头鹰来信'],
+  };
+
+  // 真实截图案例：移动|4K 网盘 8 部哈利波特电影合集
+  const boxSetInfo: VodInfo = {
+    vod_id: 'yidong_hp_8',
+    vod_name: '哈利波特',
+    sources: [
+      {
+        flag: '移动原画',
+        episodes: [
+          { name: '[911.5MB]1、哈利波特与魔法石.mp4「哈利波特」', url: 'u1' },
+          { name: '[1001.0MB]2、哈利波特与密室.mp4「哈利波特」', url: 'u2' },
+          { name: '[813.3MB]3、哈利波特与阿兹卡班的囚徒.mp4「哈利波特」', url: 'u3' },
+          { name: '[901.5MB]4、哈利波特与火焰杯.mp4「哈利波特」', url: 'u4' },
+          { name: '[793.2MB]5、哈利波特与凤凰社.mp4「哈利波特」', url: 'u5' },
+          { name: '[877.8MB]6、哈利波特与混血王子.mp4「哈利波特」', url: 'u6' },
+          { name: '[845.1MB]7、哈利波特与死亡圣器(上).mp4「哈利波特」', url: 'u7' },
+          { name: '[812.0MB]8、哈利波特与死亡圣器(下).mp4「哈利波特」', url: 'u8' },
+        ],
+      },
+    ],
+  };
+  assert.equal(checkMediaTypeMismatch(boxSetInfo, hpTarget), '疑似电影合集');
+  assert.equal(
+    isHardSourceMismatch('疑似电影合集', evaluateSourceRank('yidong', '移动|4K', boxSetInfo, buildRankContext('tv', meta))),
+    true,
+  );
+
+  // 多年份电影合集（2001..2007）
+  const multiYearBoxSet: VodInfo = {
+    vod_id: 'box_years',
+    vod_name: '哈利波特',
+    sources: [
+      {
+        flag: '夸克原画',
+        episodes: [
+          { name: 'Harry.Potter.1.2001.2160p.mkv', url: 'u1' },
+          { name: 'Harry.Potter.2.2002.2160p.mkv', url: 'u2' },
+          { name: 'Harry.Potter.3.2004.2160p.mkv', url: 'u3' },
+          { name: 'Harry.Potter.4.2005.2160p.mkv', url: 'u4' },
+        ],
+      },
+    ],
+  };
+  assert.equal(checkMediaTypeMismatch(multiYearBoxSet, hpTarget), '疑似电影合集');
+
+  // 正规 2026 剧集（带 S01E01 或命中 TMDB 单集标题）绝不误杀
+  const realTv: VodInfo = {
+    vod_id: 'real_hp_tv',
+    vod_name: '哈利·波特',
+    vod_year: '2026',
+    sources: [
+      {
+        flag: '夸克原画',
+        episodes: [
+          { name: 'Harry.Potter.2026.S01E01.2160p.HDR.mkv', url: 'u1' },
+          { name: 'Harry.Potter.2026.S01E02.2160p.HDR.mkv', url: 'u2' },
+          { name: 'Harry.Potter.2026.S01E03.2160p.HDR.mkv', url: 'u3' },
+        ],
+      },
+    ],
+  };
+  assert.equal(checkMediaTypeMismatch(realTv, hpTarget), null);
 });

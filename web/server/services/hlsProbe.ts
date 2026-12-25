@@ -30,6 +30,7 @@ export interface ServerHlsProbeResult {
 }
 
 const MAX_PROBE_BYTES = 262_144; // 256KB
+const MAX_M3U8_TEXT_BYTES = 1_048_576; // 1MB（仅用于补读超长电影的 M3U8 清单文本以统计精确时长）
 const CACHE_OK_TTL_MS = 15 * 60_000;
 const CACHE_DEAD_TTL_MS = 8 * 60_000;
 const CACHE_FAIL_TTL_MS = 2 * 60_000;
@@ -163,6 +164,32 @@ interface MediaSegRef {
 function parseAttr(line: string, name: string): string {
   const m = new RegExp(`${name}=("[^"]*"|[^,]*)`, 'i').exec(line);
   return m ? m[1].replace(/^"|"$/g, '').trim() : '';
+}
+
+/** 从 HLS 媒体清单的所有 #EXTINF 累加总时长（秒）；仅对带 ENDLIST 或明显为点播长片的清单生效 */
+export function estimateHlsDurationSec(playlistText: string): number | undefined {
+  let total = 0;
+  let hasEndList = false;
+  for (const raw of playlistText.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^#EXT-X-ENDLIST\b/i.test(line)) {
+      hasEndList = true;
+      continue;
+    }
+    if (line.startsWith('#EXTINF:') || line.startsWith('#extinf:')) {
+      const m = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(line);
+      if (m) {
+        const sec = Number.parseFloat(m[1]);
+        if (Number.isFinite(sec) && sec > 0 && sec <= 3600) {
+          total += sec;
+        }
+      }
+    }
+  }
+  if (total <= 0) return undefined;
+  if (!hasEndList && total < 120) return undefined;
+  return Math.round(total);
 }
 
 function pickMainContentSegments(playlistText: string, maxCount = 2): MediaSegRef[] {
@@ -839,11 +866,28 @@ export async function probeMediaStreamOnServer(
         let text = first.data.toString('utf8');
         let baseUrl = first.finalUrl || mediaUrl;
 
-        // 若 M3U8 超过 256KB 被截断，补读完整文本（仅清单文本，限制 1MB）
         if (!text.trimStart().startsWith('#EXTM3U')) {
           const fail = makeFail(true, '非有效 M3U8 清单', first.status);
           setCache(cacheKey, fail);
           return fail;
+        }
+
+        // 若单层媒体 M3U8 清单超过 256KB 被截断（常见于 2+ 小时电影短分片），补读完整文本上限 1MB 以精确统计时长
+        if (
+          first.data.length >= MAX_PROBE_BYTES &&
+          !/#EXT-X-ENDLIST\b/i.test(text) &&
+          !/#EXT-X-STREAM-INF/i.test(text) &&
+          isPublicHttpUrl(baseUrl)
+        ) {
+          try {
+            const fullRes = await fetchPartialBytesDetailed(baseUrl, MAX_M3U8_TEXT_BYTES, sig, options.headers, 0);
+            if (fullRes.ok && fullRes.data.length > first.data.length) {
+              text = fullRes.data.toString('utf8');
+              baseUrl = fullRes.finalUrl || baseUrl;
+            }
+          } catch {
+            // 截断清单仍可继续用于分辨率探测与时长下界估算
+          }
         }
 
         if (/#EXT-X-STREAM-INF/i.test(text)) {
@@ -858,7 +902,33 @@ export async function probeMediaStreamOnServer(
               bestW = w;
             }
           }
+
+          const subRef = text
+            .split(/\r?\n/)
+            .map(l => l.trim())
+            .find(l => l.length > 0 && !l.startsWith('#'));
+
           if (bestNorm > 0) {
+            let durationSec: number | undefined;
+            if (subRef) {
+              try {
+                const subUrl = new URL(subRef, baseUrl).href;
+                if (isPublicHttpUrl(subUrl)) {
+                  const subRes = await fetchPartialBytesDetailed(
+                    subUrl,
+                    MAX_M3U8_TEXT_BYTES,
+                    sig,
+                    options.headers,
+                    0,
+                  );
+                  if (subRes.ok && subRes.data.length > 0) {
+                    durationSec = estimateHlsDurationSec(subRes.data.toString('utf8'));
+                  }
+                }
+              } catch {
+                // 仅补充时长，失败不影响已获取的分辨率
+              }
+            }
             const result: ServerHlsProbeResult = {
               url: mediaUrl,
               ok: true,
@@ -870,20 +940,17 @@ export async function probeMediaStreamOnServer(
               height: bestNorm,
               tier: heightToQualityTier(bestNorm),
               label: heightToQualityLabel(bestNorm),
+              durationSec,
               probedAt: Date.now(),
             };
             setCache(cacheKey, result);
             return result;
           }
 
-          const subRef = text
-            .split(/\r?\n/)
-            .map(l => l.trim())
-            .find(l => l.length > 0 && !l.startsWith('#'));
           if (subRef) {
             const subUrl = new URL(subRef, baseUrl).href;
             if (isPublicHttpUrl(subUrl)) {
-              const subRes = await fetchPartialBytesDetailed(subUrl, MAX_PROBE_BYTES, sig, options.headers, 0);
+              const subRes = await fetchPartialBytesDetailed(subUrl, MAX_M3U8_TEXT_BYTES, sig, options.headers, 0);
               if (subRes.ok && subRes.data.length > 0) {
                 text = subRes.data.toString('utf8');
                 baseUrl = subRes.finalUrl || subUrl;
@@ -892,6 +959,7 @@ export async function probeMediaStreamOnServer(
           }
         }
 
+        const durationSec = estimateHlsDurationSec(text);
         let width = 0;
         let normHeight = 0;
         const segs = pickMainContentSegments(text, 2);
@@ -968,6 +1036,7 @@ export async function probeMediaStreamOnServer(
           height: normHeight,
           tier: heightToQualityTier(normHeight),
           label: heightToQualityLabel(normHeight),
+          durationSec,
           probedAt: Date.now(),
         };
         setCache(cacheKey, result);

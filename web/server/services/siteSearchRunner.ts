@@ -11,6 +11,9 @@ export interface SiteSearchOutcome {
 export interface SitePoolSearchOptions {
   sites: SiteBean[];
   keyword: string;
+  /** 当第 1 页命中数 >= page2MinHits（默认 8）时，自动补拉第 2 页以防老 IP 挤出新剧 */
+  includePage2?: boolean;
+  page2MinHits?: number;
   isCancelled?: () => boolean;
   recordHealth?: boolean;
   onSiteDone: (outcome: SiteSearchOutcome) => void;
@@ -60,7 +63,7 @@ export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message =
  * 各池并行互不阻塞，且池内保持健康评分优先顺序，完成即回写站点健康指标。
  */
 export async function runSitePoolSearch(options: SitePoolSearchOptions): Promise<void> {
-  const { sites, keyword, isCancelled, onSiteDone } = options;
+  const { sites, keyword, includePage2 = false, page2MinHits = 8, isCancelled, onSiteDone } = options;
   const recordHealth = options.recordHealth !== false;
   if (sites.length === 0) return;
 
@@ -93,6 +96,26 @@ export async function runSitePoolSearch(options: SitePoolSearchOptions): Promise
             bucket.timeoutMs,
             '搜索超时',
           );
+          if (includePage2 && items.length >= page2MinHits && !isCancelled?.()) {
+            try {
+              const page2Items = await withTimeout(
+                spiderService.search(site.key, keyword, true, 2),
+                Math.min(bucket.timeoutMs, 5_000),
+                '第2页搜索超时',
+              );
+              if (page2Items.length > 0) {
+                const seenIds = new Set(items.map(it => it.vod_id));
+                for (const p2 of page2Items) {
+                  if (!seenIds.has(p2.vod_id)) {
+                    seenIds.add(p2.vod_id);
+                    items.push(p2);
+                  }
+                }
+              }
+            } catch {
+              // 第 2 页失败不影响第 1 页结果
+            }
+          }
         } catch (err) {
           error = err instanceof Error ? err.message : String(err);
         }

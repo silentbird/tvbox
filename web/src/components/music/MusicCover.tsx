@@ -1,14 +1,25 @@
-import { useState } from 'react';
-import { Disc3 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Disc3, UserRound } from 'lucide-react';
 
 interface MusicCoverProps {
   src?: string | null;
   alt: string;
   className?: string;
+  fallbackIcon?: 'disc' | 'artist';
 }
 
-export function MusicCover({ src, alt, className = 'h-10 w-10 rounded-lg' }: MusicCoverProps) {
+export function MusicCover({
+  src,
+  alt,
+  className = 'h-10 w-10 rounded-lg',
+  fallbackIcon = 'disc',
+}: MusicCoverProps) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
   const valid = Boolean(src) && !failed;
 
   return (
@@ -27,7 +38,11 @@ export function MusicCover({ src, alt, className = 'h-10 w-10 rounded-lg' }: Mus
         />
       ) : (
         <div className="flex h-full w-full items-center justify-center bg-[#151820] text-zinc-600">
-          <Disc3 className="h-[46%] w-[46%]" strokeWidth={1.4} />
+          {fallbackIcon === 'artist' ? (
+            <UserRound className="h-[46%] w-[46%]" strokeWidth={1.4} />
+          ) : (
+            <Disc3 className="h-[46%] w-[46%]" strokeWidth={1.4} />
+          )}
         </div>
       )}
     </div>

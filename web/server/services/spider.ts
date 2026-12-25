@@ -19,6 +19,7 @@ import { jarBridgeService } from './jarBridge.js';
 import { jsSpiderManager, runJsSpider } from './jsSpider.js';
 import { runPythonSpider } from './pythonSpider.js';
 import { parseQuarkSharePayload, quarkPanService } from './quarkPan.js';
+import { BUILTIN_PANSOU_SITE_KEY, pansouService } from './pansou.js';
 import { extractBaiduShareFolderTitle } from '../shared/panTitle.js';
 import { siteHealthService } from './siteHealth.js';
 import { store } from './store.js';
@@ -616,6 +617,9 @@ class SpiderService {
   }
 
   private async detailUncached(siteKey: string, id: string, signal?: AbortSignal): Promise<VodInfo> {
+    if (siteKey === BUILTIN_PANSOU_SITE_KEY) {
+      return pansouService.detail(id);
+    }
     const site = this.requireSite(siteKey);
 
     if (site.type === 0 || site.runtime === 'cms-xml') {
@@ -748,6 +752,20 @@ class SpiderService {
       .filter(s => !disabled.has(s.key) && s.searchable === 1 && s.runtime === 'android-jar');
   }
 
+  /**
+   * 全部可执行且支持搜索的站点（含被禁用的备选/网盘/慢速站），供详情页按需「深度扩搜」临时调用
+   */
+  getAllExecutableSearchableSites(): SiteBean[] {
+    const jarReady = jarBridgeService.isReadyForSearch();
+    return configService
+      .getSites()
+      .filter(s => {
+        if (s.searchable !== 1) return false;
+        if (s.runtime === 'android-jar') return jarReady;
+        return isSiteExecutable(s);
+      });
+  }
+
   async aggregateSearch(keyword: string, limitPerSite = 12): Promise<Array<{ siteKey: string; siteName: string; items: MovieItem[]; error?: string }>> {
     const searchable = siteHealthService.selectSearchSites(this.getSearchableSites()).sites;
     if (searchable.length === 0) return [];
@@ -791,6 +809,9 @@ class SpiderService {
     id: string,
     options?: { forceRefresh?: boolean },
   ): Promise<PlayerContent> {
+    if (siteKey === BUILTIN_PANSOU_SITE_KEY) {
+      return pansouService.play(flag, id, options);
+    }
     const site = this.requireSite(siteKey);
 
     // 苹果 CMS 直链本身 0 网络耗时，直接返回
@@ -955,13 +976,26 @@ class SpiderService {
         );
       };
 
-      let result = await callJarPlay();
+      let result: PlayerContent;
+      let firstPlayErr: unknown = null;
+      try {
+        result = await callJarPlay();
+      } catch (err) {
+        firstPlayErr = err;
+        result = {
+          url: '',
+          parse: 0,
+          flag,
+          message: err instanceof Error ? err.message : String(err),
+          subs: [],
+        };
+      }
       if (
         !result.url &&
         (!result.message || !/授权已失效|未配置|分享链接已失效|容量不足|需要登录/.test(result.message))
       ) {
-        // JAR 爬虫冷启动时（GoProxy 预热、站点 CDN 校验 Cookie 等），并发的 detail 与 play 可能竞态导致首调返回空地址，
-        // 等同站正在进行的 detail 完成后自动重试一次，避免用户手动点「重试」。
+        // JAR 爬虫冷启动时（GoProxy 预热、站点 CDN 校验 Cookie、首页直入并发 detail/play 等），
+        // 并发的 detail 与 play 可能竞态导致首调返回空地址或瞬态连接异常，等同站 detail 完成后自动重试一次。
         const pendingSiteDetails: Array<Promise<unknown>> = [];
         const prefix = `${site.key}\u0000`;
         for (const [k, p] of this.detailInFlight.entries()) {
@@ -976,14 +1010,16 @@ class SpiderService {
           await new Promise(r => setTimeout(r, 800));
         }
         console.warn(
-          `[spider] JAR 播放解析首次未返回地址 (${site.name}/${flag}: ${result.message || '空地址'})，自动重试一次`,
+          `[spider] JAR 播放解析首次失败 (${site.name}/${flag}: ${result.message || '空地址'})，自动重试一次`,
         );
         try {
           result = await callJarPlay();
+          firstPlayErr = null;
         } catch (retryErr) {
           console.warn(
             `[spider] JAR 播放解析重试失败 (${site.name}/${flag}): ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
           );
+          if (firstPlayErr) throw retryErr;
         }
       }
       return result;

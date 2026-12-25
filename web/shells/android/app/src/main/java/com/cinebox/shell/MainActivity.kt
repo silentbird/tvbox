@@ -1,13 +1,16 @@
 package com.cinebox.shell
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.media.AudioManager
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -540,6 +543,34 @@ class MainActivity : AppCompatActivity() {
                     native.setWebFullscreen(Boolean(enabled));
                   }
                 },
+                getSystemBrightness: function() {
+                  if (typeof native.getSystemBrightness === 'function') {
+                    return Promise.resolve(Number(native.getSystemBrightness()));
+                  }
+                  return Promise.resolve(0.5);
+                },
+                setSystemBrightness: function(val01) {
+                  if (typeof native.setSystemBrightness === 'function') {
+                    var clamped = Math.max(0.02, Math.min(1, Number(val01)));
+                    native.setSystemBrightness(isFinite(clamped) ? clamped : 0.5);
+                    return Promise.resolve(clamped);
+                  }
+                  return Promise.resolve(0.5);
+                },
+                getSystemVolume: function() {
+                  if (typeof native.getSystemVolume === 'function') {
+                    return Promise.resolve(Number(native.getSystemVolume()));
+                  }
+                  return Promise.resolve(0.5);
+                },
+                setSystemVolume: function(val01) {
+                  if (typeof native.setSystemVolume === 'function') {
+                    var clamped = Math.max(0, Math.min(1, Number(val01)));
+                    native.setSystemVolume(isFinite(clamped) ? clamped : 0.5);
+                    return Promise.resolve(clamped);
+                  }
+                  return Promise.resolve(0.5);
+                },
                 updater: {
                   startDownload: function(opts) {
                     var o = opts || {};
@@ -672,6 +703,55 @@ class MainActivity : AppCompatActivity() {
         fun setWebFullscreen(enabled: Boolean) {
             runOnUiThread {
                 this@MainActivity.applyWebFullscreen(enabled)
+            }
+        }
+
+        @JavascriptInterface
+        fun getSystemBrightness(): Float {
+            val current = window.attributes.screenBrightness
+            if (current in 0f..1f) return current
+            return try {
+                val sys = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+                (sys / 255f).coerceIn(0.05f, 1.0f)
+            } catch (_: Exception) {
+                0.5f
+            }
+        }
+
+        @JavascriptInterface
+        fun setSystemBrightness(val01: Float) {
+            val clamped = if (val01.isFinite()) val01.coerceIn(0.02f, 1.0f) else 0.5f
+            runOnUiThread {
+                val lp = window.attributes
+                lp.screenBrightness = clamped
+                window.attributes = lp
+            }
+        }
+
+        @JavascriptInterface
+        fun getSystemVolume(): Float {
+            return try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+            } catch (_: Exception) {
+                0.5f
+            }
+        }
+
+        @JavascriptInterface
+        fun setSystemVolume(val01: Float) {
+            val clamped = if (val01.isFinite()) val01.coerceIn(0f, 1f) else 0.5f
+            runOnUiThread {
+                try {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val target = Math.round(clamped * maxVol).coerceIn(0, maxVol)
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                } catch (_: Exception) {
+                    // ignore
+                }
             }
         }
 

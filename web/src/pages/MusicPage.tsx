@@ -1,36 +1,83 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   BarChart3,
+  BookmarkPlus,
+  CalendarDays,
   ChevronRight,
   Compass,
   Disc3,
   Download,
   Heart,
+  LayoutGrid,
   Loader2,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Shuffle,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { musicApi } from '../lib/musicApi';
 import { useMusicPlayer } from '../lib/musicPlayerContext';
 import type {
+  MusicAlbumSummary,
+  MusicArtistRef,
+  MusicArtistSummary,
   MusicImportPreview,
   MusicPlatform,
   MusicPlaylist,
   MusicQuality,
+  MusicRecommendTrack,
+  MusicSearchType,
   MusicTrack,
 } from '../lib/musicTypes';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { formatMusicTime, MusicCover } from '../components/music/MusicCover';
+import {
+  buildMusicAlbumParams,
+  buildMusicArtistParams,
+  MusicArtistLinks,
+} from '../components/music/MusicArtistLinks';
+import { MusicAiRadioView } from '../components/music/MusicAiRadioView';
 
-type MusicView = 'home' | 'charts' | 'playlist' | 'favorites' | 'import' | 'sources' | 'search';
+type MusicView =
+  | 'home'
+  | 'daily'
+  | 'discover'
+  | 'discoverPlaylist'
+  | 'aiRadio'
+  | 'charts'
+  | 'playlist'
+  | 'favorites'
+  | 'import'
+  | 'sources'
+  | 'search'
+  | 'artist'
+  | 'album';
+
+const VALID_VIEWS = new Set<MusicView>([
+  'home',
+  'daily',
+  'discover',
+  'discoverPlaylist',
+  'aiRadio',
+  'charts',
+  'playlist',
+  'favorites',
+  'import',
+  'sources',
+  'search',
+  'artist',
+  'album',
+]);
 
 const QUALITY_OPTIONS: Array<{ id: MusicQuality; label: string }> = [
   { id: 'flac', label: '无损 FLAC' },
@@ -45,28 +92,168 @@ const SEARCH_PLATFORMS: Array<{ id: MusicPlatform | 'all'; label: string }> = [
   { id: 'wy', label: '网易云' },
 ];
 
+const SEARCH_TYPES: Array<{ id: MusicSearchType; label: string }> = [
+  { id: 'all', label: '综合' },
+  { id: 'song', label: '单曲' },
+  { id: 'artist', label: '歌手' },
+  { id: 'album', label: '专辑' },
+];
+
+function parsePlatformParam(raw: string | null): MusicPlatform | undefined {
+  if (raw === 'tx' || raw === 'wy' || raw === 'kw' || raw === 'bili') return raw;
+  return undefined;
+}
+
+function platformLabel(platform: MusicPlatform): string {
+  if (platform === 'tx') return 'QQ 音乐';
+  if (platform === 'wy') return '网易云';
+  if (platform === 'kw') return '酷我';
+  return 'B站';
+}
+
+function formatPlayCount(count?: number): string | null {
+  if (!count || count <= 0) return null;
+  if (count >= 100_000_000) return `${(count / 100_000_000).toFixed(1)}亿`;
+  if (count >= 10_000) return `${Math.round(count / 10_000)}万`;
+  return String(count);
+}
+
 export function MusicPage() {
   useDocumentTitle('音乐');
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const {
     currentTrack,
     resolved,
     status,
     preferredQuality,
+    roamingMode,
+    roamingLoading,
     playQueue,
+    startRoaming,
     toggleFavorite,
     isFavorite,
     openNowPlaying,
     setPreferredQuality,
   } = useMusicPlayer();
 
-  const [view, setView] = useState<MusicView>('home');
-  const [activeChartId, setActiveChartId] = useState('qq:26');
-  const [activePlaylistId, setActivePlaylistId] = useState('');
-  const [searchInput, setSearchInput] = useState('');
-  const [submittedSearch, setSubmittedSearch] = useState('');
-  const [searchPlatform, setSearchPlatform] = useState<MusicPlatform | 'all'>('all');
+  const rawView = searchParams.get('view') as MusicView | null;
+  const view: MusicView = rawView && VALID_VIEWS.has(rawView) ? rawView : 'home';
+  const activeChartId = searchParams.get('chart') || 'qq:26';
+  const activePlaylistId = searchParams.get('playlist') || '';
+  const activeDiscoverCat = searchParams.get('cat') || '全部精选';
+  const activeDiscoverPlaylistId = searchParams.get('dp') || '';
+  const submittedSearch = (searchParams.get('q') || '').trim();
+  const rawSearchPlatform = searchParams.get('platform');
+  const searchPlatform: MusicPlatform | 'all' =
+    rawSearchPlatform === 'tx' || rawSearchPlatform === 'wy' || rawSearchPlatform === 'kw'
+      ? rawSearchPlatform
+      : 'all';
+  const rawSearchType = searchParams.get('type');
+  const searchType: MusicSearchType =
+    rawSearchType === 'song' || rawSearchType === 'artist' || rawSearchType === 'album'
+      ? rawSearchType
+      : 'all';
+
+  const artistParamPlatform = parsePlatformParam(searchParams.get('platform'));
+  const artistParamId = (searchParams.get('id') || '').trim() || undefined;
+  const artistParamName = (searchParams.get('name') || '').trim() || undefined;
+
+  const albumParamPlatform = parsePlatformParam(searchParams.get('platform'));
+  const albumParamId = (searchParams.get('id') || '').trim() || undefined;
+  const albumParamTitle = (searchParams.get('title') || '').trim() || undefined;
+  const albumParamArtist = (searchParams.get('artist') || '').trim() || undefined;
+
+  const [searchInput, setSearchInput] = useState(submittedSearch);
+  const [artistTab, setArtistTab] = useState<'songs' | 'albums'>('songs');
+  const [bioExpanded, setBioExpanded] = useState(false);
+  const [albumDescExpanded, setAlbumDescExpanded] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (view === 'search' && submittedSearch) {
+      setSearchInput(submittedSearch);
+    }
+  }, [view, submittedSearch]);
+
+  useEffect(() => {
+    setArtistTab('songs');
+    setBioExpanded(false);
+  }, [artistParamPlatform, artistParamId, artistParamName]);
+
+  useEffect(() => {
+    setAlbumDescExpanded(false);
+  }, [albumParamPlatform, albumParamId, albumParamTitle]);
+
+  const setView = (nextView: MusicView) => {
+    if (nextView === 'home') {
+      setSearchParams({});
+      return;
+    }
+    const next = new URLSearchParams({ view: nextView });
+    if (nextView === 'charts' && activeChartId) next.set('chart', activeChartId);
+    if (nextView === 'playlist' && activePlaylistId) next.set('playlist', activePlaylistId);
+    if (nextView === 'discover' && activeDiscoverCat) next.set('cat', activeDiscoverCat);
+    if (nextView === 'discoverPlaylist' && activeDiscoverPlaylistId) {
+      next.set('dp', activeDiscoverPlaylistId);
+    }
+    if (nextView === 'search' && submittedSearch) {
+      next.set('q', submittedSearch);
+      next.set('type', searchType);
+      next.set('platform', searchPlatform);
+    }
+    setSearchParams(next);
+  };
+
+  const openDiscoverCat = (cat: string) => {
+    setSearchParams({ view: 'discover', cat });
+  };
+
+  const openDiscoverPlaylist = (dpId: string) => {
+    setSearchParams({ view: 'discoverPlaylist', dp: dpId });
+  };
+
+  const openChart = (chartId: string) => {
+    setSearchParams({ view: 'charts', chart: chartId });
+  };
+
+  const openPlaylist = (playlistId: string) => {
+    setSearchParams({ view: 'playlist', playlist: playlistId });
+  };
+
+  const openSearch = (q: string, nextType: MusicSearchType = searchType, nextPlatform: MusicPlatform | 'all' = searchPlatform) => {
+    const trimmed = q.trim();
+    if (!trimmed) return;
+    setSearchParams({
+      view: 'search',
+      q: trimmed,
+      type: nextType,
+      platform: nextPlatform,
+    });
+  };
+
+  const handleOpenArtist = (artist: MusicArtistRef) => {
+    setSearchParams(buildMusicArtistParams(artist));
+  };
+
+  const handleOpenAlbum = (album: {
+    platform?: MusicPlatform;
+    id?: string;
+    title?: string;
+    artist?: string;
+  }) => {
+    setSearchParams(buildMusicAlbumParams(album));
+  };
+
+  const handleGoBack = () => {
+    const histIdx = (window.history.state as { idx?: number } | null)?.idx ?? 0;
+    if (histIdx > 0) {
+      navigate(-1);
+    } else {
+      setSearchParams({});
+    }
+  };
 
   // 导入歌单状态
   const [importMode, setImportMode] = useState<'link' | 'text'>('link');
@@ -117,14 +304,132 @@ export function MusicPage() {
   });
 
   const {
+    data: dailyData,
+    isLoading: dailyLoading,
+    isFetching: dailyFetching,
+    error: dailyError,
+  } = useQuery({
+    queryKey: ['music', 'daily'],
+    queryFn: () => musicApi.getDailyRecommendations(false),
+    enabled: view === 'home' || view === 'daily',
+    staleTime: 30 * 60_000,
+  });
+
+  const refreshDailyMutation = useMutation({
+    mutationFn: () => musicApi.getDailyRecommendations(true),
+    onSuccess: fresh => {
+      queryClient.setQueryData(['music', 'daily'], fresh);
+      showToast('已刷新今日推荐');
+    },
+    onError: err => {
+      showToast(err instanceof Error ? err.message : '刷新失败');
+    },
+  });
+
+  const {
+    data: discoverData,
+    isLoading: discoverLoading,
+    error: discoverError,
+    refetch: refetchDiscover,
+  } = useQuery({
+    queryKey: ['music', 'discover', view === 'home' ? '全部精选' : activeDiscoverCat],
+    queryFn: () =>
+      musicApi.getDiscoverPlaylists(view === 'home' ? '全部精选' : activeDiscoverCat),
+    enabled: view === 'home' || view === 'discover',
+    staleTime: 15 * 60_000,
+  });
+
+  const {
+    data: discoverDetail,
+    isLoading: discoverDetailLoading,
+    error: discoverDetailError,
+    refetch: refetchDiscoverDetail,
+  } = useQuery({
+    queryKey: ['music', 'discover-detail', activeDiscoverPlaylistId],
+    queryFn: () => musicApi.getDiscoverPlaylistDetail(activeDiscoverPlaylistId),
+    enabled: view === 'discoverPlaylist' && Boolean(activeDiscoverPlaylistId),
+    staleTime: 20 * 60_000,
+  });
+
+  const saveExternalPlaylistMutation = useMutation({
+    mutationFn: (input: {
+      name: string;
+      cover?: string | null;
+      origin: string;
+      description?: string;
+      tracks: MusicTrack[];
+    }) => musicApi.createPlaylist(input),
+    onSuccess: created => {
+      void queryClient.invalidateQueries({ queryKey: ['music', 'home'] });
+      void queryClient.invalidateQueries({ queryKey: ['music', 'library'] });
+      showToast(`已收藏到我的歌单「${created.name}」`);
+    },
+    onError: err => {
+      showToast(err instanceof Error ? err.message : '收藏歌单失败');
+    },
+  });
+
+  const handleStartRoaming = (seedTrack?: MusicTrack) => {
+    void startRoaming({ seedTrack, openOverlay: true })
+      .then(() => {
+        showToast(seedTrack ? `已基于《${seedTrack.title}》开启漫游` : '已开启私人漫游');
+      })
+      .catch(err => {
+        showToast(err instanceof Error ? err.message : '开启漫游失败');
+      });
+  };
+
+  const {
     data: searchData,
     isLoading: searchLoading,
     error: searchError,
   } = useQuery({
-    queryKey: ['music', 'search', submittedSearch, searchPlatform],
-    queryFn: () => musicApi.search(submittedSearch, searchPlatform, 1),
+    queryKey: ['music', 'search', submittedSearch, searchPlatform, searchType],
+    queryFn: () => musicApi.search(submittedSearch, searchPlatform, searchType, 1),
     enabled: view === 'search' && submittedSearch.length > 0,
     staleTime: 2 * 60_000,
+  });
+
+  const {
+    data: artistDetail,
+    isLoading: artistLoading,
+    error: artistError,
+    refetch: refetchArtist,
+  } = useQuery({
+    queryKey: ['music', 'artist', artistParamPlatform ?? '', artistParamId ?? '', artistParamName ?? ''],
+    queryFn: () =>
+      musicApi.getArtistDetail({
+        platform: artistParamPlatform,
+        id: artistParamId,
+        name: artistParamName,
+      }),
+    enabled: view === 'artist' && Boolean(artistParamId || artistParamName),
+    staleTime: 20 * 60_000,
+  });
+
+  const {
+    data: albumDetail,
+    isLoading: albumLoading,
+    error: albumError,
+    refetch: refetchAlbum,
+  } = useQuery({
+    queryKey: [
+      'music',
+      'album',
+      albumParamPlatform ?? '',
+      albumParamId ?? '',
+      albumParamTitle ?? '',
+      albumParamArtist ?? '',
+    ],
+    queryFn: () =>
+      musicApi.getAlbumDetail({
+        platform: albumParamPlatform,
+        id: albumParamId,
+        title: albumParamTitle,
+        artist: albumParamArtist,
+      }),
+    enabled: view === 'album' && Boolean(albumParamId || albumParamTitle),
+    staleTime: 20 * 60_000,
   });
 
   const playlists = libraryData?.playlists ?? homeData?.playlists ?? [];
@@ -178,8 +483,7 @@ export function MusicPage() {
       setImportPreview(null);
       setImportContent('');
       setImportName('');
-      setActivePlaylistId(created.id);
-      setView('playlist');
+      openPlaylist(created.id);
       showToast(`已导入歌单「${created.name}」`);
     },
     onError: err => {
@@ -267,8 +571,7 @@ export function MusicPage() {
     e.preventDefault();
     const q = searchInput.trim();
     if (!q) return;
-    setSubmittedSearch(q);
-    setView('search');
+    openSearch(q, view === 'search' ? searchType : 'all', searchPlatform);
   };
 
   const handleMoveSource = (index: number, delta: -1 | 1) => {
@@ -281,9 +584,9 @@ export function MusicPage() {
   };
 
   const renderTrackTable = (
-    tracks: MusicTrack[],
+    tracks: MusicRecommendTrack[],
     contextLabel: string,
-    opts?: { showRank?: boolean; removablePlaylistId?: string },
+    opts?: { showRank?: boolean; removablePlaylistId?: string; showReason?: boolean },
   ) => {
     if (tracks.length === 0) {
       return (
@@ -295,10 +598,10 @@ export function MusicPage() {
 
     return (
       <div className="w-full">
-        <div className="mb-1 grid grid-cols-[36px_minmax(0,1fr)_52px_40px] items-center gap-3 border-b border-white/8 px-3 pb-2 text-xs text-[#6c707a] md:grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_80px_56px_44px]">
+        <div className="mb-1 grid grid-cols-[36px_minmax(0,1fr)_52px_40px] items-center gap-3 border-b border-white/8 px-3 pb-2 text-xs text-[#6c707a] md:grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_80px_56px_72px]">
           <div className="pr-1 text-right">#</div>
           <div>曲目</div>
-          <div className="hidden md:block">专辑</div>
+          <div className="hidden md:block">{opts?.showReason ? '推荐理由 / 专辑' : '专辑'}</div>
           <div className="hidden md:block">来源</div>
           <div className="text-right">时长</div>
           <div />
@@ -320,7 +623,7 @@ export function MusicPage() {
               <div
                 key={`${track.id}-${idx}`}
                 onClick={() => playQueue(tracks, idx, contextLabel)}
-                className={`group grid h-12 cursor-pointer grid-cols-[36px_minmax(0,1fr)_52px_40px] items-center gap-3 rounded-lg px-3 transition-colors md:grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_80px_56px_44px] ${
+                className={`group grid min-h-12 cursor-pointer grid-cols-[36px_minmax(0,1fr)_52px_40px] items-center gap-3 rounded-lg px-3 py-1 transition-colors md:grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_80px_56px_72px] ${
                   isCur
                     ? 'bg-[#1f232e] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
                     : 'hover:bg-white/5'
@@ -350,23 +653,58 @@ export function MusicPage() {
                     >
                       {track.title}
                     </div>
-                    <div className="truncate text-xs text-[#6c707a]">{track.artist || '未知歌手'}</div>
+                    <div className="truncate text-xs text-[#6c707a]">
+                      <MusicArtistLinks
+                        artist={track.artist}
+                        artists={track.artists}
+                        platform={track.platform}
+                        onArtistClick={handleOpenArtist}
+                      />
+                    </div>
                   </div>
                 </div>
 
                 <div className="hidden truncate text-[13px] text-[#9b9fa8] md:block">
-                  {track.album || '—'}
+                  {opts?.showReason && track.reason ? (
+                    <span
+                      title={track.reason}
+                      className="inline-block max-w-full truncate rounded-md bg-white/[0.04] px-2 py-0.5 text-xs text-[#a9adb8]"
+                    >
+                      {track.reason}
+                    </span>
+                  ) : track.album ? (
+                    <button
+                      type="button"
+                      title={`查看专辑：${track.album}`}
+                      onClick={e => {
+                        e.stopPropagation();
+                        handleOpenAlbum({
+                          platform: track.platform,
+                          id:
+                            track.albumMid ||
+                            (track.albumId !== undefined ? String(track.albumId) : undefined),
+                          title: track.album,
+                          artist: track.artist,
+                        });
+                      }}
+                      className="max-w-full cursor-pointer truncate text-left transition-colors hover:text-[#ededf0] hover:underline"
+                    >
+                      {track.album}
+                    </button>
+                  ) : (
+                    '—'
+                  )}
                 </div>
 
-                <div className="hidden font-mono text-[11px] text-[#6c707a] md:block">
+                <div className="hidden overflow-hidden font-mono text-[11px] text-[#6c707a] md:block">
                   {isCur && resolved ? (
-                    <span className="inline-flex items-center gap-1.5 text-[#ededf0]">
+                    <span className="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap text-[#ededf0]">
                       <span
-                        className={`h-1.5 w-1.5 rounded-full ${
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                           resolved.actualQuality === 'FLAC' ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'
                         }`}
                       />
-                      {resolved.actualQuality}
+                      <span className="truncate">{resolved.actualQuality}</span>
                     </span>
                   ) : (
                     platLabel
@@ -377,7 +715,18 @@ export function MusicPage() {
                   {track.durationSec > 0 ? formatMusicTime(track.durationSec) : '--:--'}
                 </div>
 
-                <div className="flex items-center justify-end gap-1">
+                <div className="flex items-center justify-end gap-0.5">
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      handleStartRoaming(track);
+                    }}
+                    title="以此歌开启相似漫游"
+                    className="hidden h-8 w-8 items-center justify-center rounded-lg text-[#6c707a] transition-colors hover:bg-white/6 hover:text-[#d9a441] group-hover:md:inline-flex"
+                  >
+                    <Radio className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  </button>
                   <button
                     type="button"
                     onClick={e => {
@@ -422,6 +771,173 @@ export function MusicPage() {
     );
   };
 
+  const renderArtistCards = (artists: MusicArtistSummary[], compact = false) => {
+    if (artists.length === 0) {
+      return (
+        <div className="rounded-xl border border-white/8 bg-[#13151c] px-6 py-12 text-center text-sm text-[#6c707a]">
+          未找到相关歌手
+        </div>
+      );
+    }
+    if (compact) {
+      return (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {artists.map(artist => (
+            <button
+              key={artist.id}
+              type="button"
+              onClick={() =>
+                handleOpenArtist({
+                  name: artist.name,
+                  id: artist.artistId,
+                  mid: artist.platform === 'tx' ? artist.artistId : undefined,
+                  platform: artist.platform,
+                })
+              }
+              className="group flex items-center gap-3 rounded-xl border border-white/8 bg-[#171a22] p-3 text-left transition-colors hover:border-white/16 hover:bg-[#1f232e]"
+            >
+              <MusicCover
+                src={artist.avatar}
+                alt={artist.name}
+                fallbackIcon="artist"
+                className="h-12 w-12 rounded-full"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-medium text-[#ededf0] group-hover:text-white">
+                  {artist.name}
+                </div>
+                <div className="mt-0.5 truncate text-xs text-[#6c707a]">
+                  {[
+                    artist.songCount ? `${artist.songCount} 首单曲` : null,
+                    artist.albumCount ? `${artist.albumCount} 张专辑` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || platformLabel(artist.platform)}
+                </div>
+              </div>
+              <ChevronRight
+                className="h-4 w-4 shrink-0 text-[#6c707a] transition-transform group-hover:translate-x-0.5 group-hover:text-[#ededf0]"
+                strokeWidth={1.5}
+              />
+            </button>
+          ))}
+        </div>
+      );
+    }
+
+    return (
+      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
+        {artists.map(artist => (
+          <button
+            key={artist.id}
+            type="button"
+            onClick={() =>
+              handleOpenArtist({
+                name: artist.name,
+                id: artist.artistId,
+                mid: artist.platform === 'tx' ? artist.artistId : undefined,
+                platform: artist.platform,
+              })
+            }
+            className="group flex flex-col items-center gap-3 rounded-xl border border-white/8 bg-[#171a22] p-4 text-center transition-colors hover:border-white/16 hover:bg-[#1f232e]"
+          >
+            <MusicCover
+              src={artist.avatar}
+              alt={artist.name}
+              fallbackIcon="artist"
+              className="h-24 w-24 rounded-full sm:h-28 sm:w-28"
+            />
+            <div className="w-full min-w-0">
+              <div className="truncate text-[13px] font-medium text-[#ededf0]">{artist.name}</div>
+              {artist.alias && (
+                <div className="mt-0.5 truncate text-[11px] text-[#6c707a]">{artist.alias}</div>
+              )}
+              <div className="mt-1 truncate font-mono text-[11px] tabular-nums text-[#6c707a]">
+                {[
+                  artist.songCount ? `${artist.songCount} 曲` : null,
+                  artist.albumCount ? `${artist.albumCount} 专` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || platformLabel(artist.platform)}
+              </div>
+            </div>
+          </button>
+        ))}
+      </div>
+    );
+  };
+
+  const renderAlbumCards = (albums: MusicAlbumSummary[], showArtist = true) => {
+    if (albums.length === 0) {
+      return (
+        <div className="rounded-xl border border-white/8 bg-[#13151c] px-6 py-12 text-center text-sm text-[#6c707a]">
+          未找到相关专辑
+        </div>
+      );
+    }
+    return (
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+        {albums.map(album => (
+          <div
+            key={album.id}
+            role="button"
+            tabIndex={0}
+            onClick={() =>
+              handleOpenAlbum({
+                platform: album.platform,
+                id: album.albumId,
+                title: album.title,
+                artist: album.artist,
+              })
+            }
+            onKeyDown={e => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                handleOpenAlbum({
+                  platform: album.platform,
+                  id: album.albumId,
+                  title: album.title,
+                  artist: album.artist,
+                });
+              }
+            }}
+            className="group flex cursor-pointer flex-col gap-2.5 rounded-xl border border-white/8 bg-[#171a22] p-3 text-left transition-colors hover:border-white/16 hover:bg-[#1f232e]"
+          >
+            <div className="relative aspect-square w-full overflow-hidden rounded-lg">
+              <MusicCover src={album.cover} alt={album.title} className="h-full w-full rounded-lg" />
+              <span className="absolute bottom-2 right-2 grid h-8 w-8 translate-y-1 place-items-center rounded-lg border border-white/14 bg-[#0b0c10]/85 text-[#ededf0] opacity-0 transition-[opacity,transform] duration-150 group-hover:translate-y-0 group-hover:opacity-100">
+                <Disc3 className="h-3.5 w-3.5" strokeWidth={1.5} />
+              </span>
+            </div>
+            <div className="min-w-0">
+              <div className="truncate text-[13px] font-medium text-[#ededf0]">{album.title}</div>
+              {showArtist && album.artist && (
+                <div className="mt-0.5 truncate text-xs text-[#9b9fa8]">
+                  <MusicArtistLinks
+                    artist={album.artist}
+                    artists={album.artists}
+                    platform={album.platform}
+                    onArtistClick={handleOpenArtist}
+                    asSpan
+                  />
+                </div>
+              )}
+              <div className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-[#6c707a]">
+                {[
+                  album.publishDate,
+                  album.songCount ? `${album.songCount} 首` : null,
+                  album.albumType,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || platformLabel(album.platform)}
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
   const featuredTrack = chartDetail?.tracks?.[0] ?? recent[0] ?? favorites[0] ?? null;
 
   return (
@@ -437,13 +953,17 @@ export function MusicPage() {
           {(
             [
               ['home', '首页', Compass],
+              ['daily', '每日推荐', CalendarDays],
+              ['discover', '精选歌单', LayoutGrid],
+              ['aiRadio', 'AI 心情电台', Sparkles],
               ['charts', '榜单', BarChart3],
               ['favorites', '我喜欢的音乐', Heart],
               ['import', '导入歌单', Download],
               ['sources', '音源管理', SlidersHorizontal],
             ] as const
           ).map(([id, label, Icon]) => {
-            const active = view === id;
+            const active =
+              view === id || (id === 'discover' && view === 'discoverPlaylist');
             return (
               <button
                 key={id}
@@ -502,10 +1022,7 @@ export function MusicPage() {
                 <button
                   key={pl.id}
                   type="button"
-                  onClick={() => {
-                    setActivePlaylistId(pl.id);
-                    setView('playlist');
-                  }}
+                  onClick={() => openPlaylist(pl.id)}
                   className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
                     active
                       ? 'bg-[#1f232e] text-[#ededf0] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
@@ -584,6 +1101,9 @@ export function MusicPage() {
           {(
             [
               ['home', '首页'],
+              ['daily', '每日推荐'],
+              ['discover', '精选歌单'],
+              ['aiRadio', 'AI 电台'],
               ['charts', '榜单'],
               ['favorites', '喜欢'],
               ['import', '导入歌单'],
@@ -595,7 +1115,7 @@ export function MusicPage() {
               type="button"
               onClick={() => setView(id)}
               className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors ${
-                view === id
+                view === id || (id === 'discover' && view === 'discoverPlaylist')
                   ? 'bg-[#1f232e] text-[#ededf0]'
                   : 'border border-white/8 bg-[#13151c] text-[#9b9fa8]'
               }`}
@@ -607,10 +1127,7 @@ export function MusicPage() {
             <button
               key={pl.id}
               type="button"
-              onClick={() => {
-                setActivePlaylistId(pl.id);
-                setView('playlist');
-              }}
+              onClick={() => openPlaylist(pl.id)}
               className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors ${
                 view === 'playlist' && activePlaylist?.id === pl.id
                   ? 'bg-[#1f232e] text-[#ededf0]'
@@ -629,25 +1146,137 @@ export function MusicPage() {
               <div>
                 <h1 className="text-2xl font-medium tracking-[-0.02em] text-[#ededf0]">音乐</h1>
                 <p className="mt-1 text-[13px] text-[#9b9fa8]">
-                  多音源无损解析，自动校验音频头与体积并过滤试听切片
+                  多音源无损解析 · 私人漫游、多路推荐与 AI 心情电台
                 </p>
               </div>
-              {featuredTrack && (
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() =>
-                    playQueue(
-                      chartDetail?.tracks?.length ? chartDetail.tracks : recent,
-                      0,
-                      chartDetail?.tracks?.length ? `榜单 · ${chartDetail.title}` : '最近播放',
-                    )
-                  }
-                  className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#ededf0] px-4 text-[13px] font-medium text-[#0b0c10] transition-opacity hover:opacity-90"
+                  disabled={roamingLoading}
+                  onClick={() => handleStartRoaming()}
+                  className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#ededf0] px-4 text-[13px] font-medium text-[#0b0c10] transition-opacity hover:opacity-90 disabled:opacity-50"
                 >
-                  <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
-                  <span>立即播放</span>
+                  {roamingLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Radio className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  )}
+                  <span>{roamingMode !== 'off' ? '私人漫游中' : '开启私人漫游'}</span>
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={() => setView('aiRadio')}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1f232e] px-3.5 text-[13px] font-medium text-[#ededf0] hover:bg-[#262b38]"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-[#d9a441]" strokeWidth={1.6} />
+                  <span>AI 心情电台</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 推荐快捷入口：今日推荐 + 私人漫游 + AI 心情电台 */}
+            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+              {/* 卡片 1：每日推荐 */}
+              <div
+                onClick={() => setView('daily')}
+                className="group flex cursor-pointer items-center gap-4 rounded-[14px] border border-white/8 bg-[#171a22] p-4 transition-colors hover:border-white/16 hover:bg-[#1c202a]"
+              >
+                <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#13151c]">
+                  {dailyData?.tracks?.[0]?.cover ? (
+                    <MusicCover
+                      src={dailyData.tracks[0].cover}
+                      alt="每日推荐"
+                      className="h-full w-full rounded-xl"
+                    />
+                  ) : (
+                    <div className="grid h-full w-full place-items-center text-[#d9a441]">
+                      <CalendarDays className="h-6 w-6" strokeWidth={1.5} />
+                    </div>
+                  )}
+                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0b0c10]/55 font-mono">
+                    <span className="text-[10px] uppercase text-[#c5c8d0]">
+                      {(dailyData?.dateKey || '').slice(5, 7) || 'TODAY'}
+                    </span>
+                    <span className="text-lg font-semibold leading-none text-[#ededf0]">
+                      {(dailyData?.dateKey || '').slice(8, 10) || new Date().getDate()}
+                    </span>
+                  </div>
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[14px] font-medium text-[#ededf0]">每日推荐</span>
+                    <button
+                      type="button"
+                      disabled={!dailyData?.tracks?.length}
+                      onClick={e => {
+                        e.stopPropagation();
+                        if (dailyData?.tracks?.length) {
+                          playQueue(dailyData.tracks, 0, `每日推荐 · ${dailyData.dateKey}`);
+                        }
+                      }}
+                      title="播放今日推荐"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[#ededf0] text-[#0b0c10] opacity-90 transition-transform hover:scale-105 disabled:opacity-40"
+                    >
+                      <Play className="ml-0.5 h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
+                    </button>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-xs text-[#9b9fa8]">
+                    {dailyData?.seedSummary || '结合收藏与最近常听，每天为你多路召回 24 首好歌'}
+                  </p>
+                </div>
+              </div>
+
+              {/* 卡片 2：私人漫游 */}
+              <div
+                onClick={() => handleStartRoaming()}
+                className="group flex cursor-pointer items-center gap-4 rounded-[14px] border border-white/8 bg-[#171a22] p-4 transition-colors hover:border-[#d9a441]/35 hover:bg-[#1c202a]"
+              >
+                <div className="grid h-16 w-16 shrink-0 place-items-center rounded-xl border border-[#d9a441]/25 bg-[#d9a441]/10 text-[#d9a441]">
+                  {roamingLoading ? (
+                    <Loader2 className="h-6 w-6 animate-spin" />
+                  ) : (
+                    <Radio
+                      className={`h-6 w-6 ${roamingMode !== 'off' ? 'animate-pulse' : ''}`}
+                      strokeWidth={1.6}
+                    />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[14px] font-medium text-[#ededf0]">私人漫游 FM</span>
+                    {roamingMode !== 'off' && (
+                      <span className="rounded bg-[#d9a441]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#d9a441]">
+                        续播中
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-xs text-[#9b9fa8]">
+                    点击即听、播完自动续推相似好歌，跨平台去重且避免连播同歌手
+                  </p>
+                </div>
+              </div>
+
+              {/* 卡片 3：AI 心情电台 */}
+              <div
+                onClick={() => setView('aiRadio')}
+                className="group flex cursor-pointer items-center gap-4 rounded-[14px] border border-white/8 bg-[#171a22] p-4 transition-colors hover:border-white/16 hover:bg-[#1c202a]"
+              >
+                <div className="grid h-16 w-16 shrink-0 place-items-center rounded-xl border border-white/10 bg-[#13151c] text-[#ededf0]">
+                  <Sparkles className="h-6 w-6 text-[#d9a441]" strokeWidth={1.5} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[14px] font-medium text-[#ededf0]">AI 心情电台</span>
+                    <ChevronRight
+                      className="h-4 w-4 text-[#6c707a] transition-transform group-hover:translate-x-0.5 group-hover:text-[#ededf0]"
+                      strokeWidth={1.5}
+                    />
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-xs text-[#9b9fa8]">
+                    一句话说出此刻天气、场景或心情，让 AI 策展带推荐理由的专属歌单
+                  </p>
+                </div>
+              </div>
             </div>
 
             {/* 非对称首屏主推 + 最近播放 */}
@@ -664,7 +1293,25 @@ export function MusicPage() {
                     <span>{preferredQuality.toUpperCase()} 优先 · 自动跨源兜底</span>
                   </div>
                   <h2 className="truncate text-xl font-medium tracking-[-0.015em] text-[#ededf0]">
-                    {featuredTrack ? `${featuredTrack.title} · ${featuredTrack.artist}` : '正在加载精选曲目'}
+                    {featuredTrack ? (
+                      <>
+                        <span>{featuredTrack.title}</span>
+                        {featuredTrack.artist && (
+                          <>
+                            <span className="mx-1.5 text-[#6c707a]">·</span>
+                            <MusicArtistLinks
+                              artist={featuredTrack.artist}
+                              artists={featuredTrack.artists}
+                              platform={featuredTrack.platform}
+                              onArtistClick={handleOpenArtist}
+                              className="text-[#c5c8d0]"
+                            />
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      '正在加载精选曲目'
+                    )}
                   </h2>
                   <p className="mt-1.5 line-clamp-2 text-[13px] text-[#9b9fa8]">
                     {chartDetail
@@ -728,7 +1375,15 @@ export function MusicPage() {
                             >
                               {t.title}
                             </div>
-                            <div className="truncate text-xs text-[#6c707a]">{t.artist}</div>
+                            <div className="truncate text-xs text-[#6c707a]">
+                              <MusicArtistLinks
+                                artist={t.artist}
+                                artists={t.artists}
+                                platform={t.platform}
+                                onArtistClick={handleOpenArtist}
+                                asSpan
+                              />
+                            </div>
                           </div>
                           <span className="font-mono text-[11px] tabular-nums text-[#6c707a]">
                             {formatMusicTime(t.durationSec)}
@@ -740,6 +1395,66 @@ export function MusicPage() {
                 )}
               </div>
             </div>
+
+            {/* 精选歌单预览 */}
+            <section>
+              <div className="mb-3.5 flex items-baseline justify-between">
+                <h2 className="text-base font-medium text-[#ededf0]">精选歌单</h2>
+                <button
+                  type="button"
+                  onClick={() => openDiscoverCat('全部精选')}
+                  className="inline-flex items-center gap-1 text-xs text-[#6c707a] hover:text-[#ededf0]"
+                >
+                  <span>发现更多</span>
+                  <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </button>
+              </div>
+              {discoverLoading ? (
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+                  {Array.from({ length: 5 }).map((_, i) => (
+                    <div
+                      key={i}
+                      className="aspect-[0.82] rounded-xl border border-white/6 bg-[#171a22]"
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+                  {(discoverData?.items ?? []).slice(0, 10).map(pl => {
+                    const playText = formatPlayCount(pl.playCount);
+                    return (
+                      <button
+                        key={pl.id}
+                        type="button"
+                        onClick={() => openDiscoverPlaylist(pl.id)}
+                        className="group flex flex-col gap-2.5 rounded-xl border border-white/8 bg-[#171a22] p-3 text-left transition-colors hover:border-white/14 hover:bg-[#1f232e]"
+                      >
+                        <div className="relative aspect-square w-full overflow-hidden rounded-lg">
+                          <MusicCover src={pl.cover} alt={pl.name} className="h-full w-full rounded-lg" />
+                          {playText && (
+                            <span className="absolute right-1.5 top-1.5 rounded bg-[#0b0c10]/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#ededf0] backdrop-blur-sm">
+                              {playText}
+                            </span>
+                          )}
+                          <span className="absolute bottom-2 right-2 grid h-8 w-8 translate-y-1 place-items-center rounded-lg border border-white/14 bg-[#0b0c10]/85 text-[#ededf0] opacity-0 transition-[opacity,transform] duration-150 group-hover:translate-y-0 group-hover:opacity-100">
+                            <Play className="ml-0.5 h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
+                          </span>
+                        </div>
+                        <div className="min-w-0">
+                          <div className="line-clamp-2 text-[13px] font-medium leading-snug text-[#ededf0]">
+                            {pl.name}
+                          </div>
+                          <div className="mt-1 truncate text-[11px] text-[#6c707a]">
+                            {pl.creator}
+                            {pl.trackCount ? ` · ${pl.trackCount} 首` : ''}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
 
             {/* 榜单区 */}
             <section>
@@ -769,10 +1484,7 @@ export function MusicPage() {
                     <button
                       key={c.id}
                       type="button"
-                      onClick={() => {
-                        setActiveChartId(c.id);
-                        setView('charts');
-                      }}
+                      onClick={() => openChart(c.id)}
                       className="group flex flex-col gap-2.5 rounded-xl border border-white/8 bg-[#171a22] p-3 text-left transition-colors hover:border-white/14 hover:bg-[#1f232e]"
                     >
                       <div className="relative aspect-square w-full overflow-hidden rounded-lg">
@@ -826,10 +1538,7 @@ export function MusicPage() {
                   <button
                     key={pl.id}
                     type="button"
-                    onClick={() => {
-                      setActivePlaylistId(pl.id);
-                      setView('playlist');
-                    }}
+                    onClick={() => openPlaylist(pl.id)}
                     className="group flex flex-col gap-2.5 rounded-xl border border-white/8 bg-[#171a22] p-3 text-left transition-colors hover:border-white/14 hover:bg-[#1f232e]"
                   >
                     <MusicCover
@@ -850,6 +1559,351 @@ export function MusicPage() {
           </div>
         )}
 
+        {/* 视图 1.2：每日推荐 */}
+        {view === 'daily' && (
+          <div className="space-y-5">
+            <div className="flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
+              <div className="relative h-28 w-28 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#13151c] sm:h-32 sm:w-32">
+                {dailyData?.tracks?.[0]?.cover ? (
+                  <MusicCover
+                    src={dailyData.tracks[0].cover}
+                    alt="每日推荐"
+                    className="h-full w-full rounded-xl"
+                  />
+                ) : (
+                  <div className="grid h-full w-full place-items-center text-[#d9a441]">
+                    <CalendarDays className="h-9 w-9" strokeWidth={1.5} />
+                  </div>
+                )}
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0b0c10]/55 font-mono">
+                  <span className="text-xs uppercase tracking-wider text-[#c5c8d0]">
+                    {(dailyData?.dateKey || '').slice(0, 7) || 'DAILY'}
+                  </span>
+                  <span className="text-3xl font-semibold leading-tight text-[#ededf0]">
+                    {(dailyData?.dateKey || '').slice(8, 10) || new Date().getDate()}
+                  </span>
+                </div>
+              </div>
+
+              <div className="min-w-0 flex-1">
+                <div className="font-mono text-xs text-[#d9a441]">
+                  DAILY MIX · {dailyData?.dateKey || ''}
+                </div>
+                <h1 className="mt-1 text-2xl font-medium tracking-[-0.02em] text-[#ededf0]">
+                  每日推荐
+                </h1>
+                <p className="mt-1.5 text-[13px] text-[#9b9fa8]">
+                  {dailyData?.seedSummary || '正在根据你的红心收藏与最近常听曲目多路召回…'}
+                </p>
+                {dailyData?.seedTracks && dailyData.seedTracks.length > 0 && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {dailyData.seedTracks.map(s => (
+                      <span
+                        key={s.id}
+                        className="rounded-md border border-white/8 bg-[#13151c] px-2 py-0.5 text-[11px] text-[#9b9fa8]"
+                      >
+                        种子：{s.title} - {s.artist}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!dailyData?.tracks?.length}
+                    onClick={() =>
+                      dailyData?.tracks?.length &&
+                      playQueue(dailyData.tracks, 0, `每日推荐 · ${dailyData.dateKey}`)
+                    }
+                    className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#ededf0] px-4 text-[13px] font-medium text-[#0b0c10] disabled:opacity-50"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
+                    <span>播放全部</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={roamingLoading}
+                    onClick={() => handleStartRoaming()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#d9a441]/40 bg-[#d9a441]/10 px-3.5 text-[13px] font-medium text-[#d9a441] hover:bg-[#d9a441]/16 disabled:opacity-50"
+                  >
+                    <Radio className="h-3.5 w-3.5" strokeWidth={1.6} />
+                    <span>私人漫游</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={refreshDailyMutation.isPending || dailyFetching}
+                    onClick={() => refreshDailyMutation.mutate()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1f232e] px-3.5 text-[13px] font-medium text-[#ededf0] hover:bg-[#262b38] disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${
+                        refreshDailyMutation.isPending || dailyFetching ? 'animate-spin' : ''
+                      }`}
+                      strokeWidth={1.5}
+                    />
+                    <span>换一批</span>
+                  </button>
+                  {dailyData?.tracks?.length ? (
+                    <button
+                      type="button"
+                      disabled={saveExternalPlaylistMutation.isPending}
+                      onClick={() =>
+                        saveExternalPlaylistMutation.mutate({
+                          name: `每日推荐 ${dailyData.dateKey}`,
+                          cover: dailyData.tracks[0]?.cover ?? null,
+                          origin: '每日推荐',
+                          description: dailyData.seedSummary,
+                          tracks: dailyData.tracks,
+                        })
+                      }
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#13151c] px-3 text-[13px] font-medium text-[#9b9fa8] hover:border-white/20 hover:text-[#ededf0] disabled:opacity-50"
+                    >
+                      <BookmarkPlus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      <span>存为歌单</span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+
+            {dailyLoading ? (
+              <div className="flex items-center justify-center gap-2 py-20 text-sm text-[#6c707a]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>正在为你多路召回今日推荐曲目…</span>
+              </div>
+            ) : dailyError ? (
+              <div className="rounded-xl border border-white/8 bg-[#171a22] p-10 text-center text-sm text-[#e5484d]">
+                {dailyError instanceof Error ? dailyError.message : '加载今日推荐失败'}
+              </div>
+            ) : (
+              renderTrackTable(dailyData?.tracks ?? [], `每日推荐 · ${dailyData?.dateKey || ''}`, {
+                showRank: true,
+                showReason: true,
+              })
+            )}
+          </div>
+        )}
+
+        {/* 视图 1.3：精选歌单发现页 */}
+        {view === 'discover' && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <h1 className="text-2xl font-medium tracking-[-0.02em] text-[#ededf0]">精选歌单</h1>
+                <p className="mt-1 text-[13px] text-[#9b9fa8]">
+                  聚合网易云与 QQ 音乐精品歌单，按语种、流派与使用场景随心逛歌
+                </p>
+              </div>
+              <span className="font-mono text-xs tabular-nums text-[#6c707a]">
+                {activeDiscoverCat} · {discoverData?.items?.length ?? 0} 张歌单
+              </span>
+            </div>
+
+            {/* 分类胶囊栏 */}
+            <div className="flex flex-wrap gap-1.5">
+              {(discoverData?.categories ?? ['全部精选', '华语', '欧美', '粤语', '日语', '夜晚', '学习', '摇滚', '民谣', '怀旧']).map(
+                cat => {
+                  const active = activeDiscoverCat === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => openDiscoverCat(cat)}
+                      className={`h-8 rounded-lg px-3 text-xs font-medium transition-colors ${
+                        active
+                          ? 'bg-[#ededf0] text-[#0b0c10]'
+                          : 'border border-white/8 bg-[#13151c] text-[#9b9fa8] hover:border-white/16 hover:text-[#ededf0]'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  );
+                },
+              )}
+            </div>
+
+            {discoverLoading ? (
+              <div className="flex items-center justify-center gap-2 py-20 text-sm text-[#6c707a]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>正在加载「{activeDiscoverCat}」精选歌单…</span>
+              </div>
+            ) : discoverError ? (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-white/8 bg-[#171a22] py-16 text-center">
+                <div className="text-sm text-[#e5484d]">
+                  {discoverError instanceof Error ? discoverError.message : '加载精选歌单失败'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refetchDiscover()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1f232e] px-3 text-xs font-medium text-[#ededf0]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>重试</span>
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+                {(discoverData?.items ?? []).map(pl => {
+                  const playText = formatPlayCount(pl.playCount);
+                  return (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onClick={() => openDiscoverPlaylist(pl.id)}
+                      className="group flex flex-col gap-2.5 rounded-xl border border-white/8 bg-[#171a22] p-3 text-left transition-colors hover:border-white/16 hover:bg-[#1f232e]"
+                    >
+                      <div className="relative aspect-square w-full overflow-hidden rounded-lg">
+                        <MusicCover src={pl.cover} alt={pl.name} className="h-full w-full rounded-lg" />
+                        {playText && (
+                          <span className="absolute right-1.5 top-1.5 rounded bg-[#0b0c10]/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#ededf0] backdrop-blur-sm">
+                            {playText}
+                          </span>
+                        )}
+                        <span className="absolute bottom-2 right-2 grid h-8 w-8 translate-y-1 place-items-center rounded-lg border border-white/14 bg-[#0b0c10]/85 text-[#ededf0] opacity-0 transition-[opacity,transform] duration-150 group-hover:translate-y-0 group-hover:opacity-100">
+                          <Play className="ml-0.5 h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
+                        </span>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="line-clamp-2 text-[13px] font-medium leading-snug text-[#ededf0]">
+                          {pl.name}
+                        </div>
+                        <div className="mt-1 truncate text-[11px] text-[#6c707a]">
+                          {pl.creator}
+                          {pl.trackCount ? ` · ${pl.trackCount} 首` : ''}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 视图 1.4：精选歌单详情页 */}
+        {view === 'discoverPlaylist' && (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={handleGoBack}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#9b9fa8] transition-colors hover:bg-white/6 hover:text-[#ededf0]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>返回精选歌单</span>
+              </button>
+              {discoverDetail && (
+                <span className="font-mono text-[11px] text-[#6c707a]">
+                  {discoverDetail.creator}
+                </span>
+              )}
+            </div>
+
+            {discoverDetailLoading ? (
+              <div className="flex items-center justify-center gap-2 py-24 text-sm text-[#6c707a]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>正在拉取完整歌单曲目…</span>
+              </div>
+            ) : discoverDetailError ? (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-white/8 bg-[#171a22] py-16 text-center">
+                <div className="text-sm text-[#e5484d]">
+                  {discoverDetailError instanceof Error ? discoverDetailError.message : '加载歌单失败'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refetchDiscoverDetail()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1f232e] px-3 text-xs font-medium text-[#ededf0]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>重试</span>
+                </button>
+              </div>
+            ) : discoverDetail ? (
+              <>
+                <div className="flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
+                  <MusicCover
+                    src={discoverDetail.cover}
+                    alt={discoverDetail.name}
+                    className="h-28 w-28 rounded-xl sm:h-32 sm:w-32"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[#6c707a]">
+                      <span>{discoverDetail.platform === 'tx' ? 'QQ 音乐精选' : '网易云精选'}</span>
+                      <span>·</span>
+                      <span className="tabular-nums">{discoverDetail.tracks.length} 首曲目</span>
+                    </div>
+                    <h1 className="mt-1 text-2xl font-medium tracking-[-0.02em] text-[#ededf0]">
+                      {discoverDetail.name}
+                    </h1>
+                    {discoverDetail.description && (
+                      <p className="mt-1.5 line-clamp-2 whitespace-pre-line text-[13px] text-[#9b9fa8]">
+                        {discoverDetail.description}
+                      </p>
+                    )}
+                    <div className="mt-4 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={discoverDetail.tracks.length === 0}
+                        onClick={() =>
+                          playQueue(discoverDetail.tracks, 0, `精选 · ${discoverDetail.name}`)
+                        }
+                        className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#ededf0] px-4 text-[13px] font-medium text-[#0b0c10] disabled:opacity-50"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
+                        <span>播放全部</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={discoverDetail.tracks.length === 0}
+                        onClick={() => {
+                          const idx = Math.floor(Math.random() * discoverDetail.tracks.length);
+                          playQueue(discoverDetail.tracks, idx, `精选 · ${discoverDetail.name}`);
+                        }}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1f232e] px-3.5 text-[13px] font-medium text-[#ededf0] hover:bg-[#262b38] disabled:opacity-50"
+                      >
+                        <Shuffle className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        <span>随机播放</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saveExternalPlaylistMutation.isPending}
+                        onClick={() =>
+                          saveExternalPlaylistMutation.mutate({
+                            name: discoverDetail.name,
+                            cover: discoverDetail.cover,
+                            origin: discoverDetail.creator,
+                            description: discoverDetail.description,
+                            tracks: discoverDetail.tracks,
+                          })
+                        }
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#13151c] px-3.5 text-[13px] font-medium text-[#9b9fa8] hover:border-white/20 hover:text-[#ededf0] disabled:opacity-50"
+                      >
+                        {saveExternalPlaylistMutation.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <BookmarkPlus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        )}
+                        <span>收藏到我的歌单</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {renderTrackTable(discoverDetail.tracks, `精选 · ${discoverDetail.name}`)}
+              </>
+            ) : null}
+          </div>
+        )}
+
+        {/* 视图 1.5：AI 心情电台 */}
+        {view === 'aiRadio' && (
+          <MusicAiRadioView
+            onOpenArtist={handleOpenArtist}
+            onOpenAlbum={handleOpenAlbum}
+            onToast={showToast}
+            onPlaylistSaved={openPlaylist}
+          />
+        )}
+
         {/* 视图 2：榜单 */}
         {view === 'charts' && (
           <div className="space-y-5">
@@ -865,7 +1919,7 @@ export function MusicPage() {
                   <button
                     key={c.id}
                     type="button"
-                    onClick={() => setActiveChartId(c.id)}
+                    onClick={() => openChart(c.id)}
                     className={`flex shrink-0 items-center gap-2.5 rounded-lg p-2.5 text-left transition-colors lg:w-full ${
                       c.id === activeChartId
                         ? 'bg-[#1f232e] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
@@ -1389,24 +2443,50 @@ export function MusicPage() {
                   搜索「{submittedSearch}」
                 </h1>
                 <p className="mt-1 text-[13px] text-[#9b9fa8]">
-                  {searchData ? `共找到 ${searchData.tracks.length} 首曲目` : '正在检索曲库…'}
+                  {searchData
+                    ? searchType === 'all'
+                      ? `找到 ${searchData.tracks.length} 首单曲 · ${searchData.artists.length} 位歌手 · ${searchData.albums.length} 张专辑`
+                      : searchType === 'song'
+                        ? `共找到 ${searchData.tracks.length} 首单曲`
+                        : searchType === 'artist'
+                          ? `共找到 ${searchData.artists.length} 位歌手`
+                          : `共找到 ${searchData.albums.length} 张专辑`
+                    : '正在检索曲库…'}
                 </p>
               </div>
-              <div className="inline-flex gap-1 rounded-[10px] border border-white/8 bg-[#13151c] p-1">
-                {SEARCH_PLATFORMS.map(p => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => setSearchPlatform(p.id)}
-                    className={`h-7 rounded-md px-3 text-xs font-medium ${
-                      searchPlatform === p.id
-                        ? 'bg-[#1f232e] text-[#ededf0]'
-                        : 'text-[#9b9fa8] hover:text-[#ededf0]'
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex gap-1 rounded-[10px] border border-white/8 bg-[#13151c] p-1">
+                  {SEARCH_TYPES.map(t => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => openSearch(submittedSearch, t.id, searchPlatform)}
+                      className={`h-7 rounded-md px-3 text-xs font-medium transition-colors ${
+                        searchType === t.id
+                          ? 'bg-[#1f232e] text-[#ededf0]'
+                          : 'text-[#9b9fa8] hover:text-[#ededf0]'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="inline-flex gap-1 rounded-[10px] border border-white/8 bg-[#13151c] p-1">
+                  {SEARCH_PLATFORMS.map(p => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => openSearch(submittedSearch, searchType, p.id)}
+                      className={`h-7 rounded-md px-3 text-xs font-medium transition-colors ${
+                        searchPlatform === p.id
+                          ? 'bg-[#1f232e] text-[#ededf0]'
+                          : 'text-[#9b9fa8] hover:text-[#ededf0]'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -1419,9 +2499,368 @@ export function MusicPage() {
               <div className="rounded-xl border border-white/8 bg-[#171a22] py-14 text-center text-sm text-[#e5484d]">
                 {searchError instanceof Error ? searchError.message : '搜索失败'}
               </div>
-            ) : (
+            ) : searchType === 'artist' ? (
+              renderArtistCards(searchData?.artists ?? [], false)
+            ) : searchType === 'album' ? (
+              renderAlbumCards(searchData?.albums ?? [], true)
+            ) : searchType === 'song' ? (
               renderTrackTable(searchData?.tracks ?? [], `搜索 · ${submittedSearch}`)
+            ) : (
+              <div className="space-y-8">
+                {(searchData?.artists?.length ?? 0) > 0 && (
+                  <section>
+                    <div className="mb-3 flex items-baseline justify-between">
+                      <h2 className="text-base font-medium text-[#ededf0]">歌手</h2>
+                      <button
+                        type="button"
+                        onClick={() => openSearch(submittedSearch, 'artist', searchPlatform)}
+                        className="inline-flex items-center gap-1 text-xs text-[#6c707a] hover:text-[#ededf0]"
+                      >
+                        <span>更多歌手</span>
+                        <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      </button>
+                    </div>
+                    {renderArtistCards((searchData?.artists ?? []).slice(0, 4), true)}
+                  </section>
+                )}
+
+                {(searchData?.albums?.length ?? 0) > 0 && (
+                  <section>
+                    <div className="mb-3 flex items-baseline justify-between">
+                      <h2 className="text-base font-medium text-[#ededf0]">专辑</h2>
+                      <button
+                        type="button"
+                        onClick={() => openSearch(submittedSearch, 'album', searchPlatform)}
+                        className="inline-flex items-center gap-1 text-xs text-[#6c707a] hover:text-[#ededf0]"
+                      >
+                        <span>更多专辑</span>
+                        <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      </button>
+                    </div>
+                    {renderAlbumCards((searchData?.albums ?? []).slice(0, 5), true)}
+                  </section>
+                )}
+
+                <section>
+                  <div className="mb-3 flex items-baseline justify-between">
+                    <h2 className="text-base font-medium text-[#ededf0]">单曲</h2>
+                    {(searchData?.tracks?.length ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openSearch(submittedSearch, 'song', searchPlatform)}
+                        className="inline-flex items-center gap-1 text-xs text-[#6c707a] hover:text-[#ededf0]"
+                      >
+                        <span>只看单曲</span>
+                        <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      </button>
+                    )}
+                  </div>
+                  {renderTrackTable(searchData?.tracks ?? [], `搜索 · ${submittedSearch}`)}
+                </section>
+              </div>
             )}
+          </div>
+        )}
+
+        {/* 视图 8：歌手详情页 */}
+        {view === 'artist' && (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={handleGoBack}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#9b9fa8] transition-colors hover:bg-white/6 hover:text-[#ededf0]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>返回</span>
+              </button>
+              {artistDetail && (
+                <span className="font-mono text-[11px] text-[#6c707a]">
+                  曲库来源 · {platformLabel(artistDetail.platform)}
+                </span>
+              )}
+            </div>
+
+            {artistLoading ? (
+              <div className="flex items-center justify-center gap-2 py-24 text-sm text-[#6c707a]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>
+                  正在加载歌手{artistParamName ? `「${artistParamName}」` : ''}…
+                </span>
+              </div>
+            ) : artistError ? (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-white/8 bg-[#171a22] px-6 py-16 text-center">
+                <div className="text-sm text-[#e5484d]">
+                  {artistError instanceof Error ? artistError.message : '加载歌手详情失败'}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void refetchArtist()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1f232e] px-3 text-xs font-medium text-[#ededf0] hover:bg-[#262b38]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>重试</span>
+                  </button>
+                  {artistParamName && (
+                    <button
+                      type="button"
+                      onClick={() => openSearch(artistParamName, 'all', 'all')}
+                      className="inline-flex h-8 items-center rounded-lg px-3 text-xs font-medium text-[#9b9fa8] hover:bg-white/6 hover:text-[#ededf0]"
+                    >
+                      搜索「{artistParamName}」
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : artistDetail ? (
+              <>
+                <div className="flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
+                  <MusicCover
+                    src={artistDetail.avatar}
+                    alt={artistDetail.name}
+                    fallbackIcon="artist"
+                    className="h-28 w-28 rounded-full sm:h-32 sm:w-32"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[#6c707a]">
+                      <span>歌手</span>
+                      {artistDetail.songCount ? (
+                        <>
+                          <span>·</span>
+                          <span className="tabular-nums">{artistDetail.songCount} 首歌曲</span>
+                        </>
+                      ) : null}
+                      {artistDetail.albumCount ? (
+                        <>
+                          <span>·</span>
+                          <span className="tabular-nums">{artistDetail.albumCount} 张专辑</span>
+                        </>
+                      ) : null}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-baseline gap-2.5">
+                      <h1 className="text-2xl font-medium tracking-[-0.02em] text-[#ededf0]">
+                        {artistDetail.name}
+                      </h1>
+                      {artistDetail.alias && (
+                        <span className="text-xs text-[#9b9fa8]">{artistDetail.alias}</span>
+                      )}
+                    </div>
+                    {artistDetail.bio && (
+                      <div className="mt-2">
+                        <p
+                          className={`whitespace-pre-line text-[13px] leading-relaxed text-[#9b9fa8] ${
+                            bioExpanded ? '' : 'line-clamp-2'
+                          }`}
+                        >
+                          {artistDetail.bio}
+                        </p>
+                        {artistDetail.bio.length > 85 && (
+                          <button
+                            type="button"
+                            onClick={() => setBioExpanded(prev => !prev)}
+                            className="mt-1 text-xs font-medium text-[#d9a441] hover:underline"
+                          >
+                            {bioExpanded ? '收起简介' : '展开简介'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    <div className="mt-4 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={artistDetail.hotTracks.length === 0}
+                        onClick={() =>
+                          playQueue(artistDetail.hotTracks, 0, `歌手 · ${artistDetail.name}`)
+                        }
+                        className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#ededf0] px-4 text-[13px] font-medium text-[#0b0c10] disabled:opacity-50"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
+                        <span>播放热门歌曲</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={artistDetail.hotTracks.length === 0}
+                        onClick={() => {
+                          const rand = Math.floor(Math.random() * artistDetail.hotTracks.length);
+                          playQueue(artistDetail.hotTracks, rand, `歌手 · ${artistDetail.name}`);
+                        }}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1f232e] px-3.5 text-[13px] font-medium text-[#ededf0] hover:bg-[#262b38] disabled:opacity-50"
+                      >
+                        <Shuffle className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        <span>随机播放</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-3">
+                  <div className="inline-flex gap-1 rounded-[10px] border border-white/8 bg-[#13151c] p-1">
+                    <button
+                      type="button"
+                      onClick={() => setArtistTab('songs')}
+                      className={`h-7 rounded-md px-3.5 text-xs font-medium transition-colors ${
+                        artistTab === 'songs'
+                          ? 'bg-[#1f232e] text-[#ededf0]'
+                          : 'text-[#9b9fa8] hover:text-[#ededf0]'
+                      }`}
+                    >
+                      热门歌曲 ({artistDetail.hotTracks.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setArtistTab('albums')}
+                      className={`h-7 rounded-md px-3.5 text-xs font-medium transition-colors ${
+                        artistTab === 'albums'
+                          ? 'bg-[#1f232e] text-[#ededf0]'
+                          : 'text-[#9b9fa8] hover:text-[#ededf0]'
+                      }`}
+                    >
+                      专辑 ({artistDetail.albums.length})
+                    </button>
+                  </div>
+                </div>
+
+                {artistTab === 'songs'
+                  ? renderTrackTable(artistDetail.hotTracks, `歌手 · ${artistDetail.name}`, {
+                      showRank: true,
+                    })
+                  : renderAlbumCards(artistDetail.albums, false)}
+              </>
+            ) : null}
+          </div>
+        )}
+
+        {/* 视图 9：专辑详情页 */}
+        {view === 'album' && (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={handleGoBack}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#9b9fa8] transition-colors hover:bg-white/6 hover:text-[#ededf0]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>返回</span>
+              </button>
+              {albumDetail && (
+                <span className="font-mono text-[11px] text-[#6c707a]">
+                  曲库来源 · {platformLabel(albumDetail.platform)}
+                </span>
+              )}
+            </div>
+
+            {albumLoading ? (
+              <div className="flex items-center justify-center gap-2 py-24 text-sm text-[#6c707a]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>
+                  正在加载专辑{albumParamTitle ? `《${albumParamTitle}》` : ''}…
+                </span>
+              </div>
+            ) : albumError ? (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-white/8 bg-[#171a22] px-6 py-16 text-center">
+                <div className="text-sm text-[#e5484d]">
+                  {albumError instanceof Error ? albumError.message : '加载专辑详情失败'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refetchAlbum()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1f232e] px-3 text-xs font-medium text-[#ededf0] hover:bg-[#262b38]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>重试</span>
+                </button>
+              </div>
+            ) : albumDetail ? (
+              <>
+                <div className="flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
+                  <MusicCover
+                    src={albumDetail.cover}
+                    alt={albumDetail.title}
+                    className="h-28 w-28 rounded-xl sm:h-32 sm:w-32"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[#6c707a]">
+                      <span>{albumDetail.albumType || '专辑'}</span>
+                      {albumDetail.publishDate && (
+                        <>
+                          <span>·</span>
+                          <span>{albumDetail.publishDate}</span>
+                        </>
+                      )}
+                      {albumDetail.company && (
+                        <>
+                          <span>·</span>
+                          <span>{albumDetail.company}</span>
+                        </>
+                      )}
+                      <span>·</span>
+                      <span className="tabular-nums">{albumDetail.tracks.length} 首曲目</span>
+                    </div>
+                    <h1 className="mt-1 text-2xl font-medium tracking-[-0.02em] text-[#ededf0]">
+                      {albumDetail.title}
+                    </h1>
+                    {albumDetail.artist && (
+                      <div className="mt-1.5 text-[13px] text-[#9b9fa8]">
+                        <span className="mr-1.5 text-[#6c707a]">歌手</span>
+                        <MusicArtistLinks
+                          artist={albumDetail.artist}
+                          artists={albumDetail.artists}
+                          platform={albumDetail.platform}
+                          onArtistClick={handleOpenArtist}
+                        />
+                      </div>
+                    )}
+                    {albumDetail.description && (
+                      <div className="mt-2">
+                        <p
+                          className={`whitespace-pre-line text-[13px] leading-relaxed text-[#9b9fa8] ${
+                            albumDescExpanded ? '' : 'line-clamp-2'
+                          }`}
+                        >
+                          {albumDetail.description}
+                        </p>
+                        {albumDetail.description.length > 85 && (
+                          <button
+                            type="button"
+                            onClick={() => setAlbumDescExpanded(prev => !prev)}
+                            className="mt-1 text-xs font-medium text-[#d9a441] hover:underline"
+                          >
+                            {albumDescExpanded ? '收起介绍' : '展开介绍'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    <div className="mt-4 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={albumDetail.tracks.length === 0}
+                        onClick={() =>
+                          playQueue(albumDetail.tracks, 0, `专辑 · ${albumDetail.title}`)
+                        }
+                        className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#ededf0] px-4 text-[13px] font-medium text-[#0b0c10] disabled:opacity-50"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
+                        <span>播放全部</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={albumDetail.tracks.length === 0}
+                        onClick={() => {
+                          const rand = Math.floor(Math.random() * albumDetail.tracks.length);
+                          playQueue(albumDetail.tracks, rand, `专辑 · ${albumDetail.title}`);
+                        }}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1f232e] px-3.5 text-[13px] font-medium text-[#ededf0] hover:bg-[#262b38] disabled:opacity-50"
+                      >
+                        <Shuffle className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        <span>随机播放</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {renderTrackTable(albumDetail.tracks, `专辑 · ${albumDetail.title}`)}
+              </>
+            ) : null}
           </div>
         )}
       </div>
