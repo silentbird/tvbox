@@ -1,119 +1,81 @@
 import type { NavigateFunction, NavigateOptions, To } from 'react-router-dom';
 
-/**
- * 原生 View Transitions 共享元素转场工具（#4 海报飞入详情页）：
- * - 在支持 document.startViewTransition() 的现代浏览器中，给被点击的海报容器临时挂载
- *   view-transition-name: cb-poster，让海报直接从网格位置丝滑飞到详情页左侧海报槽；
- * - 返回时自动匹配同一张海报飞回原位；
- * - 旧版浏览器或开启 prefers-reduced-motion 时零开销退回普通 navigate()。
- */
+// React Router 的 navigate() 可能在懒加载页面提交之前返回。等目标 DOM 就位再拍第二帧。
+let committed: ((card: HTMLElement | null) => void) | undefined;
+let origin: { key: string; poster: string; rows: Map<string, number>; top: number } | undefined;
 
-let activePosterKey: string | null = null;
-let activePosterTimer: number | null = null;
-
-export function getActivePosterTransitionKey(): string | null {
-  return activePosterKey;
-}
-
-export function setActivePosterTransitionKey(key: string | null): void {
-  activePosterKey = key;
-  if (activePosterTimer !== null) {
-    window.clearTimeout(activePosterTimer);
-    activePosterTimer = null;
+export function onRouteCommit(key: string) {
+  let card: HTMLElement | null = null;
+  if (origin?.key === key) {
+    card = document.querySelector<HTMLElement>(`[data-poster-key="${CSS.escape(origin.poster)}"]`);
+    for (const row of document.querySelectorAll<HTMLElement>('[data-tv-row]')) {
+      const left = origin.rows.get(row.dataset.tvRow ?? '');
+      if (left !== undefined) row.scrollLeft = left;
+    }
+    if (card) window.scrollTo(0, Math.max(0, window.scrollY + card.getBoundingClientRect().top - origin.top));
+    origin = undefined;
   }
-  if (key) {
-    // 防止异常中断后残留 view-transition-name 影响后续其他跳转
-    activePosterTimer = window.setTimeout(() => {
-      activePosterKey = null;
-      activePosterTimer = null;
-    }, 1500);
+  committed?.(card);
+}
+
+function transition(move: () => void, poster?: HTMLElement | null) {
+  // 在浏览器异步截图前就锁定本次跳转，避免连点写入两条相同的历史记录。
+  if (committed) return;
+  if (poster?.dataset.posterKey) {
+    const rows = new Map<string, number>();
+    for (const row of document.querySelectorAll<HTMLElement>('[data-tv-row]')) {
+      if (row.dataset.tvRow && row.scrollLeft) rows.set(row.dataset.tvRow, row.scrollLeft);
+    }
+    origin = {
+      key: window.history.state?.key ?? 'default',
+      poster: poster.dataset.posterKey,
+      rows,
+      top: poster.getBoundingClientRect().top,
+    };
   }
+  const animate = typeof document.startViewTransition === 'function' &&
+    !window.matchMedia('(prefers-reduced-motion: reduce)').matches &&
+    !document.documentElement.hasAttribute('data-cinebox-tv');
+  let target: HTMLElement | null = null;
+  const ready = new Promise<void>(resolve => {
+    const timer = window.setTimeout(() => committed?.(null), 500);
+    committed = card => {
+      window.clearTimeout(timer);
+      committed = undefined;
+      if (animate && card) {
+        target = card;
+        card.style.viewTransitionName = 'cb-poster';
+      }
+      resolve();
+    };
+  });
+  if (!animate) {
+    move();
+    return;
+  }
+  if (poster) poster.style.viewTransitionName = 'cb-poster';
+  const animation = document.startViewTransition(() => {
+    if (poster) poster.style.viewTransitionName = '';
+    move();
+    return ready;
+  });
+  void animation.finished.finally(() => {
+    if (target) target.style.viewTransitionName = '';
+  });
 }
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
-}
-
-type DocWithVT = Document & {
-  startViewTransition?: (cb: () => void | Promise<void>) => {
-    finished: Promise<void>;
-    ready: Promise<void>;
-  };
-};
 
 export function navigateWithPosterTransition(
   navigate: NavigateFunction,
   to: To,
-  options?: NavigateOptions,
-  posterKey?: string,
-  triggerPosterEl?: HTMLElement | null,
-): void {
-  const doc = typeof document !== 'undefined' ? (document as DocWithVT) : null;
-  if (!doc?.startViewTransition || prefersReducedMotion()) {
-    navigate(to, options);
-    return;
-  }
-
-  if (posterKey) {
-    setActivePosterTransitionKey(posterKey);
-  }
-  if (triggerPosterEl) {
-    triggerPosterEl.style.viewTransitionName = 'cb-poster';
-  }
-
-  try {
-    const tr = doc.startViewTransition(() => {
-      if (triggerPosterEl) {
-        triggerPosterEl.style.viewTransitionName = '';
-      }
-      navigate(to, options);
-    });
-    void tr.finished.finally(() => {
-      if (triggerPosterEl) {
-        triggerPosterEl.style.viewTransitionName = '';
-      }
-      setActivePosterTransitionKey(null);
-    });
-  } catch {
-    if (triggerPosterEl) {
-      triggerPosterEl.style.viewTransitionName = '';
-    }
-    setActivePosterTransitionKey(null);
-    navigate(to, options);
-  }
+  options: NavigateOptions,
+  poster: HTMLElement | null,
+) {
+  transition(() => navigate(to, options), poster);
 }
 
-export function navigateBackWithPosterTransition(
-  navigate: NavigateFunction,
-  fallbackTo: To,
-  posterKey?: string,
-): void {
-  const doc = typeof document !== 'undefined' ? (document as DocWithVT) : null;
-  const canGoBack = typeof window !== 'undefined' && window.history.length > 1;
-  const doNav = () => {
-    if (canGoBack) navigate(-1);
-    else navigate(fallbackTo);
-  };
-  if (!doc?.startViewTransition || prefersReducedMotion()) {
-    doNav();
-    return;
-  }
-  if (posterKey) {
-    setActivePosterTransitionKey(posterKey);
-  }
-  try {
-    const tr = doc.startViewTransition(() => {
-      doNav();
-    });
-    void tr.finished.finally(() => {
-      setActivePosterTransitionKey(null);
-    });
-  } catch {
-    setActivePosterTransitionKey(null);
-    doNav();
-  }
+export function navigateBackWithPosterTransition(navigate: NavigateFunction, fallbackTo: To) {
+  transition(() => {
+    if (window.history.state?.idx > 0) navigate(-1);
+    else navigate(fallbackTo, { replace: true });
+  });
 }

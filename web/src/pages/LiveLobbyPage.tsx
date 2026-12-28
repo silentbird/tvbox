@@ -1,17 +1,19 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Bookmark,
+  Ellipsis,
   Link2,
   Loader2,
-  Plus,
   RefreshCw,
   Search,
-  Trash2,
   X,
 } from 'lucide-react';
 import { LiveFavoritesPanel } from '../components/live/LiveFavoritesPanel';
+import { isPreview } from '../lib/preview';
+import { currentAccount } from '../lib/accountSession';
+import { LiveSpotlight } from '../components/live/LiveSpotlight';
 import { LiveShell } from '../components/live/LiveShell';
 import { proxyImageUrl } from '../lib/api';
 import { liveApi } from '../lib/liveApi';
@@ -20,7 +22,7 @@ import {
   prefetchLiveWatchRoom,
   scheduleHoverIntent,
 } from '../lib/routePrefetch';
-import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
+import { readSwrCache, wrapSwrQuery, writeSwrCache } from '../lib/swrCache';
 import {
   addRoomToMultiSlots,
   assignDualSlot,
@@ -47,11 +49,26 @@ export function LiveLobbyPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  const [platform, setPlatform] = useState<WebLivePlatform | 'all'>('all');
-  const [category, setCategory] = useState('all');
-  const [page, setPage] = useState(1);
+  const [url, setUrl] = useSearchParams();
+  const [local, setLocal] = useState(() => new URLSearchParams());
+  const filters = isPreview ? url : local;
+  const platform = PLATFORM_TABS.find(tab => tab.id === filters.get('platform'))?.id ?? 'all';
+  const category = filters.get('category') || 'all';
+  const page = Math.max(1, Number.parseInt(filters.get('page') || '1', 10) || 1);
+  const searchKeyword = filters.get('q') || '';
   const [searchDraft, setSearchDraft] = useState('');
-  const [searchKeyword, setSearchKeyword] = useState('');
+  const [panel, setPanel] = useState<'direct' | 'saved' | null>(null);
+  const [actionRoom, setActionRoom] = useState('');
+
+  const changeFeed = (key: 'platform' | 'category' | 'q' | 'page', value: string) => {
+    const next = new URLSearchParams(filters);
+    if (key !== 'page') next.delete('page');
+    if (!value || (key === 'page' && value === '1')) next.delete(key);
+    else next.set(key, value);
+    setActionRoom('');
+    if (isPreview) setUrl(next);
+    else setLocal(next);
+  };
   const [directInput, setDirectInput] = useState('');
   const [directError, setDirectError] = useState('');
   const [toast, setToast] = useState<string | null>(null);
@@ -82,7 +99,7 @@ export function LiveLobbyPage() {
   const {
     data: favData,
     isFetching: favRefreshing,
-    refetch: refetchFavs,
+    isError: favError,
   } = useQuery({
     queryKey: ['live', 'favorites', 'status'],
     queryFn: wrapSwrQuery('live:favorites:status', () => liveApi.getFavorites(true, false)),
@@ -91,9 +108,10 @@ export function LiveLobbyPage() {
     initialDataUpdatedAt: cachedLiveFavs?.savedAt,
   });
 
-  const { data: dualPresetsData } = useQuery({
+  const { data: dualPresetsData, isError: presetsError, refetch: retryPresets } = useQuery({
     queryKey: ['live', 'presets', 'dual'],
     queryFn: liveApi.getDualPresets,
+    enabled: !isPreview || panel === 'saved',
     staleTime: 30_000,
   });
 
@@ -134,6 +152,16 @@ export function LiveLobbyPage() {
     for (const f of favData?.items ?? []) s.add(f.id);
     return s;
   }, [favData?.items]);
+
+  const refreshFavorites = useMutation({
+    mutationFn: () => liveApi.getFavorites(true, true),
+    onSuccess: data => {
+      queryClient.setQueryData(['live', 'favorites', 'status'], data);
+      writeSwrCache('live:favorites:status', data);
+      showToast('已刷新收藏主播开播状态');
+    },
+    onError: () => showToast('收藏主播状态刷新失败，请重试'),
+  });
 
   const removeFavoriteMut = useMutation({
     mutationFn: (fav: LiveFavoriteItem) => liveApi.removeFavorite(fav.id).then(() => fav.anchorName),
@@ -180,7 +208,8 @@ export function LiveLobbyPage() {
     setDirectError('');
     try {
       const parsed = await liveApi.parseInput(raw);
-      navigate(`/live/watch/${parsed.platform}/${encodeURIComponent(parsed.roomId)}`);
+      setPanel(null);
+      navigate(`/live/watch/${parsed.platform}/${encodeURIComponent(parsed.roomId)}`, { state: { fromLobby: true } });
     } catch (err) {
       setDirectError(err instanceof Error ? err.message : '无法解析该链接');
     }
@@ -188,12 +217,12 @@ export function LiveLobbyPage() {
 
   const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
-    setPage(1);
-    setSearchKeyword(searchDraft.trim());
+    changeFeed('q', searchDraft.trim());
   };
 
   const handleAddToMulti = (room: { platform: LiveFavoriteItem['platform']; roomId: string; anchorName: string; avatar?: string; title?: string }) => {
     addRoomToMultiSlots(room);
+    setActionRoom('');
     showToast(`已将 ${room.anchorName} 加入多屏列表`);
   };
 
@@ -207,16 +236,41 @@ export function LiveLobbyPage() {
   };
 
   const openFavorite = (fav: LiveFavoriteItem) => {
-    navigate(`/live/watch/${fav.platform}/${encodeURIComponent(fav.roomId)}`);
+    navigate(`/live/watch/${fav.platform}/${encodeURIComponent(fav.roomId)}`, { state: { fromLobby: true } });
   };
 
   const categories = catData?.categories ?? [{ id: 'all', label: '热门' }];
   const items = feedData?.items ?? [];
   const platformErrors = Object.entries(feedData?.errors ?? {});
+  const spotlightRooms = useMemo(() => {
+    if (!isPreview) return [];
+    const favorites: LiveRoomCard[] = [];
+    for (const fav of favData?.items ?? []) {
+      const status = favData?.statuses?.[fav.id];
+      if (!status?.isLive || !status.cover || fav.platform === 'iptv' || fav.platform === 'direct') continue;
+      favorites.push({ ...status, platform: fav.platform, roomId: fav.roomId, category: '收藏主播' });
+    }
+    const feed = feedData?.items ?? [];
+    return favorites.length > 0
+      ? [...favorites, ...feed.filter(room => !favSet.has(`${room.platform}:${room.roomId}`))]
+      : feed;
+  }, [feedData, favData, favSet]);
 
   return (
     <LiveShell
-      rightSlot={
+      rightSlot={isPreview ? (
+        <div className="pv-lobby-tools">
+          <button type="button" aria-expanded={panel === 'direct'}
+            onClick={() => setPanel(panel === 'direct' ? null : 'direct')}>
+            <Link2 size={16} />链接直达
+          </button>
+          <button type="button" aria-controls="live-saved" aria-expanded={panel === 'saved'}
+            onClick={() => setPanel(panel === 'saved' ? null : 'saved')}>
+            <Bookmark size={16} fill={panel === 'saved' ? 'currentColor' : 'none'} />我的收藏
+            {favSet.size > 0 && <span>{favSet.size}</span>}
+          </button>
+        </div>
+      ) : (
         <form onSubmit={handleSearchSubmit} className="relative hidden w-60 sm:block">
           <Search
             className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500"
@@ -235,8 +289,7 @@ export function LiveLobbyPage() {
               aria-label="清空搜索"
               onClick={() => {
                 setSearchDraft('');
-                setSearchKeyword('');
-                setPage(1);
+                changeFeed('q', '');
               }}
               className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
             >
@@ -244,11 +297,11 @@ export function LiveLobbyPage() {
             </button>
           )}
         </form>
-      }
+      )}
     >
-      <div className="flex flex-col gap-5 sm:gap-6">
+      <div className="pv-lobby flex flex-col gap-5 sm:gap-6">
         {/* 移动端搜索框置顶，避免被收藏主播挤出首屏 */}
-        <form onSubmit={handleSearchSubmit} className="flex gap-2 sm:hidden">
+        <form hidden={isPreview} onSubmit={handleSearchSubmit} className="flex gap-2 sm:hidden">
           <div className="relative flex-1">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
@@ -273,19 +326,22 @@ export function LiveLobbyPage() {
 
         {/* 顶部直达输入条 */}
         <form
+          hidden={isPreview && panel !== 'direct'}
           onSubmit={handleDirectSubmit}
-          className="flex flex-col gap-2 rounded-xl border border-white/[0.08] bg-[#12141a] p-2 sm:flex-row sm:items-center"
+          className="pv-live-direct flex flex-col gap-2 rounded-xl border border-white/[0.08] bg-[#12141a] p-2 sm:flex-row sm:items-center"
         >
           <div className="flex flex-1 items-center gap-2 px-2">
             <Link2 className="h-4 w-4 shrink-0 text-zinc-500" strokeWidth={1.5} />
             <input
               type="text"
+              enterKeyHint="go"
               value={directInput}
               onChange={e => {
                 setDirectInput(e.target.value);
                 if (directError) setDirectError('');
               }}
-              placeholder="粘贴 B 站房间号，或抖音 / 虎牙 / 斗鱼 / B 站直播间链接（支持抖音分享短链）直达播放"
+              aria-label="输入直播链接或 B 站房间号"
+              placeholder={isPreview ? '粘贴直播链接或 B 站房间号' : '粘贴 B 站房间号，或抖音 / 虎牙 / 斗鱼 / B 站直播间链接（支持抖音分享短链）直达播放'}
               className="h-9 w-full bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none sm:h-8"
             />
           </div>
@@ -300,18 +356,19 @@ export function LiveLobbyPage() {
           </div>
         </form>
 
-        {/* 收藏主播 + 双房组合预设（顶部对齐，消除底部空洞） */}
-        <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[1.65fr_1fr]">
+        {/* 收藏主播和双房组合共用同一块浏览区。 */}
+        <div hidden={isPreview && panel !== 'saved'} id="live-saved" className="pv-live-saved">
           <LiveFavoritesPanel
             mode="lobby"
             favorites={favData?.items ?? []}
             statuses={favData?.statuses}
-            isRefreshing={favRefreshing}
-            onRefresh={async () => {
-              await liveApi.getFavorites(true, true);
-              await refetchFavs();
-              showToast('已刷新收藏主播开播状态');
-            }}
+            isRefreshing={favRefreshing || refreshFavorites.isPending}
+            loadFailed={!favData && favError}
+            onRefresh={() => refreshFavorites.mutate()}
+            presets={dualPresetsData?.items}
+            onRetryPresets={!dualPresetsData && presetsError ? () => void retryPresets() : undefined}
+            onOpenPreset={id => navigate(id ? `/live/studio?preset=${encodeURIComponent(id)}` : '/live/studio')}
+            onRemovePreset={id => removeDualPresetMut.mutate(id)}
             onOpenWatch={openFavorite}
             onAddToMulti={handleAddToMulti}
             onAssignDual={handleAssignDual}
@@ -321,81 +378,22 @@ export function LiveLobbyPage() {
               navigate('/live/multi');
             }}
           />
-
-          {/* 双房组合预设 */}
-          <section className="rounded-xl border border-white/[0.08] bg-[#12141a] p-4">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm font-medium text-zinc-100">双房组合预设</h2>
-                <span className="font-mono text-xs tabular-nums text-zinc-500">
-                  {(dualPresetsData?.items ?? []).length} 组
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => navigate('/live/studio')}
-                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-zinc-400 transition-colors hover:bg-[#191c24] hover:text-zinc-100"
-              >
-                <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
-                <span>新建组合</span>
-              </button>
-            </div>
-
-            {(dualPresetsData?.items ?? []).length === 0 ? (
-              <div className="flex h-16 items-center justify-center rounded-lg border border-dashed border-white/[0.08] text-xs text-zinc-500">
-                在双房合并工作台保存 A/B 组合与对齐偏移后会出现在此
-              </div>
-            ) : (
-              <div className="flex max-h-28 flex-col gap-2 overflow-y-auto">
-                {(dualPresetsData?.items ?? []).map(preset => (
-                  <div
-                    key={preset.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#191c24] px-3 py-2 transition-colors hover:border-white/15 hover:bg-[#212530]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/live/studio?preset=${encodeURIComponent(preset.id)}`)}
-                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                    >
-                      <span className="inline-flex h-5 items-center rounded border border-[#5bb8f5]/30 bg-[#5bb8f5]/15 px-1.5 font-mono text-[10px] font-semibold text-[#5bb8f5]">
-                        A
-                      </span>
-                      <span className="inline-flex h-5 items-center rounded border border-amber-400/30 bg-amber-400/15 px-1.5 font-mono text-[10px] font-semibold text-amber-400">
-                        B
-                      </span>
-                      <span className="truncate text-[13px] font-medium text-zinc-100">
-                        {preset.name}
-                      </span>
-                    </button>
-                    <span className="shrink-0 font-mono text-xs tabular-nums text-zinc-400">
-                      {preset.offset > 0 ? `+${preset.offset.toFixed(1)}s` : `${preset.offset.toFixed(1)}s`}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label={`删除组合 ${preset.name}`}
-                      onClick={() => removeDualPresetMut.mutate(preset.id)}
-                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-zinc-500 hover:bg-white/[0.06] hover:text-red-400"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
         </div>
 
+        {isPreview && !panel && !isSearching && page === 1 && platform === 'all' && category === 'all' && (
+          <LiveSpotlight rooms={spotlightRooms} favorites={favSet}
+            busy={toggleFavoriteMut.isPending} onFavorite={room => toggleFavoriteMut.mutate(room)} />
+        )}
+
         {/* 平台与分区筛选条 */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="pv-live-filters flex flex-wrap items-center justify-between gap-3">
           <div className="no-scrollbar inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-[10px] border border-white/[0.08] bg-[#12141a] p-1">
             {PLATFORM_TABS.map(tab => (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => {
-                  setPlatform(tab.id);
-                  setPage(1);
-                }}
+                aria-pressed={platform === tab.id}
+                onClick={() => changeFeed('platform', tab.id)}
                 className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors sm:h-7 ${
                   platform === tab.id
                     ? 'bg-[#191c24] text-zinc-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
@@ -416,10 +414,8 @@ export function LiveLobbyPage() {
                 <button
                   key={cat.id}
                   type="button"
-                  onClick={() => {
-                    setCategory(cat.id);
-                    setPage(1);
-                  }}
+                  aria-pressed={category === cat.id}
+                  onClick={() => changeFeed('category', cat.id)}
                   className={`h-8 shrink-0 rounded-lg border px-3 text-[13px] transition-colors ${
                     category === cat.id
                       ? 'border-white/15 bg-[#12141a] text-zinc-100'
@@ -437,8 +433,7 @@ export function LiveLobbyPage() {
                 type="button"
                 onClick={() => {
                   setSearchDraft('');
-                  setSearchKeyword('');
-                  setPage(1);
+                  changeFeed('q', '');
                 }}
                 className="rounded-md border border-white/10 bg-[#191c24] px-2 py-1 text-zinc-200 hover:bg-[#212530]"
               >
@@ -460,7 +455,7 @@ export function LiveLobbyPage() {
                     {isNotice ? '：' : ' 加载异常：'}
                     {msg}
                   </span>
-                  {isNotice && (
+                  {isNotice && currentAccount()?.role !== 'member' && (
                     <button
                       type="button"
                       onClick={() => navigate('/settings')}
@@ -489,7 +484,7 @@ export function LiveLobbyPage() {
               <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" strokeWidth={1.75} />
               <span>正在加载直播列表…</span>
             </div>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div className="pv-room-grid grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {Array.from({ length: 8 }).map((_, i) => (
                 <div
                   key={i}
@@ -534,7 +529,7 @@ export function LiveLobbyPage() {
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div className="pv-room-grid grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {items.map(room => {
                 const favId = `${room.platform}:${room.roomId}`;
                 const isFav = favSet.has(favId);
@@ -553,24 +548,28 @@ export function LiveLobbyPage() {
                       )
                     }
                     onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
-                    onPointerDown={() =>
-                      prefetchLiveWatchRoom(queryClient, room.platform, room.roomId)
-                    }
+                    onPointerDown={e => {
+                      if (!isPreview || !(e.target as Element).closest('.pv-room-actions, .pv-room-more')) {
+                        prefetchLiveWatchRoom(queryClient, room.platform, room.roomId);
+                      }
+                    }}
                     className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#12141a] transition-colors hover:border-white/15 hover:bg-[#151820]"
                   >
                     <div
                       role="button"
+                      aria-label={'观看 ' + room.title}
                       tabIndex={0}
                       onClick={() =>
                         navigate(`/live/watch/${room.platform}/${encodeURIComponent(room.roomId)}`, {
-                          state: { previewRoom: room },
+                          state: { previewRoom: room, fromLobby: true },
                         })
                       }
                       onKeyDown={e => {
                         if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
                           navigate(
                             `/live/watch/${room.platform}/${encodeURIComponent(room.roomId)}`,
-                            { state: { previewRoom: room } },
+                            { state: { previewRoom: room, fromLobby: true } },
                           );
                         }
                       }}
@@ -579,6 +578,7 @@ export function LiveLobbyPage() {
                       {coverSrc ? (
                         <img
                           src={coverSrc}
+                          onError={e => { e.currentTarget.hidden = true; }}
                           alt={room.title}
                           loading="lazy"
                           decoding="async"
@@ -603,13 +603,17 @@ export function LiveLobbyPage() {
                       </div>
                     </div>
 
-                    <div className="flex flex-1 flex-col justify-between gap-3 p-3.5">
+                    <div className="pv-room-info flex flex-1 flex-col justify-between gap-3 p-3.5"
+                      onKeyDown={e => { if (e.key === 'Escape') setActionRoom(''); }}
+                      onBlur={e => {
+                        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setActionRoom('');
+                      }}>
                       <button
                         type="button"
                         onClick={() =>
                           navigate(
                             `/live/watch/${room.platform}/${encodeURIComponent(room.roomId)}`,
-                            { state: { previewRoom: room } },
+                            { state: { previewRoom: room, fromLobby: true } },
                           )
                         }
                         className="flex items-start gap-2.5 text-left"
@@ -618,6 +622,7 @@ export function LiveLobbyPage() {
                           {avatarSrc ? (
                             <img
                               src={avatarSrc}
+                              onError={e => { e.currentTarget.hidden = true; }}
                               alt={room.anchorName}
                               loading="lazy"
                               decoding="async"
@@ -648,13 +653,20 @@ export function LiveLobbyPage() {
                         </div>
                       </button>
 
-                      <div className="flex items-center gap-1.5 border-t border-white/[0.06] pt-2.5">
+                      {isPreview && (
+                        <button type="button" className="pv-room-more"
+                          aria-label={room.anchorName + ' 的直播操作'} aria-expanded={actionRoom === favId}
+                          onClick={() => setActionRoom(actionRoom === favId ? '' : favId)}>
+                          <Ellipsis size={18} />
+                        </button>
+                      )}
+                      <div className="pv-room-actions flex items-center gap-1.5 border-t border-white/[0.06] pt-2.5">
                         <button
                           type="button"
                           onClick={() => handleAddToMulti(room)}
                           className="h-9 flex-1 rounded-md border border-white/[0.08] bg-[#191c24] px-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/15 hover:bg-[#212530] sm:h-7"
                         >
-                          + 多屏
+                          {isPreview ? '多屏' : '+ 多屏'}
                         </button>
                         <button
                           type="button"
@@ -702,7 +714,7 @@ export function LiveLobbyPage() {
                 type="button"
                 disabled={page <= 1 || feedFetching}
                 onClick={() => {
-                  setPage(p => Math.max(1, p - 1));
+                  changeFeed('page', String(page - 1));
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 className="h-8 rounded-lg border border-white/[0.08] bg-[#12141a] px-3 text-xs text-zinc-300 transition-colors hover:bg-[#191c24] disabled:opacity-40"
@@ -719,7 +731,7 @@ export function LiveLobbyPage() {
                   (feedData && 'hasMore' in feedData ? feedData.hasMore === false : items.length < 10)
                 }
                 onClick={() => {
-                  setPage(p => p + 1);
+                  changeFeed('page', String(page + 1));
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 className="h-8 rounded-lg border border-white/[0.08] bg-[#12141a] px-3 text-xs text-zinc-300 transition-colors hover:bg-[#191c24] disabled:opacity-40"

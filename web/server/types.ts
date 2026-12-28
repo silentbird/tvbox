@@ -1,4 +1,5 @@
 import type { IptvSettings } from './services/live/iptvTypes.js';
+import type { QuarkPlayback } from './shared/quark.js';
 import type {
   LiveDualPreset,
   LiveFavoriteItem,
@@ -144,6 +145,7 @@ export interface SubtitleInfo {
 
 export interface PlayerContent {
   url: string;
+  quark?: QuarkPlayback;
   header?: Record<string, string>;
   parse: number;
   playUrl?: string;
@@ -161,6 +163,7 @@ export interface WatchHistoryItem {
   vodId: string;
   vodName: string;
   vodPic?: string;
+  vodBackdrop?: string;
   sourceIndex: number;
   episodeIndex: number;
   playFlag?: string;
@@ -338,6 +341,10 @@ export interface VodMetadata {
   backdropPath?: string;
   posterPath?: string;
   logoPath?: string;
+  trailerKey?: string | null;
+  country?: string;
+  backdropPaths?: string[];
+  similar?: TMDBSearchItem[];
   rating?: number;
   voteCount?: number;
   imdbId?: string;

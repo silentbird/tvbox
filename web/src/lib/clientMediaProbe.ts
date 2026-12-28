@@ -1,6 +1,12 @@
 import { isNativeShell, rewriteUrlForNativeShell } from './nativeShellBridge';
+import {
+  getCachedHlsProbe, heightToQualityLabel, isExternalProbeUrl, isProbeableHlsUrl,
+  normalizeEffectiveHeight, probeHlsStreamInBrowser, readMediaBytes, setCachedHlsProbe, type HlsProbeResult,
+} from './clientHlsProbe';
 
 export interface ClientMediaFormatInfo {
+  width?: number;
+  height?: number;
   container?: string;
   videoCodec?: string;
   audioCodec?: string;
@@ -174,6 +180,8 @@ function parseEbmlHeader(bytes: Uint8Array): ClientMediaFormatInfo {
       } else if (id === 0x9f) {
         // Channels
         currentAudioChannels = readUintBE(bytes, dataStart, dataEnd - dataStart);
+      } else if (currentTrackType === 1 && (id === 0xb0 || id === 0xba)) {
+        info[id === 0xb0 ? 'width' : 'height'] = readUintBE(bytes, dataStart, dataEnd - dataStart);
       } else if (id === 0x55b2 && !info.bitDepth) {
         // BitsPerChannel
         const bits = readUintBE(bytes, dataStart, dataEnd - dataStart);
@@ -232,6 +240,15 @@ function parseMp4Header(bytes: Uint8Array): ClientMediaFormatInfo {
   }
 
   // 在 moov / stsd 区域内扫描标准编解码 FourCC
+  const track = findAscii(bytes, 'tkhd');
+  if (track >= 4) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    const end = track - 4 + view.getUint32(track - 4);
+    if (end >= track + 88 && end <= bytes.length) {
+      info.width = view.getUint16(end - 8);
+      info.height = view.getUint16(end - 4);
+    }
+  }
   const stsdIdx = findAscii(bytes, 'stsd', 0);
   const scanFrom = stsdIdx >= 0 ? Math.max(0, stsdIdx - 8) : 0;
 
@@ -338,6 +355,7 @@ export async function probeMediaHeaderInBrowser(
   url: string,
   signal?: AbortSignal,
   headers?: Record<string, string>,
+  redirect: RequestRedirect = 'follow',
 ): Promise<ClientMediaFormatInfo | null> {
   if (!url || /^blob:/i.test(url)) return null;
   const clean = url.split('?')[0].toLowerCase();
@@ -354,11 +372,15 @@ export async function probeMediaHeaderInBrowser(
     const res = await fetch(fetchUrl, {
       method: 'GET',
       headers: { Range: 'bytes=0-65535' },
+      redirect,
       mode: 'cors',
       credentials: 'omit',
       signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      void res.body?.cancel();
+      return null;
+    }
 
     let totalSize: number | undefined;
     const contentRange = res.headers.get('content-range');
@@ -371,7 +393,7 @@ export async function probeMediaHeaderInBrowser(
       if (cl && res.status === 200) totalSize = Number(cl);
     }
 
-    const buf = new Uint8Array(await res.arrayBuffer());
+    const buf = await readMediaBytes(res, 65536);
     if (buf.length < 16) return null;
 
     // 1. Matroska / WebM (magic: 1A 45 DF A3)
@@ -385,20 +407,23 @@ export async function probeMediaHeaderInBrowser(
     if (readAscii(buf, 4, 4) === 'ftyp') {
       let mp4 = parseMp4Header(buf);
       // 部分 MP4 的 moov 元数据在文件末尾，如果前 64KB 没读到编解码则补拉末尾 128KB
-      if (!mp4.videoCodec && totalSize && totalSize > 131072) {
+      if (!mp4.videoCodec && res.status === 206 && totalSize && totalSize > 131072) {
         try {
           const tailStart = Math.max(0, totalSize - 131072);
           const tailRes = await fetch(fetchUrl, {
             method: 'GET',
             headers: { Range: `bytes=${tailStart}-${totalSize - 1}` },
+            redirect,
             mode: 'cors',
             credentials: 'omit',
             signal,
           });
-          if (tailRes.ok) {
-            const tailBuf = new Uint8Array(await tailRes.arrayBuffer());
+          if (tailRes.status === 206) {
+            const tailBuf = await readMediaBytes(tailRes, 131072);
             const tailParsed = parseMp4Header(tailBuf);
             mp4 = { ...mp4, ...tailParsed, container: mp4.container || tailParsed.container };
+          } else {
+            void tailRes.body?.cancel();
           }
         } catch {
           // ignore tail fetch error
@@ -422,5 +447,49 @@ export async function probeMediaHeaderInBrowser(
     return totalSize ? { fileSizeBytes: totalSize } : null;
   } catch {
     return null;
+  }
+}
+
+export function canProbeRoute(url: string) {
+  return (isProbeableHlsUrl(url) || /\.(?:mp4|mkv|webm|flv)$/i.test(url.split(/[?#]/, 1)[0])) &&
+    isExternalProbeUrl(url);
+}
+
+const inFlightProbes = new Map<string, Promise<HlsProbeResult>>();
+
+// 只在用户点「本机测速」后调用。不可直测的线路保留原有排序，不向 VPS 请求解析。
+export async function probeRouteInBrowser(url: string, signal?: AbortSignal): Promise<HlsProbeResult> {
+  const unavailable: HlsProbeResult = {
+    url, ok: false, latencyMs: -1, width: 0, height: 0, label: null, probedAt: Date.now(),
+  };
+  if (signal?.aborted || !canProbeRoute(url)) return unavailable;
+  const cached = getCachedHlsProbe(url) ?? inFlightProbes.get(url);
+  if (cached) return cached;
+  const ctrl = new AbortController();
+  const abort = () => ctrl.abort();
+  const timeout = setTimeout(abort, 5500);
+  signal?.addEventListener('abort', abort, { once: true });
+  const task = (async (): Promise<HlsProbeResult> => {
+    if (isProbeableHlsUrl(url)) return probeHlsStreamInBrowser(url, ctrl.signal);
+    const start = performance.now();
+    const info = await probeMediaHeaderInBrowser(url, ctrl.signal, undefined, 'error');
+    if (!info?.container) return unavailable;
+    const width = info.width ?? 0;
+    const height = normalizeEffectiveHeight(width, info.height ?? 0);
+    return {
+      url, ok: true, width, height, label: heightToQualityLabel(height),
+      container: info.container === 'MP4' ? 'mp4' : 'other', sizeBytes: info.fileSizeBytes,
+      latencyMs: Math.max(1, Math.round(performance.now() - start)), probedAt: Date.now(),
+    };
+  })().catch(() => unavailable);
+  inFlightProbes.set(url, task);
+  try {
+    const result = await task;
+    if (!signal?.aborted) setCachedHlsProbe(url, result);
+    return result;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+    inFlightProbes.delete(url);
   }
 }

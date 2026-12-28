@@ -1,17 +1,22 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useMemo, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ChevronDown,
   ChevronRight,
-  Film,
   Loader2,
   RefreshCw,
   Search,
   Trash2,
   User,
 } from 'lucide-react';
-import { api, subscribeSiteSearch, tmdbImageUrl, type SiteSearchTier } from '../lib/api';
+import { navigateWithPosterTransition } from '../lib/viewTransition';
+import { TmdbPoster } from '../components/TmdbPoster';
+import { api, tmdbImageUrl } from '../lib/api';
+import { isPreview } from '../lib/preview';
+import { currentAccount } from '../lib/accountSession';
+import { quickSearchOptions } from '../lib/quickSearch';
+import { useSiteSearch } from '../lib/useSiteSearch';
 import {
   cancelHoverIntent,
   prefetchPersonDetail,
@@ -21,13 +26,14 @@ import {
 import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { formatDepartment } from '../lib/personLabels';
 import {
+  createSearchMatcher,
   rankSearchSections,
   sortMediaByRelevance,
   sortPeopleByRelevance,
   type SearchSectionKind,
 } from '../lib/searchRanking';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
-import { containsKeyword, matchSource, parseTitle } from '../lib/tmdbMatcher';
+import { parseTitle } from '../lib/tmdbMatcher';
 import {
   buildWatchStatusIndex,
   lookupWatchFavorite,
@@ -35,7 +41,6 @@ import {
 } from '../lib/watchStatus';
 import type {
   FavoriteItem,
-  MovieItem,
   TMDBMediaType,
   TMDBPersonSearchItem,
   TMDBSearchItem,
@@ -48,21 +53,32 @@ function tmdbItemId(item: TMDBSearchItem): string {
   return `${item.mediaType}_${item.tmdbID}`;
 }
 
+const noMedia: TMDBSearchItem[] = [];
+const noPeople: TMDBPersonSearchItem[] = [];
+
 export function SearchPage() {
+  const [params] = useSearchParams();
+  const q = (params.get('q') || '').trim();
+  return <SearchResults key={q} q={q} />;
+}
+
+function SearchResults({ q }: { q: string }) {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  const q = (params.get('q') || '').trim();
   useDocumentTitle(q ? `搜索：${q}` : '搜索');
   const [input, setInput] = useState(q);
-  const [mediaFilter, setMediaFilter] = useState<SearchFilter>(null);
-  const [showOthers, setShowOthers] = useState(false);
-  const [retryEpoch, setRetryEpoch] = useState(0);
-
-  useEffect(() => {
-    setInput(q);
-  }, [q]);
+  const [localFilter, setLocalFilter] = useState<SearchFilter>(null);
+  const filter = params.get('type');
+  const mediaFilter = isPreview
+    ? (filter === 'movie' || filter === 'tv' || filter === 'person' ? filter : null)
+    : localFilter;
+  const setMediaFilter = (type: SearchFilter) => {
+    if (!isPreview) return setLocalFilter(type);
+    setParams(type ? { q, type } : { q }, { replace: true });
+  };
+  const [expandOthers, setExpandOthers] = useState<boolean>();
 
   const cachedFavs = readSwrCache<{
     items: FavoriteItem[];
@@ -84,184 +100,47 @@ export function SearchPage() {
   const { data: history } = useQuery({
     queryKey: ['search', 'history'],
     queryFn: api.searchHistory,
+    enabled: !q,
+  });
+
+  const { data: trending } = useQuery({
+    queryKey: ['tmdb', 'discover', 'trending', 1],
+    queryFn: () => api.discoverTmdb('trending', 1),
+    enabled: isPreview && !q,
+    staleTime: 10 * 60_000,
   });
 
   // 全站统一 TMDB 优先搜索
   const parsed = useMemo(() => parseTitle(q), [q]);
   const cleanQuery = parsed.query || q;
 
-  const [tmdbItems, setTmdbItems] = useState<TMDBSearchItem[]>([]);
-  const [tmdbPeople, setTmdbPeople] = useState<TMDBPersonSearchItem[]>([]);
-  const [tmdbLoading, setTmdbLoading] = useState(false);
-  const [tmdbError, setTmdbError] = useState<string | null>(null);
+  const full = useQuery({
+    queryKey: ['tmdb', 'search', cleanQuery],
+    queryFn: ({ signal }) => api.searchTmdb(cleanQuery, signal),
+    enabled: Boolean(cleanQuery),
+    retry: false,
+    staleTime: isPreview ? 60_000 : 0,
+  });
+  const quick = useQuery({
+    ...quickSearchOptions(cleanQuery),
+    enabled: isPreview && Boolean(cleanQuery) && full.isPending,
+  });
+  const results = full.data ?? quick.data;
+  const tmdbItems = results?.items ?? noMedia;
+  const tmdbPeople = results?.people ?? noPeople;
+  const hasResults = tmdbItems.length + tmdbPeople.length > 0;
+  const tmdbError = !hasResults && full.error?.message;
+  const tmdbLoading = full.isFetching && (!hasResults || (mediaFilter === 'person' && !tmdbPeople.length));
+  const {
+    siteItems, totalSites, finishedSites, siteSearchDone, searchTier, remainingSites,
+    skippedCooldownSites, interrupted, handleExpandRestSites, retrySites,
+  } = useSiteSearch(cleanQuery);
 
-  const [siteItems, setSiteItems] = useState<MovieItem[]>([]);
-  const [finishedSites, setFinishedSites] = useState(0);
-  const [totalSites, setTotalSites] = useState(0);
-  const [siteSearchDone, setSiteSearchDone] = useState(false);
-  const [searchTier, setSearchTier] = useState<SiteSearchTier>('full');
-  const [remainingSites, setRemainingSites] = useState(0);
-  const [skippedCooldownSites, setSkippedCooldownSites] = useState(0);
-  const [expandingRest, setExpandingRest] = useState(false);
-  const restUnsubRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => {
-    if (!q) return;
-    let cancelled = false;
-    restUnsubRef.current?.();
-    restUnsubRef.current = null;
-
-    setTmdbItems([]);
-    setTmdbPeople([]);
-    setTmdbError(null);
-    setTmdbLoading(true);
-    setSiteItems([]);
-    setFinishedSites(0);
-    setTotalSites(0);
-    setSiteSearchDone(false);
-    setSearchTier('full');
-    setRemainingSites(0);
-    setSkippedCooldownSites(0);
-    setExpandingRest(false);
-    setMediaFilter(null);
-    setShowOthers(false);
-
-    // 1. 立即搜索 TMDB（同时返回影片/剧集与演员/导演）
-    void api
-      .searchTmdb(cleanQuery)
-      .then(res => {
-        if (cancelled) return;
-        setTmdbItems(res.items ?? []);
-        setTmdbPeople(res.people ?? []);
-      })
-      .catch(err => {
-        if (cancelled) return;
-        setTmdbError(err instanceof Error ? err.message : 'TMDB 搜索失败');
-      })
-      .finally(() => {
-        if (!cancelled) setTmdbLoading(false);
-      });
-
-    // 2. 并行流式搜索站点（按策略优先精选池，未满全量时可一键续搜剩余站点）
-    const unsubscribe = subscribeSiteSearch(
-      cleanQuery,
-      evt => {
-        if (cancelled) return;
-        if (evt.type === 'start') {
-          setTotalSites(evt.total);
-          if (evt.tier) setSearchTier(evt.tier);
-          if (typeof evt.remainingCount === 'number') setRemainingSites(evt.remainingCount);
-          if (typeof evt.skippedCooldownCount === 'number') {
-            setSkippedCooldownSites(evt.skippedCooldownCount);
-          }
-        } else if (evt.type === 'site') {
-          setFinishedSites(evt.finished);
-          setTotalSites(evt.total);
-          if (evt.items.length > 0) {
-            const relevant = evt.items.filter(m => containsKeyword(m.vod_name, cleanQuery));
-            if (relevant.length > 0) {
-              setSiteItems(prev => [...prev, ...relevant]);
-            }
-          }
-        } else if (evt.type === 'done') {
-          setFinishedSites(evt.finished);
-          setTotalSites(evt.total);
-          if (evt.tier) setSearchTier(evt.tier);
-          if (typeof evt.remainingCount === 'number') setRemainingSites(evt.remainingCount);
-          if (typeof evt.skippedCooldownCount === 'number') {
-            setSkippedCooldownSites(evt.skippedCooldownCount);
-          }
-          setSiteSearchDone(true);
-          void queryClient.invalidateQueries({ queryKey: ['search', 'history'] });
-        }
-      },
-      () => {
-        if (!cancelled) setSiteSearchDone(true);
-      },
-    );
-
-    return () => {
-      cancelled = true;
-      unsubscribe();
-      restUnsubRef.current?.();
-      restUnsubRef.current = null;
-    };
-  }, [q, cleanQuery, queryClient, retryEpoch]);
-
-  const handleExpandRestSites = () => {
-    if (!cleanQuery || expandingRest || remainingSites <= 0) return;
-    restUnsubRef.current?.();
-    setExpandingRest(true);
-    setSiteSearchDone(false);
-    setSearchTier('rest');
-    setFinishedSites(0);
-    setTotalSites(remainingSites);
-
-    restUnsubRef.current = subscribeSiteSearch(
-      cleanQuery,
-      evt => {
-        if (evt.type === 'start') {
-          setTotalSites(evt.total);
-          setRemainingSites(0);
-        } else if (evt.type === 'site') {
-          setFinishedSites(evt.finished);
-          setTotalSites(evt.total);
-          if (evt.items.length > 0) {
-            const relevant = evt.items.filter(m => containsKeyword(m.vod_name, cleanQuery));
-            if (relevant.length > 0) {
-              setSiteItems(prev => [...prev, ...relevant]);
-            }
-          }
-        } else if (evt.type === 'done') {
-          setFinishedSites(evt.finished);
-          setTotalSites(evt.total);
-          setRemainingSites(0);
-          setExpandingRest(false);
-          setSiteSearchDone(true);
-          restUnsubRef.current = null;
-        }
-      },
-      () => {
-        setExpandingRest(false);
-        setSiteSearchDone(true);
-        restUnsubRef.current = null;
-      },
-      { tier: 'rest' },
-    );
-  };
-
-  // 与 iOS TMDBSearchViewModel.assign 一致的归类逻辑
-  const { matchedByTmdb, sureSitesByTmdb, others } = useMemo(() => {
-    const matched: Record<string, MovieItem[]> = {};
-    const sureSites: Record<string, Set<string>> = {};
-    const unmatched: MovieItem[] = [];
-
-    for (const movie of siteItems) {
-      let hit = false;
-      for (const item of tmdbItems) {
-        const yearNum = item.year ? Number.parseInt(item.year, 10) : null;
-        const m = matchSource(movie.vod_name, movie.vod_year, {
-          mediaType: item.mediaType,
-          titles: [item.title, item.originalTitle].filter((x): x is string => Boolean(x)),
-          season: null, // 搜索页还不限定季
-          year: Number.isFinite(yearNum) ? yearNum : null,
-          episodeCount: null,
-        });
-        if (!m) continue;
-        hit = true;
-        const id = tmdbItemId(item);
-        (matched[id] ??= []).push(movie);
-        if (m.confidence === 'sure' && movie.sourceKey) {
-          (sureSites[id] ??= new Set()).add(movie.sourceKey);
-        }
-      }
-      if (!hit) {
-        unmatched.push(movie);
-      }
-    }
-
-    return { matchedByTmdb: matched, sureSitesByTmdb: sureSites, others: unmatched };
-  }, [siteItems, tmdbItems]);
+  const groupSources = useMemo(() => createSearchMatcher(tmdbItems), [tmdbItems]);
+  const { matchedByTmdb, sureSitesByTmdb, others } = useMemo(
+    () => groupSources(siteItems),
+    [groupSources, siteItems],
+  );
 
   const tvTmdbItems = useMemo(
     () =>
@@ -312,7 +191,9 @@ export function SearchPage() {
     [sureSitesByTmdb],
   );
 
-  const isSearchingSites = !siteSearchDone && (totalSites === 0 || finishedSites < totalSites);
+  const isSearchingSites = !siteSearchDone;
+  const showSourceBadge = !isPreview || isSearchingSites || totalSites > 0 || interrupted;
+  const showOthers = expandOthers ?? !hasVisibleTmdbResults;
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -321,17 +202,17 @@ export function SearchPage() {
     setParams({ q: trimmed });
   };
 
-  const openTmdbDetail = (item: TMDBSearchItem) => {
+  const openTmdbDetail = (item: TMDBSearchItem, button: HTMLButtonElement) => {
     const id = tmdbItemId(item);
     const candidates = matchedByTmdb[id] ?? [];
     const seasonQuery = item.mediaType === 'tv' && parsed.season ? `?season=${parsed.season}` : '';
-    navigate(`/tmdb/${item.mediaType}/${item.tmdbID}${seasonQuery}`, {
+    navigateWithPosterTransition(navigate, `/tmdb/${item.mediaType}/${item.tmdbID}${seasonQuery}`, {
       state: {
         searchItem: item,
         candidates,
-        searchedAllSites: siteSearchDone,
+        searchedAllSites: siteSearchDone && !interrupted,
       },
-    });
+    }, button.querySelector('[data-poster-key]'));
   };
 
   const openPersonDetail = (person: TMDBPersonSearchItem) => {
@@ -341,30 +222,35 @@ export function SearchPage() {
   };
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 pb-10 pt-3 sm:px-6 sm:pb-16 sm:pt-6">
-      <div className="safe-sticky-live sticky z-20 -mx-4 mb-4 border-b border-white/6 bg-[#0b0c10]/94 px-4 py-2.5 backdrop-blur-md sm:static sm:mx-0 sm:mb-5 sm:border-b-0 sm:bg-transparent sm:p-0 sm:backdrop-blur-none">
-        <form onSubmit={handleSubmit} className="flex gap-2">
-          <div className="relative flex-1">
-            <Search
-              className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
-              strokeWidth={1.75}
-            />
-            <input
-              type="search"
-              enterKeyHint="search"
-              value={input}
-              onChange={e => setInput(e.target.value)}
-              placeholder="搜索影片、剧集、演员或导演"
-              className="h-11 w-full rounded-xl border border-white/10 bg-[#12141a] pl-10 pr-4 text-base text-white placeholder:text-zinc-500 transition-colors focus:border-amber-400/50 focus:outline-none sm:text-sm"
-            />
-          </div>
-          <button
-            type="submit"
-            className="h-11 shrink-0 rounded-xl bg-amber-400 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] sm:px-6"
-          >
-            搜索
-          </button>
-        </form>
+    <div className={isPreview ? 'pv-results' : 'mx-auto max-w-[1440px] px-4 pb-10 pt-3 sm:px-6 sm:pb-16 sm:pt-6'}>
+      {isPreview && (
+        <h1>{q ? <>搜索结果 <span>“{q}”</span></> : '搜索影片、剧集或影人'}</h1>
+      )}
+      <div className={isPreview ? 'pv-result-tools' : 'safe-sticky-live sticky z-20 -mx-4 mb-4 border-b border-white/6 bg-[#0b0c10]/94 px-4 py-2.5 backdrop-blur-md sm:static sm:mx-0 sm:mb-5 sm:border-b-0 sm:bg-transparent sm:p-0 sm:backdrop-blur-none'}>
+        {!isPreview && (
+          <form onSubmit={handleSubmit} className="flex gap-2">
+            <div className="relative flex-1">
+              <Search
+                className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
+                strokeWidth={1.75}
+              />
+              <input
+                type="search"
+                enterKeyHint="search"
+                value={input}
+                onChange={e => setInput(e.target.value)}
+                placeholder="搜索影片、剧集、演员或导演"
+                className="h-11 w-full rounded-xl border border-white/10 bg-[#12141a] pl-10 pr-4 text-base text-white placeholder:text-zinc-500 transition-colors focus:border-amber-400/50 focus:outline-none sm:text-sm"
+              />
+            </div>
+            <button
+              type="submit"
+              className="h-11 shrink-0 rounded-xl bg-amber-400 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] sm:px-6"
+            >
+              搜索
+            </button>
+          </form>
+        )}
 
         {/* TMDB 类型过滤栏 + 后台片源匹配进度 */}
         {q && (
@@ -383,6 +269,7 @@ export function SearchPage() {
                   <button
                     key={chip.label}
                     type="button"
+                    aria-pressed={selected}
                     onClick={() => setMediaFilter(chip.value)}
                     className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors sm:h-8 ${
                       selected
@@ -406,7 +293,11 @@ export function SearchPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400 tabular-nums">
-              {isSearchingSites ? (
+              {interrupted ? (
+                <button type="button" onClick={retrySites} className="inline-flex items-center gap-2 py-1 text-amber-300">
+                  <RefreshCw size={14} />片源检索中断，点击重试
+                </button>
+              ) : isSearchingSites ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
                   <span>
@@ -418,15 +309,21 @@ export function SearchPage() {
                     {finishedSites}/{totalSites || '…'}
                   </span>
                 </>
+              ) : isPreview && !totalSites && !remainingSites ? (
+                currentAccount()?.role === 'member' ? <span>暂无可检索站点，请联系管理员</span> : (
+                  <Link to="/settings" className="inline-flex items-center gap-1 text-amber-300">
+                    暂无可检索站点，检查片源设置 <ChevronRight size={14} />
+                  </Link>
+                )
               ) : (
                 <>
                   <span>
                     {searchTier === 'curated' && remainingSites > 0
-                      ? `已扫精选 ${totalSites} 站`
-                      : `已扫 ${totalSites} 站`}
+                      ? `已检索 ${totalSites} 个精选站点`
+                      : `已检索 ${totalSites} 个站点`}
                     {' · '}
                     <strong className="font-medium text-emerald-300">{itemsWithSourcesCount}</strong> 部有源
-                    {skippedCooldownSites > 0 ? ` · 已跳过 ${skippedCooldownSites} 熔断站` : ''}
+                    {skippedCooldownSites > 0 ? ` · 跳过 ${skippedCooldownSites} 个暂不可用站点` : ''}
                   </span>
                   {remainingSites > 0 && (
                     <button
@@ -479,13 +376,30 @@ export function SearchPage() {
         </section>
       )}
 
+      {isPreview && !q && trending?.items.length ? (
+        <section>
+          <h2 className="mb-4">本周趋势</h2>
+          <div className="pv-media-grid grid grid-cols-3 gap-4 md:grid-cols-6">
+            {trending.items.slice(0, 6).map(item => (
+              <button key={tmdbItemId(item)} type="button" className="text-left" onClick={() => setParams({ q: item.title })}>
+                <div className="aspect-[2/3] overflow-hidden rounded-xl bg-zinc-900"><TmdbPoster item={item} /></div>
+                <h3 className="truncate">{item.title}</h3>
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
       {/* 全站统一 TMDB 搜索结果 */}
       {q && (
         <div className="space-y-6 sm:space-y-8">
           {tmdbLoading ? (
             <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 text-zinc-400">
               <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
-              <p className="text-sm">正在搜索「{cleanQuery}」</p>
+              <p className="text-sm" role="status">正在搜索「{cleanQuery}」</p>
+              {isPreview && siteItems.length > 0 && !mediaFilter && (
+                <span className="text-xs">站点已返回 {siteItems.length} 条候选，正在核对片名</span>
+              )}
             </div>
           ) : (
             <>
@@ -494,7 +408,7 @@ export function SearchPage() {
                   <p className="text-sm text-rose-200">TMDB 搜索失败：{tmdbError}</p>
                   <button
                     type="button"
-                    onClick={() => setRetryEpoch(v => v + 1)}
+                    onClick={() => void full.refetch()}
                     className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 hover:bg-amber-300"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
@@ -512,7 +426,7 @@ export function SearchPage() {
                               ? '电影'
                               : '影人'
                         }」筛选下暂无结果（共 ${totalTmdbHits} 条其他类型结果）`
-                      : `TMDB 没有找到「${cleanQuery}」${others.length > 0 ? '，可查看下方站点搜到的结果' : ''}`}
+                      : `没有找到「${cleanQuery}」${others.length > 0 ? '，可查看下方站点结果' : '，试试更短的片名或原名'}`}
                   </p>
                   {mediaFilter && totalTmdbHits > 0 && (
                     <button
@@ -591,6 +505,7 @@ export function SearchPage() {
                                         src={avatar}
                                         alt={person.name}
                                         loading="lazy"
+                                        onError={e => { e.currentTarget.hidden = true; }}
                                         className="h-full w-full object-cover"
                                       />
                                     ) : (
@@ -659,12 +574,11 @@ export function SearchPage() {
                             )}
                           </div>
                         )}
-                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                          {visibleItems.map(item => {
+                        <div className="pv-media-grid grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                          {visibleItems.map((item, position) => {
                             const id = tmdbItemId(item);
                             const count = sureSitesByTmdb[id]?.size ?? 0;
-                            const isEmpty = count === 0 && !isSearchingSites;
-                            const poster = tmdbImageUrl(item.imageBase, item.posterPath, 'w342');
+                            const isEmpty = !isPreview && count === 0 && !isSearchingSites;
                             const fav = lookupWatchFavorite(watchStatusIndex, {
                               tmdbType: item.mediaType,
                               tmdbId: item.tmdbID,
@@ -674,6 +588,8 @@ export function SearchPage() {
                               <button
                                 key={id}
                                 type="button"
+                                data-tv-id={id}
+                                aria-label={`${item.title} ${item.year ?? ''} ${count ? count + ' 个片源' : ''}`.trim()}
                                 onPointerEnter={e =>
                                   scheduleHoverIntent(e.currentTarget, () =>
                                     prefetchTmdbDetail(queryClient, item.mediaType, item.tmdbID),
@@ -683,28 +599,20 @@ export function SearchPage() {
                                 onPointerDown={() =>
                                   prefetchTmdbDetail(queryClient, item.mediaType, item.tmdbID)
                                 }
-                                onClick={() => openTmdbDetail(item)}
+                                onClick={e => openTmdbDetail(item, e.currentTarget)}
                                 className="group flex flex-col rounded-xl text-left transition-transform duration-150 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
                               >
                                 <div
+                                  data-poster-key={id}
                                   className={`relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 transition-colors duration-150 group-hover:ring-amber-400/50 ${
                                     isEmpty ? 'opacity-55 grayscale' : ''
                                   }`}
                                 >
-                                  {poster ? (
-                                    <img
-                                      src={poster}
-                                      alt={item.title}
-                                      loading="lazy"
-                                      className="h-full w-full object-cover"
-                                    />
-                                  ) : (
-                                    <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-zinc-600">
-                                      <Film className="h-8 w-8" strokeWidth={1.5} />
-                                      <span className="max-w-[80%] truncate text-xs">{item.title}</span>
-                                    </div>
-                                  )}
-
+                                  <TmdbPoster
+                                    key={item.posterPath}
+                                    item={item}
+                                    eager={isPreview && isPrimarySection && position < 3}
+                                  />
                                   <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
 
                                   {fav && (
@@ -716,22 +624,24 @@ export function SearchPage() {
                                   )}
 
                                   {/* 左下角实时资源数角标 */}
-                                  <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm tabular-nums">
-                                    {count > 0 && (
-                                      <>
-                                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                                        <span>{count} 源</span>
-                                      </>
-                                    )}
-                                    {isSearchingSites ? (
-                                      <>
-                                        <Loader2 className="h-3 w-3 animate-spin text-amber-300" />
-                                        {count === 0 && <span>查找中</span>}
-                                      </>
-                                    ) : (
-                                      count === 0 && <span className="text-zinc-400">无源</span>
-                                    )}
-                                  </span>
+                                  {showSourceBadge && (
+                                    <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded bg-black/75 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm tabular-nums">
+                                      {count > 0 && (
+                                        <>
+                                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                                          <span>{count} 源</span>
+                                        </>
+                                      )}
+                                      {isSearchingSites && (!isPreview || !count) ? (
+                                        <>
+                                          <Loader2 className="h-3 w-3 animate-spin text-amber-300" />
+                                          {count === 0 && <span>查找中</span>}
+                                        </>
+                                      ) : (
+                                        count === 0 && <span className="text-zinc-300">{interrupted || remainingSites ? '待匹配' : '暂未匹配'}</span>
+                                      )}
+                                    </span>
+                                  )}
                                 </div>
 
                                 <h3 className="mt-2 line-clamp-1 text-sm font-medium text-zinc-100 transition-colors group-hover:text-amber-300">
@@ -753,15 +663,16 @@ export function SearchPage() {
               )}
 
               {/* TMDB 未收录的站点结果 */}
-              {others.length > 0 && (
+              {others.length > 0 && (!isPreview || !mediaFilter) && (
                 <section className="rounded-2xl border border-white/8 bg-[#12141a]">
                   <button
                     type="button"
-                    onClick={() => setShowOthers(v => !v)}
+                    aria-expanded={showOthers}
+                    onClick={() => setExpandOthers(!showOthers)}
                     className="flex w-full items-center justify-between px-4 py-3.5 text-left sm:px-5 sm:py-4"
                   >
                     <div className="flex items-center gap-2">
-                      {showOthers || !hasVisibleTmdbResults ? (
+                      {showOthers ? (
                         <ChevronDown className="h-4 w-4 text-zinc-400" />
                       ) : (
                         <ChevronRight className="h-4 w-4 text-zinc-400" />
@@ -773,7 +684,7 @@ export function SearchPage() {
                     </span>
                   </button>
 
-                  {(showOthers || !hasVisibleTmdbResults) && (
+                  {showOthers && (
                     <div className="divide-y divide-white/6 border-t border-white/8 px-4 pb-2 sm:px-5">
                       {others.slice(0, 80).map((movie, idx) => (
                         <button

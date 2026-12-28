@@ -5,6 +5,7 @@ import type { ExternalRatingItem, VodMetadata } from '../lib/types';
 
 interface MultiRatingBarProps {
   meta?: VodMetadata | null;
+  compact?: boolean;
   fallbackTitle?: string;
   fallbackYear?: string;
   fallbackRating?: number;
@@ -90,8 +91,8 @@ function buildTooltip(item: ExternalRatingItem): string {
   return parts.join(' · ');
 }
 
-function RatingBadge({ item }: { item: ExternalRatingItem }) {
-  const votesText = formatVotes(item.votes);
+function RatingBadge({ item, compact }: { item: ExternalRatingItem; compact?: boolean }) {
+  const votesText = compact ? null : formatVotes(item.votes);
   const title = buildTooltip(item);
 
   const hoverClassBySource: Record<ExternalRatingItem['source'], string> = {
@@ -210,6 +211,10 @@ function RatingBadge({ item }: { item: ExternalRatingItem }) {
     }
   };
 
+  if (compact) {
+    return <span className="inline-flex items-center gap-1" aria-label={`${item.label} ${item.displayScore}`}>{renderInner()}</span>;
+  }
+
   return (
     <a
       href={item.url}
@@ -226,6 +231,7 @@ function RatingBadge({ item }: { item: ExternalRatingItem }) {
 
 export function MultiRatingBar({
   meta,
+  compact,
   fallbackTitle,
   fallbackYear,
   fallbackRating,
@@ -261,13 +267,14 @@ export function MultiRatingBar({
     retry: false,
   });
 
+  const score = meta?.rating || (compact ? fallbackRating : undefined);
   const tmdbItem: ExternalRatingItem | null =
-    meta && meta.rating && meta.rating > 0
+    meta && score && score > 0
       ? {
           source: 'tmdb',
           label: 'TMDB',
-          displayScore: meta.rating.toFixed(1),
-          score: meta.rating,
+          displayScore: score.toFixed(1),
+          score,
           scale: 10,
           votes: meta.voteCount,
           url: `https://www.themoviedb.org/${meta.mediaType}/${meta.tmdbID}`,
@@ -279,6 +286,15 @@ export function MultiRatingBar({
   const hasAny = Boolean(tmdbItem || externalItems.length > 0 || fallbackRating || isFetching);
 
   if (!hasAny) return null;
+
+  if (compact) {
+    return (
+      <div className="pv-score">
+        {tmdbItem && <RatingBadge item={tmdbItem} compact />}
+        {externalItems.slice(0, 3).map(item => <RatingBadge key={item.source} item={item} compact />)}
+      </div>
+    );
+  }
 
   return (
     <div className={`flex flex-wrap items-center gap-2 ${className}`}>

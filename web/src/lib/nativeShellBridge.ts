@@ -145,6 +145,8 @@ export interface MobileNativePlayPayload {
   subs?: Array<{ name: string; url: string }>;
   hasNext?: boolean;
   hasPrev?: boolean;
+  episodes?: Array<{ title: string; index: number }>;
+  episodeIndex?: number;
 }
 
 export type AndroidNativePlayPayload = MobileNativePlayPayload;
@@ -154,6 +156,7 @@ export type MobilePlayerEventType =
   | 'ended'
   | 'next'
   | 'prev'
+  | 'episode'
   | 'closed'
   | 'error';
 
@@ -161,6 +164,7 @@ export type AndroidPlayerEventType = MobilePlayerEventType;
 
 export interface MobilePlayerEventDetail {
   type: MobilePlayerEventType;
+  episodeIndex?: number;
   currentTime?: number;
   duration?: number;
   message?: string;

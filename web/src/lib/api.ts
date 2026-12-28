@@ -1,4 +1,6 @@
-import { setCachedRouteProbe, type HlsProbeResult } from './clientHlsProbe';
+import { accountFetch, currentAccount, setAccount, type Account, type AccountListItem, type AuthStatus } from './accountSession';
+import { clearVodPlaylists } from './vodPlaylist';
+import type { QuarkStream } from '../../server/shared/quark';
 import type {
   AIMatchSettings,
   BackupImportResult,
@@ -25,6 +27,7 @@ import type {
   SiteCleanAction,
   SiteHealthOverview,
   SiteHealthRecord,
+  SiteRanking,
   SitePrefs,
   SiteProbeJobSummary,
   SiteProbeMode,
@@ -32,6 +35,7 @@ import type {
   SiteProbeScope,
   SiteScopeCounts,
   SiteSearchPolicy,
+  SiteRuntime,
   SkipConfig,
   SourceStoreEntry,
   SystemInfo,
@@ -65,7 +69,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       : method === 'POST' || method === 'PUT' || method === 'PATCH'
         ? '{}'
         : undefined;
-  const res = await fetch(url, {
+  const res = await accountFetch(url, {
     ...init,
     credentials: 'include',
     body,
@@ -78,8 +82,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let message = `请求失败 (${res.status})`;
     try {
-      const data = (await res.json()) as { error?: string };
-      if (data.error) message = data.error;
+      const data = (await res.json()) as { error?: string; message?: string };
+      message = data.message || data.error || message;
     } catch {
       // ignore
     }
@@ -118,8 +122,47 @@ export function reportSiteQualitySample(_sample: {
 }
 
 const preconnectedOrigins = new Set<string>();
-const prefetchedPlayKeys = new Map<string, number>();
-const PLAY_PREFETCH_CLIENT_TTL_MS = 4 * 60_000;
+// 只在当前标签页短时保留直链和字幕。预热、连点和实际播放共用一次完整解析。
+const playRequests = new Map<string, {
+  promise: Promise<PlayResolveResponse>;
+  result?: PlayResolveResponse;
+  expiresAt: number;
+}>();
+
+function playKey(siteKey: string, flag: string, id: string, parseName?: string) {
+  return JSON.stringify([siteKey, flag, id, parseName || '']);
+}
+
+function resolvePlay(
+  siteKey: string, flag: string, id: string, probe = false, parseName?: string, forceRefresh = false,
+): Promise<PlayResolveResponse> {
+  const key = playKey(siteKey, flag, id, parseName);
+  const cached = playRequests.get(key);
+  if (!probe && !forceRefresh && cached && cached.expiresAt > Date.now()) return cached.promise;
+
+  const promise = request<PlayResolveResponse>('/api/spider/play', {
+    method: 'POST',
+    body: JSON.stringify({ siteKey, flag, id, probe, parseName, forceRefresh: forceRefresh || undefined, directOnly: true }),
+  });
+  if (probe) return promise;
+  playRequests.delete(key);
+  if (playRequests.size >= 24) playRequests.delete(playRequests.keys().next().value!);
+  playRequests.set(key, { promise, expiresAt: Date.now() + 3 * 60_000 });
+  const discard = () => {
+    if (playRequests.get(key)?.promise === promise) playRequests.delete(key);
+  };
+  void promise.then(result => {
+    if (!result.rawUrl) return discard();
+    const entry = playRequests.get(key);
+    if (entry?.promise === promise) entry.result = result;
+  }, discard);
+  return promise;
+}
+
+export function getPreparedPlay(siteKey: string, flag: string, id: string, parseName?: string) {
+  const cached = playRequests.get(playKey(siteKey, flag, id, parseName));
+  return cached && cached.expiresAt > Date.now() ? cached.result : undefined;
+}
 
 export function preconnectOrigin(rawUrlOrOrigin: string | undefined): void {
   if (!rawUrlOrOrigin || typeof document === 'undefined') return;
@@ -173,19 +216,40 @@ export interface ShellLatestReleaseInfo {
 
 export const api = {
   // Auth & Branding
-  authStatus: () =>
-    request<{ passwordEnabled: boolean; authenticated: boolean; siteName: string }>('/api/auth/status'),
+  authStatus: async () => {
+    const status = await request<AuthStatus>('/api/auth/status', { cache: 'no-store' });
+    setAccount(status.user ?? null, status.authenticated);
+    return status;
+  },
   updateSiteBranding: (siteName: string) =>
     request<{ siteName: string }>('/api/site/branding', {
       method: 'POST',
       body: JSON.stringify({ siteName }),
     }),
-  login: (password: string) =>
-    request<{ ok: boolean }>('/api/auth/login', {
+  login: (username: string, password: string) =>
+    request<{ ok: boolean; user: Account }>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ username, password }),
     }),
-  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  register: (username: string, password: string, inviteCode: string) =>
+    request<{ ok: boolean; user: Account }>('/api/auth/register', {
+      method: 'POST', body: JSON.stringify({ username, password, inviteCode }),
+    }),
+  createInvite: () => request<{ code: string; expiresAt: number }>('/api/accounts/invites', { method: 'POST' }),
+  getAccounts: () => request<{ users: AccountListItem[] }>('/api/accounts'),
+  createAccount: (username: string, password: string) =>
+    request<{ user: Account }>('/api/accounts', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  updateAccount: (id: string, patch: { disabled: boolean } | { password: string }) =>
+    request<{ ok: boolean }>(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<{ ok: boolean }>('/api/account/password', {
+      method: 'PUT', body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+  logout: () => {
+    playRequests.clear();
+    clearVodPlaylists();
+    return request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  },
 
   // System & Config
   systemInfo: () => request<SystemInfo>('/api/system/info'),
@@ -320,6 +384,7 @@ export const api = {
     siteKey: string,
     id: string,
     hint?: { tmdbType?: TMDBMediaType | null; tmdbId?: number | null; season?: number },
+    playback?: Pick<WatchHistoryItem, 'sourceIndex' | 'episodeIndex' | 'playFlag'>,
   ) => {
     const params = new URLSearchParams({ siteKey, id });
     if (hint?.tmdbType && hint?.tmdbId) {
@@ -328,9 +393,16 @@ export const api = {
       if (hint.tmdbType === 'tv' && hint.season) {
         params.set('season', String(hint.season));
       }
+      if (playback) {
+        params.set('cached', '1');
+        params.set('source', String(playback.sourceIndex));
+        params.set('ep', String(playback.episodeIndex));
+        if (playback.playFlag) params.set('flag', playback.playFlag);
+      }
     }
     return request<{
       info: VodInfo;
+      site?: { name: string; runtime?: SiteRuntime; direct: boolean; availableParses?: string[] };
       favorited: boolean;
       favorite: FavoriteItem | null;
       history: WatchHistoryItem | null;
@@ -348,78 +420,21 @@ export const api = {
   clearSearchHistory: () => request<{ items: string[] }>('/api/search/history', { method: 'DELETE' }),
 
   // Play & Transcode
-  resolvePlay: (
-    siteKey: string,
-    flag: string,
-    id: string,
-    probe = false,
-    parseName?: string,
-    forceRefresh = false,
-  ) =>
-    request<PlayResolveResponse>('/api/spider/play', {
-      method: 'POST',
-      body: JSON.stringify({
-        siteKey,
-        flag,
-        id,
-        probe,
-        ...(parseName ? { parseName } : {}),
-        ...(forceRefresh ? { forceRefresh: true } : {}),
-      }),
+  resolvePlay,
+  quarkStreams: (key: string, signal: AbortSignal) =>
+    request<{ streams: QuarkStream[] }>('/api/quark/streams', {
+      method: 'POST', body: JSON.stringify({ key }), signal,
     }),
-  prefetchPlay: (siteKey: string, flag: string, id: string, parseName?: string) => {
-    if (!siteKey || !id) return Promise.resolve({ ok: false, origin: '' });
-    const key = `${siteKey}\u0000${flag}\u0000${id}\u0000${parseName ?? ''}`;
-    const prevAt = prefetchedPlayKeys.get(key);
-    const now = Date.now();
-    if (prevAt && now - prevAt < PLAY_PREFETCH_CLIENT_TTL_MS) {
-      return Promise.resolve({ ok: true, origin: '' });
+  prefetchPlay: async (siteKey: string, flag: string, id: string, parseName?: string) => {
+    if (!siteKey || !id) return { ok: false, origin: '' };
+    try {
+      const result = await resolvePlay(siteKey, flag, id, false, parseName);
+      preconnectOrigin(result.rawUrl);
+      return { ok: true, origin: new URL(result.rawUrl).origin };
+    } catch {
+      return { ok: false, origin: '' };
     }
-    if (prefetchedPlayKeys.size >= 120) {
-      const oldest = prefetchedPlayKeys.keys().next().value;
-      if (oldest) prefetchedPlayKeys.delete(oldest);
-    }
-    prefetchedPlayKeys.set(key, now);
-    return request<{ ok: boolean; origin: string }>('/api/spider/play/prefetch', {
-      method: 'POST',
-      body: JSON.stringify({ siteKey, flag, id, ...(parseName ? { parseName } : {}) }),
-    })
-      .then(res => {
-        if (res.ok && res.origin) {
-          preconnectOrigin(res.origin);
-        } else if (!res.ok) {
-          prefetchedPlayKeys.delete(key);
-        }
-        return res;
-      })
-      .catch(() => {
-        prefetchedPlayKeys.delete(key);
-        return { ok: false, origin: '' };
-      });
   },
-  probeSpiderRoutes: (
-    targets: Array<{
-      siteKey: string;
-      siteName?: string;
-      routes: Array<{ flag: string; url: string }>;
-    }>,
-  ) =>
-    request<{
-      results: Array<{
-        siteKey: string;
-        flag: string;
-        url: string;
-        probe: HlsProbeResult;
-      }>;
-    }>('/api/spider/probe-routes', {
-      method: 'POST',
-      body: JSON.stringify({ targets }),
-    }).then(res => {
-      for (const item of res.results ?? []) {
-        setCachedRouteProbe(item.siteKey, item.flag, item.url, item.probe);
-      }
-      return res;
-    }),
   probePlay: (sessionId: string) =>
     request<MediaProbeInfo>(`/api/play/${encodeURIComponent(sessionId)}/probe`),
   startTranscode: (
@@ -567,13 +582,13 @@ export const api = {
     }),
   clearRatingsCache: () =>
     request<{ ok: boolean; cachedCount: number }>('/api/ratings/cache', { method: 'DELETE' }),
-  searchTmdb: (q: string) =>
+  searchTmdb: (q: string, signal?: AbortSignal, quick = false) =>
     request<{
       items: TMDBSearchItem[];
       people: TMDBPersonSearchItem[];
       parsedQuery: string;
       season: number | null;
-    }>(`/api/tmdb/search?q=${encodeURIComponent(q)}`),
+    }>(`/api/tmdb/search?q=${encodeURIComponent(q)}${quick ? '&quick=1' : ''}`, { signal }),
   tmdbPerson: (id: number) =>
     request<{ person: TMDBPersonDetail }>(`/api/tmdb/person?id=${id}`),
   discoverTmdb: (category: TMDBDiscoverCategory, page = 1) =>
@@ -605,13 +620,47 @@ export const api = {
     request<{ metadata: VodMetadata }>(
       `/api/tmdb/detail?type=${encodeURIComponent(type)}&id=${id}&season=${season}`,
     ),
-  batchSpiderDetails: (targets: Array<{ siteKey: string; vodId: string }>) =>
-    request<{
-      results: Array<{ siteKey: string; siteName: string; vodId: string; info: VodInfo }>;
-    }>('/api/spider/details/batch', {
+  async *batchSpiderDetails(
+    targets: Array<{ siteKey: string; vodId: string }>,
+    progressive: boolean,
+  ) {
+    type Result = { siteKey: string; siteName: string; vodId: string; info: VodInfo };
+    const stream = progressive && typeof ReadableStream !== 'undefined' && typeof TextDecoder !== 'undefined';
+    const res = await accountFetch('/api/spider/details/batch', {
       method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: stream ? 'text/event-stream' : 'application/json',
+      },
       body: JSON.stringify({ targets }),
-    }),
+    });
+    if (!res.ok) throw new Error(`加载线路失败 (${res.status})`);
+    if (!res.body || !res.headers.get('content-type')?.includes('text/event-stream')) {
+      yield (await res.json() as { results: Result[] }).results;
+      return;
+    }
+
+    // 服务端每条线路详情占一行；保留跨网络分块的字符和未完成的行。
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split('\n');
+        buffer = done ? '' : lines.pop() ?? '';
+        const items = lines
+          .filter(line => line.startsWith('data:'))
+          .map(line => JSON.parse(line.slice(5)) as Result);
+        if (items.length) yield items;
+        if (done) break;
+      }
+    } finally {
+      await reader.cancel();
+    }
+  },
   matchTmdb: (payload: {
     siteKey: string;
     vodName: string;
@@ -695,9 +744,10 @@ export const api = {
     request<{ ok: boolean; bindingCount: number }>('/api/danmaku/bindings', {
       method: 'DELETE',
     }),
-  fetchDanmakuUrl: (url: string) =>
+  fetchDanmakuUrl: (url: string, signal?: AbortSignal) =>
     request<{ items: DanmakuItem[]; count: number }>(
       `/api/danmaku/fetch?url=${encodeURIComponent(url)}`,
+      { signal },
     ),
   searchDanmaku: (keyword: string, episode?: string, sourceId?: string) => {
     const params = new URLSearchParams({ keyword });
@@ -728,7 +778,7 @@ export const api = {
     bindingKey?: string;
     sourceId?: string;
     ignoreBinding?: boolean;
-  }) => {
+  }, signal?: AbortSignal) => {
     const params = new URLSearchParams({ title: opts.title });
     if (opts.episode) params.set('episode', opts.episode);
     if (opts.episodeTitle) params.set('episodeTitle', opts.episodeTitle);
@@ -743,7 +793,7 @@ export const api = {
     if (opts.bindingKey) params.set('bindingKey', opts.bindingKey);
     if (opts.sourceId) params.set('sourceId', opts.sourceId);
     if (opts.ignoreBinding) params.set('ignoreBinding', '1');
-    return request<DanmakuAutoMatchResponse>(`/api/danmaku/auto?${params.toString()}`);
+    return request<DanmakuAutoMatchResponse>(`/api/danmaku/auto?${params.toString()}`, { signal });
   },
 
   // Site Management & Health
@@ -752,6 +802,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(patch),
     }),
+  getSiteRankings: () =>
+    request<{ records: Record<string, SiteRanking> }>('/api/sites/health?view=ranking'),
   getSiteHealth: (slowMs?: number) =>
     request<{
       overview: SiteHealthOverview;
@@ -945,10 +997,13 @@ export function subscribeSiteSearch(
   keyword: string,
   onEvent: (event: SiteSearchStreamEvent) => void,
   onError?: () => void,
-  options?: { onlyJar?: boolean; tier?: SiteSearchTier },
+  options?: { onlyJar?: boolean; tier?: SiteSearchTier; compact?: boolean },
 ): () => void {
   const params = new URLSearchParams({ keyword });
+  const user = currentAccount();
+  if (user) params.set('viewer', user.id);
   if (options?.onlyJar) params.set('onlyJar', '1');
+  if (options?.compact) params.set('compact', '1');
   if (options?.tier) params.set('tier', options.tier);
   const es = new EventSource(`/api/spider/search/stream?${params.toString()}`, {
     withCredentials: true,
@@ -1017,6 +1072,8 @@ export function subscribeTmdbScanJob(
   onError?: () => void,
 ): () => void {
   const params = new URLSearchParams({ workKey });
+  const user = currentAccount();
+  if (user) params.set('viewer', user.id);
   const es = new EventSource(`/api/tmdb/scan/stream?${params.toString()}`, {
     withCredentials: true,
   });

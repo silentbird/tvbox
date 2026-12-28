@@ -119,7 +119,11 @@ const xirenS3Meta: VodMetadata = {
   ],
 };
 
-test('喜人奇妙夜S3 纯数字混排（苹果22条/橘汁3条）不再误绑正片与待播集，并降权于规范命名源', () => {
+// 两组片源只收录了首周正片，完整度比较应固定在第二周开播前。
+const firstWeekNow = Date.parse('2026-12-15T03:00:00Z');
+
+test('喜人奇妙夜S3 纯数字混排（苹果22条/橘汁3条）不再误绑正片与待播集，并降权于规范命名源', t => {
+  t.mock.method(Date, 'now', () => firstWeekNow);
   const bare22 = Array.from({ length: 22 }, (_, i) => ({ name: String(i + 1), url: `u${i + 1}` }));
   const bare3 = Array.from({ length: 3 }, (_, i) => ({ name: String(i + 1), url: `u${i + 1}` }));
   const bare2 = Array.from({ length: 2 }, (_, i) => ({ name: String(i + 1), url: `u${i + 1}` }));
@@ -176,7 +180,8 @@ test('喜人奇妙夜S3 纯数字混排（苹果22条/橘汁3条）不再误绑�
   );
 });
 
-test('纯路透短视频线路不再击败规范正片线路', () => {
+test('纯路透短视频线路不再击败规范正片线路', t => {
+  t.mock.method(Date, 'now', () => firstWeekNow);
   const ctx = buildRankContext('tv', xirenS3Meta);
   const xianyuInfo: VodInfo = {
     vod_id: '130755573',

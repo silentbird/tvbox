@@ -14,6 +14,7 @@ import {
   User,
   X,
 } from 'lucide-react';
+import { navigateWithPosterTransition } from '../lib/viewTransition';
 import { api, tmdbImageUrl } from '../lib/api';
 import {
   cancelHoverIntent,
@@ -297,7 +298,7 @@ export function PersonDetailPage() {
     });
   }, [activeRoleList, mediaFilter, filterText, sortMode]);
 
-  const openWork = (credit: TMDBPersonCredit) => {
+  const openWork = (credit: TMDBPersonCredit, button: HTMLButtonElement) => {
     const searchItem: TMDBSearchItem = {
       tmdbID: credit.tmdbID,
       mediaType: credit.mediaType,
@@ -312,9 +313,8 @@ export function PersonDetailPage() {
       genreIds: credit.genreIds,
       imageBase: credit.imageBase,
     };
-    navigate(`/tmdb/${credit.mediaType}/${credit.tmdbID}`, {
-      state: { searchItem },
-    });
+    navigateWithPosterTransition(navigate, `/tmdb/${credit.mediaType}/${credit.tmdbID}`,
+      { state: { searchItem } }, button.querySelector('[data-poster-key]'));
   };
 
   const handleBack = () => {
@@ -345,7 +345,7 @@ export function PersonDetailPage() {
       const previewAvatar = tmdbImageUrl(preview.imageBase, preview.profilePath, 'w342');
       return (
         <div className="mx-auto max-w-[1440px] px-4 pb-16 pt-4 sm:px-6 sm:pt-6">
-          <div className="mb-5 flex items-center justify-between gap-3">
+          <div className="pv-work-nav mb-5 flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={handleBack}
@@ -448,7 +448,7 @@ export function PersonDetailPage() {
   const remainingCount = displayedCredits.length - visibleCredits.length;
 
   return (
-    <div className="relative min-h-[70vh] pb-14">
+    <div className="pv-person relative min-h-[70vh] pb-14">
       {/* 顶部柔和背景氛围 */}
       {heroBackdropUrl && (
         <div className="pointer-events-none absolute inset-x-0 top-0 h-[360px] overflow-hidden sm:h-[420px]">
@@ -462,9 +462,9 @@ export function PersonDetailPage() {
         </div>
       )}
 
-      <div className="relative mx-auto max-w-[1440px] px-4 pt-4 sm:px-6 sm:pt-6">
+      <div className="pv-work-body relative mx-auto max-w-[1440px] px-4 pt-4 sm:px-6 sm:pt-6">
         {/* 返回栏 */}
-        <div className="mb-5 flex items-center justify-between gap-3">
+        <div className="pv-work-nav mb-5 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={handleBack}
@@ -724,10 +724,10 @@ export function PersonDetailPage() {
                       onPointerDown={() =>
                         prefetchTmdbDetail(queryClient, credit.mediaType, credit.tmdbID)
                       }
-                      onClick={() => openWork(credit)}
+                      onClick={event => openWork(credit, event.currentTarget)}
                       className="group flex flex-col rounded-xl text-left transition-transform duration-150 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
                     >
-                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 transition-colors duration-150 group-hover:ring-amber-400/50">
+                      <div data-poster-key={`person-${credit.mediaType}_${credit.tmdbID}`} className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 transition-colors duration-150 group-hover:ring-amber-400/50">
                         {poster ? (
                           <img
                             src={poster}

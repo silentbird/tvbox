@@ -78,7 +78,7 @@ export function WatchStatusControl({
   };
 
   return (
-    <div className="relative flex w-full flex-wrap items-center gap-2 sm:w-auto">
+    <div className="pv-status relative flex w-full flex-wrap items-center gap-2 sm:w-auto">
       <div className="inline-flex flex-1 items-center rounded-xl border border-white/10 bg-[#12141a] p-1 sm:flex-none">
         {STATUS_BUTTONS.map(({ value, label, Icon }) => {
           const active = favorite?.status === value;
@@ -87,6 +87,7 @@ export function WatchStatusControl({
               key={value}
               type="button"
               disabled={busy}
+              aria-pressed={active}
               onClick={() => handleClickStatus(value)}
               title={active ? `点击取消「${label}」` : `标记为「${label}」`}
               className={`inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 sm:h-8 sm:flex-none sm:px-3 ${

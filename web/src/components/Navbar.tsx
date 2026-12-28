@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
+  BookOpen,
   Bookmark,
   Clock,
   Compass,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
+import { currentAccount } from '../lib/accountSession';
 import { prefetchNavTarget, preloadRouteChunk } from '../lib/routePrefetch';
 import { readSwrCache, removeSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { useSiteName } from '../lib/useDocumentTitle';
@@ -259,17 +261,18 @@ export function Navbar() {
 
 export function MobileBottomNav() {
   const queryClient = useQueryClient();
-  const tabClass = ({ isActive }: { isActive: boolean }) =>
-    `flex min-h-[48px] flex-1 flex-col items-center justify-center gap-1 py-1.5 text-[11px] font-medium transition-colors ${
-      isActive ? 'text-amber-400' : 'text-zinc-400 active:text-zinc-200'
-    }`;
+  const member = currentAccount()?.role === 'member';
+  const { pathname } = useLocation();
+  const active = ['', 'live', 'music', 'reading', 'favorites', 'history', member ? 'account' : 'settings'].indexOf(pathname.split('/')[1]);
+  const tabClass = 'flex flex-1 flex-col items-center justify-center';
 
   return (
     <nav
       aria-label="底部导航"
-      className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-white/8 bg-[#0b0c10]/94 backdrop-blur-xl sm:hidden"
+      className="pv-dock fixed inset-x-0 z-40 sm:hidden"
     >
       <div className="mx-auto flex max-w-lg items-center">
+        {active >= 0 && <i aria-hidden="true" style={{ transform: `translateX(${active * 100}%)` }} />}
         <NavLink to="/" end className={tabClass}>
           <Compass className="h-5 w-5" strokeWidth={1.75} />
           <span>发现</span>
@@ -292,6 +295,10 @@ export function MobileBottomNav() {
           <Music2 className="h-5 w-5" strokeWidth={1.75} />
           <span>音乐</span>
         </NavLink>
+        <NavLink to="/reading" className={tabClass} onPointerDown={() => preloadRouteChunk('reading')}>
+          <BookOpen className="h-5 w-5" strokeWidth={1.75} />
+          <span>阅读</span>
+        </NavLink>
         <NavLink
           to="/favorites"
           className={tabClass}
@@ -311,13 +318,13 @@ export function MobileBottomNav() {
           <span>历史</span>
         </NavLink>
         <NavLink
-          to="/settings"
+          to={member ? '/account' : '/settings'}
           className={tabClass}
-          onTouchStart={() => prefetchNavTarget('/settings', queryClient)}
-          onPointerDown={() => prefetchNavTarget('/settings', queryClient)}
+          onTouchStart={() => !member && prefetchNavTarget('/settings', queryClient)}
+          onPointerDown={() => !member && prefetchNavTarget('/settings', queryClient)}
         >
           <Settings className="h-5 w-5" strokeWidth={1.75} />
-          <span>设置</span>
+          <span>{member ? '账号' : '设置'}</span>
         </NavLink>
       </div>
     </nav>

@@ -31,6 +31,7 @@ export interface CachedVodDetail {
   siteKey: string;
   siteName: string;
   info: VodInfo;
+  restored?: boolean;
 }
 
 export interface PreferSourceSeed {
@@ -342,7 +343,7 @@ function buildSnapshot(session: SessionInternal): TmdbScanSnapshot {
     title: session.title,
     keyword: session.keyword,
     customKeyword: session.customKeyword,
-    extraMatchedKeywords: [...session.extraMatchedKeywords],
+    extraMatchedKeywords: session.extraMatchedKeywords,
     cacheHydrated: session.cacheHydrated,
     searchingSites: session.searchingSites,
     activeScanMode: session.searchingSites || session.jarPhase !== 'idle' ? session.attachedJobMode : null,
@@ -691,20 +692,21 @@ class TmdbScanManager {
     if (params.title) session.title = params.title;
     if (params.preferKey) session.preferKey = params.preferKey;
 
+    const token = session.streamToken;
     if (session.cacheHydrated) {
       let changed = false;
       if (this.mergeRouteCandidates(session, params.routeCandidates)) changed = true;
       if (this.mergePreferSource(session, params.preferSource)) changed = true;
       if (changed) {
         this.emit(session);
-        this.schedulePendingDetails(session);
+        this.schedulePendingDetails(session, 'restore');
       }
       // 若当前没有活跃订阅，探测一次服务端是否有后台任务正在跑（例如其它设备/标签页触发）
-      if (!session.streamUnsub) {
+      if (!session.streamUnsub && !session.hydratingPromise) {
         void api
           .getTmdbScanStatus(params.mediaType, params.tmdbId)
           .then(({ job }) => {
-            if (!job) return;
+            if (!job || session.streamToken !== token) return;
             const isRunning = job.state === 'starting' || job.state === 'searching';
             if (isRunning && session.attachedJobStartedAt !== job.startedAt) {
               this.attachServerJob(session, job);
@@ -717,10 +719,9 @@ class TmdbScanManager {
 
     if (session.hydratingPromise) return;
 
-    session.hydratingPromise = Promise.all([
-      api.getSourceCache(params.mediaType, params.tmdbId).catch(() => ({ entry: null })),
-      api.getTmdbScanStatus(params.mediaType, params.tmdbId).catch(() => ({ job: null })),
-    ]).then(([{ entry }, { job }]) => {
+    const status = api.getTmdbScanStatus(params.mediaType, params.tmdbId).catch(() => ({ job: null }));
+    const cache = api.getSourceCache(params.mediaType, params.tmdbId).catch(() => ({ entry: null }));
+    session.hydratingPromise = cache.then(async ({ entry }) => {
       session.savedEntry = entry;
       if (entry) {
         for (const seasonList of Object.values(entry.seasons ?? {})) {
@@ -729,6 +730,7 @@ class TmdbScanManager {
               siteKey: src.siteKey,
               siteName: src.siteName,
               info: src.vodInfo,
+              restored: true,
             };
             const vodKey = `${src.siteKey}|${src.vodInfo.vod_id}`;
             session.detailCache.set(vodKey, detailItem);
@@ -764,11 +766,22 @@ class TmdbScanManager {
         session.hasSearchedSites = false;
       }
 
+      const publish = () => {
+        this.drainPendingRawItems(session);
+        this.emit(session);
+        this.schedulePendingDetails(session, 'restore');
+      };
+      // 有缓存先展示一次。没有缓存时，等状态检查结束再决定是否需要启动新检索。
+      if (entry) {
+        session.cacheHydrated = true;
+        publish();
+      }
+      const { job } = await status;
       session.cacheHydrated = true;
       session.hydratingPromise = null;
 
-      // 若服务端存在正在运行、或比磁盘缓存更新的已完成任务，立即接管进度与结果
-      if (job) {
+      // 状态请求期间若已手动重新检索或接管其他任务，不用旧响应覆盖它。
+      if (job && session.streamToken === token) {
         const isRunning = job.state === 'starting' || job.state === 'searching';
         const isFreshDone =
           job.state === 'done' &&
@@ -786,9 +799,7 @@ class TmdbScanManager {
         }
       }
 
-      this.drainPendingRawItems(session);
-      this.emit(session);
-      this.schedulePendingDetails(session);
+      if (!entry) publish();
     });
   }
 
@@ -825,7 +836,7 @@ class TmdbScanManager {
 
     if (seasonChanged || drained || (!hadTarget && params.matchTarget) || (!hadMeta && params.meta)) {
       this.emit(session);
-      this.schedulePendingDetails(session);
+      this.schedulePendingDetails(session, 'restore');
       this.maybePersistCache(session);
     }
   }
@@ -1283,7 +1294,7 @@ class TmdbScanManager {
     for (const kw of params.extraKeywords ?? []) {
       const clean = kw.trim();
       if (clean && !session.extraMatchedKeywords.includes(clean)) {
-        session.extraMatchedKeywords.push(clean);
+        session.extraMatchedKeywords = [...session.extraMatchedKeywords, clean];
       }
     }
 
@@ -1354,12 +1365,12 @@ class TmdbScanManager {
     session.expandMsg = null;
     session.expandAddedCount = 0;
     if (!session.extraMatchedKeywords.includes(keyword)) {
-      session.extraMatchedKeywords.push(keyword);
+      session.extraMatchedKeywords = [...session.extraMatchedKeywords, keyword];
     }
     for (const kw of params.extraKeywords ?? []) {
       const clean = kw.trim();
       if (clean && !session.extraMatchedKeywords.includes(clean)) {
-        session.extraMatchedKeywords.push(clean);
+        session.extraMatchedKeywords = [...session.extraMatchedKeywords, clean];
       }
     }
 
@@ -1488,9 +1499,18 @@ class TmdbScanManager {
     }
   }
 
-  private schedulePendingDetails(session: SessionInternal): void {
+  private schedulePendingDetails(session: SessionInternal, mode: 'restore' | 'scan' = 'scan'): void {
     const effectiveTarget = getEffectiveMatchTarget(session);
     if (!session.cacheHydrated || !effectiveTarget) return;
+
+    // hits 包含超时、空线路和验片淘汰的站点。已有本季可播快照时，只补新候选及指定站点。
+    const saved = session.savedEntry;
+    const reuse = mode === 'restore' && !session.searchingSites && session.jarPhase === 'idle' &&
+      saved?.seasons[session.seasonKey]?.some(src =>
+        src.confidence === 'sure' && src.vodInfo.sources.some(line => line.episodes.length > 0),
+      ) && getCachedSeasonResolvedCount(session) > 0;
+    const restoredHits = saved && reuse ? new Set(saved.hits.map(hit => `${hit.siteKey}|${hit.vodId}`)) : null;
+    const selected = saved?.selectedBySeason?.[session.seasonKey]?.sourceId;
 
     const matched: Array<{ movie: MovieItem; match: SourceMatchResult }> = [];
     const seen = new Set<string>();
@@ -1518,6 +1538,7 @@ class TmdbScanManager {
     for (const item of matched) {
       const key = `${item.movie.sourceKey}|${item.movie.vod_id}`;
       const alreadyHandled = session.detailCache.has(key) || session.requestedSet.has(key);
+      if (!alreadyHandled && restoredHits?.has(key) && key !== session.preferKey && key !== selected) continue;
       if (item.match.confidence === 'sure') {
         if (alreadyHandled) sureExistingCount += 1;
         else surePendingAll.push(item);
@@ -1571,7 +1592,6 @@ class TmdbScanManager {
     }
 
     session.loadingDetailBatches += 1;
-    session.dirtyForCache = true;
     this.emit(session);
 
     const runBatches = async () => {
@@ -1579,12 +1599,12 @@ class TmdbScanManager {
         for (const batch of batches) {
           if (session.batchSession !== batchId) return;
           try {
-            const res = await api.batchSpiderDetails(
-              batch.map(({ movie }) => ({ siteKey: movie.sourceKey!, vodId: movie.vod_id })),
-            );
-            if (session.batchSession !== batchId) return;
-            if (res.results.length > 0) {
-              for (const r of res.results) {
+            const targets = batch.map(({ movie }) => ({ siteKey: movie.sourceKey!, vodId: movie.vod_id }));
+            const progressive = targets.length > 1 && getCachedSeasonResolvedCount(session) === 0;
+            for await (const results of api.batchSpiderDetails(targets, progressive)) {
+              if (session.batchSession !== batchId) return;
+              if (!results.length) continue;
+              for (const r of results) {
                 session.detailCache.set(`${r.siteKey}|${r.vodId}`, {
                   siteKey: r.siteKey,
                   siteName: r.siteName,

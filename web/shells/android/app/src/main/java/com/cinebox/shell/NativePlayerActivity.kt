@@ -50,6 +50,8 @@ data class ExternalSubtitle(
     val url: String
 )
 
+data class TvEpisode(val index: Int, val title: String)
+
 data class NativePlayPayload(
     val url: String,
     val headers: Map<String, String> = emptyMap(),
@@ -58,7 +60,9 @@ data class NativePlayPayload(
     val durationSec: Double = 0.0,
     val subs: List<ExternalSubtitle> = emptyList(),
     val hasNext: Boolean = false,
-    val hasPrev: Boolean = false
+    val hasPrev: Boolean = false,
+    val episodes: List<TvEpisode> = emptyList(),
+    val episodeIndex: Int = -1
 )
 
 @OptIn(UnstableApi::class)
@@ -76,6 +80,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private var osdVisible = true
     private var isSeekingByBar = false
     private var hasReportedTerminalEvent = false
+    private val isTv by lazy { DeviceUtils.isAndroidTv(this) }
     private var currentSpeedIndex = 2 // 1.0x
     private var currentResizeIndex = 0 // FIT
     private var lastProgressEmitMs = 0L
@@ -197,6 +202,16 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
             }
 
+            val episodes = mutableListOf<TvEpisode>()
+            val rows = obj.optJSONArray("episodes")
+            if (isTv && rows != null) {
+                for (i in 0 until rows.length()) {
+                    val row = rows.optJSONObject(i) ?: continue
+                    val index = row.optInt("index", -1)
+                    val title = row.optString("title").trim()
+                    if (index >= 0 && title.isNotEmpty()) episodes.add(TvEpisode(index, title))
+                }
+            }
             NativePlayPayload(
                 url = url,
                 headers = headers,
@@ -205,7 +220,9 @@ class NativePlayerActivity : AppCompatActivity() {
                 durationSec = obj.optDouble("durationSec", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0,
                 subs = subs,
                 hasNext = obj.optBoolean("hasNext", false),
-                hasPrev = obj.optBoolean("hasPrev", false)
+                hasPrev = obj.optBoolean("hasPrev", false),
+                episodes = episodes,
+                episodeIndex = obj.optInt("episodeIndex", -1)
             )
         } catch (_: Exception) {
             null
@@ -216,8 +233,10 @@ class NativePlayerActivity : AppCompatActivity() {
         binding.playerTitleText.text = p.title
         binding.btnNext.visibility = if (p.hasNext) View.VISIBLE else View.GONE
         binding.btnPrev.visibility = if (p.hasPrev) View.VISIBLE else View.GONE
-        binding.textHintKeys.text = if (DeviceUtils.isAndroidTv(this)) {
-            "左/右快进 · 中键暂停 · 上/下控制栏 · 菜单音轨"
+        binding.btnEpisodes.visibility = if (p.episodes.size > 1) View.VISIBLE else View.GONE
+        binding.btnEpisodes.setOnClickListener { showEpisodes() }
+        binding.textHintKeys.text = if (isTv) {
+            "左右快进退 · 确认暂停 · 上控制栏" + if (p.episodes.size > 1) " · 下选集" else ""
         } else {
             "左滑亮度 · 右滑音量 · 横滑进度 · 双击暂停"
         }
@@ -240,6 +259,15 @@ class NativePlayerActivity : AppCompatActivity() {
         binding.btnTracks.setOnClickListener { showTrackSelectionDialog() }
         binding.btnSpeed.setOnClickListener { showSpeedDialog() }
         binding.btnAspect.setOnClickListener { cycleResizeMode() }
+        if (isTv) {
+            binding.playerView.isFocusable = false
+            binding.seekBar.nextFocusDownId = R.id.btnPlayPause
+            binding.seekBar.nextFocusUpId = R.id.btnTracks
+            listOf(binding.btnPlayerBack, binding.btnTracks, binding.btnSpeed, binding.btnAspect)
+                .forEach { it.nextFocusDownId = R.id.seekBar }
+            listOf(binding.btnPrev, binding.btnRewind, binding.btnPlayPause, binding.btnForward, binding.btnNext, binding.btnEpisodes)
+                .forEach { it.nextFocusUpId = R.id.seekBar }
+        }
 
         binding.seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -628,13 +656,13 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun updatePlayPauseLabel() {
-        val playing = player?.isPlaying == true
+        val playing = player?.playWhenReady == true
         binding.btnPlayPause.text = if (playing) "暂停" else "播放"
     }
 
     private fun togglePlayPause() {
         val exo = player ?: return
-        if (exo.isPlaying) {
+        if (exo.playWhenReady) {
             exo.pause()
             showHud("已暂停")
         } else {
@@ -653,6 +681,7 @@ class NativePlayerActivity : AppCompatActivity() {
             (exo.currentPosition + deltaMs).coerceAtLeast(0L)
         }
         exo.seekTo(target)
+        updatePlaybackUi()
         val sign = if (deltaMs >= 0) "+" else "-"
         showHud("${formatTimeMs(target)} ($sign${abs(deltaMs / 1000)}s)")
         emitProgressNow()
@@ -784,8 +813,48 @@ class NativePlayerActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showEpisodes() {
+        val p = payload ?: return
+        if (p.episodes.size < 2) return
+        mainHandler.removeCallbacks(hideOsdRunnable)
+        val selected = p.episodes.indexOfFirst { it.index == p.episodeIndex }
+        val dialog = AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
+            .setTitle("选集 · ${p.episodes.size} 集" + if (p.episodes.size > 10) "    左右跳 10 集" else "")
+            .setSingleChoiceItems(p.episodes.map { it.title }.toTypedArray(), selected) { d, which ->
+                d.dismiss()
+                if (which != selected) closeWithEvent("episode", p.episodes[which].index)
+            }
+            .setOnDismissListener { if (osdVisible) scheduleHideOsd() }
+            .show()
+        dialog.listView.requestFocus()
+        dialog.listView.setSelection(selected.coerceAtLeast(0))
+        if (p.episodes.size > 10) {
+            dialog.listView.setOnKeyListener { _, key, event ->
+                val delta = when (key) {
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_PAGE_UP -> -10
+                    KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PAGE_DOWN -> 10
+                    else -> return@setOnKeyListener false
+                }
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount % 4 == 0) {
+                    val next = (dialog.listView.selectedItemPosition + delta).coerceIn(0, p.episodes.lastIndex)
+                    dialog.listView.setSelection(next)
+                }
+                true
+            }
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
+            if (isTv && event.repeatCount > 0 && event.keyCode in nonRepeatingKeys) return true
+            if (isTv && (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT || event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) &&
+                (!osdVisible || binding.seekBar.hasFocus())) {
+                if (event.repeatCount % 4 == 0) {
+                    seekRelativeMs(if (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -10_000L else 10_000L)
+                }
+                if (osdVisible) scheduleHideOsd()
+                return true
+            }
             when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK -> {
                     if (osdVisible) {
@@ -859,8 +928,9 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
 
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE -> {
-                    if (!osdVisible) {
+                    if (!osdVisible || (isTv && binding.seekBar.hasFocus())) {
                         togglePlayPause()
+                        if (osdVisible) scheduleHideOsd()
                         return true
                     }
                     scheduleHideOsd()
@@ -876,9 +946,13 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
 
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (isTv && binding.btnEpisodes.visibility == View.VISIBLE &&
+                        (!osdVisible || currentFocus?.parent == binding.btnPlayPause.parent)) {
+                        showEpisodes()
+                        return true
+                    }
                     if (!osdVisible) {
-                        // Step volume down or reveal OSD cleanly on TV remotes
-                        adjustVolumeStep(-1)
+                        if (!isTv) adjustVolumeStep(-1)
                         showOsd(autoHide = true)
                         binding.btnPlayPause.requestFocus()
                         return true
@@ -902,6 +976,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun showOsd(autoHide: Boolean) {
         osdVisible = true
         binding.osdContainer.visibility = View.VISIBLE
+        if (isTv) binding.btnPlayPause.requestFocus()
         if (autoHide) {
             scheduleHideOsd()
         }
@@ -915,6 +990,7 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun scheduleHideOsd() {
         mainHandler.removeCallbacks(hideOsdRunnable)
+        if (isTv && player?.playWhenReady == false) return
         mainHandler.postDelayed(hideOsdRunnable, OSD_AUTO_HIDE_MS)
     }
 
@@ -933,11 +1009,12 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun emitProgressNow() {
+        if (hasReportedTerminalEvent) return
         lastProgressEmitMs = System.currentTimeMillis()
         emitEvent("progress")
     }
 
-    private fun emitEvent(type: String, message: String? = null) {
+    private fun emitEvent(type: String, message: String? = null, episodeIndex: Int? = null) {
         val posSec = ((player?.currentPosition ?: 0L).coerceAtLeast(0L)) / 1000.0
         val durSec = currentDurationMs() / 1000.0
         PlayerEventBus.emit(
@@ -945,15 +1022,16 @@ class NativePlayerActivity : AppCompatActivity() {
                 type = type,
                 currentTime = posSec,
                 duration = durSec,
-                message = message
+                message = message,
+                episodeIndex = episodeIndex
             )
         )
     }
 
-    private fun closeWithEvent(type: String) {
+    private fun closeWithEvent(type: String, episodeIndex: Int? = null) {
         if (!hasReportedTerminalEvent) {
             hasReportedTerminalEvent = true
-            emitEvent(type)
+            emitEvent(type, episodeIndex = episodeIndex)
         }
         finish()
     }
@@ -973,5 +1051,9 @@ class NativePlayerActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_PAYLOAD_JSON = "cinebox_play_payload_json"
         private const val OSD_AUTO_HIDE_MS = 4500L
+        private val nonRepeatingKeys = setOf(
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE,
+            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS
+        )
     }
 }

@@ -52,6 +52,7 @@ COPY server/py-spider-runner.py ./server/py-spider-runner.py
 COPY server/js-spider-worker.mjs ./server/js-spider-worker.mjs
 COPY server/js-spider-loader.mjs ./server/js-spider-loader.mjs
 COPY server/js-lib ./server/js-lib
+COPY server/reading ./server/reading
 
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]

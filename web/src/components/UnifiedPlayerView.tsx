@@ -4,6 +4,8 @@ import type Hls from 'hls.js';
 import type mpegts from 'mpegts.js';
 import type AVPlayer from '@libmedia/avplayer';
 import { loadHls, loadMpegts } from '../lib/loadMediaEngines';
+import { takeVodPlaylist } from '../lib/vodPlaylist';
+import { isTvShell } from '../lib/tvRemote';
 import {
   Activity,
   ArrowLeft,
@@ -50,6 +52,7 @@ import {
   type PlayerTelemetrySnapshot,
   type TelemetrySpeedSource,
 } from '../lib/playerTelemetry';
+import { DANMAKU_LAYER_STYLE, DanmakuSprites, danmakuIndexAt, orderedDanmaku } from '../lib/danmakuCanvas';
 import { useDanmakuPip } from '../lib/useDanmakuPip';
 import {
   useMobileLandscapeFullscreen,
@@ -103,6 +106,8 @@ export interface UnifiedPlayerViewProps {
   sourceFps?: number;
   /** 传输链路展示文案（如 "扩展直连 · 0 流量"） */
   routeLabel?: string;
+  qualityControl?: React.ReactNode;
+  quarkCloud?: boolean;
   /** 外部受控：是否展开右上角「实时播放状态」浮层 */
   showStatsPanel?: boolean;
   /** 外部受控：切换「实时播放状态」浮层开关 */
@@ -168,15 +173,13 @@ interface ParsedCue {
 }
 
 interface ActiveDanmaku {
-  id: number;
   text: string;
   color: string;
-  mode: number;
   track: number;
   x: number;
   width: number;
   speedPx: number;
-  bornAt: number;
+  sprite?: HTMLCanvasElement | null;
 }
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2];
@@ -784,6 +787,8 @@ export function UnifiedPlayerView({
   fileSizeBytes,
   sourceFps,
   routeLabel,
+  qualityControl,
+  quarkCloud,
   showStatsPanel,
   onToggleStatsPanel,
   onTelemetry,
@@ -824,6 +829,8 @@ export function UnifiedPlayerView({
   const mpegtsRef = useRef<mpegts.Player | null>(null);
   const jassubRef = useRef<{ destroy?: () => void } | null>(null);
   const danmakuCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const danmakuTimeRef = useRef<((sec: number, seeking?: boolean) => void) | null>(null);
+  const danmakuVisibleRef = useRef(false);
   const danmakuStepRef = useRef<(() => void) | null>(null);
   const danmakuResyncRef = useRef<(() => void) | null>(null);
   const activeCueTextRef = useRef('');
@@ -904,12 +911,6 @@ export function UnifiedPlayerView({
     },
     [],
   );
-  const danmakuStateRef = useRef<{
-    nextIdx: number;
-    lastTimeSec: number;
-    seq: number;
-    active: ActiveDanmaku[];
-  }>({ nextIdx: 0, lastTimeSec: -1, seq: 0, active: [] });
   const touchGestureRef = useRef<{
     pointerId: number | null;
     startX: number;
@@ -989,6 +990,8 @@ export function UnifiedPlayerView({
 
   const initialTimeRef = useRef<number>(initialTime);
   initialTimeRef.current = initialTime;
+  const introSkipRef = useRef(introSkipSec);
+  introSkipRef.current = introSkipSec;
   const resumeTimeRef = useRef<number>(initialTime);
   const soughtInitialRef = useRef(false);
   const triedWasmFallbackRef = useRef(false);
@@ -1083,7 +1086,7 @@ export function UnifiedPlayerView({
       engineRef.current === 'wasm'
         ? (wasmHostRef.current?.querySelector('canvas') ?? null)
         : null,
-    getDanmakuCanvas: () => danmakuCanvasRef.current,
+    getDanmakuCanvas: () => danmakuVisibleRef.current ? danmakuCanvasRef.current : null,
     getSubtitleText: () => activeCueTextRef.current,
     onCompositeTick: () => danmakuStepRef.current?.(),
     onRemotePlay: () => {
@@ -1138,7 +1141,6 @@ export function UnifiedPlayerView({
   const isWebFullscreen = webFs.active;
   const simRotationDegRef = useRef<LandscapeRotationDeg>(0);
   simRotationDegRef.current = webFs.rotationDeg;
-  const danmakuSyncSizeRef = useRef<(() => void) | null>(null);
 
   // 重置新视频状态（仅当播放地址或流类型变化时重置，不随外部传入的 initialTime 刷新而误触发）
   useEffect(() => {
@@ -1154,6 +1156,11 @@ export function UnifiedPlayerView({
     soughtInitialRef.current = false;
     resumeTimeRef.current = initialTimeRef.current;
     iosNativeStatsRef.current = null;
+    lastTickAtRef.current = 0;
+    lastReportAtRef.current = 0;
+    setTelemetry(null);
+    setSubTracks([]);
+    setSelectedSubId(-1);
     setEngine(startEngine);
     setLoading(true);
     setHasStartedPlayback(false);
@@ -1188,6 +1195,7 @@ export function UnifiedPlayerView({
   // 统一时间进度上报
   const reportTime = useCallback((sec: number, dur: number) => {
     setCurrentTime(sec);
+    danmakuTimeRef.current?.(sec);
     if (dur > 0) setDuration(dur);
     const now = Date.now();
     if (dur > 0 && sec > 0 && now - lastTickAtRef.current >= 1000) {
@@ -1199,6 +1207,20 @@ export function UnifiedPlayerView({
       callbacksRef.current.onProgress?.(sec, dur);
     }
   }, []);
+
+  const skipIntro = useCallback((video: HTMLVideoElement) => {
+    const skip = introSkipRef.current;
+    if (skip <= 3 || (Number.isFinite(video.duration) && skip >= video.duration - 10)) return;
+    if (Math.abs(video.currentTime - skip) > 1.5) video.currentTime = skip;
+    showToast(`已自动跳过片头 (${formatDuration(skip)})`, 2600);
+  }, [showToast]);
+
+  // 设置可能比首帧晚到；只在仍处于片头且没有续播进度时补跳，不能重建播放连接。
+  useEffect(() => {
+    const video = videoRef.current;
+    if (engine === 'native' && video && soughtInitialRef.current && resumeTimeRef.current <= 0.5 &&
+        video.currentTime < 3 && !video.seeking) skipIntro(video);
+  }, [engine, introSkipSec, skipIntro]);
 
   // 引擎 1：原生 <video> + hls.js + mpegts.js
   useEffect(() => {
@@ -1299,15 +1321,12 @@ export function UnifiedPlayerView({
 
       if (!soughtInitialRef.current) {
         soughtInitialRef.current = true;
-        if (resumeTimeRef.current > 3 && (dur === 0 || resumeTimeRef.current < dur - 5)) {
-          if (Math.abs((video.currentTime || 0) - resumeTimeRef.current) > 1.5) {
+        if (resumeTimeRef.current > 0.5 && (dur === 0 || resumeTimeRef.current < dur - 5)) {
+          if (Math.abs((video.currentTime || 0) - resumeTimeRef.current) > 0.5) {
             video.currentTime = resumeTimeRef.current;
           }
-        } else if (introSkipSec > 3 && (dur === 0 || introSkipSec < dur - 10)) {
-          if (Math.abs((video.currentTime || 0) - introSkipSec) > 1.5) {
-            video.currentTime = introSkipSec;
-          }
-          showToast(`已自动跳过片头 (${formatDuration(introSkipSec)})`, 2600);
+        } else {
+          skipIntro(video);
         }
       }
     };
@@ -1486,10 +1505,10 @@ export function UnifiedPlayerView({
               let adToastShown = false;
               const mobile = isMobileDevice();
               const hlsStartPosition =
-                !soughtInitialRef.current && resumeTimeRef.current > 3
+                !soughtInitialRef.current && resumeTimeRef.current > 0.5
                   ? resumeTimeRef.current
-                  : !soughtInitialRef.current && introSkipSec > 3
-                    ? introSkipSec
+                  : !soughtInitialRef.current && introSkipRef.current > 3
+                    ? introSkipRef.current
                     : -1;
 
               const BaseLoader = Hls.DefaultConfig.loader;
@@ -1513,13 +1532,25 @@ export function UnifiedPlayerView({
                     }
                     origOnSuccess(response, stats, ctx, networkDetails);
                   };
-                  super.load(context, config, callbacks);
+                  const prepared = context.url === url ? takeVodPlaylist(url) : undefined;
+                  if (!prepared) return super.load(context, config, callbacks);
+                  this.context = context;
+                  void prepared.then(playlist => {
+                    if (disposed || this.context !== context) return;
+                    if (!playlist) return super.load(context, config, callbacks);
+                    const stats = this.stats;
+                    stats.loading.start = stats.loading.first = stats.loading.end = performance.now();
+                    stats.loaded = stats.total = playlist.size;
+                    callbacks.onSuccess({ data: playlist.data, url: playlist.url, code: 200 }, stats, context, null);
+                  });
                 }
               }
 
               const hls = new Hls({
                 enableWorker: true,
                 lowLatencyMode: false,
+                // 支持流式读取的浏览器可以边收首个分片边解码。
+                progressive: true,
                 startPosition: hlsStartPosition,
                 startFragPrefetch: true,
                 backBufferLength: mobile ? 20 : 60,
@@ -1565,8 +1596,15 @@ export function UnifiedPlayerView({
                 }
               });
               hls.on(Hls.Events.ERROR, (_ev, data) => {
+                // 云端直链已失效时，重复请求同一分片只会延长黑屏。
+                if (!disposed && quarkCloud && data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+                    [401, 403, 404, 410].includes(data.response?.code ?? 0)) {
+                  hls.stopLoad();
+                  handleNativeFailure('夸克云端画质暂不可用', false);
+                  return;
+                }
                 if (!data.fatal || disposed) return;
-                if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 1) {
+                if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 1 && !quarkCloud) {
                   netRetries += 1;
                   hls.startLoad();
                   return;
@@ -1648,7 +1686,7 @@ export function UnifiedPlayerView({
       video.removeEventListener('error', onErrorEvent);
       cleanup();
     };
-  }, [engine, url, streamKind, fileExtHint, subs, introSkipSec, reportTime, showToast, switchToWasmEngine]);
+  }, [engine, url, streamKind, fileExtHint, subs, skipIntro, reportTime, showToast, switchToWasmEngine, quarkCloud]);
 
   // 引擎 1 外挂字幕挂载（VTT/SRT 与 ASS）
   useEffect(() => {
@@ -1868,8 +1906,8 @@ export function UnifiedPlayerView({
           const targetSec =
             resumeTimeRef.current > 3
               ? resumeTimeRef.current
-              : introSkipSec > 3
-                ? introSkipSec
+              : introSkipRef.current > 3
+                ? introSkipRef.current
                 : 0;
           if (targetSec > 3 && (durSec === 0 || targetSec < durSec - 5)) {
             await player.seek(BigInt(Math.floor(targetSec * 1000))).catch(() => {});
@@ -1896,7 +1934,7 @@ export function UnifiedPlayerView({
       }
       host.innerHTML = '';
     };
-  }, [engine, url, fileExtHint, subs, introSkipSec, reportTime]);
+  }, [engine, url, fileExtHint, subs, reportTime]);
 
   // Windows 桌面端 libmpv / iOS 端内嵌双内核激活时启用文档透明穿透（离开播放页或切回非内嵌引擎时立即恢复）
   useEffect(() => {
@@ -2623,6 +2661,7 @@ export function UnifiedPlayerView({
 
       const snapshot = evaluateTelemetry({
         engine,
+        quark: quarkCloud ? 'cloud' : qualityControl ? 'original' : undefined,
         speedBps: smoothedSpeedBps,
         speedSource,
         speedEstimated,
@@ -2803,263 +2842,291 @@ export function UnifiedPlayerView({
     webFs.entered,
   ]);
 
-  // 统一弹幕 Canvas 渲染层（在 Native <video> 与 WASM <canvas> 上 100% 一致）
-  const sortedDanmaku = useMemo(
-    () => [...danmaku].sort((a, b) => a.time - b.time),
-    [danmaku],
-  );
+  // 统一弹幕 Canvas 渲染层（原生、WASM 与内嵌播放器共用）
   const danmakuEnabled = danmakuSettings?.enabled ?? true;
-  const danmakuOpacity = danmakuSettings?.opacity ?? 0.85;
-  const danmakuFontSize = danmakuSettings?.fontSize ?? 22;
-  const danmakuSpeed = danmakuSettings?.speed ?? 7;
-  const danmakuArea = danmakuSettings?.area ?? 50;
+  const sortedDanmaku = useMemo(
+    () => danmakuEnabled ? orderedDanmaku(danmaku) : EMPTY_DANMAKU,
+    [danmaku, danmakuEnabled],
+  );
+  const danmakuSettingsRef = useRef(danmakuSettings);
+  danmakuSettingsRef.current = danmakuSettings;
 
   useEffect(() => {
     const canvas = danmakuCanvasRef.current;
     if (!canvas) return;
+    if (!sortedDanmaku.length) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return;
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-
-    const dmState = danmakuStateRef.current;
+    const sprites = new DanmakuSprites(canvas.ownerDocument);
+    const active: ActiveDanmaku[] = [];
+    const occupied: boolean[] = [];
+    const video = videoRef.current;
+    let nextIdx = 0;
+    let lastSec = -1;
+    let reportedSec = currentTimeRef.current;
+    let waiting = false;
     let rafId = 0;
     let rafOwnerWin: Window = window;
-    let running = false;
     let lastFrameAt = performance.now();
-    let cachedWidth = 0;
-    let cachedHeight = 0;
+    let width = 0;
+    let height = 0;
+    let dpr = 1;
+    let fontSize = 0;
+    let lineHeight = 0;
+    let topOffset = 0;
+    let maxTracks = 0;
+    let durationSec = 0;
+    let opacity = 0;
+    let paintedHeight = 0;
 
-    const getHostWindow = (): Window => {
+    const getHostWindow = () => {
       const pipWin = pipWindowRef.current;
-      if (pipWin && !pipWin.closed) return pipWin;
-      return canvas.ownerDocument.defaultView || window;
+      return pipWin && !pipWin.closed ? pipWin : canvas.ownerDocument.defaultView || window;
+    };
+    const getTime = () =>
+      engineRef.current === 'native' && video && Number.isFinite(video.currentTime)
+        ? video.currentTime
+        : reportedSec;
+
+    const clearPaint = () => {
+      if (paintedHeight) ctx.clearRect(0, 0, width, paintedHeight);
+      paintedHeight = 0;
+      danmakuVisibleRef.current = false;
     };
 
-    const cancelPendingRaf = () => {
-      if (!rafId) return;
-      try {
-        rafOwnerWin.cancelAnimationFrame(rafId);
-      } catch {
-        // ignore if PiP window already closed
-      }
-      rafId = 0;
-    };
-
-    const scheduleRaf = (cb: FrameRequestCallback) => {
-      const hostWin = getHostWindow();
-      rafOwnerWin = hostWin;
-      rafId = hostWin.requestAnimationFrame(cb);
+    const resetAt = (sec: number) => {
+      clearPaint();
+      active.length = 0;
+      sprites.clear();
+      nextIdx = danmakuIndexAt(sortedDanmaku, sec);
+      lastSec = sec;
     };
 
     const syncSize = () => {
-      const rect = canvas.getBoundingClientRect();
-      // CSS 模拟横屏旋转 90°/-90° 时 getBoundingClientRect 宽高会互换，优先取未旋转的局部逻辑尺寸
-      const logicalW = canvas.clientWidth || rect.width;
-      const logicalH = canvas.clientHeight || rect.height;
-      const hostWin = getHostWindow();
-      const dpr = Math.min(hostWin.devicePixelRatio || 1, 2);
-      const w = Math.max(1, Math.floor(logicalW * dpr));
-      const h = Math.max(1, Math.floor(logicalH * dpr));
+      const oldWidth = width;
+      const oldFontSize = fontSize;
+      const oldDpr = dpr;
+      const oldOpacity = opacity;
+      // CSS 横屏旋转时优先取未旋转的局部尺寸。
+      width = canvas.clientWidth || canvas.getBoundingClientRect().width;
+      height = canvas.clientHeight || canvas.getBoundingClientRect().height;
+      dpr = Math.min(getHostWindow().devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(width * dpr));
+      const h = Math.max(1, Math.floor(height * dpr));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
+        paintedHeight = 0;
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      cachedWidth = logicalW;
-      cachedHeight = logicalH;
-    };
-    danmakuSyncSizeRef.current = syncSize;
-
-    syncSize();
-
-    // 弹幕关闭或无弹幕时清空画布并完全停止 rAF，避免手机端 60/120fps 空转耗电
-    if (!danmakuEnabled || sortedDanmaku.length === 0) {
-      dmState.active = [];
-      dmState.lastTimeSec = -1;
-      danmakuStepRef.current = null;
-      danmakuResyncRef.current = null;
-      ctx.clearRect(0, 0, cachedWidth, cachedHeight);
-      return;
-    }
-
-    const resetAt = (sec: number) => {
-      dmState.active = [];
-      let lo = 0;
-      let hi = sortedDanmaku.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (sortedDanmaku[mid].time < sec) lo = mid + 1;
-        else hi = mid;
-      }
-      dmState.nextIdx = lo;
-    };
-
-    const drawFrame = (dt: number, now: number) => {
-      const width = cachedWidth;
-      const height = cachedHeight;
-      ctx.clearRect(0, 0, width, height);
-      if (width <= 80 || height <= 60) return;
-
-      const sec =
-        engineRef.current === 'native' && videoRef.current && !Number.isNaN(videoRef.current.currentTime)
-          ? videoRef.current.currentTime
-          : currentTimeRef.current;
-      if (
-        dmState.lastTimeSec < 0 ||
-        sec < dmState.lastTimeSec - 0.5 ||
-        sec > dmState.lastTimeSec + 2.5
-      ) {
-        resetAt(sec);
-      }
-      dmState.lastTimeSec = sec;
-
+      const s = danmakuSettingsRef.current;
       const baseSize = width < 420 ? 12 : width < 560 ? 14 : width < 640 ? 15 : 20;
-      const fontSize = Math.max(11, Math.min(28, Math.round((danmakuFontSize / 22) * baseSize)));
-      const lineHeight = fontSize + (width < 560 ? 5 : 7);
-      const topOffset = width < 560 ? 8 : width < 640 ? 24 : 38;
-      const effectiveArea = width < 560 ? Math.min(danmakuArea, 65) : danmakuArea;
-      const maxTracks = Math.max(
-        2,
-        Math.floor(((height * effectiveArea) / 100 - topOffset) / lineHeight),
-      );
-      const durationSec = Math.max(4.5, 13 - danmakuSpeed * 0.7);
+      fontSize = Math.max(11, Math.min(28, Math.round(((s?.fontSize ?? 22) / 22) * baseSize)));
+      lineHeight = fontSize + (width < 560 ? 5 : 7);
+      topOffset = width < 560 ? 8 : width < 640 ? 24 : 38;
+      const area = s?.area ?? 50;
+      const effectiveArea = width < 560 ? Math.min(area, 65) : area;
+      maxTracks = Math.max(2, Math.floor(((height * effectiveArea) / 100 - topOffset) / lineHeight));
+      durationSec = Math.max(4.5, 13 - (s?.speed ?? 7) * 0.7);
+      opacity = s?.opacity ?? 0.85;
       ctx.font = `500 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
       ctx.textBaseline = 'top';
       ctx.lineJoin = 'round';
-
-      if (!pausedRef.current) {
-        while (dmState.nextIdx < sortedDanmaku.length && sortedDanmaku[dmState.nextIdx].time <= sec) {
-          const item = sortedDanmaku[dmState.nextIdx];
-          dmState.nextIdx += 1;
-          if (sec - item.time > 1.2) continue;
-          const textW = ctx.measureText(item.text).width;
-          let chosenTrack = -1;
-          for (let t = 0; t < maxTracks; t += 1) {
-            const prev = dmState.active.find(a => a.track === t && a.x + a.width > width - 24);
-            if (!prev) {
-              chosenTrack = t;
-              break;
-            }
-          }
-          if (chosenTrack < 0) continue;
-          dmState.active.push({
-            id: ++dmState.seq,
-            text: item.text,
-            color: item.color || '#ffffff',
-            mode: item.mode ?? 0,
-            track: chosenTrack,
-            x: width + 8,
-            width: textW,
-            speedPx: (width + textW + 16) / durationSec,
-            bornAt: now,
-          });
-        }
-      }
-
-      ctx.globalAlpha = danmakuOpacity;
       ctx.lineWidth = 2.5;
       ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
 
-      const remaining: ActiveDanmaku[] = [];
-      for (const d of dmState.active) {
-        if (!pausedRef.current) {
-          d.x -= d.speedPx * dt * playbackRateRef.current;
+      const repaint = oldFontSize !== fontSize || oldDpr !== dpr || oldOpacity !== opacity;
+      if (repaint) sprites.clear();
+      for (const d of active) {
+        if (repaint) d.sprite = undefined;
+        if (oldWidth !== width || oldFontSize !== fontSize) {
+          const progress = (oldWidth + 8 - d.x) / (oldWidth + d.width + 16);
+          if (oldFontSize !== fontSize) d.width = ctx.measureText(d.text).width;
+          d.x = width + 8 - progress * (width + d.width + 16);
         }
-        if (d.x + d.width < -16) continue;
+        d.speedPx = (width + d.width + 16) / durationSec;
+      }
+    };
+
+    const dispatch = (sec: number) => {
+      if (nextIdx >= sortedDanmaku.length || sortedDanmaku[nextIdx].time > sec) return;
+      occupied.length = maxTracks;
+      occupied.fill(false);
+      for (const d of active) {
+        if (d.track < maxTracks && d.x + d.width > width - 24) occupied[d.track] = true;
+      }
+      let track = 0;
+      while (nextIdx < sortedDanmaku.length && sortedDanmaku[nextIdx].time <= sec) {
+        while (track < maxTracks && occupied[track]) track++;
+        if (track >= maxTracks) {
+          nextIdx = danmakuIndexAt(sortedDanmaku, sec, true);
+          break;
+        }
+        const item = sortedDanmaku[nextIdx++];
+        if (item.time < sec - 1.2) {
+          nextIdx = danmakuIndexAt(sortedDanmaku, sec - 1.2);
+          continue;
+        }
+        const textW = ctx.measureText(item.text).width;
+        active.push({
+          text: item.text,
+          color: item.color || '#ffffff',
+          track: track++,
+          x: width + 8,
+          width: textW,
+          speedPx: (width + textW + 16) / durationSec,
+        });
+      }
+    };
+
+    const paintText = (target: CanvasRenderingContext2D, d: ActiveDanmaku, x: number, y: number) => {
+      target.globalAlpha = opacity;
+      target.strokeText(d.text, x, y);
+      target.fillStyle = d.color;
+      target.fillText(d.text, x, y);
+      target.globalAlpha = 1;
+    };
+
+    const drawFrame = (dt: number) => {
+      if (width <= 80 || height <= 60) return;
+      const sec = getTime();
+      if (lastSec < 0 || sec < lastSec - 0.5 || sec > lastSec + 2.5) resetAt(sec);
+      lastSec = sec;
+      if (!pausedRef.current && !loadingRef.current) dispatch(sec);
+      clearPaint();
+      if (!active.length) return;
+      let count = 0;
+      for (const d of active) {
+        d.x -= d.speedPx * dt * playbackRateRef.current;
+        if (d.x + d.width < -16 || d.track >= maxTracks) {
+          sprites.release(d.sprite);
+          continue;
+        }
         const y = topOffset + d.track * lineHeight;
-        ctx.strokeText(d.text, d.x, y);
-        ctx.fillStyle = d.color;
-        ctx.fillText(d.text, d.x, y);
-        remaining.push(d);
+        if (d.sprite === undefined) {
+          const target = sprites.take(d.width, fontSize, dpr);
+          if (target) {
+            target.font = ctx.font;
+            target.textBaseline = 'top';
+            target.lineJoin = 'round';
+            target.lineWidth = ctx.lineWidth;
+            target.strokeStyle = ctx.strokeStyle;
+            paintText(target, d, 0, 0);
+          }
+          d.sprite = target?.canvas ?? null;
+        }
+        if (d.sprite) sprites.draw(ctx, d.sprite, d.x, y, dpr);
+        else paintText(ctx, d, d.x, y);
+        paintedHeight = Math.max(paintedHeight, y + fontSize + 12);
+        active[count++] = d;
       }
-      dmState.active = remaining;
-      ctx.globalAlpha = 1;
+      active.length = count;
+      danmakuVisibleRef.current = count > 0;
+      if (!count) sprites.clear();
     };
 
+    const stop = () => {
+      if (rafId && !rafOwnerWin.closed) rafOwnerWin.cancelAnimationFrame(rafId);
+      rafId = 0;
+    };
+    const blocked = () =>
+      pausedRef.current || loadingRef.current || (waiting && engineRef.current === 'native') ||
+      (!pipActiveRef.current && document.hidden) || width <= 80 || height <= 60;
+
+    // 空档期由播放器已有的进度事件唤醒。原生 video 在下一条到来前短暂切回逐帧对时。
+    const needsFrame = (sec: number) => active.length > 0 || (
+      nextIdx < sortedDanmaku.length &&
+      sortedDanmaku[nextIdx].time <= sec + (engineRef.current === 'native' ? 0.35 * playbackRateRef.current : 0)
+    );
     const tick = () => {
-      if (!running) return;
-      const hiddenBlocked = !pipActiveRef.current && document.hidden;
-      if (hiddenBlocked || pausedRef.current) {
-        running = false;
-        rafId = 0;
-        return;
-      }
+      rafId = 0;
+      if (blocked()) return;
       const now = performance.now();
-      const dt = Math.min(0.05, Math.max(0, (now - lastFrameAt) / 1000));
+      const previous = lastSec;
+      drawFrame(Math.min(0.05, Math.max(0, (now - lastFrameAt) / 1000)));
       lastFrameAt = now;
-      drawFrame(dt, now);
-      scheduleRaf(tick);
+      if (active.length || (lastSec !== previous && needsFrame(lastSec))) {
+        rafId = rafOwnerWin.requestAnimationFrame(tick);
+      }
     };
-
-    const startLoop = () => {
-      const hiddenBlocked = !pipActiveRef.current && document.hidden;
-      if (running || hiddenBlocked || pausedRef.current) return;
-      running = true;
+    const start = (sec: number) => {
+      if (rafId || blocked() || !needsFrame(sec)) return;
       lastFrameAt = performance.now();
-      scheduleRaf(tick);
+      rafOwnerWin = getHostWindow();
+      rafId = rafOwnerWin.requestAnimationFrame(tick);
     };
-
+    danmakuTimeRef.current = (sec, seeking) => {
+      reportedSec = sec;
+      if (seeking || lastSec < 0 || sec < lastSec - 0.5 || sec > lastSec + 2.5) resetAt(sec);
+      if (!active.length) lastSec = sec;
+      start(sec);
+    };
     danmakuStepRef.current = () => {
-      if (cachedWidth <= 80 || cachedHeight <= 60) {
-        syncSize();
-      }
-      // 避免与前台 rAF 重复步进：仅在主标签页隐藏或 rAF 未运行时由 Composite Worker 推进
-      if (running && !document.hidden) return;
+      if (blocked() || (rafId && !document.hidden) || !needsFrame(getTime())) return;
       const now = performance.now();
-      const dt = Math.min(0.06, Math.max(0, (now - lastFrameAt) / 1000));
+      drawFrame(Math.min(0.06, Math.max(0, (now - lastFrameAt) / 1000)));
       lastFrameAt = now;
-      drawFrame(dt, now);
     };
 
-    danmakuResyncRef.current = () => {
+    const resync = () => {
+      stop();
       syncSize();
-      if (running) {
-        cancelPendingRaf();
-        lastFrameAt = performance.now();
-        scheduleRaf(tick);
-      } else if (!pausedRef.current) {
-        startLoop();
-      } else {
-        drawFrame(0, performance.now());
-      }
+      drawFrame(0);
+      start(getTime());
     };
-
-    const ro =
-      typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(() => {
-            syncSize();
-            drawFrame(0, performance.now());
-          })
-        : null;
-    ro?.observe(canvas);
-
+    danmakuResyncRef.current = resync;
+    const onWaiting = () => {
+      if (engineRef.current !== 'native') return;
+      waiting = true;
+      stop();
+    };
+    const onPlaying = () => {
+      waiting = false;
+      start(getTime());
+    };
+    const onSeeking = () => {
+      if (engineRef.current !== 'native') return;
+      danmakuTimeRef.current?.(getTime(), true);
+    };
     const onVisibility = () => {
-      if (!document.hidden && !pausedRef.current) {
-        startLoop();
-      }
+      if (document.hidden && !pipActiveRef.current) stop();
+      else resync();
     };
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resync) : null;
+    ro?.observe(canvas);
+    video?.addEventListener('waiting', onWaiting);
+    video?.addEventListener('playing', onPlaying);
+    video?.addEventListener('seeking', onSeeking);
     document.addEventListener('visibilitychange', onVisibility);
-
-    drawFrame(0, performance.now());
-    if (!paused) {
-      startLoop();
-    }
-
+    resync();
     return () => {
-      running = false;
+      stop();
+      clearPaint();
+      sprites.clear();
       danmakuStepRef.current = null;
       danmakuResyncRef.current = null;
-      cancelPendingRaf();
+      danmakuTimeRef.current = null;
       ro?.disconnect();
+      video?.removeEventListener('waiting', onWaiting);
+      video?.removeEventListener('playing', onPlaying);
+      video?.removeEventListener('seeking', onSeeking);
       document.removeEventListener('visibilitychange', onVisibility);
     };
+  }, [sortedDanmaku, url]);
+
+  useEffect(() => {
+    danmakuResyncRef.current?.();
   }, [
-    sortedDanmaku,
-    danmakuEnabled,
-    danmakuOpacity,
-    danmakuFontSize,
-    danmakuSpeed,
-    danmakuArea,
     paused,
+    loading,
+    danmakuSettings?.fontSize,
+    danmakuSettings?.opacity,
+    danmakuSettings?.area,
+    danmakuSettings?.speed,
   ]);
 
   // 进出画中画或调整小窗大小时同步弹幕尺寸并切换 rAF 时钟源
@@ -3124,6 +3191,7 @@ export function UnifiedPlayerView({
     (targetSec: number) => {
       const clamped = Math.max(0, durationRef.current > 0 ? Math.min(durationRef.current, targetSec) : targetSec);
       setCurrentTime(clamped);
+      if (engineRef.current !== 'native') danmakuTimeRef.current?.(clamped, true);
       if (isEmbeddedNativeEngine(engineRef.current)) {
         void getEmbeddedNativePlayer()?.api.seek(clamped).catch(() => {});
         return;
@@ -3302,7 +3370,7 @@ export function UnifiedPlayerView({
   // 模拟横屏进入/退出/重力旋转时平滑同步弹幕 Canvas 尺寸（不清空当前飞行弹幕）
   useEffect(() => {
     const id = window.requestAnimationFrame(() => {
-      danmakuSyncSizeRef.current?.();
+      danmakuResyncRef.current?.();
     });
     return () => window.cancelAnimationFrame(id);
   }, [isWebFullscreen, isFullscreen, webFs.rotationDeg, webFs.viewport.width, webFs.viewport.height]);
@@ -4025,6 +4093,24 @@ export function UnifiedPlayerView({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isEditable(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTvShell() && e.key === 'Escape' && openMenuRef.current !== 'none') {
+        setOpenMenu('none');
+        return;
+      }
+      if (isTvShell() && e.target === stageRef.current) {
+        if (e.key === 'Enter' || e.keyCode === 23) {
+          e.preventDefault();
+          if (!e.repeat) togglePlay();
+          bumpControls();
+          return;
+        }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          seekTo(currentTimeRef.current + (e.key === 'ArrowRight' ? 10 : -10));
+          bumpControls();
+          return;
+        }
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         togglePlay();
@@ -4202,6 +4288,10 @@ export function UnifiedPlayerView({
       <div
         ref={stageRef}
         data-cinebox-player-stage="true"
+        tabIndex={isTvShell() ? 0 : undefined}
+        data-tv-player={isTvShell() ? '' : undefined}
+        data-tv-default={isTvShell() ? '' : undefined}
+        onFocus={isTvShell() ? bumpControls : undefined}
         style={isWebFullscreen && !isFullscreen ? webFs.stageStyle : undefined}
         onMouseMove={e => {
           const ptrType = (e.nativeEvent as PointerEvent).pointerType;
@@ -4271,7 +4361,8 @@ export function UnifiedPlayerView({
           {/* 统一前端弹幕层 */}
           <canvas
             ref={danmakuCanvasRef}
-            className="pointer-events-none absolute inset-0 z-10 h-full w-full"
+            style={DANMAKU_LAYER_STYLE}
+            className="z-10"
           />
         </div>
       </div>
@@ -4441,7 +4532,7 @@ export function UnifiedPlayerView({
           <div className="flex max-w-[92%] flex-col items-center gap-1 rounded-xl border border-white/12 bg-[#0d0e11]/84 px-3.5 py-2 backdrop-blur-md tabular-nums">
             <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 font-mono text-xs text-zinc-100">
               <span>
-                {engine === 'wasm'
+                {!url ? '正在解析视频直链…' : engine === 'wasm'
                   ? '前端拆封装缓冲'
                   : engine === 'mpv'
                     ? 'libmpv 缓冲中'
@@ -4551,6 +4642,7 @@ export function UnifiedPlayerView({
       {/* 右上角可折叠「实时播放状态」浮层（快捷键 I 或点击顶部状态胶囊/状态按钮开关） */}
       {statsPanelOpen && (
         <div
+          data-tv-layer=""
           onClick={e => e.stopPropagation()}
           onDoubleClick={e => e.stopPropagation()}
           className="absolute right-3 top-3 z-30 max-h-[calc(100%-24px)] w-[276px] max-w-[calc(100%-24px)] overflow-y-auto overscroll-contain rounded-xl border border-white/12 bg-[#0e1015]/92 p-3 text-zinc-200 shadow-2xl backdrop-blur-md tabular-nums sm:w-[292px]"
@@ -4570,6 +4662,7 @@ export function UnifiedPlayerView({
             </button>
           </div>
 
+          {qualityControl && <div className="mb-2 border-b border-white/8 pb-2">{qualityControl}</div>}
           <div className="grid grid-cols-[68px_1fr] items-center gap-x-2 gap-y-1.5 text-[11px]">
             <span className="text-zinc-500">传输链路</span>
             <span className="truncate font-mono text-zinc-100">
@@ -4604,7 +4697,7 @@ export function UnifiedPlayerView({
                       : 'border border-emerald-400/30 bg-emerald-400/15 text-emerald-300'
                 }`}
               >
-                {telemetry?.transcodeTag || (engine === 'wasm' ? '前端软拆封装' : '未转码')}
+                {telemetry?.transcodeTag || (quarkCloud ? '夸克云端' : engine === 'wasm' ? '前端软拆封装' : '未转码')}
               </span>
             </span>
 
@@ -4834,6 +4927,7 @@ export function UnifiedPlayerView({
       {/* 音轨 / 字幕 / 画面 / 倍速 / 移动端更多菜单（自动限高可滚动，防窄屏竖屏截断） */}
       {openMenu === 'more' && (
         <div
+          data-tv-layer=""
           className="absolute bottom-14 right-2 z-30 max-h-[calc(100%-64px)] w-52 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md"
           onClick={e => e.stopPropagation()}
         >
@@ -4928,6 +5022,7 @@ export function UnifiedPlayerView({
 
       {openMenu === 'audio' && audioTracks.length > 0 && (
         <div
+          data-tv-layer=""
           className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-56 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md"
           onClick={e => e.stopPropagation()}
         >
@@ -4960,6 +5055,7 @@ export function UnifiedPlayerView({
 
       {openMenu === 'sub' && (subTracks.length > 0 || Boolean(onOpenSubtitleSearch)) && (
         <div
+          data-tv-layer=""
           className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-60 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md"
           onClick={e => e.stopPropagation()}
         >
@@ -5017,6 +5113,7 @@ export function UnifiedPlayerView({
 
       {openMenu === 'fit' && (
         <div
+          data-tv-layer=""
           className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-44 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md sm:right-24"
           onClick={e => e.stopPropagation()}
         >
@@ -5047,6 +5144,7 @@ export function UnifiedPlayerView({
 
       {openMenu === 'speed' && (
         <div
+          data-tv-layer=""
           className="absolute bottom-14 right-3 z-30 max-h-[calc(100%-64px)] w-28 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-[#14161b]/95 p-1.5 shadow-2xl backdrop-blur-md sm:right-16"
           onClick={e => e.stopPropagation()}
         >
@@ -5073,6 +5171,8 @@ export function UnifiedPlayerView({
 
       {/* 统一底部 OSD 控制栏（外层渐变不拦截触控，仅进度条与控件行响应交互） */}
       <div
+        data-tv-transport=""
+        data-scrubbing={isScrubbing || undefined}
         style={isWebFullscreen && !isFullscreen ? webFs.safePaddingStyle.bottomBar : undefined}
         className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col gap-1 bg-gradient-to-t from-black/90 via-black/48 to-transparent pt-6 transition-opacity duration-200 ${
           isExpandedStage
@@ -5124,7 +5224,7 @@ export function UnifiedPlayerView({
               />
             )}
             <div
-              className="absolute inset-y-0 left-0 bg-[#e5a93c]"
+              className="absolute inset-y-0 left-0 bg-white"
               style={{ width: `${displayProgressPct}%` }}
             />
           </div>
@@ -5232,7 +5332,7 @@ export function UnifiedPlayerView({
                 value={muted ? 0 : volume}
                 onChange={e => applyVolume(Number(e.target.value))}
                 aria-label="音量"
-                className="h-1 w-16 cursor-pointer accent-[#e5a93c]"
+                className="h-1 w-16 cursor-pointer accent-white"
               />
             </div>
 

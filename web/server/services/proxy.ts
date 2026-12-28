@@ -174,6 +174,7 @@ export async function fetchWithSafeRedirects(
     headers: Record<string, string>;
     body?: string;
     timeoutMs: number;
+    signal?: AbortSignal;
     allowCatNodeLocal: boolean;
   },
 ): Promise<{ response: Response; finalUrl: string }> {
@@ -181,13 +182,15 @@ export async function fetchWithSafeRedirects(
   let method = options.method;
   let body = options.body;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    options.signal?.throwIfAborted();
     await assertSafeTargetUrl(currentUrl, options.allowCatNodeLocal);
+    const timeout = AbortSignal.timeout(options.timeoutMs);
     const res = await fetch(currentUrl, {
       method,
       headers: options.headers,
       body,
       redirect: 'manual',
-      signal: AbortSignal.timeout(options.timeoutMs),
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
     });
 
     if (res.status >= 300 && res.status < 400) {

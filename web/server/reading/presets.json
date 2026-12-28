@@ -1,0 +1,165 @@
+{
+  "revision": "dd3bfea5881a08ac70ca6e677d28c30e80a2fcd3",
+  "sources": [
+    {
+      "key": "qq_comic_official_v1",
+      "name": "腾讯动漫（正版）",
+      "version": "1.0.3",
+      "path": "sources/mirror/venera_comic_source/tencent_comic_official.js",
+      "sha256": "fd53172968ebc576a69d8bda73b8e576589a28b469e84a46890692b93e1256b6",
+      "enabled": true
+    },
+    {
+      "key": "dongmanmanhua",
+      "name": "咚漫",
+      "version": "1.0.6",
+      "path": "sources/mirror/venera_comic_source/dongmanmanhua.js",
+      "sha256": "65df758f8643f331baf978a55d5bbbe8c8fff1df285b92f63f97bb18aa48935f",
+      "enabled": true
+    },
+    {
+      "key": "bh3",
+      "name": "《崩坏3》IP站",
+      "version": "1.0.2",
+      "path": "sources/mirror/venera_comic_source/bh3.js",
+      "sha256": "5c36eae4b3db1b6d0de22869ba22305ae7fd8580821d985330f3368a3f6c1b6b",
+      "enabled": true
+    },
+    {
+      "key": "terrahistoricus",
+      "name": "泰拉记事社",
+      "version": "1.0.1",
+      "path": "sources/mirror/venera_comic_source/terrahistoricus.js",
+      "sha256": "0d3210279f763ccd5869fd833adef4b35227d2ebefabe3a8049e642382d972a7",
+      "enabled": true
+    },
+    {
+      "key": "manben",
+      "name": "漫本",
+      "version": "1.0.1",
+      "path": "sources/mirror/venera_comic_source/manben.js",
+      "sha256": "d043c8fd82bbdbda1d3be667688ed0e6fb9a7be9bc26c146721ce26b8e05e250",
+      "enabled": true
+    },
+    {
+      "key": "jisumanhua",
+      "name": "极速漫画",
+      "version": "1.0.0",
+      "path": "sources/mirror/venera_comic_source/jisumanhua.js",
+      "sha256": "38eb4053fc3342a4872b30371d7f28966cdd422ffd9e14828eab92b74143768e",
+      "enabled": true
+    },
+    {
+      "key": "dm5",
+      "name": "动漫屋",
+      "version": "7.0.3",
+      "path": "sources/mirror/venera_comic_source/dm5.js",
+      "sha256": "7dee44268278d65e2dd42b886edf3473cfc09bbfbc713ed1348dca39e25ff5dc",
+      "enabled": true
+    },
+    {
+      "key": "manhuaren",
+      "name": "漫画人",
+      "version": "1.0.1",
+      "path": "sources/mirror/venera_comic_source/manhuaren.js",
+      "sha256": "568730c90b615c31742363535cf6e6d6089b2e26baaa69ff257c702f598000cf",
+      "enabled": true
+    },
+    {
+      "key": "mh1234",
+      "name": "漫画1234",
+      "version": "1.0.0",
+      "path": "sources/mirror/venera_comic_source/mh1234.js",
+      "sha256": "88eed63f1e801c929ea8c785247ffe1d5b9d913032281d64445e0b6b5c92604d",
+      "enabled": true
+    },
+    {
+      "key": "manhuashe",
+      "name": "漫画社",
+      "version": "1.0.2",
+      "path": "sources/mirror/venera_comic_source/manhuashe.js",
+      "sha256": "4e2c017de4fdc437ecd1ad792b45f6da33f967f00c5feb31ee94f0171a0b96d8",
+      "enabled": true
+    },
+    {
+      "key": "guazimanhua",
+      "name": "瓜子漫画",
+      "version": "1.0.4",
+      "path": "sources/mirror/venera_comic_source/guazi_manhua_v1.1.0.js",
+      "sha256": "b93ad63c5e0ac1a41c77ab95e7561f20718ad46228fb9b6b8fbb8196c3f56dc6",
+      "enabled": true
+    },
+    {
+      "key": "tuku_cc",
+      "name": "图库漫画",
+      "version": "1.0.1",
+      "path": "sources/mirror/venera_comic_source/tuku_cc.js",
+      "sha256": "235e01bc5009b5aab75a21c95730d4be41fbc834322ba989b37d7c68d94f9150",
+      "enabled": false
+    },
+    {
+      "key": "ffppt",
+      "name": "飞翔漫画",
+      "version": "1.0.8",
+      "path": "sources/mirror/venera_comic_source/ffppt.js",
+      "sha256": "de1f3fc4d01a48908015e4421d73a3b3de258f47bdd8c3135536ef3dc7df9a47",
+      "enabled": false
+    },
+    {
+      "key": "manhuauo_banana_v2",
+      "name": "香蕉漫画",
+      "version": "1.0.3",
+      "path": "sources/mirror/venera_comic_source/manhuauo_fixed_v2.js",
+      "sha256": "af540832b7f08e571fea7baae2e0bb545b760c82b5965ab4f20e21b046bb9e20",
+      "enabled": true
+    },
+    {
+      "key": "mh160",
+      "name": "漫画160",
+      "version": "1.0.0",
+      "path": "sources/mirror/venera_comic_source/mh160.js",
+      "sha256": "128fa2bafac08ee8765d55409562823e1c3995a6dad396707c8f2802ecf6f6dc",
+      "enabled": false
+    },
+    {
+      "key": "ykmh",
+      "name": "优酷漫画 (修复版)",
+      "version": "1.0.7",
+      "path": "sources/mirror/venera_comic_source/youku.js",
+      "sha256": "ae5fba5713b3398d6d40b9dc3a016050078d692af10d4f99d7d786c05a4d0d40",
+      "enabled": false
+    },
+    {
+      "key": "zerobyw33",
+      "name": "zero搬运网",
+      "version": "1.2.0",
+      "path": "sources/mirror/venera_comic_source/zerobyw33.js",
+      "sha256": "fec1f36630cceab05aadc8d918b64aa8a7d6f6a298499bdb257b6b34a3332895",
+      "enabled": false
+    },
+    {
+      "key": "hipmh",
+      "name": "嬉皮漫畫",
+      "version": "1.0.1",
+      "path": "sources/mirror/venera_comic_source/hipmh.js",
+      "sha256": "c55ce0fca5fbfff897bb3fdd766fc13948efd943ad7254ecb5d915e1730f2a47",
+      "enabled": false
+    },
+    {
+      "key": "comick",
+      "name": "comick",
+      "version": "1.2.0",
+      "path": "sources/mirror/venera-configs/comick.js",
+      "sha256": "8e775b2381419d6cc8f912abb11158ee8ab5fb216b68441c6ea18e7bab135562",
+      "enabled": false
+    },
+    {
+      "key": "mikagogo",
+      "name": "米卡插画",
+      "version": "1.0.0",
+      "path": "sources/mirror/venera_comic_source/mikagogo.js",
+      "sha256": "cb3c96f259cf31e7688aa309866e3e7a43489211c84684d3151d444afb6c51ed",
+      "enabled": false
+    }
+  ]
+}

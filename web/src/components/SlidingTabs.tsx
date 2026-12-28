@@ -17,7 +17,7 @@ interface SlidingTabsProps<T extends string> {
 
 /**
  * 丝滑跟随胶囊滑块 Tab 栏（#6）：
- * 自动测量激活按钮的位置与宽度，用 GPU translateX + width 240ms cubic-bezier(0.2,0,0,1) 平滑滑动。
+ * 自动测量激活按钮的位置与宽度，用 GPU translateX + width 平滑滑动。
  */
 export function SlidingTabs<T extends string>({
   items,
@@ -55,8 +55,9 @@ export function SlidingTabs<T extends string>({
     if (!container || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => measure());
     ro.observe(container);
+    btnRefs.current.forEach(button => ro.observe(button));
     return () => ro.disconnect();
-  }, [measure]);
+  }, [measure, items.length]);
 
   const isAmber = variant === 'amber';
   const padCls = size === 'sm' ? 'h-7 px-2.5 text-[11.5px]' : 'h-8 px-3 text-xs';
@@ -73,7 +74,7 @@ export function SlidingTabs<T extends string>({
             width: thumb.width,
             transform: `translate3d(${thumb.left}px, 0, 0)`,
             transition:
-              'transform 240ms cubic-bezier(0.2, 0, 0, 1), width 240ms cubic-bezier(0.2, 0, 0, 1)',
+              'transform 360ms var(--pv-spring), width 310ms var(--cb-ease)',
           }}
           className={`pointer-events-none absolute bottom-1 top-1 left-0 rounded-lg ${
             isAmber
@@ -93,6 +94,7 @@ export function SlidingTabs<T extends string>({
             }}
             type="button"
             title={item.title}
+            aria-pressed={active}
             onClick={() => onChange(item.value)}
             className={`relative z-10 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg font-medium transition-colors duration-150 ${padCls} ${
               active

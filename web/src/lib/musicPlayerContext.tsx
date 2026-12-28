@@ -1,3 +1,4 @@
+import { accountKey } from './accountSession';
 import {
   createContext,
   useCallback,
@@ -120,7 +121,7 @@ interface StoredMusicSession {
 
 function readStoredSession(): StoredMusicSession | null {
   try {
-    const raw = localStorage.getItem(STORAGE_SESSION);
+    const raw = localStorage.getItem(accountKey(STORAGE_SESSION));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredMusicSession>;
     if (!Array.isArray(parsed.queue) || parsed.queue.length === 0) return null;
@@ -143,7 +144,7 @@ function readStoredSession(): StoredMusicSession | null {
 function writeStoredSession(session: StoredMusicSession | null): void {
   try {
     if (!session || session.queue.length === 0 || session.queueIndex < 0) {
-      localStorage.removeItem(STORAGE_SESSION);
+      localStorage.removeItem(accountKey(STORAGE_SESSION));
       return;
     }
     const maxLen = 500;
@@ -155,7 +156,7 @@ function writeStoredSession(session: StoredMusicSession | null): void {
       queueIndex = queueIndex - start;
     }
     localStorage.setItem(
-      STORAGE_SESSION,
+      accountKey(STORAGE_SESSION),
       JSON.stringify({
         ...session,
         queue,

@@ -3,13 +3,8 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ChevronRight,
-  Clapperboard,
-  Clock,
-  Compass,
   Dices,
   EyeOff,
-  Film,
-  Flame,
   Loader2,
   Play,
   RefreshCw,
@@ -18,11 +13,12 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
+import { api } from '../lib/api';
+import { isPreview } from '../lib/preview';
+import { currentAccount } from '../lib/accountSession';
 import {
   cancelHoverIntent,
   getCachedDoubanMatch,
-  prefetchPlayFromHistory,
   prefetchSpiderDetail,
   prefetchTmdbDetail,
   resolveDoubanMatchCached,
@@ -41,7 +37,6 @@ import {
   type DoubanFilterState,
   type TMDBFilterState,
 } from '../lib/discoverFilters';
-import { formatDuration } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
   buildWatchStatusIndex,
@@ -50,13 +45,14 @@ import {
 } from '../lib/watchStatus';
 import { DiscoverFilterPanel } from '../components/DiscoverFilterPanel';
 import { MovieCard } from '../components/MovieCard';
+import { DiscoveryShelf, GenreShelf } from '../components/DiscoveryShelf';
+import { ResumeShelf } from '../components/ResumeShelf';
+import PreviewHero from '../components/PreviewHero';
+import { TmdbPoster } from '../components/TmdbPoster';
 import { PosterSkeletonGrid } from '../components/PosterSkeletonGrid';
 import { RandomPickCard, type RandomPickTarget } from '../components/RandomPickCard';
 import { SlidingTabs } from '../components/SlidingTabs';
-import {
-  getActivePosterTransitionKey,
-  navigateWithPosterTransition,
-} from '../lib/viewTransition';
+import { navigateWithPosterTransition } from '../lib/viewTransition';
 import type {
   ConfigSummary,
   FavoriteItem,
@@ -76,20 +72,6 @@ const TMDB_DISCOVER_TABS: Array<{ id: TMDBDiscoverCategory; label: string }> = [
   { id: 'movie_top', label: '高分电影' },
   { id: 'tv_top', label: '高分剧集' },
 ];
-
-function buildPlayUrl(item: WatchHistoryItem): string {
-  const params = new URLSearchParams({
-    source: String(item.sourceIndex),
-    ep: String(item.episodeIndex),
-  });
-  if (item.playFlag) params.set('flag', item.playFlag);
-  if (item.tmdbType && item.tmdbId) {
-    params.set('tmdbType', item.tmdbType);
-    params.set('tmdbId', String(item.tmdbId));
-    if (item.tmdbSeason) params.set('season', String(item.tmdbSeason));
-  }
-  return `/play/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}?${params.toString()}`;
-}
 
 export function HomePage() {
   const navigate = useNavigate();
@@ -141,9 +123,9 @@ export function HomePage() {
 
   const continueWatching = useMemo(() => {
     const items = historyData?.items ?? [];
-    return items.slice(0, 12);
+    if (!isPreview) return items.slice(0, 12);
+    return items.filter(item => item.duration <= 0 || (item.progress > 0 && item.progress < item.duration * 0.95)).slice(0, 12);
   }, [historyData?.items]);
-
   // 浏览状态全部同步在 URL query 中，支持 TMDB 发现（默认）、豆瓣热门与短剧频道
   const viewParam = searchParams.get('view');
   const activeView: 'tmdb' | 'douban' | 'shorts' =
@@ -182,17 +164,6 @@ export function HomePage() {
 
   const page = Math.max(1, Number.parseInt(searchParams.get('page') || '1', 10) || 1);
   const [resolvingDoubanTitle, setResolvingDoubanTitle] = useState<string | null>(null);
-  // #2 继续观看横排悬停 700ms 聚光展开
-  const [spotHistoryId, setSpotHistoryId] = useState<string | null>(null);
-  const spotTimerRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (spotTimerRef.current !== null) window.clearTimeout(spotTimerRef.current);
-    },
-    [],
-  );
-  const activePosterVtKey = getActivePosterTransitionKey();
-
   const updateUrlParams = (patch: Record<string, string | null>, replace = false) => {
     const next = new URLSearchParams(searchParams);
     for (const [k, v] of Object.entries(patch)) {
@@ -330,13 +301,14 @@ export function HomePage() {
     initialDataUpdatedAt: cachedShortsList?.savedAt,
   });
 
-  const openShortDrama = (item: MovieItem) => {
+  const openShortDrama = (item: MovieItem, poster: HTMLElement | null = null) => {
     const siteKey = item.sourceKey;
     if (!siteKey || !item.vod_id) {
       navigate(`/search?q=${encodeURIComponent(item.vod_name)}`);
       return;
     }
-    navigate(
+    navigateWithPosterTransition(
+      navigate,
       `/detail/${encodeURIComponent(siteKey)}/${encodeURIComponent(item.vod_id)}?direct=1&kind=short`,
       {
         state: {
@@ -345,6 +317,7 @@ export function HomePage() {
           previewItem: item,
         },
       },
+      poster,
     );
   };
 
@@ -353,14 +326,14 @@ export function HomePage() {
     (!isDoubanFilter && /tv|show|anime|drama/i.test(doubanCat)) ||
     Boolean(item.vod_remarks && /更新至|全\d+[集期]|第\d+[集期季]/.test(item.vod_remarks));
 
-  const openDoubanItem = async (item: MovieItem) => {
+  const openDoubanItem = async (item: MovieItem, poster: HTMLElement | null = null) => {
     if (resolvingDoubanTitle) return;
     const inferredTv = inferDoubanIsTv(item);
     const cachedHit = getCachedDoubanMatch(item.vod_name, item.vod_year, inferredTv);
     if (cachedHit) {
       const seasonQuery =
         cachedHit.mediaType === 'tv' && cachedHit.season ? `?season=${cachedHit.season}` : '';
-      navigate(`/tmdb/${cachedHit.mediaType}/${cachedHit.tmdbID}${seasonQuery}`);
+      navigateWithPosterTransition(navigate, `/tmdb/${cachedHit.mediaType}/${cachedHit.tmdbID}${seasonQuery}`, { state: { previewItem: item } }, poster);
       return;
     }
 
@@ -373,7 +346,7 @@ export function HomePage() {
       if (mapped) {
         const seasonQuery =
           mapped.mediaType === 'tv' && mapped.season ? `?season=${mapped.season}` : '';
-        navigate(`/tmdb/${mapped.mediaType}/${mapped.tmdbID}${seasonQuery}`);
+        navigateWithPosterTransition(navigate, `/tmdb/${mapped.mediaType}/${mapped.tmdbID}${seasonQuery}`, { state: { previewItem: item } }, poster);
         return;
       }
     } catch {
@@ -606,19 +579,6 @@ export function HomePage() {
     }
   };
 
-  const handleSelectView = (target: 'tmdb' | 'douban' | 'shorts') => {
-    const next = new URLSearchParams();
-    if (target !== 'tmdb') {
-      next.set('view', target);
-    }
-    setSearchParams(next);
-  };
-
-  const handleRemoveHistory = async (id: string) => {
-    await api.deleteHistory(id);
-    await queryClient.invalidateQueries({ queryKey: ['history'] });
-  };
-
   const rawVideos = isDoubanView
     ? isDoubanFilter
       ? doubanFiltered?.items ?? []
@@ -669,218 +629,94 @@ export function HomePage() {
         ? doubanFilterError
         : doubanError;
 
+  const showcase = isPreview && isTmdbView && !tmdbCatParam && page === 1;
+  const hasHero = showcase && !activeError && (isLoading || displayedTmdbItems.some(item => item.backdropPath || item.posterPath));
+  const tmdbActions = (
+    <div className="pv-discover-tools flex items-center gap-2">
+      {(watchedCount > 0 || hideWatched) && (
+        <button
+          type="button"
+          onClick={toggleHideWatched}
+          aria-label="隐藏已看"
+          aria-pressed={hideWatched}
+          title="隐藏已标记为「已看」的影片（随机抽签也会跳过）"
+          className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+            hideWatched
+              ? 'border-white/25 bg-white/14 text-white'
+              : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} />
+          隐藏已看
+        </button>
+      )}
+      <button
+        type="button"
+        disabled={pickingRandom}
+        aria-label="随便挑一部"
+        title="随便挑一部"
+        onClick={() => void handlePickRandom()}
+        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-400/20 disabled:opacity-50"
+      >
+        <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+        随便挑一部
+      </button>
+      {showcase && (
+        <button type="button" aria-label="筛选找片" title="筛选找片"
+          onClick={() => updateUrlParams({ tcat: 'filter', page: null })}>
+          <SlidersHorizontal size={17} />
+        </button>
+      )}
+    </div>
+  );
+
+  const shelf = (category: TMDBDiscoverCategory) => (
+    <DiscoveryShelf category={category} label={TMDB_DISCOVER_TABS.find(tab => tab.id === category)!.label}
+      hideWatched={hideWatched} watchStatus={watchStatusIndex}>
+      {category === 'movie_popular' && tmdbActions}
+    </DiscoveryShelf>
+  );
+
   return (
-    <div className="mx-auto max-w-[1440px] px-4 pb-10 pt-4 sm:px-6 sm:pb-16 sm:pt-6">
+    <div data-cinema={hasHero || undefined} className={isPreview ? 'pv-home' : 'mx-auto max-w-[1440px] px-4 pb-10 pt-4 sm:px-6 sm:pb-16 sm:pt-6'}>
+      {hasHero && (
+        isLoading ? <div className="pv-hero cb-sweep" aria-label="加载精选影片" /> :
+          <PreviewHero items={displayedTmdbItems} favorites={favoritesData?.items} />
+      )}
       {/* 未配置提示条 */}
-      {!configLoading && config && (!config.apiUrl || config.enabledSiteCount === 0) && (
-        <div className="mb-6 flex flex-col gap-3 rounded-2xl border border-amber-400/20 bg-amber-400/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
-          <div className="flex items-start gap-3">
-            <Settings2 className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" strokeWidth={1.75} />
-            <div>
-              <p className="text-sm font-medium text-amber-100">尚未导入 TVBox 视频源</p>
-              <p className="mt-0.5 text-xs leading-relaxed text-zinc-400">
-                当前正在浏览推荐榜单。导入 CatNode 配置包或 JSON 配置源后即可搜索并直接观看。
-              </p>
-            </div>
+      {currentAccount()?.role !== 'member' && !configLoading && config && (!config.apiUrl || config.enabledSiteCount === 0) && (
+        <div className="pv-setup">
+          <Settings2 size={19} />
+          <div>
+            <p>尚未导入视频源</p>
+            <small>导入 CatNode 或 JSON 配置后即可播放</small>
           </div>
-          <button
-            type="button"
-            onClick={() => navigate('/settings')}
-            className="inline-flex h-10 w-full shrink-0 items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] sm:h-9 sm:w-auto"
-          >
-            <Settings2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-            去配置视频源
-          </button>
+          <button type="button" onClick={() => navigate('/settings')}>配置视频源</button>
         </div>
       )}
 
       {/* 继续观看横栏 */}
-      {continueWatching.length > 0 && (
-        <section className="mb-6">
-          <div className="mb-3 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Clock className="h-4 w-4 text-amber-400" strokeWidth={1.75} />
-              <h2 className="text-sm font-medium text-white">继续观看</h2>
-            </div>
-            <Link
-              to="/history"
-              className="inline-flex items-center gap-0.5 py-1 text-xs text-zinc-400 transition-colors hover:text-amber-300"
-            >
-              全部记录
-              <ChevronRight className="h-3.5 w-3.5" />
-            </Link>
-          </div>
-          <div className="no-scrollbar flex snap-x snap-mandatory gap-3 overflow-x-auto pb-1">
-            {continueWatching.map(item => {
-              const isFinished =
-                item.duration > 0 && (item.progress <= 0 || item.progress >= item.duration * 0.95);
-              const pct = isFinished
-                ? 100
-                : item.duration > 0
-                  ? Math.min(100, Math.round((item.progress / item.duration) * 100))
-                  : 0;
-              const img = proxyImageUrl(item.vodPic);
-              const isSpot = spotHistoryId === item.id;
-              return (
-                <div
-                  key={item.id}
-                  onMouseEnter={e => {
-                    scheduleHoverIntent(e.currentTarget, () =>
-                      prefetchPlayFromHistory(queryClient, item),
-                    );
-                    if (spotTimerRef.current !== null) window.clearTimeout(spotTimerRef.current);
-                    spotTimerRef.current = window.setTimeout(() => {
-                      setSpotHistoryId(item.id);
-                    }, 700);
-                  }}
-                  onMouseLeave={e => {
-                    cancelHoverIntent(e.currentTarget);
-                    if (spotTimerRef.current !== null) {
-                      window.clearTimeout(spotTimerRef.current);
-                      spotTimerRef.current = null;
-                    }
-                    setSpotHistoryId(cur => (cur === item.id ? null : cur));
-                  }}
-                  onPointerDown={() => prefetchPlayFromHistory(queryClient, item)}
-                  style={{
-                    transition:
-                      'width 260ms cubic-bezier(0.2, 0, 0, 1), border-color 200ms cubic-bezier(0.2, 0, 0, 1), box-shadow 260ms cubic-bezier(0.2, 0, 0, 1)',
-                  }}
-                  className={`group relative flex shrink-0 snap-start gap-3 overflow-hidden rounded-xl border bg-[#12141a] p-2.5 ${
-                    isSpot
-                      ? 'w-64 border-amber-400/60 shadow-[0_14px_32px_rgba(0,0,0,0.65),0_0_20px_rgba(251,191,36,0.12)] sm:w-[348px]'
-                      : 'w-60 border-white/8 hover:border-amber-400/35 sm:w-64'
-                  }`}
-                >
-                  {isSpot && img && (
-                    <img
-                      src={img}
-                      alt=""
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-0 hidden h-full w-full scale-110 object-cover opacity-20 blur-xl transition-opacity duration-300 sm:block"
-                    />
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => navigate(buildPlayUrl(item))}
-                    className={`relative z-10 shrink-0 overflow-hidden rounded-lg bg-[#181b22] transition-all duration-200 ${
-                      isSpot ? 'h-20 w-14 sm:w-20' : 'h-20 w-14'
-                    }`}
-                  >
-                    {img ? (
-                      <img
-                        src={img}
-                        alt={item.vodName}
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-zinc-600">
-                        <Film className="h-5 w-5" strokeWidth={1.5} />
-                      </div>
-                    )}
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-85 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
-                      <Play className="h-5 w-5 fill-white text-white" />
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => navigate(buildPlayUrl(item))}
-                    className="relative z-10 flex min-w-0 flex-1 flex-col justify-between py-0.5 text-left"
-                  >
-                    <div className="pr-7">
-                      <p className="truncate text-xs font-medium text-white group-hover:text-amber-300">
-                        {item.vodName}
-                      </p>
-                      <p className="mt-0.5 truncate text-[11px] text-zinc-400">
-                        {item.episodeTitle || item.episodeName || `第 ${item.episodeIndex + 1} 集`}
-                        {isSpot && item.siteName ? ` · ${item.siteName}` : ''}
-                      </p>
-                    </div>
-                    <div>
-                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500 tabular-nums">
-                        <span className="truncate">
-                          {isFinished
-                            ? '已看完'
-                            : item.progress > 0
-                              ? formatDuration(item.progress)
-                              : '刚开始'}
-                        </span>
-                        {isSpot ? (
-                          <span className="cb-pill-in hidden items-center gap-1 rounded bg-amber-400 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-950 sm:inline-flex">
-                            <Play className="h-2.5 w-2.5 fill-current" />
-                            继续播
-                          </span>
-                        ) : (
-                          pct > 0 && <span className="text-amber-300">{pct}%</span>
-                        )}
-                      </div>
-                      <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
-                        <div className="h-full rounded-full bg-amber-400" style={{ width: `${pct}%` }} />
-                      </div>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={e => {
-                      e.stopPropagation();
-                      void handleRemoveHistory(item.id);
-                    }}
-                    title="从继续观看移除"
-                    aria-label="从继续观看移除"
-                    className="absolute right-1.5 top-1.5 z-10 inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 opacity-75 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 hover:bg-white/10 hover:text-rose-300"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+      {(!isPreview || showcase) && continueWatching.length > 0 && (
+        <ResumeShelf items={continueWatching} watchStatus={favoritesData && watchStatusIndex} />
       )}
 
-      {/* 发现视角切换栏（#6 丝滑跟随胶囊滑块） */}
-      <section className="mb-4 flex flex-wrap items-center justify-between gap-2 sm:mb-5">
-        <SlidingTabs<'tmdb' | 'douban' | 'shorts'>
-          variant="amber"
-          value={activeView}
-          onChange={handleSelectView}
-          items={[
-            {
-              value: 'tmdb',
-              label: (
-                <>
-                  <Flame className="h-3.5 w-3.5" strokeWidth={1.9} />
-                  <span>TMDB 发现</span>
-                </>
-              ),
-            },
-            {
-              value: 'douban',
-              label: (
-                <>
-                  <Compass className="h-3.5 w-3.5" strokeWidth={1.9} />
-                  <span>豆瓣热门</span>
-                </>
-              ),
-            },
-            {
-              value: 'shorts',
-              label: (
-                <>
-                  <Clapperboard className="h-3.5 w-3.5" strokeWidth={1.9} />
-                  <span>短剧</span>
-                </>
-              ),
-            },
-          ]}
-        />
-
-        {(config?.enabledSiteCount ?? 0) > 0 && (
+      {!showcase && <div className={isPreview ? 'pv-discovery' : 'contents'}>
+      <section className="pv-views">
+        <h1>{isShortsView ? '短剧' : isDoubanView ? '豆瓣热门' : isTmdbFilter ? '筛选找片' : '电影与剧集'}</h1>
+        {isPreview && !isShortsView && (
+          <button
+            type="button"
+            className="pv-open-filter"
+            aria-label="筛选找片"
+            aria-pressed={isTmdbFilter || isDoubanFilter}
+            onClick={() => updateUrlParams(isTmdbView
+              ? { tcat: isTmdbFilter ? null : 'filter', page: null }
+              : { dcat: isDoubanFilter ? null : 'filter', page: null })}
+          >
+            <SlidersHorizontal size={17} />
+          </button>
+        )}
+        {!isPreview && (config?.enabledSiteCount ?? 0) > 0 && (
           <Link
             to="/settings"
             className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/8 bg-[#12141a] px-2.5 text-xs text-zinc-400 transition-colors hover:border-amber-400/35 hover:text-zinc-200"
@@ -896,7 +732,7 @@ export function HomePage() {
       {/* 二级分类栏：TMDB 发现 / 短剧题材 / 豆瓣频道（#6 跟随滑块） */}
       {isTmdbView ? (
         <div className="mb-5">
-          <div className="mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className={isPreview ? 'pv-categories' : 'mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between'}>
             <SlidingTabs<TMDBDiscoverCategory | 'filter'>
               variant="glass"
               value={tmdbTab}
@@ -920,34 +756,7 @@ export function HomePage() {
               ]}
             />
 
-            {!isTmdbFilter && (
-              <div className="flex items-center gap-2">
-                {(watchedCount > 0 || hideWatched) && (
-                  <button
-                    type="button"
-                    onClick={toggleHideWatched}
-                    title="隐藏已标记为「已看」的影片（随机抽签也会跳过）"
-                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
-                      hideWatched
-                        ? 'border-white/25 bg-white/14 text-white'
-                        : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
-                    }`}
-                  >
-                    <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    隐藏已看
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={pickingRandom}
-                  onClick={() => void handlePickRandom()}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-400/20 disabled:opacity-50"
-                >
-                  <Dices className={`h-3.5 w-3.5 ${pickingRandom ? 'animate-spin' : ''}`} strokeWidth={1.75} />
-                  随便挑一部
-                </button>
-              </div>
-            )}
+            {!isTmdbFilter && tmdbActions}
           </div>
 
           {isTmdbFilter && (
@@ -966,7 +775,7 @@ export function HomePage() {
         </div>
       ) : isShortsView ? (
         <div className="mb-5">
-          <div className="mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className={isPreview ? 'pv-categories' : 'mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between'}>
             <SlidingTabs<string>
               variant="glass"
               value={activeShortTab ? activeShortTab.id : 'all'}
@@ -991,6 +800,8 @@ export function HomePage() {
                 <button
                   type="button"
                   onClick={toggleHideWatched}
+                  aria-label="隐藏已看"
+                  aria-pressed={hideWatched}
                   title="隐藏已标记为「已看」的短剧（随机抽签也会跳过）"
                   className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                     hideWatched
@@ -1005,6 +816,8 @@ export function HomePage() {
               <button
                 type="button"
                 disabled={pickingRandom}
+                aria-label="随便挑一部"
+                title="随便挑一部"
                 onClick={() => void handlePickRandom()}
                 className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-400/20 disabled:opacity-50"
               >
@@ -1016,7 +829,7 @@ export function HomePage() {
         </div>
       ) : (
         <div className="mb-5">
-          <div className="mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className={isPreview ? 'pv-categories' : 'mb-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between'}>
             <SlidingTabs<string>
               variant="glass"
               value={doubanCat}
@@ -1046,6 +859,8 @@ export function HomePage() {
                   <button
                     type="button"
                     onClick={toggleHideWatched}
+                    aria-label="隐藏已看"
+                    aria-pressed={hideWatched}
                     title="隐藏已标记为「已看」的影片（随机抽签也会跳过）"
                     className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
                       hideWatched
@@ -1060,6 +875,8 @@ export function HomePage() {
                 <button
                   type="button"
                   disabled={pickingRandom}
+                  aria-label="随便挑一部"
+                  title="随便挑一部"
                   onClick={() => void handlePickRandom()}
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-400/20 disabled:opacity-50"
                 >
@@ -1084,6 +901,8 @@ export function HomePage() {
           )}
         </div>
       )}
+
+      </div>}
 
       {/* 「随便挑一部」抽签提示或聚焦推荐卡 */}
       {randomTip && (
@@ -1168,6 +987,17 @@ export function HomePage() {
               </button>
             )}
           </div>
+        ) : showcase ? (
+          <>
+            {shelf('movie_popular')}
+            {shelf('tv_popular')}
+            {shelf('trending')}
+            <GenreShelf items={displayedTmdbItems} hideWatched={hideWatched} />
+            <div className="pv-charts">
+              {shelf('tv_top')}
+              {shelf('movie_top')}
+            </div>
+          </>
         ) : (
           <>
             {hiddenTmdbCount > 0 && (
@@ -1184,7 +1014,6 @@ export function HomePage() {
             )}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4 lg:grid-cols-5 lg:gap-5">
               {displayedTmdbItems.map((item, idx) => {
-                const poster = tmdbImageUrl(item.imageBase, item.posterPath, 'w342');
                 const fav = lookupWatchFavorite(watchStatusIndex, {
                   tmdbType: item.mediaType,
                   tmdbId: item.tmdbID,
@@ -1195,6 +1024,7 @@ export function HomePage() {
                 return (
                   <button
                     key={posterKey}
+                    data-tv-id={posterKey}
                     type="button"
                     onPointerEnter={e =>
                       scheduleHoverIntent(e.currentTarget, () =>
@@ -1206,42 +1036,21 @@ export function HomePage() {
                       prefetchTmdbDetail(queryClient, item.mediaType, item.tmdbID)
                     }
                     onClick={e => {
-                      const frameEl = e.currentTarget.querySelector<HTMLElement>('[data-poster-frame]');
+                      const frameEl = e.currentTarget.querySelector<HTMLElement>('[data-poster-key]');
                       navigateWithPosterTransition(
                         navigate,
                         `/tmdb/${item.mediaType}/${item.tmdbID}`,
                         { state: { searchItem: item } },
-                        posterKey,
                         frameEl,
                       );
                     }}
                     className="cb-card group relative flex flex-col text-left focus:outline-none"
                   >
                     <div
-                      data-poster-frame="true"
-                      style={
-                        activePosterVtKey === posterKey
-                          ? { viewTransitionName: 'cb-poster' }
-                          : undefined
-                      }
+                      data-poster-key={posterKey}
                       className="cb-card-frame relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/8 group-hover:ring-amber-400/55"
                     >
-                      {poster ? (
-                        <img
-                          src={poster}
-                          alt={item.title}
-                          loading={eager ? 'eager' : 'lazy'}
-                          decoding="async"
-                          fetchPriority={eager ? 'high' : 'auto'}
-                          referrerPolicy="no-referrer"
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-zinc-600">
-                          <Film className="h-8 w-8" strokeWidth={1.5} />
-                          <span className="max-w-[80%] truncate text-xs">{item.title}</span>
-                        </div>
-                      )}
+                      <TmdbPoster key={item.posterPath} item={item} eager={eager} />
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
                       <span
                         aria-hidden="true"
@@ -1249,7 +1058,7 @@ export function HomePage() {
                       >
                         <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
                       </span>
-                      <span className="absolute left-2 top-2 z-10 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200 backdrop-blur-sm">
+                      <span className="cb-media-label absolute left-2 top-2 z-10 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200 backdrop-blur-sm">
                         {item.mediaType === 'tv' ? '剧集' : '电影'}
                       </span>
                       {fav && (
@@ -1269,7 +1078,9 @@ export function HomePage() {
                     <h3 className="mt-2 line-clamp-1 text-sm font-medium text-zinc-100 transition-colors group-hover:text-amber-300">
                       {item.title}
                     </h3>
-                    {item.year && (
+                    {isPreview ? (
+                      <p className="pv-card-meta">{[item.year, item.mediaType === 'tv' ? '剧集' : '电影'].filter(Boolean).join(' · ')}</p>
+                    ) : item.year && (
                       <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500 tabular-nums">{item.year}</p>
                     )}
                   </button>
@@ -1355,6 +1166,7 @@ export function HomePage() {
                         return (
                           <MovieCard
                             key={`${section.id}_${item.vod_id}_${idx}`}
+                            posterKey={`${section.id}_${item.vod_id}_${idx}`}
                             title={item.vod_name}
                             pic={item.vod_pic}
                             remarks={item.vod_remarks}
@@ -1374,7 +1186,7 @@ export function HomePage() {
                                 prefetchSpiderDetail(queryClient, item.sourceKey, item.vod_id);
                               }
                             }}
-                            onClick={() => openShortDrama(item)}
+                            onClick={poster => openShortDrama(item, poster)}
                           />
                         );
                       })}
@@ -1425,6 +1237,7 @@ export function HomePage() {
                 return (
                   <MovieCard
                     key={`${activeShortTab.id}_${item.vod_id}_${idx}`}
+                    posterKey={`${activeShortTab.id}_${item.vod_id}_${idx}`}
                     title={item.vod_name}
                     pic={item.vod_pic}
                     remarks={item.vod_remarks}
@@ -1444,7 +1257,7 @@ export function HomePage() {
                         prefetchSpiderDetail(queryClient, item.sourceKey, item.vod_id);
                       }
                     }}
-                    onClick={() => openShortDrama(item)}
+                    onClick={poster => openShortDrama(item, poster)}
                   />
                 );
               })}
@@ -1531,6 +1344,7 @@ export function HomePage() {
               return (
                 <MovieCard
                   key={`${item.sourceKey || 'douban'}_${item.vod_id}_${idx}`}
+                  posterKey={`${item.sourceKey || 'douban'}_${item.vod_id}_${idx}`}
                   title={item.vod_name}
                   pic={item.vod_pic}
                   remarks={item.vod_remarks}
@@ -1552,7 +1366,7 @@ export function HomePage() {
                     )
                   }
                   onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
-                  onClick={() => void openDoubanItem(item)}
+                  onClick={poster => void openDoubanItem(item, poster)}
                 />
               );
             })}

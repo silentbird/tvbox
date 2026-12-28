@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private var isTvDevice: Boolean = false
     private var currentLoadedUrl: String? = null
     private var lastBackPressedMs: Long = 0L
+    private var checkingBack = false
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var originalOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -194,12 +195,15 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 view?.evaluateJavascript(bootstrapJs, null)
-                if (isTvDevice) {
-                    view?.evaluateJavascript(TV_FOCUS_HELPER_JS, null)
-                }
+                if (isTvDevice && binding.errorOverlay.visibility == View.VISIBLE) return
                 binding.loadingOverlay.visibility = View.GONE
                 binding.errorOverlay.visibility = View.GONE
-                binding.floatingSettingsBtn.visibility = View.VISIBLE
+                if (isTvDevice) {
+                    view?.evaluateJavascript(TV_FOCUS_HELPER_JS, null)
+                    view?.requestFocus()
+                } else {
+                    binding.floatingSettingsBtn.visibility = View.VISIBLE
+                }
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -287,7 +291,8 @@ class MainActivity : AppCompatActivity() {
         binding.fullscreenContainer.removeView(view)
         binding.fullscreenContainer.visibility = View.GONE
         binding.webView.visibility = View.VISIBLE
-        binding.floatingSettingsBtn.visibility = View.VISIBLE
+        if (!isTvDevice) binding.floatingSettingsBtn.visibility = View.VISIBLE
+        else binding.webView.requestFocus()
         customView = null
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
@@ -320,7 +325,7 @@ class MainActivity : AppCompatActivity() {
             if (!isTvDevice) {
                 requestedOrientation = webFsOriginalOrientation
             }
-            binding.floatingSettingsBtn.visibility = View.VISIBLE
+            if (!isTvDevice) binding.floatingSettingsBtn.visibility = View.VISIBLE
             exitImmersiveFullscreen()
         }
     }
@@ -332,38 +337,46 @@ class MainActivity : AppCompatActivity() {
                     exitCustomFullscreenView()
                     return
                 }
-                if (isWebFullscreen) {
-                    binding.webView.evaluateJavascript(
-                        "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));",
-                        null
-                    )
-                    applyWebFullscreen(false)
-                    return
-                }
-                if (binding.errorOverlay.visibility == View.VISIBLE) {
-                    openServerSettings()
-                    return
-                }
-                if (binding.webView.canGoBack()) {
-                    binding.webView.goBack()
-                    return
-                }
-                val now = System.currentTimeMillis()
-                if (now - lastBackPressedMs < 2000L) {
-                    finish()
-                } else {
-                    lastBackPressedMs = now
-                    Toast.makeText(this@MainActivity, R.string.press_back_again, Toast.LENGTH_SHORT).show()
+                if (!isTvDevice || binding.errorOverlay.visibility == View.VISIBLE ||
+                    binding.loadingOverlay.visibility == View.VISIBLE) return backFromPage()
+                if (checkingBack) return
+                checkingBack = true
+                binding.webView.evaluateJavascript(
+                    "typeof window.__cineboxTvBack === 'function' && window.__cineboxTvBack()"
+                ) { handled ->
+                    checkingBack = false
+                    if (handled != "true" && !isFinishing && !isDestroyed) backFromPage()
                 }
             }
         })
+    }
+
+    private fun backFromPage() {
+        if (isWebFullscreen) {
+            binding.webView.evaluateJavascript(
+                "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));",
+                null
+            )
+            applyWebFullscreen(false)
+        } else if (!isTvDevice && binding.errorOverlay.visibility == View.VISIBLE) {
+            openServerSettings()
+        } else if (binding.webView.canGoBack() && binding.errorOverlay.visibility != View.VISIBLE) {
+            binding.webView.goBack()
+        } else {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastBackPressedMs != 0L && now - lastBackPressedMs < 2000L) finish()
+            else {
+                lastBackPressedMs = now
+                Toast.makeText(this, R.string.press_back_again, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_SETTINGS -> {
-                    openServerSettings()
+                    if (event.repeatCount == 0) openServerSettings()
                     return true
                 }
             }
@@ -426,6 +439,7 @@ class MainActivity : AppCompatActivity() {
         binding.errorOverlay.visibility = View.GONE
         binding.loadingOverlay.visibility = View.VISIBLE
         binding.loadingStatusText.text = "正在加载 $normalized …"
+        if (isTvDevice) binding.btnLoadingSettings.requestFocus()
         binding.webView.loadUrl(normalized)
     }
 
@@ -436,7 +450,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnErrorSwitchFastest.visibility = if (showSwitchButton) View.VISIBLE else View.GONE
         binding.errorOverlay.visibility = View.VISIBLE
         binding.floatingSettingsBtn.visibility = View.GONE
-        binding.btnErrorSettings.requestFocus()
+        if (isTvDevice && !currentLoadedUrl.isNullOrBlank()) binding.btnErrorRetry.requestFocus()
+        else binding.btnErrorSettings.requestFocus()
     }
 
     fun openServerSettings() {
@@ -840,7 +855,7 @@ class MainActivity : AppCompatActivity() {
 
         private val TV_FOCUS_HELPER_JS = """
             (function() {
-              if (document.getElementById('cinebox-tv-focus-style')) return;
+              if (document.documentElement.dataset.cineboxTv || document.getElementById('cinebox-tv-focus-style')) return;
               var style = document.createElement('style');
               style.id = 'cinebox-tv-focus-style';
               style.textContent = 'a:focus,button:focus,[tabindex]:focus,input:focus,select:focus{outline:3px solid #60A5FA !important;outline-offset:2px !important;border-radius:6px;}';

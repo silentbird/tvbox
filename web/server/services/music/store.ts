@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { store } from '../store.js';
+import { MemberSection, memberId } from '../accounts.js';
 import type {
   MusicPlaylist,
   MusicQuality,
@@ -372,6 +373,11 @@ function sanitizeTrack(raw: Partial<MusicTrack> | null | undefined): MusicTrack 
   };
 }
 
+type Library = Pick<MusicStoredState, 'preferredQuality' | 'favorites' | 'recent' | 'playlists'>;
+const memberLibrary = new MemberSection<Library>('music', () => ({
+  preferredQuality: 'flac', favorites: [], recent: [], playlists: [],
+}));
+
 class MusicStoreService {
   private readonly stateFile: string;
   readonly scriptsDir: string;
@@ -485,21 +491,31 @@ class MusicStoreService {
     }
   }
 
+  private get library(): Library {
+    return memberLibrary.get() ?? this.state;
+  }
+
+  private saveLibrary() {
+    if (!memberLibrary.save()) this.save();
+  }
+
   getPreferredQuality(): MusicQuality {
-    return this.state.preferredQuality;
+    return this.library.preferredQuality;
   }
 
   setPreferredQuality(q: MusicQuality): MusicQuality {
-    this.state.preferredQuality = normalizeQuality(q);
-    this.save();
-    return this.state.preferredQuality;
+    this.library.preferredQuality = normalizeQuality(q);
+    this.saveLibrary();
+    return this.library.preferredQuality;
   }
 
   getSources(): MusicSourceConfig[] {
     return this.state.sources
       .slice()
       .sort((a, b) => a.order - b.order)
-      .map(s => ({ ...s, customScript: undefined }));
+      .map(s => memberId()
+        ? { id: s.id, name: s.name, enabled: s.enabled, kind: s.kind, order: s.order, platforms: s.platforms, url: '' }
+        : { ...s, customScript: undefined });
   }
 
   getSourceRaw(id: string): MusicSourceConfig | undefined {
@@ -615,49 +631,49 @@ class MusicStoreService {
   }
 
   getFavorites(): MusicTrack[] {
-    return this.state.favorites;
+    return this.library.favorites;
   }
 
   toggleFavorite(raw: Partial<MusicTrack>): { liked: boolean; favorites: MusicTrack[] } {
     const track = sanitizeTrack(raw);
-    if (!track) return { liked: false, favorites: this.state.favorites };
-    const idx = this.state.favorites.findIndex(t => t.id === track.id);
+    if (!track) return { liked: false, favorites: this.library.favorites };
+    const idx = this.library.favorites.findIndex(t => t.id === track.id);
     let liked = false;
     if (idx >= 0) {
-      this.state.favorites.splice(idx, 1);
+      this.library.favorites.splice(idx, 1);
       liked = false;
     } else {
-      this.state.favorites.unshift(track);
-      if (this.state.favorites.length > MAX_FAVORITES) {
-        this.state.favorites.length = MAX_FAVORITES;
+      this.library.favorites.unshift(track);
+      if (this.library.favorites.length > MAX_FAVORITES) {
+        this.library.favorites.length = MAX_FAVORITES;
       }
       liked = true;
     }
-    this.save();
-    return { liked, favorites: this.state.favorites };
+    this.saveLibrary();
+    return { liked, favorites: this.library.favorites };
   }
 
   getRecent(): MusicTrack[] {
-    return this.state.recent;
+    return this.library.recent;
   }
 
   recordRecent(raw: Partial<MusicTrack>): MusicTrack[] {
     const track = sanitizeTrack(raw);
-    if (!track) return this.state.recent;
-    this.state.recent = [track, ...this.state.recent.filter(t => t.id !== track.id)].slice(
+    if (!track) return this.library.recent;
+    this.library.recent = [track, ...this.library.recent.filter(t => t.id !== track.id)].slice(
       0,
       MAX_RECENT,
     );
-    this.save();
-    return this.state.recent;
+    this.saveLibrary();
+    return this.library.recent;
   }
 
   getPlaylists(): MusicPlaylist[] {
-    return this.state.playlists;
+    return this.library.playlists;
   }
 
   getPlaylist(id: string): MusicPlaylist | null {
-    return this.state.playlists.find(p => p.id === id) ?? null;
+    return this.library.playlists.find(p => p.id === id) ?? null;
   }
 
   createPlaylist(input: {
@@ -681,38 +697,38 @@ class MusicStoreService {
       updatedAt: now,
       tracks,
     };
-    this.state.playlists.unshift(playlist);
-    this.save();
+    this.library.playlists.unshift(playlist);
+    this.saveLibrary();
     return playlist;
   }
 
   deletePlaylist(id: string): boolean {
-    const prev = this.state.playlists.length;
-    this.state.playlists = this.state.playlists.filter(p => p.id !== id);
-    if (this.state.playlists.length === prev) return false;
-    this.save();
+    const prev = this.library.playlists.length;
+    this.library.playlists = this.library.playlists.filter(p => p.id !== id);
+    if (this.library.playlists.length === prev) return false;
+    this.saveLibrary();
     return true;
   }
 
   addTrackToPlaylist(playlistId: string, raw: Partial<MusicTrack>): MusicPlaylist | null {
-    const pl = this.state.playlists.find(p => p.id === playlistId);
+    const pl = this.library.playlists.find(p => p.id === playlistId);
     const track = sanitizeTrack(raw);
     if (!pl || !track) return null;
     if (!pl.tracks.some(t => t.id === track.id)) {
       pl.tracks.unshift(track);
       if (!pl.cover && track.cover) pl.cover = track.cover;
       pl.updatedAt = Date.now();
-      this.save();
+      this.saveLibrary();
     }
     return pl;
   }
 
   removeTrackFromPlaylist(playlistId: string, trackId: string): MusicPlaylist | null {
-    const pl = this.state.playlists.find(p => p.id === playlistId);
+    const pl = this.library.playlists.find(p => p.id === playlistId);
     if (!pl) return null;
     pl.tracks = pl.tracks.filter(t => t.id !== trackId);
     pl.updatedAt = Date.now();
-    this.save();
+    this.saveLibrary();
     return pl;
   }
 }

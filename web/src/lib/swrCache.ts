@@ -1,3 +1,4 @@
+import { accountKey } from './accountSession';
 /**
  * 轻量级同步 SWR 持久缓存（内存镜像 + 异步 localStorage 落盘）：
  * - 首次读取从 localStorage 装载后缓存在内存 Map 中，后续重渲染 O(1) 零 I/O、零 JSON.parse；
@@ -51,6 +52,7 @@ export function readSwrCache<T>(
 ): { data: T; savedAt: number } | undefined {
   if (typeof window === 'undefined') return undefined;
 
+  key = accountKey(key);
   if (memCache.has(key)) {
     const cached = memCache.get(key);
     if (!cached) return undefined;
@@ -81,6 +83,7 @@ export function readSwrCache<T>(
 
 export function writeSwrCache<T>(key: string, data: T): void {
   if (typeof window === 'undefined') return;
+  key = accountKey(key);
   const envelope: SwrEnvelope<T> = { t: Date.now(), d: data };
   memCache.set(key, envelope);
   pendingWrites.set(key, envelope);
@@ -89,6 +92,7 @@ export function writeSwrCache<T>(key: string, data: T): void {
 
 export function removeSwrCache(key: string): void {
   if (typeof window === 'undefined') return;
+  key = accountKey(key);
   memCache.set(key, null);
   pendingWrites.delete(key);
   try {

@@ -1,3 +1,4 @@
+import { isPreview } from '../lib/preview';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -192,7 +193,7 @@ function MultiViewCell({
         !effectiveMuted ? 'border-amber-400/70' : 'border-white/[0.08]'
       }`}
     >
-      <div className="relative aspect-video flex-1 overflow-hidden bg-[#06070a]">
+      <div className="cb-live-stage relative aspect-video flex-1 overflow-hidden bg-[#06070a]">
         {error ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-4 text-center">
             <p className="text-xs text-red-400">
@@ -875,11 +876,18 @@ export function LiveMultiPage() {
             <span>{pickerOpen ? '收起选房栏' : '从收藏选房'}</span>
           </button>
 
+          {isPreview && (
+            <select aria-label="多屏布局" className="pv-multi-layout md:hidden"
+              value={layout} onChange={e => setLayout(e.target.value as LiveMultiLayout)}>
+              {LAYOUT_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
+            </select>
+          )}
           <div className="hidden items-center gap-1 rounded-lg border border-white/[0.08] bg-[#12141a] p-1 md:inline-flex">
             {LAYOUT_OPTIONS.map(opt => (
               <button
                 key={opt.id}
                 type="button"
+                aria-pressed={layout === opt.id}
                 onClick={() => setLayout(opt.id)}
                 className={`h-6 rounded px-2 text-xs font-medium transition-colors ${
                   layout === opt.id
@@ -917,7 +925,7 @@ export function LiveMultiPage() {
         </div>
       }
     >
-      <div className="mx-auto flex w-full flex-col gap-3 p-3 sm:p-4">
+      <div className="pv-multi mx-auto flex w-full flex-col gap-3 p-3 sm:p-4">
         {/* 快捷添加、预设恢复与一键填满栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#12141a] p-3">
           <form onSubmit={handleAddByInput} className="flex min-w-0 flex-1 flex-col gap-1.5 sm:min-w-[260px]">
@@ -929,7 +937,8 @@ export function LiveMultiPage() {
                   setAddInput(e.target.value);
                   if (addError) setAddError('');
                 }}
-                placeholder="输入 B 站房间号或抖音 / 虎牙 / 斗鱼链接添加到多屏墙"
+                aria-label="要加入多屏的房间"
+                placeholder={isPreview ? '直播链接或 B 站房间号' : '输入 B 站房间号或抖音 / 虎牙 / 斗鱼链接添加到多屏墙'}
                 className="h-9 flex-1 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-white/20 focus:outline-none sm:h-8"
               />
               <button
@@ -1109,10 +1118,12 @@ export function LiveMultiPage() {
 
         {/* 多屏监视墙 */}
         {visibleSlots.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-white/[0.08] bg-[#12141a] py-20 text-center">
-            <p className="text-sm font-medium text-zinc-200">多屏监视墙暂无直播间</p>
+          <div className="pv-studio-empty flex flex-col items-center justify-center gap-3 rounded-xl border border-white/[0.08] bg-[#12141a] py-20 text-center">
+            {isPreview && <PictureInPicture2 size={32} strokeWidth={1.5} />}
+            <p className="text-sm font-medium text-zinc-200">{isPreview ? '选择第一间直播' : '多屏监视墙暂无直播间'}</p>
             <p className="max-w-md text-xs text-zinc-500">
-              可在上方直接输入链接加屏，或去「网络直播大厅」点击任意卡片的「+ 多屏」加入。支持每屏独立开关与调节音量，也可一键独奏只听单屏。
+              {isPreview ? '从收藏添加房间，或粘贴直播链接。每个画面可以单独调节音量。'
+                : '可在上方直接输入链接加屏，或去「网络直播大厅」点击任意卡片的「+ 多屏」加入。支持每屏独立开关与调节音量，也可一键独奏只听单屏。'}
             </p>
             <button
               type="button"

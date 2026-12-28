@@ -1,3 +1,4 @@
+import { accountFetch } from './accountSession';
 import type {
   EpgProgram,
   IptvChannel,
@@ -19,7 +20,7 @@ import type {
 } from './liveTypes';
 
 async function liveRequest<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await accountFetch(url, {
     credentials: 'include',
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),

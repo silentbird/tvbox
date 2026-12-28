@@ -51,3 +51,26 @@ test('综艺自动匹配排除旧节目和同名电视剧，只加载已核对�
   assert.equal((await danmakuService.autoMatch(hint)).items.length, 0);
   assert.deepEqual(requests, ['/api/v2/comment/3']);
 });
+
+test('切集取消时终止并行弹幕匹配，不再请求备用关键词或下载过期弹幕', async t => {
+  t.mock.getter(catNodeRuntime, 'port', () => 7980);
+  t.mock.getter(catNodeRuntime, 'baseURL', () => 'http://127.0.0.1:7980');
+  const controller = new AbortController();
+  const upstream: AbortSignal[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    upstream.push(init.signal!);
+    if (upstream.length === 2) controller.abort();
+    return Response.json({ animes: [], matches: [] });
+  });
+  await assert.rejects(
+    danmakuService.autoMatch({ ...input, originalTitle: 'another title' }, controller.signal),
+    { name: 'AbortError' },
+  );
+  assert.equal(upstream.length, 2);
+  assert.ok(upstream.every(signal => signal.aborted));
+  await assert.rejects(
+    danmakuService.fetchFromUrl('http://127.0.0.1:7980/comments', controller.signal),
+    { name: 'AbortError' },
+  );
+  assert.equal(upstream.length, 2);
+});

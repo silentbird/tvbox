@@ -1,13 +1,8 @@
 import crypto from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { accountsEnabled, loginSession, logoutSession, resourceKey, sessionAccount, sessionSeconds, type Account } from './accounts.js';
 
 export const AUTH_COOKIE = 'tvbox_auth';
-
-const AUTH_PASSWORD = (process.env.TVBOX_PASSWORD || '').trim();
-const AUTH_TOKEN = AUTH_PASSWORD
-  ? crypto.createHash('sha256').update(`tvbox-web:${AUTH_PASSWORD}`).digest('hex')
-  : '';
-const AUTH_TOKEN_BUF = AUTH_TOKEN ? Buffer.from(AUTH_TOKEN, 'utf8') : null;
 
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 10;
@@ -30,19 +25,12 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000).unref();
 
-function safeCompareToken(candidate: string | undefined): boolean {
-  if (!AUTH_TOKEN_BUF || !candidate) return false;
-  const buf = Buffer.from(candidate, 'utf8');
-  if (buf.length !== AUTH_TOKEN_BUF.length) return false;
-  return crypto.timingSafeEqual(buf, AUTH_TOKEN_BUF);
-}
-
 function getClientIp(req: FastifyRequest): string {
   return req.ip || req.socket?.remoteAddress || 'unknown';
 }
 
 export function isPasswordEnabled(): boolean {
-  return Boolean(AUTH_PASSWORD);
+  return accountsEnabled;
 }
 
 export function checkLoginRateLimit(req: FastifyRequest): { allowed: boolean; retryAfterSec?: number } {
@@ -81,29 +69,26 @@ export function clearLoginFailures(req: FastifyRequest): void {
   loginAttempts.delete(getClientIp(req));
 }
 
-export function verifyPassword(input: string | undefined): boolean {
-  if (!AUTH_PASSWORD) return true;
-  if (!input) return false;
-  const a = Buffer.from(input, 'utf8');
-  const b = Buffer.from(AUTH_PASSWORD, 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+export function requestToken(req: FastifyRequest): string {
+  const token = req.headers['x-tvbox-token'];
+  return req.cookies?.[AUTH_COOKIE] || (typeof token === 'string' ? token : '');
 }
 
-export function isAuthenticated(req: FastifyRequest): boolean {
-  if (!AUTH_PASSWORD) return true;
-  const cookieToken = req.cookies?.[AUTH_COOKIE];
-  if (safeCompareToken(cookieToken)) return true;
-  const headerToken = req.headers['x-tvbox-token'];
-  if (typeof headerToken === 'string' && safeCompareToken(headerToken)) return true;
-  return false;
+export function requestAccount(req: FastifyRequest) {
+  return sessionAccount(requestToken(req));
+}
+
+// 直连播放器会将请求头交给终端，成员只能使用不携带私人凭据的线路。
+export function shareableHeaders(headers?: Record<string, string>): boolean {
+  return !headers || Object.keys(headers).every(key =>
+    /^(user-agent|referer|origin|range|accept|accept-language|accept-encoding|connection|host|cache-control|pragma|x-requested-with)$/i.test(key));
 }
 
 /** 为无 Cookie 客户端（如桌面壳 libmpv 加载在线字幕）签发限时 HMAC 链接签名 */
 export function signResourceToken(scope: string, target: string, expiresAtSec: number): string {
-  if (!AUTH_TOKEN) return '';
+  if (!resourceKey) return '';
   return crypto
-    .createHmac('sha256', AUTH_TOKEN)
+    .createHmac('sha256', resourceKey)
     .update(`${scope}:${expiresAtSec}:${target}`)
     .digest('hex')
     .slice(0, 32);
@@ -115,7 +100,7 @@ export function verifyResourceToken(
   expParam: string | undefined,
   sigParam: string | undefined,
 ): boolean {
-  if (!AUTH_PASSWORD) return true;
+  if (!accountsEnabled) return true;
   if (!target || !expParam || !sigParam) return false;
   const exp = Number.parseInt(expParam, 10);
   if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
@@ -134,17 +119,19 @@ function isSecureRequest(req?: FastifyRequest): boolean {
   return proto === 'https';
 }
 
-export function setAuthCookie(reply: FastifyReply, req?: FastifyRequest): void {
-  reply.setCookie(AUTH_COOKIE, AUTH_TOKEN, {
+export function setAuthCookie(reply: FastifyReply, req: FastifyRequest, account: Account): void {
+  logoutSession(requestToken(req));
+  reply.setCookie(AUTH_COOKIE, loginSession(account), {
     path: '/',
     httpOnly: true,
     sameSite: 'lax',
     secure: isSecureRequest(req),
-    maxAge: 30 * 24 * 3600,
+    maxAge: sessionSeconds,
   });
 }
 
-export function clearAuthCookie(reply: FastifyReply, req?: FastifyRequest): void {
+export function clearAuthCookie(reply: FastifyReply, req: FastifyRequest): void {
+  logoutSession(requestToken(req));
   reply.clearCookie(AUTH_COOKIE, {
     path: '/',
     httpOnly: true,

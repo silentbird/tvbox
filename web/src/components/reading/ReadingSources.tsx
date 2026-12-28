@@ -1,0 +1,116 @@
+import { useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { ChevronRight, Loader2, Trash2 } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { currentAccount } from '../../lib/accountSession';
+import { readingRequest } from '../../lib/readingApi';
+import type { ReadingSearch, ReadingSource } from '../../../server/shared/reading';
+
+const json = (method: string, data: object) => ({
+  method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+});
+
+export function ReadingSources() {
+  const client = useQueryClient();
+  const [text, setText] = useState('');
+  const [notice, setNotice] = useState('');
+  const [catalog, setCatalog] = useState<{ name: string; url: string }[]>([]);
+  const file = useRef<HTMLInputElement>(null);
+  const canEdit = currentAccount()?.role !== 'member';
+  const list = useQuery<ReadingSource[]>({
+    queryKey: ['reading-sources'], queryFn: async () => (await readingRequest('sources')).json(),
+  });
+  const change = useMutation({
+    mutationFn: async ({ path, init }: { path: string; init: RequestInit }) => {
+      const response = await readingRequest('sources' + path, init);
+      return response.json() as Promise<{ added?: string[]; skipped?: string[]; catalog?: typeof catalog }>;
+    },
+    onSuccess: async data => {
+      if (data.catalog) {
+        setCatalog(data.catalog);
+        setNotice(data.catalog.length ? '请选择目录中的漫画源，再点击导入源。' : '此目录没有可导入的 JS 文件。');
+        return;
+      }
+      if (data.added) {
+        setNotice(['已导入 ' + data.added.length + ' 个源', ...new Set(data.skipped)].join('；'));
+        if (data.added.length) setText('');
+      }
+      await Promise.all([list.refetch(), client.invalidateQueries({ queryKey: ['reading-search'] })]);
+    },
+  });
+  return <div className="rd-sources">
+    <h2>在线书源与漫画源</h2>
+    <p>提交搜索时，关键词会发送到已启用的源。阅读失败时，系统会尝试同作品的其他来源，只切换到能匹配的章节。</p>
+    {list.isLoading && <p>正在读取源…</p>}
+    {(list.error || change.error) && <p role="alert">{(list.error || change.error)?.message}</p>}
+    {list.data?.map(s => <div key={s.id} className="rd-source">
+      <div><b>{s.name}</b><span>{s.type === 'venera' ? 'Venera 漫画' : 'Legado 小说'} · {s.builtin ? '内置' : '导入'}</span></div>
+      {canEdit && !s.builtin && <button title={'删除' + s.name} className="rd-action" disabled={change.isPending}
+        onClick={() => { if (confirm('删除“' + s.name + '”后，来自该源的作品可能无法继续阅读。')) change.mutate({ path: '/' + s.id, init: { method: 'DELETE' } }); }}><Trash2 size={16} /></button>}
+      <button role="switch" aria-checked={s.enabled} aria-label={s.name} disabled={!canEdit || change.isPending}
+        onClick={() => change.mutate({ path: '/' + s.id, init: json('PUT', { enabled: !s.enabled }) })}>
+        {s.enabled ? '已开启' : '已停用'}
+      </button>
+    </div>)}
+    {!canEdit ? <p>由管理员统一管理源。</p> : <>
+      <h2>导入共享源</h2>
+      <p>可粘贴 Legado JSON、单个 Venera JS、文件直链或 Venera 目录链接。仅导入可信规则，所有账号共用。暂不支持需登录、验证码或完整 App 环境的源。</p>
+      {catalog.length > 0 && <select aria-label="选择漫画源" value={catalog.some(item => item.url === text) ? text : ''}
+        onChange={e => setText(e.target.value)}>
+        <option value="">选择漫画源（{catalog.length} 个）</option>
+        {catalog.map(item => <option key={item.url} value={item.url}>{item.name}</option>)}
+      </select>}
+      <textarea rows={4} value={text} aria-label="源规则或链接" placeholder="粘贴源规则或 https://…" onChange={e => setText(e.target.value)} />
+      <div className="rd-actions">
+        <input hidden ref={file} type="file" accept=".json,.js,.txt" onChange={async e => {
+          const selection = e.target.files?.[0];
+          e.target.value = '';
+          if (!selection) return;
+          if (selection.size > 1800000) return setNotice('源文件请控制在 1.8 MB 以内');
+          setText(await selection.text());
+        }} />
+        <button className="rd-action" onClick={() => file.current?.click()}>选择文件</button>
+        <button className="rd-action rd-primary" disabled={change.isPending || !text.trim()} onClick={() => {
+          setNotice(''); change.mutate({ path: '', init: json('POST', { text }) });
+        }}>{change.isPending ? '正在处理…' : '导入源'}</button>
+      </div>
+      {notice && <p role="status">{notice}</p>}
+    </>}
+  </div>;
+}
+
+export function OnlineResults({ query }: { query: string }) {
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const search = useQuery<ReadingSearch>({
+    queryKey: ['reading-search', query], retry: false, staleTime: 90000,
+    queryFn: async ({ signal }) => (await readingRequest('search?q=' + encodeURIComponent(query), { signal })).json(),
+  });
+  const open = useMutation({
+    mutationFn: async (key: string) => (await readingRequest('open/' + key, { method: 'POST' })).json() as Promise<{ id: string }>,
+    onSuccess: async ({ id }) => {
+      client.removeQueries({ queryKey: ['reading-content', id] });
+      await client.invalidateQueries({ queryKey: ['reading-library'] });
+      navigate('/reading/book/' + id);
+    },
+  });
+  const data = search.data;
+  return <section className="rd-online">
+    <h2>在线搜索 <Link to="/reading?tab=sources">管理源 <ChevronRight size={15} /></Link></h2>
+    <div className="rd-status">
+      {search.isFetching && <span role="status"><Loader2 size={14} className="animate-spin" /> 正在搜索各源…</span>}
+      {data?.status.map((s, i) => <span key={i} data-failed={s.failed}>{s.name} · {s.failed ? '未响应' : s.count}</span>)}
+      <button disabled={search.isFetching} onClick={() => void search.refetch()}>重新搜索</button>
+    </div>
+    {(search.error || open.error) && <p role="alert">{(search.error || open.error)?.message}</p>}
+    {data && !data.results.length && <p>{data.status.length ? '在线源没有返回匹配的作品。' : '尚未开启在线源。'}</p>}
+    <div className="rd-hits">
+      {data?.results.map(hit => <button key={hit.key} className="rd-source" disabled={open.isPending}
+        onClick={() => open.mutate(hit.key)}>
+        <div><b>{hit.title}</b><span>{[hit.kind === 'comic' ? '漫画' : '小说', hit.author, ...hit.sources].filter(Boolean).join(' · ')}</span></div>
+        {hit.sources.length > 1 && <small>{hit.sources.length} 个源</small>}
+        {open.isPending && open.variables === hit.key ? <Loader2 className="animate-spin" size={16} /> : <ChevronRight size={16} />}
+      </button>)}
+    </div>
+  </section>;
+}

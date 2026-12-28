@@ -11,7 +11,9 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { isPreview } from '../lib/preview';
 import { tmdbImageUrl } from '../lib/api';
+import { cancelHoverIntent, scheduleHoverIntent } from '../lib/routePrefetch';
 import { useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import {
   cleanEpisodeName,
@@ -39,6 +41,7 @@ interface EpisodeShelfProps {
   aiMatches?: Record<string, string>;
   isAiMatching?: boolean;
   onPlay: (episodeIndex: number) => void;
+  onPrepare?: (episodeIndex: number) => void;
   onSetEpisodeOverride?: (episodeName: string, ref: string | null) => Promise<void> | void;
 }
 
@@ -134,8 +137,22 @@ export function EpisodeShelf({
   aiMatches = {},
   isAiMatching = false,
   onPlay,
+  onPrepare,
   onSetEpisodeOverride,
 }: EpisodeShelfProps) {
+  const prepareOnIntent = (index: number | null) => index !== null && onPrepare ? {
+    onPointerEnter: (event: React.PointerEvent) => {
+      const button = event.currentTarget;
+      if (event.pointerType === 'mouse') scheduleHoverIntent(button, () => {
+        if (button.isConnected) onPrepare(index);
+      }, 150);
+    },
+    onPointerLeave: (event: React.PointerEvent) => cancelHoverIntent(event.currentTarget),
+    onFocus: (event: React.FocusEvent) => {
+      if (event.currentTarget.matches(':focus-visible')) onPrepare(index);
+    },
+  } : {};
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [viewMode, setViewMode] = useState<'shelf' | 'grid'>('shelf');
   const [scrollState, setScrollState] = useState({
@@ -329,8 +346,17 @@ export function EpisodeShelf({
     el.scrollTo({ left: targetLeft, behavior: 'smooth' });
   };
 
+  if (isPreview && metadata?.mediaType === 'movie' && episodes.length === 1) {
+    const badges = extractMovieFileBadges(episodes[0].name);
+    return badges.length ? (
+      <button type="button" className="pv-edition" {...prepareOnIntent(0)} onClick={() => onPlay(0)}>
+        <Play size={14} fill="currentColor" />正片 · {badges.join(' · ')}
+      </button>
+    ) : null;
+  }
+
   return (
-    <div>
+    <div className="pv-episodes">
       {/* 顶部小状态栏 */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-zinc-400">
@@ -413,6 +439,7 @@ export function EpisodeShelf({
           <div className="flex h-8 items-center rounded-lg border border-white/10 bg-black/30 p-0.5">
             <button
               type="button"
+              aria-pressed={viewMode === 'shelf'}
               onClick={() => setViewMode('shelf')}
               className={`inline-flex h-full items-center gap-1 rounded-md px-2.5 text-xs transition-colors ${
                 viewMode === 'shelf' ? 'bg-white/14 text-white' : 'text-zinc-400 hover:text-zinc-200'
@@ -424,6 +451,7 @@ export function EpisodeShelf({
             </button>
             <button
               type="button"
+              aria-pressed={viewMode === 'grid'}
               onClick={() => setViewMode('grid')}
               className={`inline-flex h-full items-center gap-1 rounded-md px-2.5 text-xs transition-colors ${
                 viewMode === 'grid' ? 'bg-white/14 text-white' : 'text-zinc-400 hover:text-zinc-200'
@@ -464,6 +492,7 @@ export function EpisodeShelf({
 
           <div
             ref={scrollRef}
+            data-tv-row=""
             style={shelfMaskStyle}
             className="no-scrollbar relative -mx-1 -mt-1 flex snap-x snap-mandatory gap-3 overflow-x-auto px-1 pt-1 pb-0.5 scroll-pl-1"
           >
@@ -505,6 +534,9 @@ export function EpisodeShelf({
                   <button
                     type="button"
                     disabled={!playable}
+                    data-tv-episode={item.idx ?? undefined}
+                    aria-current={isCurrent || undefined}
+                    {...prepareOnIntent(item.idx)}
                     onClick={() => {
                       if (item.idx !== null) onPlay(item.idx);
                     }}
@@ -637,7 +669,7 @@ export function EpisodeShelf({
                       ) : null}
 
                       {/* 时长角标 */}
-                      {item.tmdbEp?.runtime && !fraction && (
+                      {metadata?.mediaType !== 'tv' && item.tmdbEp?.runtime && !fraction && (
                         <span className="absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200 tabular-nums backdrop-blur-sm">
                           {item.tmdbEp.runtime} 分钟
                         </span>
@@ -662,6 +694,7 @@ export function EpisodeShelf({
                     </div>
 
                     {/* 标题 & 分集简介 / 待播时间 */}
+                    {metadata?.mediaType === 'tv' && item.tmdbEp && <EpisodeFacts episode={item.tmdbEp} />}
                     <p
                       className={`mt-2 line-clamp-1 text-xs font-medium sm:text-sm ${
                         isCurrent
@@ -686,7 +719,7 @@ export function EpisodeShelf({
                       <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-zinc-400 sm:text-xs">
                         {item.tmdbEp.overview}
                       </p>
-                    ) : !tmdbGrouping.isTmdbCanonical && item.ep ? (
+                    ) : !tmdbGrouping.isTmdbCanonical && item.ep && (!isPreview || item.ep.name !== item.title) ? (
                       <p className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500" title={item.ep.name}>
                         {item.ep.name}
                       </p>
@@ -864,6 +897,9 @@ export function EpisodeShelf({
                 <button
                   type="button"
                   disabled={!playable}
+                  data-tv-episode={item.idx ?? undefined}
+                  aria-current={isCurrent || undefined}
+                  {...prepareOnIntent(item.idx)}
                   onClick={() => {
                     if (item.idx !== null) onPlay(item.idx);
                   }}
@@ -1151,6 +1187,7 @@ export function EpisodeShelf({
         <div
           role="dialog"
           aria-modal="true"
+          aria-label="全部选集"
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           onClick={() => setShowAllModal(false)}
         >
@@ -1183,6 +1220,9 @@ export function EpisodeShelf({
                     key={item.key}
                     type="button"
                     disabled={!playable}
+                    data-tv-episode={item.idx ?? undefined}
+                    aria-current={activeIndex !== undefined && item.candidateIndices.includes(activeIndex) || undefined}
+                    {...prepareOnIntent(item.idx)}
                     onClick={() => {
                       if (item.idx === null) return;
                       setShowAllModal(false);
@@ -1254,6 +1294,11 @@ export function EpisodeShelf({
       )}
     </div>
   );
+}
+
+function EpisodeFacts({ episode }: { episode: TMDBEpisode }) {
+  const facts = [episode.airDate, episode.runtime && `${episode.runtime} 分钟`].filter(Boolean);
+  return facts.length ? <p className="pv-episode-facts">{facts.join(' · ')}</p> : null;
 }
 
 /** 尚未加载出可播站点片源时，先用 TMDB 当季分集剧照占位展示（对应 iOS placeholderShelf） */
@@ -1355,6 +1400,7 @@ export function TMDBPlaceholderShelf({
                 </>
               )}
             </div>
+            <EpisodeFacts episode={ep} />
             <p
               className={`mt-2 line-clamp-1 text-xs font-medium sm:text-sm ${
                 upcoming?.isToday

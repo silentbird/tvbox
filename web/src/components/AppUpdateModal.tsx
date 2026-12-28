@@ -793,6 +793,7 @@ export function AppUpdateManager() {
                 <div className="flex gap-2">
                   <button
                     type="button"
+                    data-tv-default=""
                     onClick={() => handleStartDownload()}
                     className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-4 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
                   >

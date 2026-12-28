@@ -1017,6 +1017,29 @@ class SiteHealthService {
     return out;
   }
 
+  private recordForOverview(site: SiteBean): StoredSiteHealthRecord | undefined {
+    const rec = this.records.get(site.key);
+    const nonVideo = isNonVideoSite(site.key, site.name, site.api);
+    if (!nonVideo && (!rec || (rec.searchAttempts === 0 && rec.lastProbeAt === null &&
+        rec.detailSamples === 0 && rec.playAttempts === 0))) return;
+    return rec ?? { ...createEmptyRecord(site.key), isNonVideo: nonVideo };
+  }
+
+  // 播放选源只用分数和响应时间，无需计算重复站点清理计划或传输完整体检报告。
+  getRankingRecords(sites: SiteBean[]) {
+    const records: Record<string, { score: number; latencyMs: number | null }> = Object.create(null);
+    const now = Date.now();
+    for (const site of sites) {
+      const rec = this.recordForOverview(site);
+      if (!rec) continue;
+      records[site.key] = {
+        score: evaluateSiteHealth(rec, site, now).score,
+        latencyMs: getEffectiveLatencyMs(rec),
+      };
+    }
+    return records;
+  }
+
   getOverviewAndRecords(
     executableSites: SiteBean[],
     disabledKeys: string[],
@@ -1043,17 +1066,12 @@ class SiteHealthService {
       const isEnabled = !disabledSet.has(site.key);
       if (isEnabled) enabledCount += 1;
 
-      const rec = this.records.get(site.key);
-      const nonVideo = isNonVideoSite(site.key, site.name, site.api);
-      if (
-        (!rec || (rec.searchAttempts === 0 && rec.lastProbeAt === null && rec.detailSamples === 0 && rec.playAttempts === 0)) &&
-        !nonVideo
-      ) {
+      const baseRec = this.recordForOverview(site);
+      if (!baseRec) {
         untestedCount += 1;
         continue;
       }
 
-      const baseRec = rec ?? { ...createEmptyRecord(site.key), isNonVideo: nonVideo };
       const hydrated = hydrateRecord(baseRec, { key: site.key, name: site.name }, now);
       outRecords[site.key] = hydrated;
 

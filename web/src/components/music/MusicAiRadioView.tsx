@@ -1,3 +1,4 @@
+import { accountKey } from '../../lib/accountSession';
 import { useEffect, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -39,7 +40,7 @@ const STORAGE_LAST_RADIO = 'cinebox:music:ai-radio:last:v1';
 
 function readCachedRadio(): MusicAiRadioResponse | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_LAST_RADIO);
+    const raw = sessionStorage.getItem(accountKey(STORAGE_LAST_RADIO));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as MusicAiRadioResponse;
     if (!parsed || !Array.isArray(parsed.tracks) || parsed.tracks.length === 0) return null;
@@ -98,7 +99,7 @@ export function MusicAiRadioView({
     onSuccess: data => {
       setRadioResult(data);
       try {
-        sessionStorage.setItem(STORAGE_LAST_RADIO, JSON.stringify(data));
+        sessionStorage.setItem(accountKey(STORAGE_LAST_RADIO), JSON.stringify(data));
       } catch {
         // ignore
       }

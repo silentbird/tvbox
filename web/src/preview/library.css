@@ -1,0 +1,204 @@
+/* 登录、片单、观看记录与设置 */
+.pv-auth {
+  --orbit-size: min(46vw, 76vh, 740px);
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: 5vw;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: max(26px, env(safe-area-inset-top)) 6vw max(26px, env(safe-area-inset-bottom));
+  color: white;
+  background:
+    radial-gradient(ellipse at 82% 86%, #743b5147, transparent 64%),
+    radial-gradient(ellipse at 66% 38%, #43486b96, transparent 72%),
+    linear-gradient(145deg, #182431, #282632 62%, #211f23);
+}
+.pv-auth form { width: min(100%, 360px); min-width: 0; }
+.pv-auth-orbit {
+  position: relative;
+  width: var(--orbit-size);
+  height: var(--orbit-size);
+  flex: none;
+  perspective: calc(var(--orbit-size) * 2.4);
+  transform-style: preserve-3d;
+  pointer-events: none;
+  user-select: none;
+}
+.pv-auth-mark { position: absolute; width: 14%; left: 43%; top: 43%; filter: drop-shadow(0 4px 12px #0004); }
+.pv-auth-orbit i {
+  position: absolute;
+  left: 44.4%;
+  width: 11.2%;
+  height: 16.8%;
+  overflow: hidden;
+  border-radius: 14% / 9.33%;
+  background-color: #ffffff0d;
+  box-shadow: 0 6px 12px #08091a38;
+  transform: rotateY(calc(1turn * var(--phase))) translateZ(var(--orbit-radius)) rotateY(calc(-1turn * var(--phase)));
+  animation: pv-orbit 47s linear infinite, pv-depth 47s linear infinite;
+  animation-delay: calc(-47s * var(--phase));
+}
+.pv-auth-orbit i::before {
+  content: "";
+  position: absolute;
+  inset: -1.7%;
+  background: url(/cinema-posters.webp) var(--poster) / 600% 300%;
+}
+@keyframes pv-orbit {
+  from { transform: rotateY(0turn) translateZ(var(--orbit-radius)) rotateY(0turn); }
+  to { transform: rotateY(1turn) translateZ(var(--orbit-radius)) rotateY(-1turn); }
+}
+@keyframes pv-depth {
+  0%, 19%, 81%, 100% { opacity: 1; filter: blur(0); }
+  26%, 74% { opacity: .83; filter: blur(1px); }
+  40%, 60% { opacity: .55; filter: blur(4px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pv-auth-orbit i:nth-of-type(3n) { opacity: .55; filter: blur(2px); }
+}
+@media (max-width: 759px) and (orientation: portrait), (max-aspect-ratio: 4/5) {
+  .pv-auth {
+    --form-space: 482px;
+    --orbit-size: clamp(120px, min(91vw, 100vh - var(--form-space)), 520px);
+    --orbit-size: clamp(120px, min(91vw, 100svh - var(--form-space) - env(safe-area-inset-top) - env(safe-area-inset-bottom)), 520px);
+    flex-direction: column;
+    justify-content: center;
+    gap: 18px;
+    padding-inline: 24px;
+  }
+  .pv-auth h1, .pv-auth h2 { text-align: center; }
+  .pv-auth h1 { font-size: 30px; }
+  .pv-auth h2 { font-size: 16px; margin: 4px 0 18px; }
+  .pv-auth label span { font-size: 13px; }
+  .pv-register { --form-space: 674px; }
+  @media (max-height: 790px) {
+    .pv-register .pv-auth-orbit { display: none; }
+  }
+}
+@media (max-height: 480px) and (orientation: landscape) {
+  .pv-auth { --orbit-size: min(39vw, 80vh); padding-block: 12px max(12px, env(safe-area-inset-bottom)); }
+  .pv-auth h1 { font-size: 28px; margin-bottom: 12px; }
+  .pv-auth h2 { display: none; }
+  .pv-auth label { margin-bottom: 12px; }
+  .pv-auth form > button { margin-top: 4px; }
+}
+.pv-auth form > button:disabled { opacity: .78; }
+.pv-auth input { transition: background-color 200ms, border-color 200ms, box-shadow 200ms; }
+.pv-auth input:focus { background: #ffffff21; }
+.cinebox-app-shell:has(.pv-library) {
+  background:
+    radial-gradient(ellipse at 68% 50%, #61384bd9, transparent 70%),
+    linear-gradient(145deg, #23242d, #303346 46%, #26232d);
+}
+.pv-library { max-width: none; padding-inline: var(--pv-gutter); }
+.pv-library h1, .pv-settings h1 { font-size: clamp(23px, 2.3vw, 34px); font-weight: 710; letter-spacing: -.025em; }
+.pv-library h1 + span { font-size: 13px; color: #ffffffb3; }
+.pv-library-empty {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  min-height: 50vh;
+  min-height: calc(100svh - 290px - var(--cb-safe-top-fallback, env(safe-area-inset-top)) - env(safe-area-inset-bottom));
+  text-align: center;
+  color: #ffffffb3;
+  font-size: 14px;
+}
+.pv-library-empty svg { opacity: .76; }
+.pv-library :is(a, button, select):focus-visible { outline: 2px solid var(--pv-ink); }
+.pv-library :is(button,input), .pv-settings :is(button, input:not([type=checkbox]), select) { border-radius: 18px; }
+.pv-library input[type=search] { height: 40px; border-radius: 22px; background-color: #ffffff10; border-color: transparent; }
+.pv-library input[type=search]:focus { border-color: #ffffff60; }
+.pv-library .pv-library-tabs { border-radius: 26px; background: #ffffff0d; border-color: transparent; }
+.pv-library-tabs > div { border-radius: 22px; background: #ffffff26; }
+.pv-library-tabs small { font-size: 11px; color: #ffffff97; font-variant-numeric: tabular-nums; }
+.pv-library-filter label { position: relative; flex: none; font-size: 13px; }
+.pv-library-filter select {
+  appearance: none;
+  cursor: pointer;
+  height: 40px;
+  padding: 0 30px 0 14px;
+  border-radius: 22px;
+  background: #ffffff10;
+  color-scheme: dark;
+}
+.pv-library-filter label svg { position: absolute; top: 13px; right: 10px; width: 14px; height: 14px; pointer-events: none; }
+.pv-library-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 130px;
+  border: 1px solid #ffffff17;
+  border-radius: 19px;
+  background: #14141c36;
+}
+.pv-library-item > [data-poster-key] { border-radius: 11px; z-index: 1; }
+.pv-library-item .pv-library-cover { width: 80px; aspect-ratio: 2/3; align-self: flex-start; }
+.pv-library-item .play-poster { width: min(39%, 162px); aspect-ratio: 1.6; }
+.play-poster .pv-resume-progress {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  padding: 25px 8px 6px;
+}
+.play-poster .pv-resume-progress span { width: 36%; margin: 0; }
+.pv-library-item .delete-btn:not(:hover) { color: #ffffff8f; }
+.pv-library-item a[title="查看详情"] { font-size: 15px; font-weight: 610; }
+@media (hover: hover) {
+  .pv-library-item:hover { background: #ffffff08; border-color: #ffffff30; }
+  .pv-library-continue:hover { color: white; }
+}
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .pv-library-item .play-poster:hover img:not(.pv-resume-blur) { transform: scale(1.045); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pv-library-empty { animation: pv-rise 360ms var(--cb-ease); }
+  .pv-library-continue i { transform-origin: left; animation: pv-progress 430ms var(--cb-ease); }
+}
+.pv-settings > section[class*="rounded-"] { background-color: #ffffff0b; border-radius: 24px; border-color: #ffffff09; }
+.pv-settings > section h2 { font-weight: 650; }
+.pv-settings [aria-label="设置分组跳转"] { background: #101013b3; border: none; }
+.pv-settings [aria-label="设置分组跳转"] button { background-color: #ffffff0d; }
+.pv-activity {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 24px;
+  margin-bottom: 24px;
+  border-radius: 24px;
+  background: linear-gradient(120deg, #8273ff15, #e679ac0a), #ffffff08;
+}
+.pv-activity h2 { font-size: 14px; font-weight: 600; }
+.pv-activity p, .pv-activity li, .pv-activity small { color: var(--pv-muted); font-size: 12px; }
+.pv-activity strong { color: #fff; font-size: 32px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.pv-activity ol { display: flex; flex: 1; max-width: 75%; gap: 10px; }
+.pv-activity li { flex: 1; text-align: center; }
+.pv-activity li > div { height: 68px; display: flex; align-items: end; margin-bottom: 6px; }
+.pv-activity i {
+  display: block;
+  width: 100%;
+  min-height: 4px;
+  border-radius: 6px;
+  background: linear-gradient(#ec85be, #ffac72);
+  opacity: .65;
+  transform-origin: bottom;
+  animation: pv-bar-in 480ms var(--cb-ease);
+}
+.pv-activity i[data-peak] { background: linear-gradient(#ba49f4, #fb7272 56%, #ffbd28); opacity: 1; }
+@keyframes pv-bar-in { from { transform: scaleY(.05); } }
+@media (min-width: 640px) {
+  .pv-library { padding-top: 32px; }
+}
+@media (max-width: 639px) {
+  .pv-library-tabs { justify-content: space-between; }
+  .pv-library-tabs button { padding-inline: 6px; flex-grow: 1; gap: 4px; justify-content: center; }
+  .pv-settings form input[type=text] { min-height: 40px; }
+  .pv-library-filter select { padding: 0 23px 0 10px; }
+  .pv-library-filter label svg { right: 7px; }
+  .pv-activity { padding: 16px; gap: 16px; margin-bottom: 17px; }
+  .pv-activity ol { gap: 5px; }
+  .pv-activity li > div { height: 61px; }
+  .pv-activity li { font-size: 11px; }
+}

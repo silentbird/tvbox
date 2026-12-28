@@ -1,3 +1,4 @@
+import { isPreview } from '../lib/preview';
 import {
   useCallback,
   useEffect,
@@ -971,7 +972,7 @@ export function LiveDualStudioPage() {
         </div>
       }
     >
-      <div className="mx-auto max-w-[1600px]">
+      <div className="pv-dual mx-auto max-w-[1600px]">
         {/* 顶部双源配置条 */}
         <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#0b0c10] px-4 py-2.5">
           {/* A 路输入 */}
@@ -983,7 +984,8 @@ export function LiveDualStudioPage() {
               type="text"
               value={inputA}
               onChange={e => setInputA(e.target.value)}
-              placeholder="A 路（如二路解说：B站房间号或抖音/虎牙/斗鱼链接）"
+              aria-label="A 路直播链接或房间号"
+              placeholder={isPreview ? '副画面或解说链接' : 'A 路（如二路解说：B站房间号或抖音/虎牙/斗鱼链接）'}
               className="h-7 w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
           </div>
@@ -997,7 +999,8 @@ export function LiveDualStudioPage() {
               type="text"
               value={inputB}
               onChange={e => setInputB(e.target.value)}
-              placeholder="B 路（如官方赛事流：B站房间号或抖音/虎牙/斗鱼链接）"
+              aria-label="B 路直播链接或房间号"
+              placeholder={isPreview ? '主画面或赛事链接' : 'B 路（如官方赛事流：B站房间号或抖音/虎牙/斗鱼链接）'}
               className="h-7 w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
           </div>
@@ -1132,16 +1135,18 @@ export function LiveDualStudioPage() {
               className={
                 webFs.active && !isFullscreen
                   ? 'overflow-hidden bg-[#06070a] select-none'
-                  : 'relative aspect-video w-full overflow-hidden bg-[#06070a]'
+                  : 'cb-live-stage relative aspect-video w-full overflow-hidden bg-[#06070a]'
               }
             >
               {!running ? (
-                <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+                <div className="pv-studio-empty flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+                  {isPreview && <Monitor size={32} strokeWidth={1.5} />}
                   <p className="text-sm font-medium text-zinc-200">
-                    双直播间音画合并工作台
+                    {isPreview ? '双房合并' : '双直播间音画合并工作台'}
                   </p>
                   <p className="max-w-md text-xs leading-5 text-zinc-500">
-                    在上方填入 A 路（如二路解说）与 B 路（如官方赛事主画面），点击「连接两路」即可自由混音、框选裁切小窗摄像头、并以 0.1 秒精度平滑对齐两路延迟。
+                    {isPreview ? '选择两间直播，点击「连接两路」。连接后可对齐声音、调整画中画位置。'
+                      : '在上方填入 A 路（如二路解说）与 B 路（如官方赛事主画面），点击「连接两路」即可自由混音、框选裁切小窗摄像头、并以 0.1 秒精度平滑对齐两路延迟。'}
                   </p>
                 </div>
               ) : (

@@ -33,7 +33,7 @@ export function LiveShell({
 
   return (
     <div
-      className={`bg-[#0b0c10] text-zinc-100 ${
+      className={`pv-live bg-[#0b0c10] text-zinc-100 ${
         hideSubbarOnMobile ? 'md:min-h-[calc(100dvh-56px)]' : 'min-h-[calc(100dvh-56px)]'
       }`}
     >
@@ -43,7 +43,7 @@ export function LiveShell({
           hideSubbarOnMobile ? 'hidden md:block' : ''
         }`}
       >
-        <div className="mx-auto flex max-w-[1480px] flex-col md:h-12 md:flex-row md:items-center md:justify-between md:gap-4 md:px-6">
+        <div className="pv-live-bar mx-auto flex max-w-[1480px] flex-col md:h-12 md:flex-row md:items-center md:justify-between md:gap-4 md:px-6">
           <div className="flex min-w-0 items-center">
             {leftSlot && (
               <div className="flex shrink-0 items-center pl-3 sm:pl-4 md:pl-0">
@@ -66,7 +66,7 @@ export function LiveShell({
             >
               <Radio className="h-4 w-4 shrink-0" strokeWidth={1.5} />
               <span>网络直播</span>
-              <span className="hidden font-mono text-[11px] text-zinc-500 lg:inline">
+              <span className="pv-platform-hint hidden font-mono text-[11px] text-zinc-500 lg:inline">
                 B站 / 虎牙 / 斗鱼 / 抖音
               </span>
             </NavLink>
@@ -106,7 +106,7 @@ export function LiveShell({
           </div>
 
           {rightSlot && (
-            <div className="no-scrollbar flex shrink-0 items-center gap-2 overflow-x-auto border-t border-white/[0.06] px-3 py-2 sm:px-4 md:border-t-0 md:px-0 md:py-0 [&:has(>.hidden:only-child)]:hidden sm:[&:has(>.hidden:only-child)]:flex">
+            <div className="pv-live-extra no-scrollbar flex shrink-0 items-center gap-2 overflow-x-auto border-t border-white/[0.06] px-3 py-2 sm:px-4 md:border-t-0 md:px-0 md:py-0 [&:has(>.hidden:only-child)]:hidden sm:[&:has(>.hidden:only-child)]:flex">
               {rightSlot}
             </div>
           )}
@@ -116,7 +116,7 @@ export function LiveShell({
       {fullBleed ? (
         children
       ) : (
-        <div className="mx-auto max-w-[1480px] px-4 py-5 sm:px-6 sm:py-6">{children}</div>
+        <div className="pv-live-body mx-auto max-w-[1480px] px-4 py-5 sm:px-6 sm:py-6">{children}</div>
       )}
     </div>
   );

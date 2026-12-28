@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PlayerContent } from '../types.js';
+import { selectQuarkStream, type QuarkPlayback, type QuarkStream } from '../shared/quark.js';
 import { store } from './store.js';
 
 export interface QuarkSharePayload {
@@ -30,6 +31,13 @@ const QUARK_COMMON_QUERY = 'pr=ucpro&fr=pc&uc_param_str=';
 const QUARK_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
 const QUARK_REFERER = 'https://pan.quark.cn/';
+
+interface QuarkLink {
+  url: string;
+  format?: string;
+  sizeBytes?: number;
+  stream?: QuarkStream;
+}
 
 interface QuarkFileItem {
   fid?: string;
@@ -328,18 +336,18 @@ class QuarkPanService {
   private stokenCache = new Map<string, { stoken: string; expiresAt: number }>();
   private transferredCache = new Map<
     string,
-    { fid: string; fileName?: string; cachedAt: number }
+    { fid: string; fileName?: string; cachedAt: number; account: string }
   >();
   private playUrlCache = new Map<
     string,
-    { url: string; format?: string; cookie: string; expiresAt: number }
+    { url: string; format?: string; cookie: string; expiresAt: number; quark: QuarkPlayback }
   >();
   private inFlightResolves = new Map<string, Promise<PlayerContent>>();
   private refreshedCookies = new Map<string, string>();
 
   private setPlayUrlCache(
     key: string,
-    entry: { url: string; format?: string; cookie: string; expiresAt: number },
+    entry: { url: string; format?: string; cookie: string; expiresAt: number; quark: QuarkPlayback },
   ): void {
     if (this.playUrlCache.size >= MAX_PLAY_URL_CACHE_SIZE) {
       const oldestKey = this.playUrlCache.keys().next().value;
@@ -672,14 +680,14 @@ class QuarkPanService {
     cookieState: { cookie: string; baseHash: string },
     fid: string,
     preferTranscode: boolean,
-  ): Promise<{ url: string; format?: string }> {
+  ): Promise<QuarkLink> {
     if (preferTranscode) {
-      const transcode = await this.fetchTranscodeUrl(cookieState, fid);
-      if (transcode) return transcode;
+      const stream = selectQuarkStream(await this.fetchTranscodeStreams(cookieState, fid));
+      if (stream) return { url: stream.url, format: stream.format, stream };
     }
 
     const { data } = await this.quarkFetch<{
-      data?: Array<{ download_url?: string; file_name?: string }>;
+      data?: Array<{ download_url?: string; file_name?: string; size?: number }>;
     }>('/file/download', cookieState, {
       method: 'POST',
       body: { fids: [fid] },
@@ -696,57 +704,72 @@ class QuarkPanService {
       return {
         url: downloadUrl,
         format: guessVideoFormat(item?.file_name),
+        sizeBytes: Number(item?.size) || undefined,
       };
     }
 
     // 原画下载链接获取失败时兜底尝试转码直链
-    const fallback = await this.fetchTranscodeUrl(cookieState, fid);
-    if (fallback) return fallback;
+    if (!preferTranscode) {
+      const stream = selectQuarkStream(await this.fetchTranscodeStreams(cookieState, fid));
+      if (stream) return { url: stream.url, format: stream.format, stream };
+    }
 
     throw new Error(data.message || '获取夸克网盘直链失败，请稍后重试或切换线路');
   }
 
-  private async fetchTranscodeUrl(
+  async playbackStreams(key: string): Promise<QuarkStream[]> {
+    const saved = this.transferredCache.get(key);
+    if (!saved) return [];
+    const session = this.getActiveCookie();
+    if (!session.cookie || session.baseHash !== saved.account) return [];
+    return this.fetchTranscodeStreams(session, saved.fid);
+  }
+
+  private async fetchTranscodeStreams(
     cookieState: { cookie: string; baseHash: string },
     fid: string,
-  ): Promise<{ url: string; format?: string } | null> {
+  ): Promise<QuarkStream[]> {
     try {
       const { data } = await this.quarkFetch<{
         data?: {
           video_list?: Array<{
-            resolution?: string;
-            video_info?: { url?: string; format?: string };
+            accessable?: boolean;
+            trans_status?: string;
+            video_info?: {
+              url?: string; format?: string; height?: number; duration?: number; size?: number;
+              bitrate?: number; success?: boolean; finish?: boolean;
+            };
           }>;
         };
       }>('/file/v2/play', cookieState, {
         method: 'POST',
-        body: {
-          fid,
-          resolutions: 'normal,low,high,super,2k,4k',
-          supports: 'fmp4,m3u8',
-        },
-        timeoutMs: 15_000,
+        body: { fid, resolutions: 'normal,low,high,super,2k,4k', supports: 'fmp4,m3u8' },
+        timeoutMs: 6_000,
       });
-      const list = data.data?.video_list ?? [];
-      const rank = ['4k', '2k', 'super', 'high', 'normal', 'low'];
-      const sorted = [...list].sort((a, b) => {
-        const ai = rank.indexOf((a.resolution || '').toLowerCase());
-        const bi = rank.indexOf((b.resolution || '').toLowerCase());
-        return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi);
-      });
-      for (const v of sorted) {
-        const u = v.video_info?.url?.trim();
-        if (u && /^https?:\/\//i.test(u)) {
-          return {
-            url: u,
-            format: u.includes('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp4',
-          };
-        }
+      const streams: QuarkStream[] = [];
+      for (const item of data.data?.video_list ?? []) {
+        const info = item.video_info;
+        if (item.accessable === false || (item.trans_status && item.trans_status !== 'success') ||
+          !info?.url || info.success === false || info.finish === false) continue;
+        const url = info.url.trim();
+        // 直连扩展的夸克凭据仅能用于夸克域名。
+        if (!/^https:\/\/(?:[\w-]+\.)*quark\.cn\//i.test(url)) continue;
+        const sizeBytes = Number(info.size) || 0;
+        const durationSec = Number(info.duration) || 0;
+        const bytesPerSecond = Math.round(sizeBytes > 0 && durationSec > 0
+          ? sizeBytes / durationSec : Number(info.bitrate) * 1000 / 8);
+        if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) continue;
+        streams.push({
+          url, height: Number(info.height) || 0, sizeBytes, durationSec, bytesPerSecond,
+          format: /m3u8|mpegurl/i.test(info.format ?? '') || /\.m3u8/i.test(url)
+            ? 'application/vnd.apple.mpegurl' : 'video/mp4',
+        });
       }
+      return streams;
     } catch {
-      // ignore fallback errors
+      // 云端画质不可用时继续使用原画，不能拖垮正在播放的文件。
+      return [];
     }
-    return null;
   }
 
   private scheduleTempCleanup(
@@ -794,7 +817,8 @@ class QuarkPanService {
     }
 
     const preferTranscode = payload.mode === 'transcode' || /极速|流畅|普清/.test(flag);
-    const cacheKey = `${cookieState.baseHash}|${payload.pwdId}|${payload.fid}`;
+    const cacheKey = crypto.createHash('sha256')
+      .update(JSON.stringify([cookieState.baseHash, payload.pwdId, payload.fid])).digest('base64url');
     const playCacheKey = `${cacheKey}|${preferTranscode ? 'tc' : 'orig'}`;
 
     // 0. 命中直链短缓存时直接秒出（0 次远端请求）
@@ -803,6 +827,7 @@ class QuarkPanService {
       if (hitPlay && hitPlay.expiresAt > Date.now()) {
         return {
           url: hitPlay.url,
+          quark: hitPlay.quark,
           parse: 0,
           flag,
           format: hitPlay.format || guessVideoFormat(payload.fileName),
@@ -851,10 +876,15 @@ class QuarkPanService {
     preferTranscode: boolean,
     forceRefresh: boolean,
   ): Promise<PlayerContent> {
-    const buildResult = (url: string, format: string | undefined, fileName?: string): PlayerContent => {
+    const buildResult = ({ url, format, stream, sizeBytes }: QuarkLink, fileName?: string): PlayerContent => {
+      const quark: QuarkPlayback = {
+        key: cacheKey, original: !stream, height: stream?.height, sizeBytes: stream?.sizeBytes || sizeBytes,
+        bytesPerSecond: stream?.bytesPerSecond,
+      };
       const resolvedFormat = format || guessVideoFormat(fileName || payload.fileName);
       this.setPlayUrlCache(playCacheKey, {
         url,
+        quark,
         format: resolvedFormat,
         cookie: cookieState.cookie,
         expiresAt:
@@ -862,6 +892,7 @@ class QuarkPanService {
       });
       return {
         url,
+        quark,
         parse: 0,
         flag,
         format: resolvedFormat,
@@ -878,9 +909,9 @@ class QuarkPanService {
     const cached = this.transferredCache.get(cacheKey);
     if (cached && Date.now() - cached.cachedAt < TRANSFERRED_FAST_TTL_MS) {
       try {
-        const { url, format } = await this.fetchDownloadUrl(cookieState, cached.fid, preferTranscode);
+        const link = await this.fetchDownloadUrl(cookieState, cached.fid, preferTranscode);
         console.log(`[quark-pan] 极速复用 fid 取链成功 (${flag}): ${cached.fileName || cached.fid}`);
-        return buildResult(url, format, cached.fileName);
+        return buildResult(link, cached.fileName);
       } catch (err) {
         if (err instanceof Error && /授权已失效/.test(err.message)) throw err;
         // 若文件被外部清理或失效，清空缓存后走完整兜底流程
@@ -935,6 +966,7 @@ class QuarkPanService {
     }
 
     this.transferredCache.set(cacheKey, {
+      account: cookieState.baseHash,
       fid: savedFid,
       fileName: savedFileName,
       cachedAt: Date.now(),
@@ -955,9 +987,9 @@ class QuarkPanService {
     this.scheduleTempCleanup(cookieState, snap?.items ?? tempItems, savedFid);
 
     // 4. 获取公网高速直链
-    const { url, format } = await this.fetchDownloadUrl(cookieState, savedFid, preferTranscode);
+    const link = await this.fetchDownloadUrl(cookieState, savedFid, preferTranscode);
     console.log(`[quark-pan] 直连解析成功 (${flag}): ${savedFileName || savedFid}`);
-    return buildResult(url, format, savedFileName);
+    return buildResult(link, savedFileName);
   }
 
   /**

@@ -1,0 +1,88 @@
+/* 海报在两个路由之间保持同一个空间位置。文案独立浮入，避免被全屏剧照盖住。 */
+.pv-work-head { view-transition-name: cb-info; }
+.pv-work .pv-work-nav { view-transition-name: cb-tools; }
+::view-transition-group(cb-poster) {
+  animation-duration: 440ms;
+  animation-timing-function: cubic-bezier(.21,.78,.16,1);
+  overflow: hidden;
+  z-index: 1;
+}
+::view-transition-image-pair(cb-poster) { isolation: isolate; }
+::view-transition-old(cb-poster), ::view-transition-new(cb-poster) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  animation-duration: 340ms;
+  animation-timing-function: var(--cb-ease);
+}
+::view-transition-group(cb-info), ::view-transition-group(cb-tools) { z-index: 2; }
+::view-transition-old(root), ::view-transition-old(cb-tools), ::view-transition-old(cb-info) {
+  animation: pv-away 150ms ease-in both;
+}
+::view-transition-new(root) { animation: cb-fade-in 240ms ease 90ms both; }
+::view-transition-new(cb-info), ::view-transition-new(cb-tools) {
+  animation: pv-rise 310ms var(--cb-ease) 100ms both;
+}
+@keyframes pv-away { to { opacity: 0; } }
+@keyframes pv-rise { from { transform: translateY(12px); opacity: 0; } }
+@keyframes pv-sheet { from { opacity: .5; transform: translateY(100%); } }
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.pv-dock, .pv-bar, .pv-work, .pv-shelf-title, .pv-discovery, .pv-hero-tools, .pv-player-tools, .pv-music, .pv-live, .pv-library, .pv-auth) :is(button:enabled, a) {
+    transition-property: background-color, color, box-shadow, scale;
+    transition-duration: 220ms;
+    transition-timing-function: var(--pv-spring);
+  }
+  :is(.pv-dock, .pv-bar, .pv-work, .pv-shelf-title, .pv-discovery, .pv-hero-tools, .pv-player-tools, .pv-music, .pv-live, .pv-library, .pv-auth) :is(button:enabled, a):active {
+    scale: .94;
+    transition-duration: 85ms;
+  }
+  .pv-results > section, .pv-library > .grid, .pv-home > .grid, .pv-player-title, .pv-suggestions [role=option],
+  .pv-vinyl > div, .pv-onair-copy, .pv-person h1, .pv-queue-list, .pv-settings > div:first-child,
+  .pv-discovery, .pv-music-content > section, .pv-lobby > section, .pv-auth form {
+    animation: pv-rise 360ms var(--cb-ease);
+  }
+  .pv-hero .pv-copy, .pv-film-row .cb-card-frame img { animation: cb-fade-in 320ms ease; }
+  .pv-now { animation: pv-rise 420ms var(--cb-ease); }
+  .pv-music-bar { animation: pv-rise 340ms var(--pv-spring); }
+  [role=dialog][aria-modal=true] > :is(.cb-sheet-in, .safe-bottom-sheet), .pv-status [role=dialog] {
+    animation: pv-pop 320ms var(--pv-spring);
+    transform-origin: center;
+  }
+  @media (max-width: 639px) {
+    [role=dialog][aria-modal=true] > :is(.cb-sheet-in, .safe-bottom-sheet), .pv-status [role=dialog] {
+      animation: pv-sheet 380ms cubic-bezier(.2,.9,.24,1);
+    }
+  }
+  @supports (animation-timeline: scroll(root)) {
+    .pv-work .pv-art img {
+      animation: pv-parallax linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 var(--pv-art-height);
+    }
+    .pv-slide[data-current] .pv-art img {
+      animation: pv-parallax linear both, pv-still 14s ease-in-out 1.3s forwards;
+      animation-timeline: scroll(root), auto;
+      animation-range: 0 var(--pv-art-height), normal;
+    }
+    @keyframes pv-parallax { to { translate: 0 13%; } }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cb-card:is(:hover,:active), .pv-media-grid button:hover img, .pv-slide img { transform: none; }
+}
+
+.cb-sheet-in, [role=dialog] > .safe-bottom-sheet, .pv-status [role=dialog] {
+  --color-amber-400: var(--pv-ink);
+  --color-amber-300: #eaeaf0;
+  background-color: #1c1c20;
+  border-radius: 26px;
+  border-color: var(--pv-line);
+  box-shadow: var(--pv-edge);
+}
+.cb-sheet-in .no-scrollbar:has(> [aria-pressed]) { border-radius: 22px; }
+.cb-sheet-in .no-scrollbar > [aria-pressed], .cb-sheet-in .no-scrollbar > div[aria-hidden] { border-radius: 20px; }
+.cb-backdrop-in { background-color: #08080b80; backdrop-filter: saturate(110%) blur(12px); }
+@media (max-width: 639px) {
+  .cb-sheet-in, [role=dialog] > .safe-bottom-sheet, .pv-status [role=dialog] { border-radius: 28px 28px 0 0; }
+}

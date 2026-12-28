@@ -1,10 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Bookmark,
   CheckCircle2,
+  ChevronDown,
+  Ellipsis,
   Film,
+  Heart,
   Loader2,
   MessageSquare,
   Play,
@@ -14,9 +17,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { navigateWithPosterTransition } from '../lib/viewTransition';
+import { MediaActionMenu } from '../components/MediaActionMenu';
+import { SlidingTabs } from '../components/SlidingTabs';
 import { api, proxyImageUrl } from '../lib/api';
 import {
   cancelHoverIntent,
+  historyPlayUrl,
   prefetchPlayFromHistory,
   prefetchSpiderDetail,
   prefetchTmdbDetail,
@@ -24,7 +31,7 @@ import {
 } from '../lib/routePrefetch';
 import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
 import { useBodyScrollLock, useEscapeKey } from '../lib/mobile';
-import { formatDuration } from '../lib/player';
+import { formatDuration, formatRelativeDate } from '../lib/player';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
   estimateWatchedEpisodeNumber,
@@ -59,30 +66,6 @@ function buildDetailUrl(item: FavoriteItem): string {
   return `/detail/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}`;
 }
 
-function buildResumePlayUrl(history: WatchHistoryItem): string {
-  const params = new URLSearchParams({
-    source: String(history.sourceIndex),
-    ep: String(history.episodeIndex),
-  });
-  if (history.playFlag) params.set('flag', history.playFlag);
-  if (history.tmdbType && history.tmdbId) {
-    params.set('tmdbType', history.tmdbType);
-    params.set('tmdbId', String(history.tmdbId));
-    if (history.tmdbSeason) params.set('season', String(history.tmdbSeason));
-  }
-  return `/play/${encodeURIComponent(history.siteKey)}/${encodeURIComponent(history.vodId)}?${params.toString()}`;
-}
-
-function formatRelativeDate(ts: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return '刚刚';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  const days = Math.floor(diffSec / 86400);
-  if (days < 30) return `${days} 天前`;
-  return new Date(ts).toLocaleDateString('zh-CN');
-}
-
 export function FavoritesPage() {
   useDocumentTitle('我的片单');
   const navigate = useNavigate();
@@ -96,8 +79,9 @@ export function FavoritesPage() {
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
   const [sortBy, setSortBy] = useState<SortBy>('updatedAt');
   const [keyword, setKeyword] = useState('');
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [menu, setMenu] = useState<{ item: FavoriteItem; button: HTMLButtonElement }>();
+  const [confirmRemove, setConfirmRemove] = useState(false);
 
   // 编辑个人评分/短评弹窗
   const [editingItem, setEditingItem] = useState<FavoriteItem | null>(null);
@@ -185,31 +169,15 @@ export function FavoritesPage() {
     setSearchParams(next, { replace: true });
   };
 
-  const handleStatusChange = async (item: FavoriteItem, status: WatchStatus) => {
-    if (item.status === status) return;
-    setBusyId(item.id);
-    try {
-      await api.updateFavorite(item.id, { status });
+  const action = useMutation({
+    mutationFn: async (choice: WatchStatus | 'remove') => {
+      if (!menu) return;
+      if (choice === 'remove') await api.deleteFavorite(menu.item.id);
+      else await api.updateFavorite(menu.item.id, { status: choice });
       await queryClient.invalidateQueries({ queryKey: ['favorites'] });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleRemove = async (id: string) => {
-    if (confirmRemoveId !== id) {
-      setConfirmRemoveId(id);
-      return;
-    }
-    setConfirmRemoveId(null);
-    setBusyId(id);
-    try {
-      await api.deleteFavorite(id);
-      await queryClient.invalidateQueries({ queryKey: ['favorites'] });
-    } finally {
-      setBusyId(null);
-    }
-  };
+    },
+    onSuccess: () => dialog.current?.close(),
+  });
 
   const openEditor = (item: FavoriteItem) => {
     setEditingItem(item);
@@ -233,133 +201,79 @@ export function FavoritesPage() {
   };
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 pb-10 pt-4 sm:px-6 sm:pb-16 sm:pt-6">
+    <div className="pv-library mx-auto max-w-[1440px] px-4 pb-10 pt-4 sm:px-6 sm:pb-16 sm:pt-6">
       {/* 标题与分栏 Tab */}
       <div className="mb-4 flex flex-col gap-3 sm:mb-5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4">
         <div className="flex items-center gap-2.5">
-          <Bookmark className="h-5 w-5 text-amber-400" strokeWidth={1.75} />
           <h1 className="text-lg font-semibold text-white sm:text-xl">我的片单</h1>
-          <span className="rounded-md bg-white/8 px-2 py-0.5 text-xs text-zinc-400 tabular-nums">
-            {counts.all}
-          </span>
+          {counts.all > 0 && <span className="tabular-nums">{counts.all}</span>}
         </div>
 
-        <div className="no-scrollbar flex items-center gap-1 overflow-x-auto rounded-xl border border-white/8 bg-[#12141a] p-1">
-          {TABS.map(tab => {
-            const active = activeTab === tab.id;
-            const count = counts[tab.id];
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors ${
-                  active
-                    ? 'bg-amber-400 text-zinc-950'
-                    : 'text-zinc-300 hover:bg-white/8 hover:text-white'
-                }`}
-              >
-                {tab.id !== 'all' && !active && (
-                  <span className={`h-1.5 w-1.5 rounded-full ${WATCH_STATUS_META[tab.id].dotClass}`} />
-                )}
-                <span>{tab.label}</span>
-                <span
-                  className={`rounded px-1.5 py-0.5 text-[11px] leading-none tabular-nums ${
-                    active ? 'bg-black/15 text-zinc-950' : 'bg-white/8 text-zinc-400'
-                  }`}
-                >
-                  {count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        {allItems.length > 0 && (
+          <SlidingTabs<TabValue>
+            className="pv-library-tabs"
+            variant="glass"
+            value={activeTab}
+            onChange={setActiveTab}
+            items={TABS.map(tab => ({
+              value: tab.id, label: <>{tab.label}<small>{counts[tab.id]}</small></>,
+            }))}
+          />
+        )}
       </div>
 
-      {/* 筛选与排序栏 */}
-      <div className="mb-5 flex flex-col gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-3.5 sm:mb-6 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4 sm:py-3">
-        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
-          <div className="no-scrollbar flex items-center gap-1 overflow-x-auto text-xs">
-            <span className="mr-1 shrink-0 text-zinc-500">类型</span>
-            {(
-              [
-                { value: 'all', label: '全部' },
-                { value: 'tv', label: '剧集' },
-                { value: 'movie', label: '电影' },
-              ] as const
-            ).map(opt => (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => setMediaFilter(opt.value)}
-                className={`h-8 shrink-0 rounded-lg px-2.5 transition-colors ${
-                  mediaFilter === opt.value
-                    ? 'bg-amber-400/18 font-medium text-amber-300 ring-1 ring-amber-400/35'
-                    : 'text-zinc-400 hover:bg-white/8 hover:text-zinc-200'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
+      {allItems.length > 0 && (
+        <div className="pv-library-filter mb-4 flex items-center gap-2 sm:mb-5">
+          <div className="relative min-w-0 flex-1 sm:max-w-sm">
+            <Search size={16} className="pointer-events-none absolute left-3 top-3 text-white/60" />
+            <input
+              type="search"
+              value={keyword}
+              onChange={e => setKeyword(e.target.value)}
+              aria-label="筛选片名或短评"
+              placeholder="搜索片单"
+              className="w-full border pl-9 pr-2 text-sm placeholder:text-white/55"
+            />
           </div>
-
-          <div className="hidden h-4 w-px bg-white/10 sm:block" />
-
-          <div className="no-scrollbar flex items-center gap-1 overflow-x-auto text-xs">
-            <span className="mr-1 shrink-0 text-zinc-500">排序</span>
-            {(
-              [
-                { value: 'updatedAt', label: '最近更新' },
-                { value: 'rating', label: '个人评分' },
-                { value: 'createdAt', label: '加入时间' },
-              ] as const
-            ).map(opt => (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => setSortBy(opt.value)}
-                className={`h-8 shrink-0 rounded-lg px-2.5 transition-colors ${
-                  sortBy === opt.value
-                    ? 'bg-white/14 font-medium text-white'
-                    : 'text-zinc-400 hover:bg-white/8 hover:text-zinc-200'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <label>
+            <select aria-label="影片类型" value={mediaFilter} onChange={e => setMediaFilter(e.target.value as MediaFilter)}>
+              <option value="all">全部</option>
+              <option value="tv">剧集</option>
+              <option value="movie">电影</option>
+            </select>
+            <ChevronDown />
+          </label>
+          <label>
+            <select aria-label="片单排序" value={sortBy} onChange={e => setSortBy(e.target.value as SortBy)}>
+              <option value="updatedAt">最近更新</option>
+              <option value="rating">个人评分</option>
+              <option value="createdAt">加入时间</option>
+            </select>
+            <ChevronDown />
+          </label>
         </div>
-
-        <div className="relative w-full sm:w-56">
-          <Search
-            className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500"
-            strokeWidth={1.75}
-          />
-          <input
-            type="search"
-            value={keyword}
-            onChange={e => setKeyword(e.target.value)}
-            placeholder="筛片名或短评"
-            className="h-9 w-full rounded-lg border border-white/10 bg-black/25 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400/50 focus:outline-none"
-          />
-        </div>
-      </div>
+      )}
 
       {isLoading ? (
         <div className="flex min-h-[240px] items-center justify-center">
           <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
         </div>
-      ) : filteredItems.length === 0 ? (
-        <div className="rounded-2xl border border-white/8 bg-[#12141a] p-10 text-center text-sm text-zinc-400 sm:p-14">
-          {allItems.length === 0
-            ? '片单还是空的，在影片详情页点击「想看 / 正在追 / 已看」即可加入管理'
-            : '当前筛选条件下暂无影片'}
+      ) : allItems.length === 0 ? (
+        <div className="pv-library-empty">
+          <Heart size={34} strokeWidth={1.6} />
+          在影片详情页点「想看」即可加入片单
         </div>
+      ) : filteredItems.length === 0 ? (
+        <div className="py-14 text-center text-sm text-white/70">当前筛选条件下暂无影片</div>
       ) : (
-        <div className="grid grid-cols-1 gap-3 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 2xl:grid-cols-3">
           {filteredItems.map(item => {
             const poster = proxyImageUrl(item.vodPic);
-            const detailUrl = buildDetailUrl(item);
+            const openDetail = (button: HTMLButtonElement) => {
+              const previewItem = { vod_id: item.vodId, vod_name: item.vodName, vod_pic: item.vodPic };
+              navigateWithPosterTransition(navigate, buildDetailUrl(item), { state: { previewItem } },
+                button.closest('.pv-library-item')!.querySelector('[data-poster-key]'));
+            };
             const matchedHistory = findMatchingWatchHistory(item, historyItems);
             const updateInfo = updatesMap[item.id];
             const itemType = item.tmdbType ?? item.mediaType;
@@ -375,12 +289,11 @@ export function FavoritesPage() {
               matchedHistory && matchedHistory.duration > 0
                 ? Math.min(100, Math.round((matchedHistory.progress / matchedHistory.duration) * 100))
                 : 0;
-            const isBusy = busyId === item.id;
 
             return (
               <div
                 key={item.id}
-                className="group flex gap-3 rounded-2xl border border-white/8 bg-[#12141a] p-3 transition-colors hover:border-white/16 sm:gap-3.5 sm:p-3.5"
+                className="pv-library-item relative flex gap-3 p-2.5 transition-colors"
               >
                 {/* 海报 */}
                 <button
@@ -412,184 +325,119 @@ export function FavoritesPage() {
                       prefetchSpiderDetail(queryClient, item.siteKey, item.vodId);
                     }
                   }}
-                  onClick={() => navigate(detailUrl)}
-                  className="relative h-32 w-20 shrink-0 overflow-hidden rounded-xl bg-[#16181f] ring-1 ring-white/10 sm:h-36 sm:w-24"
+                  data-poster-key={item.id}
+                  onClick={event => openDetail(event.currentTarget)}
+                  aria-label={`查看 ${item.vodName} 详情`}
+                  className="pv-library-cover relative shrink-0 overflow-hidden bg-black/20 ring-1 ring-white/10"
                 >
-                  {poster ? (
+                  <Film className="absolute inset-0 m-auto text-white/35" strokeWidth={1.5} />
+                  {poster && (
                     <img
                       src={poster}
                       alt={item.vodName}
                       loading="lazy"
-                      className="h-full w-full object-cover"
+                      decoding="async"
+                      onError={e => { e.currentTarget.hidden = true; }}
+                      className="relative h-full w-full object-cover"
                     />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center text-zinc-600">
-                      <Film className="h-6 w-6" strokeWidth={1.5} />
-                    </div>
-                  )}
-                  <span
-                    className={`absolute left-1.5 top-1.5 rounded px-1.5 py-0.5 text-[11px] font-medium backdrop-blur-sm ${WATCH_STATUS_META[item.status].badgeClass}`}
-                  >
-                    {WATCH_STATUS_META[item.status].shortLabel}
-                  </span>
-                  {item.personalRating && (
-                    <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-0.5 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 tabular-nums backdrop-blur-sm">
-                      <Star className="h-2.5 w-2.5 fill-current" />
-                      {item.personalRating}
-                    </span>
                   )}
                 </button>
 
-                {/* 右侧信息与操作 */}
-                <div className="flex min-w-0 flex-1 flex-col justify-between">
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => navigate(detailUrl)}
-                        className="line-clamp-1 text-left text-sm font-medium text-white transition-colors hover:text-amber-300"
-                      >
-                        {item.vodName}
-                      </button>
-                      <span className="shrink-0 text-[11px] text-zinc-500">
-                        {formatRelativeDate(item.updatedAt || item.createdAt)}
+                <div className="flex min-w-0 flex-1 flex-col py-0.5">
+                  <div className="flex items-start gap-1">
+                    <button
+                      type="button"
+                      onClick={event => openDetail(event.currentTarget)}
+                      className="min-w-0 flex-1 truncate text-left text-[15px] font-semibold text-white after:absolute after:inset-0 after:rounded-2xl"
+                    >
+                      {item.vodName}
+                    </button>
+                    <button type="button" className="relative -mr-2 -mt-2 -mb-2 grid size-10 shrink-0 place-items-center text-white/70 hover:bg-white/10"
+                      aria-label={`${item.vodName} 的更多操作`} aria-haspopup="dialog" aria-expanded={menu?.item.id === item.id}
+                      onClick={e => {
+                        action.reset();
+                        setConfirmRemove(false);
+                        setMenu({ item, button: e.currentTarget });
+                      }}>
+                      <Ellipsis size={19} />
+                    </button>
+                  </div>
+                  <p className="truncate text-xs leading-5 text-white/65">
+                    {[
+                      itemType && (itemType === 'tv' ? '剧集' : '电影'),
+                      itemType === 'tv' && item.tmdbSeason ? `第${item.tmdbSeason}季` : null,
+                      item.siteKey !== 'tmdb' && item.siteName,
+                      formatRelativeDate(item.updatedAt || item.createdAt),
+                    ].filter(Boolean).join(' · ')}
+                  </p>
+                  {item.note && <p className="my-1 line-clamp-2 text-xs leading-relaxed text-white/80">“{item.note}”</p>}
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-white/75">
+                    <span className="inline-flex items-center gap-1.5">
+                      <i className={`size-1.5 rounded-full ${WATCH_STATUS_META[item.status].dotClass}`} />
+                      {WATCH_STATUS_META[item.status].label}
+                    </span>
+                    {item.personalRating && (
+                      <span className="inline-flex items-center gap-1 tabular-nums text-yellow-300">
+                        <Star size={12} fill="currentColor" />{item.personalRating}
                       </span>
-                    </div>
-
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
-                      {itemType && (
-                        <span className="rounded bg-white/8 px-1.5 py-0.5 text-zinc-300">
-                          {itemType === 'tv' ? '剧集' : '电影'}
-                          {itemType === 'tv' && item.tmdbSeason ? ` · 第${item.tmdbSeason}季` : ''}
-                        </span>
-                      )}
-                      {item.siteName && item.siteKey !== 'tmdb' && (
-                        <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-zinc-400">
-                          {item.siteName}
-                        </span>
-                      )}
-                      {newEpCount > 0 && (
-                        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/18 px-1.5 py-0.5 font-medium text-emerald-300 ring-1 ring-emerald-400/25 tabular-nums">
-                          更新至第 {updateInfo.airedEpisodes} 集 · +{newEpCount} 未看
-                        </span>
-                      )}
-                      {newEpCount === 0 && updateInfo && item.status === 'watching' && (
-                        <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-zinc-400 tabular-nums">
-                          已播 {updateInfo.airedEpisodes}
-                          {updateInfo.totalEpisodes > updateInfo.airedEpisodes
-                            ? `/${updateInfo.totalEpisodes}`
-                            : ''}{' '}
-                          集
-                        </span>
-                      )}
-                    </div>
-
-                    {/* 追剧进度条 */}
-                    {matchedHistory && (
-                      <div className="mt-2 rounded-lg border border-white/6 bg-black/25 px-2.5 py-1.5">
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="flex min-w-0 text-zinc-300 tabular-nums">
-                            <span className="truncate">
-                              看到 {matchedHistory.episodeTitle || matchedHistory.episodeName || `第 ${matchedHistory.episodeIndex + 1} 集`}
-                            </span>
-                            {matchedHistory.duration > 0 && (
-                              <span className="shrink-0 whitespace-pre">
-                                {progressPct >= 95 ? ' · 已看完' : ` · ${formatDuration(matchedHistory.progress)}`}
-                              </span>
-                            )}
-                          </span>
-                          <button
-                            type="button"
-                            onPointerEnter={e =>
-                              scheduleHoverIntent(e.currentTarget, () =>
-                                prefetchPlayFromHistory(queryClient, matchedHistory),
-                              )
-                            }
-                            onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
-                            onPointerDown={() =>
-                              prefetchPlayFromHistory(queryClient, matchedHistory)
-                            }
-                            onClick={() => navigate(buildResumePlayUrl(matchedHistory))}
-                            className="inline-flex h-6 shrink-0 items-center gap-1 rounded bg-amber-400/20 px-2 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-400/30"
-                          >
-                            <Play className="h-2.5 w-2.5 fill-current" />
-                            续播
-                          </button>
-                        </div>
-                        {progressPct > 0 && (
-                          <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/10">
-                            <div
-                              className="h-full rounded-full bg-amber-400"
-                              style={{ width: `${progressPct}%` }}
-                            />
-                          </div>
-                        )}
-                      </div>
                     )}
-
-                    {/* 个人短评 */}
-                    {item.note && (
-                      <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-zinc-400">
-                        “{item.note}”
-                      </p>
+                    {newEpCount > 0 ? (
+                      <span className="text-emerald-200">更新至第 {updateInfo.airedEpisodes} 集 · +{newEpCount} 未看</span>
+                    ) : updateInfo && item.status === 'watching' && (
+                      <span>已播 {updateInfo.airedEpisodes}{updateInfo.totalEpisodes > updateInfo.airedEpisodes ? `/${updateInfo.totalEpisodes}` : ''} 集</span>
                     )}
                   </div>
 
-                  {/* 底部状态切换与操作 */}
-                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-white/6 pt-2">
-                    <div className="inline-flex items-center gap-1">
-                      {QUICK_STATUSES.map(({ value, label, Icon }) => {
-                        const active = item.status === value;
-                        return (
-                          <button
-                            key={value}
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleStatusChange(item, value)}
-                            className={`inline-flex h-8 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors disabled:opacity-50 sm:h-7 ${
-                              active
-                                ? WATCH_STATUS_META[value].pillActiveClass
-                                : 'border-transparent bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
-                            }`}
-                          >
-                            <Icon className="h-3 w-3" />
-                            {label}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => openEditor(item)}
-                        title="编辑个人评分与短评"
-                        className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-[11px] text-zinc-400 transition-colors hover:bg-white/10 hover:text-amber-200 sm:h-7"
-                      >
-                        <MessageSquare className="h-3 w-3" />
-                        {item.personalRating || item.note ? '编辑' : '短评'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleRemove(item.id)}
-                        title={confirmRemoveId === item.id ? '再次点击确认移出片单' : '移出片单'}
-                        aria-label={confirmRemoveId === item.id ? '确认移出片单' : '移出片单'}
-                        className={`inline-flex h-8 items-center justify-center rounded-md transition-colors disabled:opacity-50 sm:h-7 ${
-                          confirmRemoveId === item.id
-                            ? 'bg-rose-500/20 px-2 text-[11px] font-medium text-rose-200'
-                            : 'w-8 text-zinc-500 hover:bg-rose-500/20 hover:text-rose-300 sm:w-7'
-                        }`}
-                      >
-                        {confirmRemoveId === item.id ? '确认移出' : <Trash2 className="h-3.5 w-3.5" />}
-                      </button>
-                    </div>
-                  </div>
+                  {matchedHistory && (
+                    <button
+                      type="button"
+                      className="pv-library-continue relative mt-auto flex min-h-10 items-center gap-1.5 text-xs text-white/85"
+                      onPointerEnter={e => scheduleHoverIntent(e.currentTarget, () => prefetchPlayFromHistory(queryClient, matchedHistory))}
+                      onPointerLeave={e => cancelHoverIntent(e.currentTarget)}
+                      onPointerDown={() => prefetchPlayFromHistory(queryClient, matchedHistory)}
+                      onClick={() => navigate(historyPlayUrl(matchedHistory), { state: { resumeHistory: matchedHistory } })}
+                    >
+                      <Play size={11} className="shrink-0" fill="currentColor" />
+                      <span className="min-w-0 truncate">
+                        看到 {matchedHistory.episodeTitle || matchedHistory.episodeName || `第 ${matchedHistory.episodeIndex + 1} 集`}
+                        {matchedHistory.duration > 0 && (progressPct >= 95 ? ' · 已看完' : ` · ${formatDuration(matchedHistory.progress)}`)}
+                      </span>
+                      <span className="ml-auto shrink-0 font-medium">续播</span>
+                      {progressPct > 0 && (
+                        <span className="absolute inset-x-0 bottom-0 h-[3px] overflow-hidden rounded-full bg-white/20">
+                          <i className="block h-full rounded-full bg-white" style={{ width: `${progressPct}%` }} />
+                        </span>
+                      )}
+                    </button>
+                  )}
                 </div>
               </div>
             );
           })}
         </div>
+      )}
+
+      {menu && (
+        <MediaActionMenu ref={dialog} anchor={menu.button} title={menu.item.vodName} onClose={() => setMenu(undefined)}>
+          {QUICK_STATUSES.map(({ value, label, Icon }) => (
+            <button key={value} type="button" aria-pressed={menu.item.status === value}
+              disabled={action.isPending} onClick={() => {
+                if (menu.item.status === value) dialog.current?.close();
+                else action.mutate(value);
+              }}>
+              <Icon />{label}
+              {menu.item.status === value && <CheckCircle2 className="ml-auto" />}
+            </button>
+          ))}
+          <button type="button" disabled={action.isPending} onClick={() => { dialog.current?.close(); openEditor(menu.item); }}>
+            <MessageSquare />评分与短评
+          </button>
+          <button type="button" className="pv-resume-remove" disabled={action.isPending}
+            onClick={() => confirmRemove ? action.mutate('remove') : setConfirmRemove(true)}>
+            <Trash2 />{confirmRemove ? '确认移出片单' : '移出片单'}
+          </button>
+          {action.isError && <p role="alert">操作失败，请重试</p>}
+        </MediaActionMenu>
       )}
 
       {/* 个人评分/短评编辑弹窗（手机端底部抽屉） */}

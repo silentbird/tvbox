@@ -7,6 +7,8 @@
  * 遇到 CORS 拦截或超时静默失败，绝不走服务端代理。
  */
 
+import { isPublicHttpUrlForBrowser } from './directPlayExtension';
+
 export interface HlsProbeResult {
   url: string;
   ok: boolean;
@@ -32,13 +34,12 @@ const CACHE_FAIL_TTL_MS = 2 * 60_000;
 const MAX_CACHE_ENTRIES = 600;
 
 const probeCache = new Map<string, HlsProbeResult>();
-const inFlightProbes = new Map<string, Promise<HlsProbeResult>>();
 
 export function makeRouteProbeKey(siteKey: string, flag: string, url: string): string {
   return `${siteKey}\u0000${flag.trim()}\u0000${url.trim()}`;
 }
 
-function setCache(key: string, res: HlsProbeResult): void {
+export function setCachedHlsProbe(key: string, res: HlsProbeResult): void {
   if (probeCache.size >= MAX_CACHE_ENTRIES) {
     const oldest = probeCache.keys().next().value;
     if (oldest) probeCache.delete(oldest);
@@ -64,7 +65,7 @@ export function getCachedRouteProbe(siteKey: string, flag: string, url: string):
 
 export function setCachedRouteProbe(siteKey: string, flag: string, url: string, res: HlsProbeResult): void {
   const key = makeRouteProbeKey(siteKey, flag, url);
-  setCache(key, res);
+  setCachedHlsProbe(key, res);
 }
 
 export function markRouteProbeDead(siteKey: string, flag: string, url: string, error?: string): HlsProbeResult {
@@ -118,6 +119,14 @@ export function heightToQualityTier(height: number): number {
   if (height >= 460) return 15; // 标清
   if (height > 0) return 10; // 低清
   return 20;
+}
+
+// 不经本站代理，也不跟随直链或子清单跳转回本站。
+export function isExternalProbeUrl(url: string) {
+  if (!isPublicHttpUrlForBrowser(url)) return false;
+  const target = new URL(url);
+  return !target.username && !target.password && !/^(?:0\.|169\.254\.|\[(?:fc|fd|fe[89ab]|::))/i.test(target.hostname) &&
+    (typeof window === 'undefined' || target.hostname !== window.location.hostname);
 }
 
 export function isProbeableHlsUrl(url: string | undefined): boolean {
@@ -601,13 +610,8 @@ function parseResolutionFromVideoEs(es: Uint8Array): [number, number] | null {
   return null;
 }
 
-async function fetchPartialBytes(url: string, maxBytes: number, signal: AbortSignal): Promise<Uint8Array> {
-  const res = await fetch(url, {
-    headers: { Range: `bytes=0-${maxBytes - 1}` },
-    credentials: 'omit',
-    referrerPolicy: 'no-referrer',
-    signal,
-  });
+// 即使 CDN 忽略 Range，也在达到上限时主动取消读取。
+export async function readMediaBytes(res: Response, maxBytes: number): Promise<Uint8Array> {
   if (!res.ok || !res.body) return new Uint8Array(0);
   const reader = res.body.getReader();
   const out = new Uint8Array(maxBytes);
@@ -630,245 +634,77 @@ async function fetchPartialBytes(url: string, maxBytes: number, signal: AbortSig
   return out.subarray(0, offset);
 }
 
-/**
- * 对单条公网直链 M3U8 做浏览器端轻量实测（耗时 + 真实分辨率）。
- * 始终安全返回，不会抛出异常。
- */
-export async function probeHlsStreamInBrowser(
-  m3u8Url: string,
-  timeoutMs = 5_500,
-): Promise<HlsProbeResult> {
-  const cached = getCachedHlsProbe(m3u8Url);
-  if (cached) return cached;
-
-  const existing = inFlightProbes.get(m3u8Url);
-  if (existing) return existing;
-
-  const work = (async (): Promise<HlsProbeResult> => {
-    if (!isProbeableHlsUrl(m3u8Url)) {
-      const skipped: HlsProbeResult = {
-        url: m3u8Url,
-        ok: false,
-        latencyMs: -1,
-        width: 0,
-        height: 0,
-        label: null,
-        probedAt: Date.now(),
-      };
-      setCache(m3u8Url, skipped);
-      return skipped;
+// 清单、可选子清单及首个有效分片共用 256 KiB 读取预算。
+export async function probeHlsStreamInBrowser(url: string, signal: AbortSignal): Promise<HlsProbeResult> {
+  let remaining = MAX_PROBE_BYTES;
+  async function read(target: string, limit = remaining) {
+    if (signal.aborted || remaining <= 0 || !isExternalProbeUrl(target)) throw new Error('无法直测');
+    const size = Math.min(remaining, limit);
+    const response = await fetch(target, {
+      credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
+      headers: { Range: `bytes=0-${size - 1}` }, signal,
+    });
+    if (!response.ok) {
+      void response.body?.cancel();
+      throw new Error('无法直测');
     }
+    const bytes = await readMediaBytes(response, size);
+    remaining -= bytes.length;
+    return bytes;
+  }
 
-    const ac = new AbortController();
-    const timer = window.setTimeout(() => ac.abort(), timeoutMs);
-    const t0 = performance.now();
-
-    try {
-      const res = await fetch(m3u8Url, {
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer',
-        signal: ac.signal,
-      });
-      if (!res.ok) {
-        const isDead = res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410 || res.status >= 500;
-        const fail: HlsProbeResult = {
-          url: m3u8Url,
-          ok: false,
-          dead: isDead,
-          httpStatus: res.status,
-          error: `HTTP ${res.status}`,
-          latencyMs: -1,
-          width: 0,
-          height: 0,
-          label: null,
-          probedAt: Date.now(),
-        };
-        setCache(m3u8Url, fail);
-        return fail;
+  const started = performance.now();
+  const decoder = new TextDecoder();
+  let base = url;
+  let text = decoder.decode(await read(base)).trimStart();
+  if (!text.startsWith('#EXTM3U')) throw new Error('无效清单');
+  const result: HlsProbeResult = {
+    url, ok: true, container: 'hls', latencyMs: Math.max(1, Math.round(performance.now() - started)),
+    width: 0, height: 0, label: null, probedAt: Date.now(),
+  };
+  if (/#EXT-X-STREAM-INF/i.test(text)) {
+    for (const match of text.matchAll(/RESOLUTION=(\d+)x(\d+)/gi)) {
+      const width = Number(match[1]);
+      const height = normalizeEffectiveHeight(width, Number(match[2]));
+      if (height > result.height) {
+        result.width = width;
+        result.height = height;
+        result.label = heightToQualityLabel(height);
       }
-
-      let text = await res.text();
-      let baseUrl = res.url || m3u8Url;
-      const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-
-      if (!text.trimStart().startsWith('#EXTM3U')) {
-        const fail: HlsProbeResult = {
-          url: m3u8Url,
-          ok: false,
-          dead: true,
-          httpStatus: res.status,
-          error: '非有效 M3U8 清单',
-          latencyMs: -1,
-          width: 0,
-          height: 0,
-          label: null,
-          probedAt: Date.now(),
-        };
-        setCache(m3u8Url, fail);
-        return fail;
-      }
-
-      // 1) 主清单带 RESOLUTION=WxH 时直接出分辨率，顺便拉取子清单文本统计总时长（零视频字节）
-      if (/#EXT-X-STREAM-INF/i.test(text)) {
-        let bestW = 0;
-        let bestNorm = 0;
-        for (const m of text.matchAll(/RESOLUTION=(\d+)x(\d+)/gi)) {
-          const w = Number(m[1]);
-          const h = Number(m[2]);
-          const norm = normalizeEffectiveHeight(w, h);
-          if (norm > bestNorm) {
-            bestNorm = norm;
-            bestW = w;
-          }
-        }
-
-        const subRef = text
-          .split(/\r?\n/)
-          .map(l => l.trim())
-          .find(l => l.length > 0 && !l.startsWith('#'));
-
-        if (bestNorm > 0) {
-          let durationSec: number | undefined;
-          if (subRef) {
-            try {
-              const subUrl = new URL(subRef, baseUrl).href;
-              const subRes = await fetch(subUrl, {
-                credentials: 'omit',
-                referrerPolicy: 'no-referrer',
-                signal: ac.signal,
-              });
-              if (subRes.ok) {
-                durationSec = estimateHlsDurationSec(await subRes.text());
-              }
-            } catch {
-              // ignore duration sub-playlist error
-            }
-          }
-          const result: HlsProbeResult = {
-            url: m3u8Url,
-            ok: true,
-            latencyMs,
-            width: bestW,
-            height: bestNorm,
-            label: heightToQualityLabel(bestNorm),
-            durationSec,
-            probedAt: Date.now(),
-          };
-          setCache(m3u8Url, result);
-          return result;
-        }
-
-        // 无 RESOLUTION 标签则跟进首个子清单
-        if (subRef) {
-          const subUrl = new URL(subRef, baseUrl).href;
-          const subRes = await fetch(subUrl, {
-            credentials: 'omit',
-            referrerPolicy: 'no-referrer',
-            signal: ac.signal,
-          });
-          if (subRes.ok) {
-            text = await subRes.text();
-            baseUrl = subRes.url || subUrl;
-          }
-        }
-      }
-
-      const durationSec = estimateHlsDurationSec(text);
-      // 2) 拉取最长非广告块的首个分片前 128KB 并解析真实像素分辨率
-      let width = 0;
-      let normHeight = 0;
-      const segs = pickMainContentSegments(text, 2);
-      const keyCache = new Map<string, Uint8Array | null>();
-
-      for (const seg of segs) {
-        if (ac.signal.aborted) break;
-        let keyBytes: Uint8Array | null = null;
-        let ivBytes: Uint8Array | null = null;
-
-        if (seg.keyLine) {
-          const method = parseAttr(seg.keyLine, 'METHOD');
-          if (/^AES-128$/i.test(method)) {
-            const keyUriRaw = parseAttr(seg.keyLine, 'URI');
-            if (!keyUriRaw) continue;
-            const keyUrl = new URL(keyUriRaw, baseUrl).href;
-            if (!keyCache.has(keyUrl)) {
-              try {
-                const kr = await fetch(keyUrl, {
-                  credentials: 'omit',
-                  referrerPolicy: 'no-referrer',
-                  signal: ac.signal,
-                });
-                if (kr.ok) {
-                  const kb = new Uint8Array(await kr.arrayBuffer());
-                  keyCache.set(keyUrl, kb.length === 16 ? kb : null);
-                } else {
-                  keyCache.set(keyUrl, null);
-                }
-              } catch {
-                keyCache.set(keyUrl, null);
-              }
-            }
-            keyBytes = keyCache.get(keyUrl) ?? null;
-            if (!keyBytes) continue;
-            const ivRaw = parseAttr(seg.keyLine, 'IV');
-            ivBytes = ivRaw ? hexToBytes(ivRaw) : seqToIv(seg.sequence);
-          } else if (method && !/^NONE$/i.test(method)) {
-            continue;
-          }
-        }
-
-        try {
-          const segUrl = new URL(seg.uri, baseUrl).href;
-          let chunk = await fetchPartialBytes(segUrl, MAX_PROBE_BYTES, ac.signal);
-          if (chunk.length < 188) continue;
-          if (keyBytes && ivBytes) {
-            chunk = await decryptAes128(chunk, keyBytes, ivBytes);
-          }
-          const es = extractVideoEsFromTs(chunk);
-          const dims = parseResolutionFromVideoEs(es);
-          if (dims) {
-            width = dims[0];
-            normHeight = normalizeEffectiveHeight(dims[0], dims[1]);
-            break;
-          }
-        } catch {
-          // 单个分片 CORS/网络受限时不影响记录 M3U8 延迟结果
-        }
-      }
-
-      const result: HlsProbeResult = {
-        url: m3u8Url,
-        ok: true,
-        latencyMs,
-        width,
-        height: normHeight,
-        label: heightToQualityLabel(normHeight),
-        durationSec,
-        probedAt: Date.now(),
-      };
-      setCache(m3u8Url, result);
-      return result;
-    } catch {
-      const fail: HlsProbeResult = {
-        url: m3u8Url,
-        ok: false,
-        latencyMs: -1,
-        width: 0,
-        height: 0,
-        label: null,
-        probedAt: Date.now(),
-      };
-      setCache(m3u8Url, fail);
-      return fail;
-    } finally {
-      window.clearTimeout(timer);
     }
-  })().finally(() => {
-    if (inFlightProbes.get(m3u8Url) === work) {
-      inFlightProbes.delete(m3u8Url);
+    if (result.height || !remaining) return result;
+    const child = text.split(/\r?\n/).map(line => line.trim()).find(line => line && !line.startsWith('#'));
+    if (!child) return result;
+    base = new URL(child, base).href;
+    text = decoder.decode(await read(base)).trimStart();
+    if (!text.startsWith('#EXTM3U')) return result;
+  }
+  if (!remaining) return result;
+  result.durationSec = estimateHlsDurationSec(text);
+  const [seg] = pickMainContentSegments(text, 1);
+  if (!seg) return result;
+  try {
+    let key: Uint8Array | undefined;
+    const method = parseAttr(seg.keyLine, 'METHOD');
+    if (method && method !== 'NONE') {
+      const uri = parseAttr(seg.keyLine, 'URI');
+      if (method !== 'AES-128' || !uri) return result;
+      key = await read(new URL(uri, base).href, 16);
+      if (key.length !== 16) return result;
     }
-  });
-
-  inFlightProbes.set(m3u8Url, work);
-  return work;
+    let chunk = await read(new URL(seg.uri, base).href, 128 * 1024);
+    if (key) {
+      const iv = parseAttr(seg.keyLine, 'IV');
+      chunk = await decryptAes128(chunk, key, iv ? hexToBytes(iv) : seqToIv(seg.sequence));
+    }
+    const dims = parseResolutionFromVideoEs(extractVideoEsFromTs(chunk));
+    if (dims) {
+      result.width = dims[0];
+      result.height = normalizeEffectiveHeight(dims[0], dims[1]);
+      result.label = heightToQualityLabel(result.height);
+    }
+  } catch {
+    // 分片不支持跨域时，仍保留清单本身的耗时与时长。
+  }
+  return result;
 }

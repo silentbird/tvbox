@@ -21,6 +21,13 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  @media (any-pointer: coarse) {
+    html,
+    body {
+      overscroll-behavior-y: none;
+    }
+  }
+
   /* Windows 桌面端 libmpv / iOS 端内嵌硬解底层渲染激活时，允许透明 WebView 透出底层视频舞台 */
   html[data-cinebox-mpv-active="true"],
   html[data-cinebox-mpv-active="true"] body,
@@ -329,7 +336,7 @@ html:not([data-cinebox-embedded-native="true"]):not([data-cinebox-mpv-active="tr
 
 /* #9 底部抽屉入场 */
 .cb-backdrop-in {
-  animation: cb-fade-in 180ms var(--cb-ease) both;
+  animation: cb-fade-in 180ms var(--cb-ease);
 }
 
 .cb-sheet-in {
@@ -342,12 +349,12 @@ html:not([data-cinebox-embedded-native="true"]):not([data-cinebox-mpv-active="tr
 }
 @media (hover: hover) {
   .cb-card:hover {
-    transform: translate3d(0, -4px, 0) scale(1.03);
+    transform: translate3d(0, -2px, 0) scale(1.018);
     z-index: 2;
   }
 }
 .cb-card:active {
-  transform: scale(0.98);
+  transform: scale(0.97);
 }
 
 .cb-card-frame {
@@ -358,8 +365,8 @@ html:not([data-cinebox-embedded-native="true"]):not([data-cinebox-mpv-active="tr
 @media (hover: hover) {
   .cb-card:hover .cb-card-frame {
     box-shadow:
-      0 16px 34px rgba(0, 0, 0, 0.6),
-      0 0 0 1px rgba(251, 191, 36, 0.35);
+      0 6px 14px #0004,
+      0 0 0 1px #ffffff52;
   }
 }
 
@@ -410,15 +417,6 @@ html:not([data-cinebox-embedded-native="true"]):not([data-cinebox-mpv-active="tr
   animation-delay: 320ms;
 }
 
-/* #4 原生 View Transitions 共享海报飞行转场 */
-::view-transition-old(cb-poster),
-::view-transition-new(cb-poster) {
-  animation-duration: 320ms;
-  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
-  border-radius: 0.75rem;
-  overflow: hidden;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .cb-sweep::after,
   .cb-fade-in,
@@ -435,5 +433,23 @@ html:not([data-cinebox-embedded-native="true"]):not([data-cinebox-mpv-active="tr
   .cb-card-frame,
   .cb-play-pop {
     transition: none !important;
+  }
+}
+
+/* 旧电视 WebView 没有 aspect-ratio，绝对定位的视频和弹幕需要独立的舞台高度。 */
+@supports not (aspect-ratio: 16/9) {
+  .cb-live-stage::before,
+  [data-cinebox-player-stage].aspect-video::before {
+    content: "";
+    display: block;
+    padding-top: min(56.25%, calc(100vh - 8.5rem));
+  }
+
+  [data-cinebox-player-stage].aspect-video > .h-full.w-full,
+  .cb-live-stage > .h-full {
+    position: absolute;
+    width: 100%;
+    top: 0;
+    left: 0;
   }
 }

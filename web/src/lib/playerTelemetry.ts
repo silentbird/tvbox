@@ -38,6 +38,7 @@ export interface PlayerTelemetrySnapshot {
   recentDropRate: number;
   /** 是否正在缓冲/加载 */
   loading: boolean;
+  paused: boolean;
   /** 连续缓冲卡顿秒数 */
   stallDurationSec: number;
   /** 网络/拉流状态短文案 */
@@ -74,6 +75,7 @@ export function formatBufferSec(sec: number): string {
 
 export interface EvaluateTelemetryInput {
   engine: PlayerEngineKind;
+  quark?: 'original' | 'cloud';
   speedBps: number | null;
   speedSource: TelemetrySpeedSource;
   speedEstimated: boolean;
@@ -182,7 +184,20 @@ export function evaluateTelemetry(input: EvaluateTelemetryInput): PlayerTelemetr
   let diagnosis = '';
   let loadingHint = '';
 
-  if (isSevereNetworkStall) {
+  if (input.quark && !hasDecodeDrop) {
+    const source = input.quark === 'cloud' ? '夸克云端画质' : '夸克原画';
+    if (input.quark === 'cloud') transcodeTag = '夸克云端';
+    const need = avgNeedText ? `，当前画质约需 ${avgNeedText}` : '';
+    loadingHint = `${source}直连${need}`;
+    if (paused) {
+      diagnosis = `播放已暂停，已缓冲 ${formatBufferSec(bufferAheadSec)}。`;
+    } else if (isSevereNetworkStall || isMildNetworkSlow) {
+      const suggestion = input.quark === 'cloud' ? '若持续卡顿，可尝试换线。' : '可选择流畅画质，或让自动模式按网速切换。';
+      diagnosis = `${source}缓冲偏低，剩余 ${formatBufferSec(bufferAheadSec)}${need}。${suggestion}`;
+    } else {
+      diagnosis = `${source}直连，已缓冲 ${formatBufferSec(bufferAheadSec)}，视频由本机直接接收。`;
+    }
+  } else if (isSevereNetworkStall) {
     const needPart = avgNeedText ? `低于片源均码率 ${avgNeedText}` : '拉流速度偏低';
     diagnosis = isWasm
       ? `瓶颈诊断：当前为前端兼容解码（无服务端转码），拉流速率 ${speedText}，${needPart}，属于源站/网盘限速，建议换线路或换站。`
@@ -231,6 +246,7 @@ export function evaluateTelemetry(input: EvaluateTelemetryInput): PlayerTelemetr
     droppedFrames,
     recentDropRate,
     loading,
+    paused,
     stallDurationSec,
     networkStateLabel,
     decodeLabel,

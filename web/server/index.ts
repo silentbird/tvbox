@@ -59,10 +59,9 @@ dns.setDefaultResultOrder('ipv4first');
 net.setDefaultAutoSelectFamilyAttemptTimeout(1500);
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
-import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import { registerApiRoutes } from './routes/api.js';
-import { isAuthenticated } from './services/auth.js';
+import { requestAccount } from './services/auth.js';
 import { catNodeRuntime } from './services/catnode.js';
 import { configService } from './services/config.js';
 import { fetchDoubanCategory } from './services/douban.js';
@@ -88,13 +87,19 @@ async function proxyToCatNode(
   targetPath: string,
 ): Promise<void> {
   // 公网部署开启 TVBOX_PASSWORD 时，必须拦截未登录访问 /website 配置中心，保护网盘 Cookie/Token
-  if (!isAuthenticated(req)) {
+  const user = requestAccount(req);
+  if (!user) {
     const acceptsHtml = String(req.headers.accept || '').includes('text/html');
     if (req.method === 'GET' && acceptsHtml) {
       reply.redirect('/');
       return;
     }
     reply.code(401).send({ error: '请先登录 TVBox Web 后再访问配置中心' });
+    return;
+  }
+
+  if (user.role !== 'admin') {
+    reply.code(403).send({ error: '仅管理员可使用配置中心' });
     return;
   }
 
@@ -116,7 +121,11 @@ async function proxyToCatNode(
   for (const [k, v] of Object.entries(req.headers)) {
     if (!v) continue;
     const lower = k.toLowerCase();
-    if (lower === 'host' || lower === 'connection' || lower === 'content-length') continue;
+    if (lower === 'host' || lower === 'connection' || lower === 'content-length' || lower === 'x-tvbox-token') continue;
+    if (lower === 'cookie') {
+      headers[k] = String(v).split(';').filter(item => !item.trim().startsWith('tvbox_auth=')).join(';');
+      continue;
+    }
     headers[k] = Array.isArray(v) ? v.join(', ') : v;
   }
 
@@ -182,7 +191,6 @@ async function main(): Promise<void> {
   });
 
   await app.register(cookie);
-  await app.register(cors, { origin: true, credentials: true });
 
   // 零依赖 HTTP Brotli/Gzip 响应压缩（覆盖前端 JS/CSS 静态资源与 /api/* JSON 接口，跳过音视频/图片代理与 SSE）
   app.addHook('onSend', async (req, reply, payload) => {

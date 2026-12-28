@@ -1,10 +1,16 @@
 import type { QueryClient } from '@tanstack/react-query';
-import { api } from './api';
+import { api, getPreparedPlay, preconnectOrigin } from './api';
+import { isPublicHttpUrlForBrowser } from './directPlayExtension';
+import { loadHls, loadMpegts } from './loadMediaEngines';
+import { isNativeShell } from './nativeShellBridge';
+import { detectPanProviderFromFlag, detectPanProviderFromUrlOrToken, isDirectMediaUrl, pairedCmsStream } from './sourceRanking';
+import { warmVodPlaylist } from './vodPlaylist';
+import { resolveHistoryPlayback } from './tmdbMatcher';
 import { liveApi } from './liveApi';
 import { musicApi } from './musicApi';
 import { readSwrCache, wrapSwrQuery, writeSwrCache } from './swrCache';
 import type { LivePlatform } from './liveTypes';
-import type { TMDBMediaType, VodMetadata } from './types';
+import type { TMDBMediaType, VodInfo, VodMetadata, WatchHistoryItem } from './types';
 
 /**
  * 全站路由 chunk 与数据「意图预加载 + 空闲预热」中心：
@@ -29,6 +35,7 @@ export const routeLoaders = {
     import('../pages/LiveDualStudioPage').then(m => ({ default: m.LiveDualStudioPage })),
   liveMulti: () => import('../pages/LiveMultiPage').then(m => ({ default: m.LiveMultiPage })),
   liveIptv: () => import('../pages/LiveIptvPage').then(m => ({ default: m.LiveIptvPage })),
+  reading: () => import('../pages/ReadingPage').then(m => ({ default: m.ReadingPage })),
   music: () => import('../pages/MusicPage').then(m => ({ default: m.MusicPage })),
 } as const;
 
@@ -44,7 +51,7 @@ export function preloadRouteChunk(key: RouteKey): void {
   });
 }
 
-function shouldSkipBackgroundIdlePrefetch(): boolean {
+export function shouldSkipBackgroundIdlePrefetch(): boolean {
   if (typeof navigator === 'undefined') return false;
   const conn = (
     navigator as Navigator & {
@@ -97,6 +104,8 @@ export function prefetchNavTarget(path: string, queryClient: QueryClient): void 
   const now = Date.now();
   const prev = navPrefetchedAt.get(path);
   const canPrefetchData = !prev || now - prev > 15_000;
+
+  if (path === '/reading') return preloadRouteChunk('reading');
 
   if (path === '/live') {
     preloadRouteChunk('liveLobby');
@@ -207,13 +216,19 @@ export function prefetchTmdbDetail(
   season = 1,
 ): void {
   preloadRouteChunk('tmdbDetail');
+  void prefetchTmdbMetadata(queryClient, mediaType, tmdbId, season);
+}
+
+function prefetchTmdbMetadata(
+  queryClient: QueryClient, mediaType: TMDBMediaType, tmdbId: number, season: number,
+) {
   if (!Number.isFinite(tmdbId) || tmdbId <= 0) return;
   const effectiveSeason = mediaType === 'tv' ? Math.max(1, season) : 1;
-  void queryClient.prefetchQuery({
+  return queryClient.fetchQuery({
     queryKey: ['tmdb', 'detail', mediaType, tmdbId, effectiveSeason],
     queryFn: () => api.tmdbDetail(mediaType, tmdbId, effectiveSeason),
     staleTime: 10 * 60_000,
-  });
+  }).catch(() => null);
 }
 
 export function prefetchPersonDetail(queryClient: QueryClient, personId: number): void {
@@ -226,6 +241,13 @@ export function prefetchPersonDetail(queryClient: QueryClient, personId: number)
   });
 }
 
+export function spiderDetailKey(
+  siteKey: string, vodId: string, type?: TMDBMediaType, id?: number, season = 1,
+) {
+  const key = ['spider', 'detail', siteKey, vodId];
+  return type && id ? [...key, type, id, type === 'tv' ? season : ''] : key;
+}
+
 export function prefetchSpiderDetail(
   queryClient: QueryClient,
   siteKey: string,
@@ -235,31 +257,87 @@ export function prefetchSpiderDetail(
   preloadRouteChunk('detail');
   if (!siteKey || !vodId) return;
   void queryClient.prefetchQuery({
-    queryKey: tmdbContext
-      ? [
-          'spider',
-          'detail',
-          siteKey,
-          vodId,
-          tmdbContext.tmdbType,
-          tmdbContext.tmdbId,
-          tmdbContext.tmdbType === 'tv' ? (tmdbContext.season ?? 1) : '',
-        ]
-      : ['spider', 'detail', siteKey, vodId],
+    queryKey: spiderDetailKey(siteKey, vodId, tmdbContext?.tmdbType, tmdbContext?.tmdbId, tmdbContext?.season),
     queryFn: () => api.spiderDetail(siteKey, vodId, tmdbContext),
     staleTime: 60_000,
   });
 }
 
+function preloadVodEngine(url: string, kind?: string) {
+  if (typeof window === 'undefined' || isNativeShell()) return;
+  if (kind === 'hls' || /\.m3u8(?:[?#]|$)/i.test(url)) {
+    void loadHls().catch(() => {});
+  } else if (kind === 'flv' || /\.(?:flv|ts)(?:[?#]|$)/i.test(url)) {
+    void loadMpegts().catch(() => {});
+  }
+}
+
+// 在播放页挂载前并行准备引擎、解析地址和点播清单。媒体分片只在实际播放后请求。
+export async function prepareVodStart(
+  info: VodInfo, sourceIndex: number, episodeIndex: number, direct?: boolean, intent: 'hover' | 'selected' = 'selected',
+) {
+  if (shouldSkipBackgroundIdlePrefetch() || (typeof document !== 'undefined' && document.hidden)) return;
+  const source = info.sources[sourceIndex];
+  const id = source?.episodes[episodeIndex]?.url;
+  if (!id || !source?.flag) return;
+  if (intent === 'hover' && (detectPanProviderFromFlag(source.flag) || detectPanProviderFromUrlOrToken(id))) return;
+  const paired = pairedCmsStream(info.sources, sourceIndex, episodeIndex);
+  const hint = paired ?? id;
+  preloadVodEngine(hint);
+  let url = hint;
+  if (!direct || !isDirectMediaUrl(hint)) {
+    await api.prefetchPlay(info.siteKey, source.flag, id);
+    const result = getPreparedPlay(info.siteKey, source.flag, id);
+    if (!result) return;
+    url = paired && direct !== false && !result.parse && result.rawUrl === id ? paired : result.rawUrl;
+    preloadVodEngine(url, result.streamType);
+    if (result.hasCustomHeaders || result.rawHeaders) return;
+  }
+  if (isNativeShell() || !isPublicHttpUrlForBrowser(url)) return;
+  preconnectOrigin(url);
+  await warmVodPlaylist(url);
+}
+
+type PlaybackTarget = Pick<WatchHistoryItem,
+  'siteKey' | 'vodId' | 'tmdbType' | 'tmdbId' | 'tmdbSeason' | 'episodeIndex' | 'sourceIndex' | 'playFlag'
+> & { resume?: boolean };
+
+export function historyDetailUrl(item: WatchHistoryItem): string {
+  if (!item.tmdbType || !item.tmdbId) {
+    return `/detail/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}`;
+  }
+  const season = item.tmdbType === 'tv' && item.tmdbSeason ? `?season=${item.tmdbSeason}` : '';
+  return `/tmdb/${item.tmdbType}/${item.tmdbId}${season}`;
+}
+
+export function historyPlayUrl(item: WatchHistoryItem): string {
+  const params = new URLSearchParams({
+    source: String(item.sourceIndex), ep: String(item.episodeIndex), resume: '1',
+  });
+  if (item.playFlag) params.set('flag', item.playFlag);
+  if (item.tmdbType && item.tmdbId) {
+    params.set('tmdbType', item.tmdbType);
+    params.set('tmdbId', String(item.tmdbId));
+    if (item.tmdbSeason) params.set('season', String(item.tmdbSeason));
+  }
+  return `/play/${encodeURIComponent(item.siteKey)}/${encodeURIComponent(item.vodId)}?${params}`;
+}
+
+export function playbackParams(params: URLSearchParams): Omit<PlaybackTarget, 'siteKey' | 'vodId'> {
+  const type = params.get('tmdbType');
+  const tmdbType = type === 'tv' || type === 'movie' ? type : undefined;
+  const id = Number.parseInt(params.get('tmdbId') || '', 10);
+  const index = (key: string) => Math.max(0, Number.parseInt(params.get(key) || '', 10) || 0);
+  return {
+    tmdbType, tmdbId: tmdbType && id > 0 ? id : undefined,
+    tmdbSeason: type === 'tv' ? index('season') || 1 : 1,
+    sourceIndex: index('source'), episodeIndex: index('ep'), playFlag: params.get('flag')?.trim() || '',
+    ...(params.get('resume') === '1' ? { resume: true } : {}),
+  };
+}
+
 export function prefetchPlayFromHistory(
-  queryClient: QueryClient,
-  item: {
-    siteKey: string;
-    vodId: string;
-    tmdbType?: TMDBMediaType;
-    tmdbId?: number;
-    tmdbSeason?: number;
-  },
+  queryClient: QueryClient, item: PlaybackTarget | WatchHistoryItem, intent: 'hover' | 'selected' = 'hover',
 ): void {
   preloadRouteChunk('play');
   if (!item.siteKey || !item.vodId) return;
@@ -271,22 +349,27 @@ export function prefetchPlayFromHistory(
           season: item.tmdbType === 'tv' ? (item.tmdbSeason ?? 1) : 1,
         }
       : undefined;
-  void queryClient.prefetchQuery({
-    queryKey: [
-      'spider',
-      'detail',
-      item.siteKey,
-      item.vodId,
-      tmdbContext?.tmdbType ?? '',
-      tmdbContext?.tmdbId ?? '',
-      tmdbContext?.tmdbType === 'tv' ? tmdbContext.season : '',
-    ],
-    queryFn: () => api.spiderDetail(item.siteKey, item.vodId, tmdbContext),
+  const metadata = tmdbContext &&
+    prefetchTmdbMetadata(queryClient, tmdbContext.tmdbType, tmdbContext.tmdbId, tmdbContext.season);
+  void queryClient.fetchQuery({
+    queryKey: spiderDetailKey(item.siteKey, item.vodId, item.tmdbType, item.tmdbId, item.tmdbSeason),
+    queryFn: () => api.spiderDetail(item.siteKey, item.vodId, tmdbContext, item),
     staleTime: 60_000,
-  });
-  if (tmdbContext) {
-    prefetchTmdbDetail(queryClient, tmdbContext.tmdbType, tmdbContext.tmdbId, tmdbContext.season);
-  }
+    retry: false,
+  }).then(async ({ info, site, history }) => {
+    // 续播链接的下标可能已经过期，不能先预热它，再等播放器纠正。
+    if ('updatedAt' in item || item.resume) {
+      const saved = 'updatedAt' in item ? item : history;
+      if (!saved || (saved.tmdbType && item.tmdbType && saved.tmdbType !== item.tmdbType) ||
+          (saved.tmdbId && item.tmdbId && saved.tmdbId !== item.tmdbId) ||
+          (saved.tmdbSeason && item.tmdbSeason && saved.tmdbSeason !== item.tmdbSeason)) return;
+      const match = resolveHistoryPlayback(saved, info, (await metadata)?.metadata ?? null);
+      if (!match) return;
+      return prepareVodStart(info, match.sourceIndex, match.episodeIndex, site?.direct, intent);
+    }
+    const idx = item.playFlag ? info.sources.findIndex(s => s.flag === item.playFlag) : item.sourceIndex;
+    return prepareVodStart(info, idx, item.episodeIndex, site?.direct, intent);
+  }).catch(() => {});
 }
 
 export function prefetchLiveWatchRoom(

@@ -1,3 +1,4 @@
+import { accountFetch } from './accountSession';
 import type {
   MusicAiRadioResponse,
   MusicAiRadioStatus,
@@ -26,7 +27,7 @@ import type {
 } from './musicTypes';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await accountFetch(url, {
     credentials: 'same-origin',
     ...init,
     headers: {
@@ -133,7 +134,7 @@ export const musicApi = {
       onItem?: (item: MusicAlternativeResult, completed: number, total: number) => void;
     } = {},
   ): Promise<MusicAlternativeResult[]> {
-    const res = await fetch('/api/music/alternatives/stream', {
+    const res = await accountFetch('/api/music/alternatives/stream', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },

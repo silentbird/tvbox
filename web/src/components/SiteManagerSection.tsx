@@ -716,7 +716,7 @@ export function SiteManagerSection({
               onChange={e => updatePolicy({ autoProbeMode: e.target.value as SiteProbeMode })}
               className="rounded-lg border border-white/10 bg-[#181b24] px-2 py-1 text-xs text-zinc-100 focus:border-amber-400/60 focus:outline-none disabled:opacity-45"
             >
-              <option value="deep">深度体检</option>
+              <option value="deep">深度体检（VPS 媒体采样）</option>
               <option value="quick">标准体检</option>
               <option value="home">仅测首页</option>
             </select>
@@ -771,7 +771,7 @@ export function SiteManagerSection({
               onChange={e => setProbeMode(e.target.value as SiteProbeMode)}
               className="rounded-lg border border-white/10 bg-[#181b24] px-2.5 py-1 text-xs text-zinc-200 focus:border-amber-400/60 focus:outline-none disabled:opacity-50"
             >
-              <option value="deep">综合深度体检（256KB多节点实测 + 网盘体积推算 + 豆瓣新片 · 推荐）</option>
+              <option value="deep">深度体检（VPS 多线路采样，消耗服务器流量）</option>
               <option value="quick">标准体检（首页新片度 + 单词搜索）</option>
               <option value="home">极速体检（仅测首页连通与新片度）</option>
             </select>
@@ -814,7 +814,7 @@ export function SiteManagerSection({
             )}
           </div>
           <span className="text-[11px] text-zinc-500">
-            站点健康度仅通过本页健康体检更新，日常搜片、看片与播放测速均不会改动评分
+            只有深度体检会在 VPS 上下载媒体样本。详情页和播放页的本机测速不影响站点评分。
           </span>
         </div>
 

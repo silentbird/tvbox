@@ -1,6 +1,43 @@
-import type { TMDBPersonSearchItem, TMDBSearchItem } from './types';
+import { matchSource } from './tmdbMatcher';
+import type { MovieItem, TMDBPersonSearchItem, TMDBSearchItem } from './types';
 
 export type SearchSectionKind = 'tv' | 'movie' | 'person';
+
+// 一个检索词下的站点分批返回。同名同年份只匹配一次，站点和播放候选仍按原顺序保留。
+export function createSearchMatcher(items: TMDBSearchItem[]) {
+  const targets = items.map(item => ({
+    id: `${item.mediaType}_${item.tmdbID}`,
+    mediaType: item.mediaType,
+    titles: item.originalTitle ? [item.title, item.originalTitle] : [item.title],
+    year: Number.parseInt(item.year ?? '', 10) || null,
+    season: null,
+    episodeCount: null,
+  }));
+  const cache = new Map<string, { id: string; sure: boolean }[]>();
+  return (movies: MovieItem[]) => {
+    const matchedByTmdb: Record<string, MovieItem[]> = {};
+    const sureSitesByTmdb: Record<string, Set<string>> = {};
+    const others: MovieItem[] = [];
+    for (const movie of movies) {
+      const key = `${movie.vod_name}\0${movie.vod_year ?? ''}`;
+      let hits = cache.get(key);
+      if (!hits) {
+        hits = [];
+        for (const target of targets) {
+          const match = matchSource(movie.vod_name, movie.vod_year, target);
+          if (match) hits.push({ id: target.id, sure: match.confidence === 'sure' });
+        }
+        cache.set(key, hits);
+      }
+      if (!hits.length) others.push(movie);
+      for (const { id, sure } of hits) {
+        (matchedByTmdb[id] ??= []).push(movie);
+        if (sure && movie.sourceKey) (sureSitesByTmdb[id] ??= new Set()).add(movie.sourceKey);
+      }
+    }
+    return { matchedByTmdb, sureSitesByTmdb, others };
+  };
+}
 
 function normalizeCompact(raw: string): string {
   return raw

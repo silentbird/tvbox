@@ -1,0 +1,332 @@
+@import './liveFavorites.css';
+
+/* 各直播模式使用同一组入口，保留房间页的全屏高度。 */
+.pv-live-bar, .pv-live-body { max-width: none; padding-inline: var(--pv-gutter); }
+.pv-live-bar nav { padding: 0; gap: 26px; mask-image: none; }
+.pv-live-bar nav a { padding-inline: 0; font-size: 14px; font-weight: 550; }
+.pv-live-bar nav [aria-current] { color: var(--pv-accent); }
+.pv-live-bar nav [aria-current]::after { inset-inline: 0; background: var(--pv-accent); }
+.pv-live-bar .pv-platform-hint { display: none; }
+.pv-live-extra { min-width: 0; }
+.pv-lobby-tools, .pv-lobby-tools button { display: flex; align-items: center; gap: 8px; }
+.pv-lobby-tools button {
+  padding-inline: 12px;
+  height: 34px;
+  font-size: 13px;
+  color: #d5d5dd;
+  border-radius: 18px;
+  border: 1px solid var(--pv-line);
+}
+.pv-lobby-tools button span { color: var(--pv-accent); font-variant-numeric: tabular-nums; }
+.pv-lobby-tools button:hover { color: var(--pv-accent); background: #ffffff10; }
+.pv-lobby-tools button[aria-expanded=true] { color: var(--pv-base); background: var(--pv-ink); }
+.pv-lobby-tools button[aria-expanded=true] span { color: inherit; }
+.pv-live-direct:not([hidden]) { flex-direction: row; align-items: center; }
+.pv-live-direct button { background: var(--pv-accent); color: var(--pv-base); border: none; font-weight: 600; }
+.pv-live-direct input { min-width: 0; }
+.pv-lobby { gap: 22px; }
+
+.pv-onair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(285px, 26%, 378px);
+  border-radius: 21px;
+  background: #14161c;
+  overflow: hidden;
+  border: 1px solid var(--pv-line);
+}
+.pv-onair:has(> :only-child) { grid-template-columns: 1fr; }
+.pv-onair-stage {
+  position: relative;
+  min-width: 0;
+  isolation: isolate;
+  background: #0e0f14;
+  display: flex;
+  align-items: flex-end;
+  padding: clamp(25px, 2.6vw, 42px);
+}
+.pv-onair-stage > img, .pv-onair-stage::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 42%;
+}
+.pv-onair-stage::before {
+  content: "";
+  background: linear-gradient(90deg, #090a0ef5, #090a0ea8 36%, #090a0e0a 88%), linear-gradient(0deg, #090a0ee6, #090a0e08 75%);
+  z-index: 0;
+}
+.pv-onair-copy { position: relative; width: min(90%, 600px); }
+.pv-onair-label { display: flex; align-items: center; gap: 8px; color: var(--pv-accent); font-size: 14px; font-weight: 650; }
+.pv-onair-label span { border-left: 1px solid #ffffff55; padding-left: 11px; margin-left: 3px; line-height: 1.1; font-weight: 500; color: #dedee2; }
+.pv-onair h1 {
+  margin-block: 12px;
+  font-size: clamp(26px, 2.6vw, 44px);
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -.02em;
+  text-wrap: balance;
+  color: var(--pv-ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.pv-onair-copy p { font-size: 14px; color: #d0d1d7; }
+.pv-onair-list { display: grid; align-content: center; gap: 5px; padding: 12px; }
+.pv-onair-list button {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  min-width: 0;
+  text-align: left;
+  padding: 9px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  transition: background-color .16s;
+}
+.pv-onair-list button:hover { background: #ffffff08; }
+.pv-onair-list button[aria-pressed=true] { border-color: #ffffff42; background: #ffffff12; color: var(--pv-accent); }
+.pv-onair-list img { width: clamp(92px, 8vw, 136px); aspect-ratio: 16/9; object-fit: cover; border-radius: 8px; }
+.pv-onair-list button span { min-width: 0; }
+.pv-onair-list :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-onair-list strong { font-size: 15px; font-weight: 600; }
+.pv-onair-list small { color: var(--pv-muted); margin-top: 3px; font-size: 12px; }
+
+.pv-live-filters { gap: 14px; }
+.pv-live-filters > .no-scrollbar { gap: 4px; border: 0; border-radius: 0; background: transparent; padding: 0; }
+.pv-live-filters button { height: 36px; font-size: 14px; border-radius: 18px; }
+.pv-live-filters > div:first-child button { font-weight: 550; padding-inline: 14px; }
+.pv-live-filters > div:first-child [aria-pressed=true] { background: var(--pv-accent); color: #101013; }
+.pv-live-filters > div:nth-child(2) [aria-pressed=true] { color: var(--pv-accent); border-color: #ffffff36; background: #ffffff10; }
+.pv-room-grid { gap: 26px 18px; }
+.pv-room-grid article {
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  min-width: 0;
+  overflow: visible;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
+.pv-room-grid [role=button] { border-radius: 14px; background: var(--pv-panel); }
+.pv-room-grid [role=button] > img { transition: transform .24s; }
+.pv-room-grid [role=button]:hover > img { transform: scale(1.04); }
+.pv-room-info { position: relative; flex-direction: row; align-items: center; min-width: 0; padding: 11px 0 0; gap: 6px; }
+.pv-room-info > button:first-child { min-width: 0; flex: 1; align-items: center; }
+.pv-room-info > button:first-child > div:first-child { width: 36px; height: 36px; border-radius: 50%; }
+.pv-room-info h3 { font-size: 15px; font-weight: 600; }
+.pv-room-info h3 + div { color: var(--pv-muted); font-size: 12px; }
+.pv-room-more { flex: none; display: grid; place-items: center; height: 34px; width: 34px; border-radius: 50%; color: var(--pv-muted); }
+.pv-room-more:is(:hover,[aria-expanded=true]) { background: var(--pv-panel); color: var(--pv-accent); }
+.pv-room-actions {
+  position: absolute;
+  display: none;
+  bottom: 100%;
+  width: 100%;
+  padding: 9px;
+  background: #0b0c10ed;
+  border-radius: 0 0 13px 13px;
+  border: 0;
+}
+.pv-room-more[aria-expanded=true] + .pv-room-actions { display: flex; }
+.pv-room-actions button { height: 34px; border-radius: 8px; }
+
+@media (max-width: 1100px) {
+  .pv-live-bar nav { gap: 16px; }
+  .pv-live-filters > .no-scrollbar { max-width: 100%; }
+  .pv-onair-copy { width: 100%; }
+}
+@media (max-width: 900px) {
+  .pv-live-bar nav a { gap: 5px; white-space: nowrap; }
+  .pv-live-extra { padding-inline: 0; }
+  .pv-onair { grid-template-columns: minmax(0, 1fr) 226px; }
+  .pv-onair-list { padding: 8px; }
+  .pv-onair-list button { padding: 7px; gap: 8px; }
+  .pv-onair-list img { width: 72px; }
+  .pv-onair-list strong { font-size: 13px; }
+  .pv-onair-stage { padding: 20px; }
+}
+@media (max-width: 767px) {
+  .pv-live-bar nav { justify-content: space-between; gap: 20px; }
+  .pv-live-extra:has(.pv-lobby-tools) { justify-content: flex-end; padding-block: 6px; }
+  .pv-onair { grid-template-columns: 1fr; border-radius: 16px; }
+  .pv-onair-stage { min-height: 233px; }
+  .pv-onair-list { display: flex; padding: 8px; gap: 6px; }
+  .pv-onair-list button { flex: 1; padding: 0; display: block; overflow: hidden; border-radius: 7px; opacity: .6; }
+  .pv-onair-list button[aria-pressed=true] { opacity: 1; border: 2px solid var(--pv-accent); }
+  .pv-onair-list img { width: 100%; border-radius: 0; }
+  .pv-onair-list button span { display: none; }
+  .pv-live-filters { gap: 8px; }
+}
+@media (max-width: 639px) {
+  .pv-live-bar nav { gap: 14px; }
+  .pv-live-bar nav a { height: 44px; font-size: 14px; }
+  .pv-live-bar nav a svg { display: none; }
+  .pv-live-body { padding-top: 15px; }
+  .pv-lobby { gap: 16px; }
+  .pv-lobby-tools { width: 100%; }
+  .pv-lobby-tools button { flex: 1; justify-content: center; height: 35px; background: #ffffff08; border-color: transparent; }
+  .pv-live-direct:not([hidden]) { flex-wrap: wrap; }
+  .pv-live-direct > div { min-width: 0; }
+  .pv-onair-stage { padding: 17px; }
+  .pv-onair h1 { font-size: 23px; margin-block: 9px; }
+  .pv-onair-label, .pv-onair-copy p { font-size: 12px; }
+  .pv-onair .pv-actions { margin-top: 17px; }
+  .pv-onair .pv-actions > * { padding-inline: 8px; white-space: nowrap; min-width: 0; }
+  .pv-onair .pv-actions > a { flex: 1.2; font-size: 14px; }
+  .pv-live-filters button, .pv-live-filters > div:first-child button { height: 34px; font-size: 13px; padding-inline: 10px; }
+  .pv-room-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 19px 12px; }
+  .pv-room-grid [role=button] { border-radius: 10px; }
+  .pv-room-grid [role=button] > div:last-child { padding: 6px; gap: 4px; }
+  .pv-room-grid [role=button] > div:last-child > span { font-size: 10px; height: 21px; padding-inline: 5px; }
+  .pv-room-info { padding-top: 8px; gap: 2px; }
+  .pv-room-info > button:first-child > div:first-child { display: none; }
+  .pv-room-info h3 { font-size: 13px; }
+  .pv-room-info h3 + div { font-size: 11px; }
+  .pv-room-more { width: 30px; }
+  .pv-room-actions { bottom: calc(100% + 4px); flex-wrap: wrap; gap: 4px; padding: 5px; border-radius: 10px; }
+  .pv-room-actions button { font-size: 11px; padding-inline: 6px; height: 32px; }
+}
+
+/* 直播间的画布保持贴边，标题、弹幕和工具区各自留出阅读空间。 */
+.pv-live { --color-amber-400: var(--pv-accent); }
+.pv-live-extra :is(button,select,input) { font-size: 13px; }
+.pv-live-extra button[aria-pressed=true] { color: var(--pv-accent); background-color: #ffffff17; }
+.pv-live-extra :disabled { cursor: not-allowed; }
+.pv-room-caption { background: #13151b; min-height: 66px; }
+.pv-room-caption h1 { font-size: 16px; font-weight: 600; }
+.pv-room-view > aside { border-left: 1px solid var(--pv-line); background: #111319; }
+.pv-chat-head { background: #17191f; padding-inline: 16px; }
+.pv-chat-head > div:first-child > span:first-child { font-size: 15px; }
+.pv-chat-empty { display: grid; justify-items: center; gap: 12px; color: var(--pv-muted); font-size: 13px; }
+.pv-chat-empty svg { color: #787e8a; }
+.pv-multi, .pv-dual { max-width: 2100px; }
+.pv-multi { gap: 18px; padding: 20px clamp(16px, 2vw, 42px); }
+.pv-dual > div:first-child { padding: 14px 20px; gap: 10px; }
+.pv-multi > div:first-child, .pv-dual > div:first-child > div:has(input) { background: #15171e; border-radius: 12px; }
+.pv-multi > div:first-child input, .pv-dual > div:first-child input { min-width: 0; font-size: 14px; }
+.pv-multi > div:first-child form :is(input,button), .pv-dual > div:first-child :is(button,select) { height: 38px; }
+.pv-dual > div:first-child input { height: 30px; }
+.pv-multi > div:first-child form button, .pv-dual > div:first-child .bg-zinc-100, .pv-live-extra .bg-zinc-100,
+.pv-studio-empty button, .pv-iptv-tools > button:last-child {
+  background: var(--pv-accent);
+  color: #101013;
+  font-weight: 600;
+  font-size: 13px;
+  border-color: transparent;
+}
+.pv-multi-layout { border: 1px solid var(--pv-line); border-radius: 9px; height: 34px; background: var(--pv-panel); padding-inline: 8px; }
+.pv-studio-empty {
+  background: radial-gradient(ellipse at 50% 110%, #38303955, transparent 74%), linear-gradient(145deg, #131821, #0d0f15);
+  padding-inline: 22px;
+}
+.pv-studio-empty svg { color: var(--pv-accent); }
+.pv-studio-empty p:first-of-type { font-weight: 600; font-size: 19px; }
+.pv-studio-empty p + p { font-size: 13px; color: var(--pv-muted); line-height: 1.8; }
+.pv-studio-empty button { height: 40px; padding-inline: 16px; border-radius: 11px; }
+
+.pv-iptv-groups > div { padding-inline: var(--pv-gutter); }
+.pv-iptv-groups button { height: 32px; font-size: 13px; }
+.pv-iptv-groups [aria-pressed=true] { color: var(--pv-accent); border-color: #ffffff4a; background: #ffffff14; }
+.pv-iptv [role=button][aria-current=true] { background-color: #ffffff12; box-shadow: inset 3px 0 var(--pv-accent); border-color: #ffffff4d; }
+.pv-iptv [aria-current] .truncate { color: var(--pv-accent); }
+.pv-iptv h1 { font-size: 17px; }
+.pv-iptv > div > aside { background: #11131a; }
+.pv-iptv aside [role=button] { padding-block: 12px; }
+.pv-iptv aside [role=button] .text-xs { font-size: 14px; }
+.pv-iptv :is(.text-zinc-500,.text-zinc-600) { color: var(--pv-muted); }
+@media (min-width: 1024px) {
+  .pv-live { min-height: calc(100dvh - 61px); }
+  .pv-room-view { height: calc(100dvh - 110px); }
+  .pv-iptv > div:has(> aside) { height: calc(100dvh - 163px); }
+  .pv-live-bar:has(.pv-iptv-tools), .pv-live-bar:has(.pv-multi-layout) { padding-inline: clamp(16px, 2vw, 42px); }
+  .pv-live-bar:has(.pv-iptv-tools) nav, .pv-live-bar:has(.pv-multi-layout) nav { gap: 15px; }
+}
+@media (min-width: 768px) and (max-width: 1250px) {
+  .pv-live-bar { gap: 12px; }
+  .pv-live-bar > div:first-child { flex: none; }
+  .pv-live-bar nav a { font-size: 13px; }
+  .pv-live-bar nav a svg { display: none; }
+  .pv-live-extra { flex-shrink: 1; }
+}
+@media (max-width: 767px) {
+  .pv-live-extra:has(.pv-multi-layout) > div { width: 100%; justify-content: space-between; }
+  .pv-multi { padding: 14px 16px; gap: 14px; }
+  .pv-multi > div:first-child form { flex-basis: 100%; }
+  .pv-dual > div:first-child { padding: 12px 16px; }
+  .pv-dual > div:first-child > div:has(input) { flex-basis: 100%; }
+  .pv-room-caption { min-height: 60px; }
+  .pv-room-caption h1 { font-size: 14px; }
+  .pv-iptv-tools { flex: none; }
+}
+@media (max-width: 399px) {
+  .pv-live-extra:has(.pv-multi-layout) > div { gap: 6px; }
+  .pv-live-extra:has(.pv-multi-layout) button { font-size: 12px; padding-inline: 8px; }
+  .pv-multi-layout { min-width: 0; max-width: 112px; font-size: 12px !important; }
+}
+.pv-room-actions button { white-space: nowrap; }
+.pv-room-grid [role=button]:focus-visible { outline: 2px solid var(--pv-accent); outline-offset: -2px; }
+.pv-iptv [role=button]:focus-visible { outline: 2px solid var(--pv-accent); outline-offset: -2px; }
+
+@media (max-width: 1200px) {
+  .pv-live-bar:has(.pv-iptv-tools,.pv-multi-layout) {
+    height: auto;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+  .pv-live-extra:has(.pv-iptv-tools,.pv-multi-layout) { padding-block: 7px; border-top: 1px solid #ffffff0f; }
+  .pv-live-extra:has(.pv-iptv-tools,.pv-multi-layout) > div { width: 100%; flex-wrap: wrap; }
+  .pv-iptv-tools > div:first-child { flex: 1; min-width: 155px; }
+  .pv-iptv-tools input { width: 100%; }
+  .pv-iptv > div:has(> aside) { height: auto; }
+}
+@media (min-width: 1024px) and (max-width: 1200px) {
+  .pv-iptv > div:has(> aside) { height: calc(100dvh - 210px); }
+}
+@media (max-width: 639px) {
+  .pv-iptv-tools > div:first-child { min-width: 130px; }
+  .pv-iptv-tools > div:nth-of-type(3) { display: inline-flex; }
+  .pv-iptv-tools > div:nth-of-type(3) button { padding-inline: 6px; }
+  .pv-iptv-tools > div:nth-child(2) select { width: 122px; }
+  .pv-iptv-tools { gap: 6px; }
+  .pv-iptv-tools > button { padding-inline: 7px; font-size: 12px; }
+}
+@media (max-width: 359px) {
+  .pv-room-actions button { font-size: 10px; padding-inline: 3px; }
+  .pv-room-actions button:last-child { width: 28px; }
+}
+
+@media (orientation: landscape) and (max-height: 540px) and (max-width: 1023px) {
+  .pv-room-view { display: block; height: auto; overflow: visible; }
+  .pv-room-view > section > .aspect-video:not(:fullscreen) { position: relative; top: 0; max-height: 100dvh; }
+  .pv-room-view > aside:not(.fixed) { height: max(240px, 80dvh); }
+  .pv-room-caption { min-height: 54px; }
+}
+@media (orientation: landscape) and (max-height: 540px) and (min-width: 768px) and (max-width: 1023px) {
+  .pv-room-view > section > .aspect-video:not(:fullscreen) { max-height: calc(100dvh - 49px); }
+}
+@media (max-width: 639px) {
+  .pv-iptv-tools > div:first-child { flex-basis: 50%; }
+  .pv-channel-actions { width: 100%; display: grid; grid-template-columns: 1fr 1fr; }
+  .pv-channel-actions button { justify-content: center; height: 36px; }
+}
+@media (max-width: 767px) and (orientation: landscape) and (max-height: 540px) {
+  .pv-room-view > section > .aspect-video:not(:fullscreen) { max-height: calc(100dvh - 60px - env(safe-area-inset-top)); }
+}
+@media (min-width: 640px) and (max-width: 1023px) and (min-height: 541px) {
+  .pv-live:has(.pv-room-view) { min-height: 0; }
+  .pv-room-view {
+    height: calc(100dvh - 61px - max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px)));
+    overflow: hidden;
+  }
+  .pv-room-view > section > .aspect-video:not(:fullscreen) { position: relative; top: 0; max-height: calc(100dvh - 335px); }
+  .pv-room-view > aside:not(.fixed) { height: auto; flex: 1; }
+}
+@media (min-width: 768px) and (max-width: 1023px) and (min-height: 541px) {
+  .pv-room-view { height: calc(100dvh - 110px - max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px))); }
+}

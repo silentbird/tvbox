@@ -27,6 +27,10 @@ import { tryParseLooseJson } from './tvboxDecode.js';
 import { xbpqCategory, xbpqDetail, xbpqHome, xbpqPlay, xbpqSearch } from './xbpq.js';
 
 const DYNAMIC_HOST_PREFIX = 'js2p://_WEB_';
+
+export function isCmsPlayback(site: SiteBean): boolean {
+  return site.type === 1 || site.type === 0 || site.runtime === 'cms-xml';
+}
 const DEFAULT_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -815,7 +819,7 @@ class SpiderService {
     const site = this.requireSite(siteKey);
 
     // 苹果 CMS 直链本身 0 网络耗时，直接返回
-    if (site.type === 1 || site.type === 0 || site.runtime === 'cms-xml') {
+    if (isCmsPlayback(site)) {
       return {
         url: id,
         parse: site.playerUrl ? 1 : 0,
@@ -839,7 +843,7 @@ class SpiderService {
 
     const work = this.playUncached(site, flag, id, Boolean(options?.forceRefresh))
       .then(content => {
-        if (content.url && /^https?:\/\//i.test(content.url)) {
+        if (this.playInFlight.get(cacheKey) === work && content.url && /^https?:\/\//i.test(content.url)) {
           this.setPlayCache(cacheKey, content);
         }
         return content;

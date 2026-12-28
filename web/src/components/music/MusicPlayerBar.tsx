@@ -17,6 +17,8 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { isPreview } from '../../lib/preview';
+import { MusicSeekBar } from './MusicSeekBar';
 import { useMusicPlayer } from '../../lib/musicPlayerContext';
 import { formatMusicTime, MusicCover } from './MusicCover';
 import {
@@ -102,22 +104,32 @@ export function MusicPlayerBar() {
     <div
       role="region"
       aria-label="全局音乐播放栏"
-      className="fixed inset-x-0 bottom-[calc(52px+env(safe-area-inset-bottom))] z-30 border-t border-white/8 bg-[#101218]/96 backdrop-blur-xl sm:bottom-0"
+      className="pv-music-bar fixed inset-x-0 bottom-[calc(52px+env(safe-area-inset-bottom))] z-30 border-t border-white/8 bg-[#101218]/96 backdrop-blur-xl sm:bottom-0"
     >
       {/* 顶部细进度条 */}
-      <div
-        onClick={handleScrub}
-        title="点击跳转进度"
-        className="group absolute inset-x-0 -top-1.5 flex h-3 cursor-pointer items-center"
-      >
-        <div className="h-[2px] w-full bg-white/8 transition-[height] duration-150 group-hover:h-1">
-          <div className="h-full bg-[#d9a441]" style={{ width: `${pct}%` }} />
+      {isPreview ? <MusicSeekBar /> : (
+        <div
+          onClick={handleScrub}
+          title="点击跳转进度"
+          className="group absolute inset-x-0 -top-1.5 flex h-3 cursor-pointer items-center"
+        >
+          <div className="h-[2px] w-full bg-white/8 transition-[height] duration-150 group-hover:h-1">
+            <div className="h-full bg-[#d9a441]" style={{ width: `${pct}%` }} />
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="mx-auto grid h-16 max-w-[1440px] grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 sm:h-[72px] sm:grid-cols-[minmax(200px,1fr)_minmax(240px,1.2fr)_minmax(200px,1fr)] sm:px-6">
         {/* 左侧：封面与曲目信息 */}
         <div
+          role="button"
+          tabIndex={0}
+          onKeyDown={e => {
+            if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              openNowPlaying('lyrics');
+            }
+          }}
           onClick={() => openNowPlaying('lyrics')}
           className="flex min-w-0 cursor-pointer items-center gap-3"
           title="展开播放界面"
@@ -220,7 +232,7 @@ export function MusicPlayerBar() {
               type="button"
               onClick={togglePlay}
               title={isPlayingOrLoading ? '暂停' : '播放'}
-              className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-[#ededf0] text-[#0b0c10] transition-opacity hover:opacity-90 active:scale-95"
+              className="pv-music-toggle inline-flex h-9 w-9 items-center justify-center rounded-full bg-[#ededf0] text-[#0b0c10] transition-opacity hover:opacity-90 active:scale-95"
             >
               {status === 'loading' ? (
                 <Loader2 className="h-4 w-4 animate-spin" strokeWidth={2} />
@@ -249,6 +261,12 @@ export function MusicPlayerBar() {
                 strokeWidth={1.5}
               />
             </button>
+            {isPreview && (
+              <button type="button" title="播放队列" onClick={() => openNowPlaying('queue')}
+                className="pv-mobile-queue hidden h-9 w-8 items-center justify-center text-zinc-300">
+                <ListMusic size={18} />
+              </button>
+            )}
           </div>
           <div className="hidden font-mono text-[11px] tabular-nums text-[#6c707a] sm:block">
             {formatMusicTime(positionSec)} / {formatMusicTime(durationSec)}
@@ -291,6 +309,13 @@ export function MusicPlayerBar() {
             <div
               role="slider"
               aria-label="音量"
+              tabIndex={0}
+              onKeyDown={e => {
+                if (!['ArrowUp', 'ArrowRight', 'ArrowDown', 'ArrowLeft'].includes(e.key)) return;
+                e.preventDefault();
+                const delta = e.key === 'ArrowUp' || e.key === 'ArrowRight' ? 0.05 : -0.05;
+                setVolume((muted ? 0 : volume) + delta);
+              }}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={displayVolPct}

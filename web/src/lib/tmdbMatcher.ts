@@ -1,4 +1,4 @@
-import type { TMDBEpisode, TMDBMediaType, VodInfo, VodMetadata, VodPlayItem } from './types';
+import type { TMDBEpisode, TMDBMediaType, VodInfo, VodMetadata, VodPlayItem, WatchHistoryItem } from './types';
 import {
   formatTmdbEpisodeTitle,
   isAmbiguousMixedVariety,
@@ -1687,6 +1687,80 @@ export function groupEpisodesByTmdb(
     byEpisodeIndex,
     byRef,
   };
+}
+
+export interface EpisodeResume {
+  sourceIndex: number;
+  episodeIndex: number;
+  episodeName: string;
+  playFlag: string;
+  progress: number;
+  duration: number;
+  updatedAt: number;
+}
+
+// 分集下标只属于原站原线路。跨站或换线时，先把观看记录映射到当前目录中的同一集。
+export function resolveEpisodeResume(
+  history: WatchHistoryItem,
+  info: VodInfo,
+  sourceIndex: number,
+  meta: VodMetadata | null,
+  grouping?: TmdbEpisodeGrouping,
+): EpisodeResume | null {
+  const source = info.sources[sourceIndex];
+  if (!source?.episodes.length) return null;
+  if (meta && history.tmdbType && history.tmdbType !== meta.mediaType) return null;
+  if (meta && history.tmdbId && history.tmdbId !== meta.tmdbID) return null;
+  if (meta?.mediaType === 'tv' && history.tmdbSeason && meta.season && history.tmdbSeason !== meta.season) return null;
+
+  const sameRoute = history.siteKey === info.siteKey && history.vodId === info.vod_id &&
+    (history.playFlag ? source.flag === history.playFlag : sourceIndex === history.sourceIndex);
+  const { episodes } = source;
+  const name = history.episodeName?.trim();
+  const title = history.episodeTitle?.trim();
+  const numericVariety = name && /^\d+$/.test(name) &&
+    (meta ? meta.genreIds?.some(id => id === 10764 || id === 10767) : Boolean(history.tmdbId));
+  let idx: number | undefined;
+  if (sameRoute && name && !(numericVariety && title) && episodes[history.episodeIndex]?.name.trim() === name) {
+    idx = history.episodeIndex;
+  } else if (sameRoute && !name && !title) {
+    idx = history.episodeIndex;
+  } else {
+    const exact = name && !numericVariety ? episodes.findIndex(ep => ep.name.trim() === name) : -1;
+    const group = grouping ?? (meta && (title || exact < 0) ? groupEpisodesByTmdb(episodes, meta) : null);
+    const titles = title && group ? group.items.filter(item => item.title === title) : [];
+    if (titles.length === 1) idx = titles[0].primary?.idx;
+    else if (exact >= 0) idx = exact;
+    else if (name && !numericVariety && group) {
+      const hit = matchEpisodeRefDetailed(name, history.episodeIndex, false, meta);
+      if (hit && hit.confidence >= 3) idx = group.byRef.get(hit.ref)?.primary?.idx;
+    }
+  }
+  if (idx === undefined && meta?.mediaType === 'movie' && episodes.length === 1) idx = 0;
+  if (idx === undefined || !episodes[idx]?.url || isEpisodeSeasonMismatch(episodes[idx].name, meta)) return null;
+  return {
+    sourceIndex, episodeIndex: idx, episodeName: episodes[idx].name, playFlag: source.flag,
+    progress: history.progress, duration: history.duration, updatedAt: history.updatedAt,
+  };
+}
+
+/** 记录入口优先保留原站原线路。若线路已撤下或缺集，只接受其他线路明确匹配的同一集。 */
+export function resolveHistoryPlayback(
+  history: WatchHistoryItem, info: VodInfo, meta: VodMetadata | null, metadataPending = false,
+): EpisodeResume | null {
+  // 先确认季数和分集身份，避免目录晚到时先播放同名的另一季或另一条线路。
+  if (metadataPending || history.siteKey !== info.siteKey || history.vodId !== info.vod_id) return null;
+  const preferred = history.playFlag
+    ? info.sources.findIndex(s => s.flag === history.playFlag)
+    : history.sourceIndex;
+  const match = resolveEpisodeResume(history, info, preferred, meta);
+  if (match) return match;
+  for (let index = 0; index < info.sources.length; index++) {
+    if (index === preferred) continue;
+    const fallback = resolveEpisodeResume(history, info, index, meta);
+    if (fallback) return fallback;
+  }
+  return null;
 }
 
 const STRIP_SEARCH_PUNCT_RE = /[·•・‧∙：:‐‑‒–—\-_]+/g;

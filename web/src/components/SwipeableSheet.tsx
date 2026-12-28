@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 interface SwipeableSheetProps {
@@ -6,7 +6,7 @@ interface SwipeableSheetProps {
   onClose: () => void;
   ariaLabel?: string;
   maxWidthClass?: string;
-  children: ReactNode;
+  children: ReactNode | (() => ReactNode);
 }
 
 /**
@@ -31,8 +31,31 @@ export function SwipeableSheet({
   }>({ active: false, startY: 0, startTime: 0, dy: 0 });
   const [dragY, setDragY] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
+  const [present, setPresent] = useState(open);
+  const panel = useRef<HTMLDivElement>(null);
 
-  if (!open) return null;
+  useLayoutEffect(() => {
+    if (open) {
+      setPresent(true);
+      setDragY(0);
+      return;
+    }
+    const el = panel.current;
+    if (!el) return;
+    if (!el.animate || document.documentElement.hasAttribute('data-cinebox-tv') || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setPresent(false);
+      return;
+    }
+    const compact = matchMedia('(max-width: 639px)').matches;
+    const exit = el.animate([
+      { transform: getComputedStyle(el).transform, opacity: 1 },
+      { transform: compact ? 'translateY(100%)' : 'scale(.96)', opacity: compact ? 1 : 0 },
+    ], { duration: 190, easing: 'cubic-bezier(.4,0,.8,.5)', fill: 'forwards' });
+    exit.onfinish = () => setPresent(false);
+    return () => exit.cancel();
+  }, [open, present]);
+
+  if (!open && !present) return null;
 
   const handleDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
     // 仅左键或触摸手势，且不劫持顶部关闭/刷新按钮的点击
@@ -69,7 +92,6 @@ export function SwipeableSheet({
     const dt = Math.max(1, performance.now() - startTime);
     const velocity = dy / dt;
     if (dy > 85 || velocity > 0.55) {
-      setDragY(0);
       onClose();
     } else {
       setDragY(0);
@@ -83,6 +105,7 @@ export function SwipeableSheet({
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel}
+      inert={!open}
       className="fixed inset-0 z-50 isolate flex items-end justify-center p-0 sm:items-center sm:p-4"
       onPointerDown={e => {
         backdropDownRef.current = e.target === e.currentTarget;
@@ -96,13 +119,14 @@ export function SwipeableSheet({
     >
       <div
         aria-hidden="true"
-        style={{ opacity: backdropOpacity }}
+        style={{ opacity: open ? backdropOpacity : 0, transition: isDragging ? 'none' : undefined }}
         className="cb-backdrop-in pointer-events-none absolute inset-0 bg-black/75 backdrop-blur-sm transition-opacity duration-200 [transform:translateZ(0)]"
       />
       <div
+        ref={panel}
         style={{
           transform: dragY !== 0 ? `translate3d(0, ${dragY}px, 0)` : undefined,
-          transition: isDragging ? 'none' : 'transform 260ms cubic-bezier(0.2, 0, 0, 1)',
+          transition: isDragging ? 'none' : 'transform 320ms var(--pv-spring)',
         }}
         className={`cb-sheet-in safe-bottom relative z-10 flex max-h-[86dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-t-2xl border-t border-white/12 bg-[#12141a] shadow-2xl [transform:translateZ(0)] sm:rounded-2xl sm:border`}
         onClick={e => e.stopPropagation()}
@@ -118,7 +142,7 @@ export function SwipeableSheet({
         >
           <div className="h-1 w-10 rounded-full bg-white/22" />
         </div>
-        {children}
+        {typeof children === 'function' ? children() : children}
       </div>
     </div>,
     document.body,

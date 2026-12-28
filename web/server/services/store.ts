@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { MemberSection } from './accounts.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_EPG_URLS } from './live/epg.js';
@@ -820,6 +821,18 @@ function sanitizeSubscriptions(raw: unknown): SubscriptionSource[] {
   return out.slice(0, 80);
 }
 
+type ViewerState = Pick<StoredState,
+  'searchHistory' | 'watchHistory' | 'favorites' | 'watchStatusSettings' | 'skipConfigs' |
+  'danmaku' | 'liveFavorites' | 'liveDualPresets' | 'liveMultiPresets'
+> & { tmdb: Pick<TMDBSettings, 'overrides' | 'episodeOverrides'> };
+
+const memberViewer = new MemberSection<ViewerState>('viewer', () => ({
+  searchHistory: [], watchHistory: [], favorites: [], skipConfigs: {},
+  watchStatusSettings: { ...DEFAULT_WATCH_STATUS_SETTINGS },
+  danmaku: structuredClone(DEFAULT_DANMAKU_SETTINGS),
+  liveFavorites: [], liveDualPresets: [], liveMultiPresets: [], tmdb: { overrides: {}, episodeOverrides: {} },
+}));
+
 class StoreService {
   private state: StoredState;
   private saveTimer: NodeJS.Timeout | null = null;
@@ -1066,31 +1079,45 @@ class StoreService {
     this.save();
   }
 
+  private get viewer(): ViewerState {
+    return memberViewer.get() ?? this.state;
+  }
+
+  private saveViewer(deferred = false) {
+    if (memberViewer.save()) return;
+    if (deferred) this.scheduleSave();
+    else this.save();
+  }
+
+  getSearchHistory(): string[] {
+    return this.viewer.searchHistory;
+  }
+
   addSearchHistory(keyword: string): void {
     const trimmed = keyword.trim();
     if (!trimmed) return;
-    this.state.searchHistory = [trimmed, ...this.state.searchHistory.filter(k => k !== trimmed)].slice(0, 20);
-    this.save();
+    this.viewer.searchHistory = [trimmed, ...this.viewer.searchHistory.filter(k => k !== trimmed)].slice(0, 20);
+    this.saveViewer();
   }
 
   clearSearchHistory(): void {
-    this.state.searchHistory = [];
-    this.save();
+    this.viewer.searchHistory = [];
+    this.saveViewer();
   }
 
   // Watch History
   getWatchHistory(): WatchHistoryItem[] {
-    return [...this.state.watchHistory].sort((a, b) => b.updatedAt - a.updatedAt);
+    return [...this.viewer.watchHistory].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   getWatchHistoryItem(siteKey: string, vodId: string): WatchHistoryItem | undefined {
     const id = `${siteKey}_${vodId}`;
-    return this.state.watchHistory.find(h => h.id === id);
+    return this.viewer.watchHistory.find(h => h.id === id);
   }
 
   upsertWatchHistory(item: Omit<WatchHistoryItem, 'id' | 'updatedAt'>): WatchHistoryItem {
     const id = `${item.siteKey}_${item.vodId}`;
-    const prevById = this.state.watchHistory.find(h => h.id === id);
+    const prevById = this.viewer.watchHistory.find(h => h.id === id);
     const tmdbType = item.tmdbType ?? prevById?.tmdbType;
     const tmdbId = item.tmdbId ?? prevById?.tmdbId;
     const tmdbSeason = item.tmdbSeason ?? prevById?.tmdbSeason;
@@ -1101,31 +1128,31 @@ class StoreService {
       ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
       updatedAt: Date.now(),
     };
-    this.state.watchHistory = [
+    this.viewer.watchHistory = [
       record,
-      ...this.state.watchHistory.filter(
+      ...this.viewer.watchHistory.filter(
         h =>
           h.id !== id &&
           !(tmdbType && tmdbId && h.tmdbType === tmdbType && h.tmdbId === tmdbId),
       ),
     ].slice(0, 200);
-    this.scheduleSave();
+    this.saveViewer(true);
     return record;
   }
 
   deleteWatchHistory(id: string): void {
-    this.state.watchHistory = this.state.watchHistory.filter(h => h.id !== id);
-    this.save();
+    this.viewer.watchHistory = this.viewer.watchHistory.filter(h => h.id !== id);
+    this.saveViewer();
   }
 
   clearWatchHistory(): void {
-    this.state.watchHistory = [];
-    this.save();
+    this.viewer.watchHistory = [];
+    this.saveViewer();
   }
 
   // Favorites / Watchlist (想看 / 正在追 / 已看)
   getFavorites(filter?: { status?: WatchStatus; mediaType?: TMDBMediaType }): FavoriteItem[] {
-    let list = [...this.state.favorites];
+    let list = [...this.viewer.favorites];
     if (filter?.status) {
       list = list.filter(f => f.status === filter.status);
     }
@@ -1139,12 +1166,12 @@ class StoreService {
     let want = 0;
     let watching = 0;
     let watched = 0;
-    for (const f of this.state.favorites) {
+    for (const f of this.viewer.favorites) {
       if (f.status === 'watching') watching += 1;
       else if (f.status === 'watched') watched += 1;
       else want += 1;
     }
-    return { all: this.state.favorites.length, want, watching, watched };
+    return { all: this.viewer.favorites.length, want, watching, watched };
   }
 
   findFavorite(
@@ -1154,7 +1181,7 @@ class StoreService {
     tmdbId?: number,
   ): FavoriteItem | undefined {
     const id = `${siteKey}_${vodId}`;
-    return this.state.favorites.find(
+    return this.viewer.favorites.find(
       f =>
         f.id === id ||
         Boolean(tmdbType && tmdbId && f.tmdbType === tmdbType && f.tmdbId === tmdbId),
@@ -1235,16 +1262,16 @@ class StoreService {
       ...(tmdbType && tmdbId ? { tmdbType, tmdbId, tmdbSeason } : {}),
     };
 
-    this.state.favorites = [
+    this.viewer.favorites = [
       record,
-      ...this.state.favorites.filter(
+      ...this.viewer.favorites.filter(
         f =>
           f.id !== record.id &&
           f.id !== existing?.id &&
           !(tmdbType && tmdbId && f.tmdbType === tmdbType && f.tmdbId === tmdbId),
       ),
     ].slice(0, 500);
-    this.save();
+    this.saveViewer();
     return record;
   }
 
@@ -1258,9 +1285,9 @@ class StoreService {
       tmdbSeason?: number;
     },
   ): FavoriteItem | null {
-    const idx = this.state.favorites.findIndex(f => f.id === id);
+    const idx = this.viewer.favorites.findIndex(f => f.id === id);
     if (idx < 0) return null;
-    const prev = this.state.favorites[idx];
+    const prev = this.viewer.favorites[idx];
     const next: FavoriteItem = {
       ...prev,
       status: isValidWatchStatus(patch.status) ? patch.status : prev.status,
@@ -1285,8 +1312,8 @@ class StoreService {
       tmdbSeason: Number.isFinite(patch.tmdbSeason) ? Number(patch.tmdbSeason) : prev.tmdbSeason,
       updatedAt: Date.now(),
     };
-    this.state.favorites = [next, ...this.state.favorites.filter((_, i) => i !== idx)];
-    this.save();
+    this.viewer.favorites = [next, ...this.viewer.favorites.filter((_, i) => i !== idx)];
+    this.saveViewer();
     return next;
   }
 
@@ -1297,10 +1324,10 @@ class StoreService {
     const matchesTarget = (f: FavoriteItem) =>
       f.id === id ||
       Boolean(item.tmdbType && item.tmdbId && f.tmdbType === item.tmdbType && f.tmdbId === item.tmdbId);
-    const exists = this.state.favorites.some(matchesTarget);
+    const exists = this.viewer.favorites.some(matchesTarget);
     if (exists) {
-      this.state.favorites = this.state.favorites.filter(f => !matchesTarget(f));
-      this.save();
+      this.viewer.favorites = this.viewer.favorites.filter(f => !matchesTarget(f));
+      this.saveViewer();
       return { favorited: false };
     }
     const record = this.upsertFavorite({ ...item, status: item.status ?? 'want' });
@@ -1308,27 +1335,28 @@ class StoreService {
   }
 
   removeFavorite(id: string): void {
-    this.state.favorites = this.state.favorites.filter(f => f.id !== id);
-    this.save();
+    this.viewer.favorites = this.viewer.favorites.filter(f => f.id !== id);
+    this.saveViewer();
   }
 
   // Watch Status Auto-Flow Settings
   getWatchStatusSettings(): WatchStatusSettings {
-    return { ...this.state.watchStatusSettings };
+    return { ...this.viewer.watchStatusSettings };
   }
 
   updateWatchStatusSettings(patch: Partial<WatchStatusSettings>): WatchStatusSettings {
-    this.state.watchStatusSettings = normalizeWatchStatusSettings({
-      ...this.state.watchStatusSettings,
+    this.viewer.watchStatusSettings = normalizeWatchStatusSettings({
+      ...this.viewer.watchStatusSettings,
       ...patch,
     });
-    this.save();
+    this.saveViewer();
     return this.getWatchStatusSettings();
   }
 
   // TMDB Settings
   getTmdbSettings(): TMDBSettings {
-    return this.state.tmdb;
+    const personal = memberViewer.get();
+    return personal ? { ...this.state.tmdb, ...personal.tmdb } : this.state.tmdb;
   }
 
   updateTmdbSettings(patch: Partial<Omit<TMDBSettings, 'overrides'>>): TMDBSettings {
@@ -1343,27 +1371,27 @@ class StoreService {
   }
 
   setTmdbOverride(cacheKey: string, value: string): void {
-    this.state.tmdb.overrides[cacheKey] = value;
-    this.save();
+    this.viewer.tmdb.overrides[cacheKey] = value;
+    this.saveViewer();
   }
 
   getEpisodeOverrides(groupKey: string): Record<string, string> {
-    return { ...(this.state.tmdb.episodeOverrides[groupKey] ?? {}) };
+    return { ...(this.viewer.tmdb.episodeOverrides[groupKey] ?? {}) };
   }
 
   setEpisodeOverride(groupKey: string, episodeName: string, ref: string | null): Record<string, string> {
-    const group = { ...(this.state.tmdb.episodeOverrides[groupKey] ?? {}) };
+    const group = { ...(this.viewer.tmdb.episodeOverrides[groupKey] ?? {}) };
     if (ref === null) {
       delete group[episodeName];
     } else {
       group[episodeName] = ref;
     }
     if (Object.keys(group).length === 0) {
-      delete this.state.tmdb.episodeOverrides[groupKey];
+      delete this.viewer.tmdb.episodeOverrides[groupKey];
     } else {
-      this.state.tmdb.episodeOverrides[groupKey] = group;
+      this.viewer.tmdb.episodeOverrides[groupKey] = group;
     }
-    this.save();
+    this.saveViewer();
     return group;
   }
 
@@ -1462,21 +1490,21 @@ class StoreService {
   // Danmaku Settings
   getDanmakuSettings(): DanmakuSettings {
     return {
-      ...this.state.danmaku,
-      customSources: this.state.danmaku.customSources.map(s => ({ ...s })),
-      bindings: { ...this.state.danmaku.bindings },
+      ...this.viewer.danmaku,
+      customSources: this.viewer.danmaku.customSources.map(s => ({ ...s })),
+      bindings: { ...this.viewer.danmaku.bindings },
     };
   }
 
   updateDanmakuSettings(patch: Partial<DanmakuSettings>): DanmakuSettings {
     const merged: Partial<DanmakuSettings> = {
-      ...this.state.danmaku,
+      ...this.viewer.danmaku,
       ...patch,
     };
     // 仅传旧版 apiBase 字段且未显式传 customSources 时，同步更新/清空 custom-default
     if (patch.apiBase !== undefined && patch.customSources === undefined) {
       const cleaned = patch.apiBase.trim().replace(/\/+$/, '');
-      const others = this.state.danmaku.customSources.filter(s => s.id !== 'custom-default');
+      const others = this.viewer.danmaku.customSources.filter(s => s.id !== 'custom-default');
       if (cleaned && /^https?:\/\//i.test(cleaned)) {
         merged.customSources = [
           { id: 'custom-default', name: '自定义弹幕库', apiBase: cleaned, enabled: true },
@@ -1486,54 +1514,54 @@ class StoreService {
         merged.customSources = others;
       }
     }
-    this.state.danmaku = normalizeDanmakuSettings(merged);
-    this.save();
+    this.viewer.danmaku = normalizeDanmakuSettings(merged);
+    this.saveViewer();
     return this.getDanmakuSettings();
   }
 
   getDanmakuBinding(key: string): DanmakuShowBinding | null {
-    const hit = this.state.danmaku.bindings[key];
+    const hit = this.viewer.danmaku.bindings[key];
     return hit ? { ...hit } : null;
   }
 
   setDanmakuBinding(key: string, binding: DanmakuShowBinding | null): Record<string, DanmakuShowBinding> {
-    const nextBindings = { ...this.state.danmaku.bindings };
+    const nextBindings = { ...this.viewer.danmaku.bindings };
     if (binding === null) {
       delete nextBindings[key];
     } else {
       nextBindings[key] = { ...binding, updatedAt: Date.now() };
     }
-    this.state.danmaku = normalizeDanmakuSettings({
-      ...this.state.danmaku,
+    this.viewer.danmaku = normalizeDanmakuSettings({
+      ...this.viewer.danmaku,
       bindings: nextBindings,
     });
-    this.save();
-    return { ...this.state.danmaku.bindings };
+    this.saveViewer();
+    return { ...this.viewer.danmaku.bindings };
   }
 
   clearDanmakuBindings(): void {
-    this.state.danmaku = {
-      ...this.state.danmaku,
+    this.viewer.danmaku = {
+      ...this.viewer.danmaku,
       bindings: {},
     };
-    this.save();
+    this.saveViewer();
   }
 
   // Skip Intro / Outro per series
   getSkipConfig(key: string): SkipConfig {
-    const hit = this.state.skipConfigs[key];
+    const hit = this.viewer.skipConfigs[key];
     return hit ? { ...hit } : { ...DEFAULT_SKIP_CONFIG };
   }
 
   setSkipConfig(key: string, patch: Partial<SkipConfig>): SkipConfig {
-    const prev = this.state.skipConfigs[key] ?? DEFAULT_SKIP_CONFIG;
+    const prev = this.viewer.skipConfigs[key] ?? DEFAULT_SKIP_CONFIG;
     const next = normalizeSkipConfig({ ...prev, ...patch });
     if (next.introSec === 0 && next.outroSec === 0 && next.autoNext === true) {
-      delete this.state.skipConfigs[key];
+      delete this.viewer.skipConfigs[key];
     } else {
-      this.state.skipConfigs[key] = next;
+      this.viewer.skipConfigs[key] = next;
     }
-    this.save();
+    this.saveViewer();
     return next;
   }
 
@@ -1802,12 +1830,12 @@ class StoreService {
 
   // Live Favorites, Presets & Settings
   getLiveFavorites(): LiveFavoriteItem[] {
-    return this.state.liveFavorites.map(item => ({ ...item }));
+    return this.viewer.liveFavorites.map(item => ({ ...item }));
   }
 
   upsertLiveFavorite(input: Omit<LiveFavoriteItem, 'id' | 'addedAt'>): LiveFavoriteItem {
     const id = `${input.platform}:${input.roomId.trim()}`;
-    const existing = this.state.liveFavorites.find(f => f.id === id);
+    const existing = this.viewer.liveFavorites.find(f => f.id === id);
     const next: LiveFavoriteItem = {
       id,
       platform: input.platform,
@@ -1817,26 +1845,26 @@ class StoreService {
       title: (input.title || '').trim().slice(0, 200),
       addedAt: existing?.addedAt ?? Date.now(),
     };
-    this.state.liveFavorites = [
+    this.viewer.liveFavorites = [
       next,
-      ...this.state.liveFavorites.filter(f => f.id !== id),
+      ...this.viewer.liveFavorites.filter(f => f.id !== id),
     ].slice(0, 200);
-    this.save();
+    this.saveViewer();
     return next;
   }
 
   removeLiveFavorite(id: string): boolean {
-    const before = this.state.liveFavorites.length;
-    this.state.liveFavorites = this.state.liveFavorites.filter(f => f.id !== id);
-    if (this.state.liveFavorites.length !== before) {
-      this.save();
+    const before = this.viewer.liveFavorites.length;
+    this.viewer.liveFavorites = this.viewer.liveFavorites.filter(f => f.id !== id);
+    if (this.viewer.liveFavorites.length !== before) {
+      this.saveViewer();
       return true;
     }
     return false;
   }
 
   getLiveDualPresets(): LiveDualPreset[] {
-    return this.state.liveDualPresets.map(p => ({ ...p }));
+    return this.viewer.liveDualPresets.map(p => ({ ...p }));
   }
 
   saveLiveDualPreset(
@@ -1844,7 +1872,7 @@ class StoreService {
   ): LiveDualPreset {
     const now = Date.now();
     const id = preset.id?.trim() || `dual_${crypto.randomBytes(6).toString('hex')}`;
-    const existing = this.state.liveDualPresets.find(p => p.id === id);
+    const existing = this.viewer.liveDualPresets.find(p => p.id === id);
     const saved: LiveDualPreset = {
       ...preset,
       id,
@@ -1852,26 +1880,26 @@ class StoreService {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
-    this.state.liveDualPresets = [
+    this.viewer.liveDualPresets = [
       saved,
-      ...this.state.liveDualPresets.filter(p => p.id !== id),
+      ...this.viewer.liveDualPresets.filter(p => p.id !== id),
     ].slice(0, 50);
-    this.save();
+    this.saveViewer();
     return saved;
   }
 
   removeLiveDualPreset(id: string): boolean {
-    const before = this.state.liveDualPresets.length;
-    this.state.liveDualPresets = this.state.liveDualPresets.filter(p => p.id !== id);
-    if (this.state.liveDualPresets.length !== before) {
-      this.save();
+    const before = this.viewer.liveDualPresets.length;
+    this.viewer.liveDualPresets = this.viewer.liveDualPresets.filter(p => p.id !== id);
+    if (this.viewer.liveDualPresets.length !== before) {
+      this.saveViewer();
       return true;
     }
     return false;
   }
 
   getLiveMultiPresets(): LiveMultiPreset[] {
-    return this.state.liveMultiPresets.map(p => ({ ...p }));
+    return this.viewer.liveMultiPresets.map(p => ({ ...p }));
   }
 
   saveLiveMultiPreset(
@@ -1879,7 +1907,7 @@ class StoreService {
   ): LiveMultiPreset {
     const now = Date.now();
     const id = preset.id?.trim() || `multi_${crypto.randomBytes(6).toString('hex')}`;
-    const existing = this.state.liveMultiPresets.find(p => p.id === id);
+    const existing = this.viewer.liveMultiPresets.find(p => p.id === id);
     const saved: LiveMultiPreset = {
       ...preset,
       id,
@@ -1887,19 +1915,19 @@ class StoreService {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
-    this.state.liveMultiPresets = [
+    this.viewer.liveMultiPresets = [
       saved,
-      ...this.state.liveMultiPresets.filter(p => p.id !== id),
+      ...this.viewer.liveMultiPresets.filter(p => p.id !== id),
     ].slice(0, 50);
-    this.save();
+    this.saveViewer();
     return saved;
   }
 
   removeLiveMultiPreset(id: string): boolean {
-    const before = this.state.liveMultiPresets.length;
-    this.state.liveMultiPresets = this.state.liveMultiPresets.filter(p => p.id !== id);
-    if (this.state.liveMultiPresets.length !== before) {
-      this.save();
+    const before = this.viewer.liveMultiPresets.length;
+    this.viewer.liveMultiPresets = this.viewer.liveMultiPresets.filter(p => p.id !== id);
+    if (this.viewer.liveMultiPresets.length !== before) {
+      this.saveViewer();
       return true;
     }
     return false;

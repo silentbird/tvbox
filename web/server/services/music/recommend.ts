@@ -10,6 +10,7 @@ import {
   searchQqTracks,
 } from './metadata.js';
 import { musicStore } from './store.js';
+import { profileId } from '../accounts.js';
 import type {
   MusicAiRadioPreset,
   MusicAiRadioResponse,
@@ -802,7 +803,7 @@ export async function getDailyRecommendations(opts?: {
     favorites.slice(0, 5).map(t => t.id).join(','),
     recent.slice(0, 5).map(t => t.id).join(','),
   ].join('|');
-  const cacheKey = `daily:${dateKey}:${tasteSig}`;
+  const cacheKey = `daily:${profileId() ?? 'admin'}:${dateKey}:${tasteSig}`;
 
   if (!opts?.refresh) {
     const hit = getCached<MusicDailyRecommendResponse>(cacheKey);

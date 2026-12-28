@@ -19,6 +19,9 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { useBodyScrollLock } from '../../lib/mobile';
+import { isPreview } from '../../lib/preview';
+import { MusicSeekBar } from './MusicSeekBar';
 import { musicApi } from '../../lib/musicApi';
 import { MUSIC_EQ_PRESETS, useMusicPlayer } from '../../lib/musicPlayerContext';
 import type { MusicAlternativeResult, MusicArtistRef } from '../../lib/musicTypes';
@@ -82,19 +85,36 @@ export function MusicNowPlayingOverlay() {
     setNowPlayingTab,
   } = useMusicPlayer();
 
+  useBodyScrollLock(isPreview && nowPlayingOpen);
+  const panelRef = useRef<HTMLElement | null>(null);
   const lyricsBoxRef = useRef<HTMLDivElement | null>(null);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
 
   // ESC 键收起全屏播放页、空格暂停/播放
   useEffect(() => {
     if (!nowPlayingOpen) return;
+    if (isPreview) panelRef.current?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (isPreview && e.key === 'Tab' && panelRef.current) {
+        const controls = Array.from(panelRef.current.querySelectorAll<HTMLElement>(
+          'button:enabled, input:enabled, a[href], [tabindex="0"]',
+        )).filter(el => el.offsetWidth);
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (e.shiftKey && (e.target === first || e.target === panelRef.current)) {
+          e.preventDefault();
+          last?.focus();
+        } else if (!e.shiftKey && e.target === last) {
+          e.preventDefault();
+          first?.focus();
+        }
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         closeNowPlaying();
       } else if (
         e.key === ' ' &&
-        !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)
+        !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) &&
+        !(isPreview && e.target instanceof HTMLElement && e.target.closest('button, a, select, [role="button"]'))
       ) {
         e.preventDefault();
         togglePlay();
@@ -343,15 +363,18 @@ export function MusicNowPlayingOverlay() {
 
   return (
     <section
+      ref={panelRef}
+      tabIndex={isPreview ? -1 : undefined}
       role="dialog"
       aria-modal="true"
       aria-label="沉浸式音乐播放界面"
-      className="safe-top safe-bottom fixed inset-0 z-50 flex flex-col bg-[#0d0f14] text-[#ededf0]"
+      className="pv-now safe-top safe-bottom fixed inset-0 z-50 flex flex-col bg-[#0d0f14] text-[#ededf0]"
     >
       {/* 顶部单栏：收起 + 上下文 + 音源徽标 */}
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-white/8 px-4 sm:px-6">
         <button
           type="button"
+          data-tv-dismiss=""
           onClick={closeNowPlaying}
           className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-[#9b9fa8] transition-colors hover:bg-white/6 hover:text-[#ededf0]"
         >
@@ -387,9 +410,9 @@ export function MusicNowPlayingOverlay() {
       </header>
 
       {/* 中间主体：左黑胶唱盘 / 右歌词·队列·音源切换 */}
-      <div className="mx-auto grid min-h-0 w-full max-w-[1280px] flex-1 grid-cols-1 items-center gap-6 overflow-hidden px-5 py-6 md:grid-cols-[minmax(280px,0.95fr)_minmax(0,1.15fr)] md:gap-12 md:px-10">
+      <div className="pv-now-body mx-auto grid min-h-0 w-full max-w-[1280px] flex-1 grid-cols-1 items-center gap-6 overflow-hidden px-5 py-6 md:grid-cols-[minmax(280px,0.95fr)_minmax(0,1.15fr)] md:gap-12 md:px-10">
         {/* 左侧：物理质感黑胶唱机 */}
-        <div className="flex flex-col items-center gap-5">
+        <div className="pv-now-record flex flex-col items-center gap-5">
           <div className="relative grid h-[220px] w-[220px] place-items-center sm:h-[296px] sm:w-[296px]">
             <div
               className="relative grid h-[196px] w-[196px] place-items-center rounded-full border border-white/10 shadow-[0_18px_48px_rgba(0,0,0,0.55)] sm:h-[268px] sm:w-[268px]"
@@ -484,7 +507,7 @@ export function MusicNowPlayingOverlay() {
         </div>
 
         {/* 右侧：歌词 / 队列 / 音源切换 */}
-        <div className="flex h-full min-h-0 flex-col">
+        <div className="pv-now-panel flex h-full min-h-0 flex-col">
           <div className="mb-4 flex shrink-0 items-center justify-between gap-3">
             <div className="inline-flex gap-1 rounded-[10px] border border-white/8 bg-[#13151c] p-1">
               {(
@@ -498,6 +521,7 @@ export function MusicNowPlayingOverlay() {
                 <button
                   key={tabId}
                   type="button"
+                  aria-pressed={nowPlayingTab === tabId}
                   onClick={() => setNowPlayingTab(tabId)}
                   className={`h-7 rounded-md px-3 text-xs font-medium transition-colors ${
                     nowPlayingTab === tabId
@@ -542,7 +566,12 @@ export function MusicNowPlayingOverlay() {
                 </div>
               ) : lyricsLines.length === 0 ? (
                 <div className="flex flex-1 items-center justify-center text-sm text-[#6c707a]">
-                  暂无同步歌词
+                  {isPreview ? (
+                    <div className="pv-no-lyrics">
+                      <span>暂无同步歌词</span>
+                      <button type="button" onClick={() => setNowPlayingTab('queue')}>查看播放队列</button>
+                    </div>
+                  ) : '暂无同步歌词'}
                 </div>
               ) : (
                 lyricsLines.map((line, i) => {
@@ -681,9 +710,10 @@ export function MusicNowPlayingOverlay() {
                   <button
                     key={`${item.id}-${idx}`}
                     type="button"
-                    onClick={() =>
-                      playQueue(queue, idx, queueContext, { keepRoaming: roamingMode !== 'off' })
-                    }
+                    aria-current={isCur ? 'true' : undefined}
+                    onClick={() => isPreview && isCur
+                      ? togglePlay()
+                      : playQueue(queue, idx, queueContext, { keepRoaming: roamingMode !== 'off' })}
                     className={`flex h-12 shrink-0 items-center gap-3 rounded-lg px-2.5 text-left transition-colors ${
                       isCur ? 'bg-[#1f232e]' : 'hover:bg-white/5'
                     }`}
@@ -851,11 +881,13 @@ export function MusicNowPlayingOverlay() {
             <span className="w-10 font-mono text-xs tabular-nums text-[#6c707a]">
               {formatMusicTime(positionSec)}
             </span>
-            <div onClick={handleScrub} className="flex h-5 flex-1 cursor-pointer items-center">
-              <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
-                <div className="h-full bg-[#d9a441]" style={{ width: `${pct}%` }} />
+            {isPreview ? <MusicSeekBar /> : (
+              <div onClick={handleScrub} className="flex h-5 flex-1 cursor-pointer items-center">
+                <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
+                  <div className="h-full bg-[#d9a441]" style={{ width: `${pct}%` }} />
+                </div>
               </div>
-            </div>
+            )}
             <span className="w-10 text-right font-mono text-xs tabular-nums text-[#6c707a]">
               {formatMusicTime(durationSec)}
             </span>
@@ -866,6 +898,7 @@ export function MusicNowPlayingOverlay() {
             <div className="flex items-center gap-1 sm:gap-2">
               <button
                 type="button"
+                aria-label={repeatLabel}
                 onClick={cycleRepeatMode}
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#9b9fa8] transition-colors hover:bg-white/6 hover:text-[#ededf0]"
               >
@@ -881,7 +914,7 @@ export function MusicNowPlayingOverlay() {
               <button
                 type="button"
                 onClick={cycleEqPreset}
-                title="切换音效预设"
+                title={isPreview ? `切换音效，当前为${eqLabel}` : '切换音效预设'}
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#9b9fa8] transition-colors hover:bg-white/6 hover:text-[#ededf0]"
               >
                 <Sliders className="h-4 w-4" strokeWidth={1.5} />
@@ -890,7 +923,7 @@ export function MusicNowPlayingOverlay() {
               <button
                 type="button"
                 onClick={cycleSleepOption}
-                title="定时关闭"
+                title={isPreview ? `定时关闭 · ${sleepLabel}` : '定时关闭'}
                 className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors hover:bg-white/6 ${
                   sleepAt || sleepAfterTrack
                     ? 'text-[#d9a441]'
@@ -915,7 +948,7 @@ export function MusicNowPlayingOverlay() {
                 type="button"
                 onClick={togglePlay}
                 title={status === 'playing' ? '暂停' : '播放'}
-                className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-[#ededf0] text-[#0b0c10] transition-opacity hover:opacity-90 active:scale-95"
+                className="pv-music-toggle inline-flex h-10 w-10 items-center justify-center rounded-full bg-[#ededf0] text-[#0b0c10] transition-opacity hover:opacity-90 active:scale-95"
               >
                 {status === 'loading' ? (
                   <Loader2 className="h-[18px] w-[18px] animate-spin" strokeWidth={2} />

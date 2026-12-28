@@ -26,6 +26,8 @@ import type {
 } from '../services/live/types.js';
 import { proxyService } from '../services/proxy.js';
 import { store } from '../services/store.js';
+import { memberId } from '../services/accounts.js';
+import { shareableHeaders } from '../services/auth.js';
 
 function isWebPlatform(v: string): v is WebLivePlatform {
   return v === 'bilibili' || v === 'huya' || v === 'douyu' || v === 'douyin';
@@ -108,13 +110,14 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     const line = typeof req.query.line === 'string' ? req.query.line : undefined;
     const bypassCache = req.query.refresh === '1';
     try {
-      return await resolveLiveRoom(
+      const room = await resolveLiveRoom(
         platform,
         roomId,
         Number.isFinite(quality) ? quality : undefined,
         line,
         bypassCache,
       );
+      return memberId() ? { ...room, sources: room.sources.filter(s => shareableHeaders(s.headers)) } : room;
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : '解析直播流失败' });
     }
@@ -406,11 +409,11 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     const s = store.getLiveSettings();
     return {
       hasBilibiliCookie: Boolean(s.bilibiliCookie),
-      bilibiliCookieMasked: s.bilibiliCookie
+      bilibiliCookieMasked: !memberId() && s.bilibiliCookie
         ? `${s.bilibiliCookie.slice(0, 12)}…（已配置）`
         : '',
       hasDouyinCookie: Boolean(s.douyinCookie),
-      douyinCookieMasked: s.douyinCookie
+      douyinCookieMasked: !memberId() && s.douyinCookie
         ? `${s.douyinCookie.slice(0, 12)}…（已配置）`
         : '',
       defaultBaseBuffer: s.defaultBaseBuffer,
@@ -621,13 +624,18 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
   }>('/api/iptv/channels', async req => {
     const hideIpv6 =
       req.query.hideIpv6 === '1' ? true : req.query.hideIpv6 === '0' ? false : undefined;
-    return iptvService.getChannels({
+    const data = await iptvService.getChannels({
       group: req.query.group,
       q: req.query.q,
       httpsOnly: req.query.httpsOnly === '1',
       hideIpv6,
       favoritesOnly: req.query.favoritesOnly === '1',
     });
+    if (!memberId()) return data;
+    const channels = data.channels.map(channel => ({
+      ...channel, lines: channel.lines.filter(line => shareableHeaders(line.headers)),
+    })).filter(channel => channel.lines.length);
+    return { ...data, channels };
   });
 
   app.get<{ Params: { id: string } }>('/api/iptv/channels/:id/epg', async (req, reply) => {
@@ -636,6 +644,9 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     if (!data.channel) {
       reply.code(404).send({ error: '未找到该 IPTV 频道' });
       return;
+    }
+    if (memberId()) {
+      return { ...data, channel: { ...data.channel, lines: data.channel.lines.filter(line => shareableHeaders(line.headers)) } };
     }
     return data;
   });

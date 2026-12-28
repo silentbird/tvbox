@@ -15,6 +15,7 @@ import {
   Heart,
   LayoutGrid,
   Loader2,
+  Pause,
   Play,
   Plus,
   Radio,
@@ -25,6 +26,8 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { isPreview } from '../lib/preview';
+import { currentAccount } from '../lib/accountSession';
 import { musicApi } from '../lib/musicApi';
 import { useMusicPlayer } from '../lib/musicPlayerContext';
 import type {
@@ -131,6 +134,7 @@ export function MusicPage() {
     roamingMode,
     roamingLoading,
     playQueue,
+    togglePlay,
     startRoaming,
     toggleFavorite,
     isFavorite,
@@ -139,7 +143,8 @@ export function MusicPage() {
   } = useMusicPlayer();
 
   const rawView = searchParams.get('view') as MusicView | null;
-  const view: MusicView = rawView && VALID_VIEWS.has(rawView) ? rawView : 'home';
+  const canManageSources = currentAccount()?.role !== 'member';
+  const view: MusicView = rawView && VALID_VIEWS.has(rawView) && (canManageSources || rawView !== 'sources') ? rawView : 'home';
   const activeChartId = searchParams.get('chart') || 'qq:26';
   const activePlaylistId = searchParams.get('playlist') || '';
   const activeDiscoverCat = searchParams.get('cat') || '全部精选';
@@ -289,6 +294,7 @@ export function MusicPage() {
   const { data: sourcesData } = useQuery({
     queryKey: ['music', 'sources'],
     queryFn: musicApi.getSources,
+    enabled: !isPreview || view === 'sources',
     staleTime: 30_000,
   });
 
@@ -597,7 +603,7 @@ export function MusicPage() {
     }
 
     return (
-      <div className="w-full">
+      <div className="pv-track-list w-full">
         <div className="mb-1 grid grid-cols-[36px_minmax(0,1fr)_52px_40px] items-center gap-3 border-b border-white/8 px-3 pb-2 text-xs text-[#6c707a] md:grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_80px_56px_72px]">
           <div className="pr-1 text-right">#</div>
           <div>曲目</div>
@@ -622,8 +628,9 @@ export function MusicPage() {
             return (
               <div
                 key={`${track.id}-${idx}`}
-                onClick={() => playQueue(tracks, idx, contextLabel)}
-                className={`group grid min-h-12 cursor-pointer grid-cols-[36px_minmax(0,1fr)_52px_40px] items-center gap-3 rounded-lg px-3 py-1 transition-colors md:grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_80px_56px_72px] ${
+                aria-current={isCur ? 'true' : undefined}
+                onClick={() => isPreview && isCur ? togglePlay() : playQueue(tracks, idx, contextLabel)}
+                className={`pv-track group grid min-h-12 cursor-pointer grid-cols-[36px_minmax(0,1fr)_52px_40px] items-center gap-3 rounded-lg px-3 py-1 transition-colors md:grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_80px_56px_72px] ${
                   isCur
                     ? 'bg-[#1f232e] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
                     : 'hover:bg-white/5'
@@ -634,7 +641,20 @@ export function MusicPage() {
                     isCur ? 'text-[#d9a441]' : 'text-[#6c707a]'
                   }`}
                 >
-                  {isCur && status === 'loading' ? (
+                  {isPreview ? (
+                    <button
+                      type="button"
+                      className="pv-track-play"
+                      aria-label={`${isCur && status === 'playing' ? '暂停' : '播放'} ${track.title}`}
+                    >
+                      {isCur && status === 'loading' ? <Loader2 size={16} className="animate-spin" />
+                        : isCur && status === 'playing' ? <Pause size={15} fill="currentColor" />
+                        : <>
+                            <span>{String(idx + 1).padStart(2, '0')}</span>
+                            <Play size={15} fill="currentColor" />
+                          </>}
+                    </button>
+                  ) : isCur && status === 'loading' ? (
                     <Loader2 className="ml-auto h-3.5 w-3.5 animate-spin text-[#d9a441]" />
                   ) : opts?.showRank ? (
                     String(idx + 1).padStart(2, '0')
@@ -939,20 +959,25 @@ export function MusicPage() {
   };
 
   const featuredTrack = chartDetail?.tracks?.[0] ?? recent[0] ?? favorites[0] ?? null;
+  const hasDaily = Boolean(dailyData?.tracks.length);
+  const spotlight = dailyData?.tracks.length ? dailyData.tracks : chartDetail?.tracks ?? [];
+  const spotlightTitle = hasDaily || dailyLoading ? '每日推荐'
+    : spotlight.length && chartDetail ? chartDetail.title : '发现音乐';
 
   return (
     <div
-      className={`mx-auto flex w-full max-w-[1440px] flex-col md:flex-row ${
+      data-view={view}
+      className={`pv-music mx-auto flex w-full max-w-[1440px] flex-col md:flex-row ${
         currentTrack ? 'pb-24 sm:pb-24' : 'pb-8'
       }`}
     >
       {/* 桌面端左侧音乐栏 */}
-      <aside className="hidden w-[228px] shrink-0 border-r border-white/8 bg-[#0e1015]/60 px-3 py-5 md:flex md:min-h-[calc(100dvh-60px)] md:flex-col">
+      <aside className="pv-music-rail hidden w-[228px] shrink-0 border-r border-white/8 bg-[#0e1015]/60 px-3 py-5 md:flex md:min-h-[calc(100dvh-60px)] md:flex-col">
         <div className="flex flex-col gap-0.5">
           <div className="px-2.5 pb-2 text-xs font-medium text-[#6c707a]">浏览</div>
           {(
             [
-              ['home', '首页', Compass],
+              ['home', isPreview ? '发现音乐' : '首页', Compass],
               ['daily', '每日推荐', CalendarDays],
               ['discover', '精选歌单', LayoutGrid],
               ['aiRadio', 'AI 心情电台', Sparkles],
@@ -962,12 +987,14 @@ export function MusicPage() {
               ['sources', '音源管理', SlidersHorizontal],
             ] as const
           ).map(([id, label, Icon]) => {
+            if (!canManageSources && id === 'sources') return null;
             const active =
               view === id || (id === 'discover' && view === 'discoverPlaylist');
             return (
               <button
                 key={id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => setView(id)}
                 className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
                   active
@@ -1022,7 +1049,8 @@ export function MusicPage() {
                 <button
                   key={pl.id}
                   type="button"
-                  onClick={() => openPlaylist(pl.id)}
+                  aria-current={view === 'playlist' && activePlaylist?.id === pl.id ? 'page' : undefined}
+                onClick={() => openPlaylist(pl.id)}
                   className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
                     active
                       ? 'bg-[#1f232e] text-[#ededf0] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
@@ -1055,9 +1083,9 @@ export function MusicPage() {
       </aside>
 
       {/* 主内容区 */}
-      <div className="min-w-0 flex-1 px-4 py-5 sm:px-7 sm:py-6">
+      <div className="pv-music-content min-w-0 flex-1 px-4 py-5 sm:px-7 sm:py-6">
         {/* 顶部音乐内嵌搜索栏 + 音源状态入口 + 移动端切换条 */}
-        <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div hidden={isPreview} className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <form onSubmit={handleSearchSubmit} className="relative w-full sm:max-w-[340px]">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6c707a]"
@@ -1097,10 +1125,10 @@ export function MusicPage() {
         </div>
 
         {/* 移动端横向子导航 */}
-        <div className="no-scrollbar mb-5 flex items-center gap-1.5 overflow-x-auto md:hidden">
+        <div className="pv-music-tabs no-scrollbar mb-5 flex items-center gap-1.5 overflow-x-auto md:hidden">
           {(
             [
-              ['home', '首页'],
+              ['home', isPreview ? '推荐' : '首页'],
               ['daily', '每日推荐'],
               ['discover', '精选歌单'],
               ['aiRadio', 'AI 电台'],
@@ -1109,10 +1137,11 @@ export function MusicPage() {
               ['import', '导入歌单'],
               ['sources', '音源'],
             ] as const
-          ).map(([id, label]) => (
+          ).filter(([id]) => canManageSources || id !== 'sources').map(([id, label]) => (
             <button
               key={id}
               type="button"
+              aria-current={view === id || (id === 'discover' && view === 'discoverPlaylist') ? 'page' : undefined}
               onClick={() => setView(id)}
               className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors ${
                 view === id || (id === 'discover' && view === 'discoverPlaylist')
@@ -1127,6 +1156,7 @@ export function MusicPage() {
             <button
               key={pl.id}
               type="button"
+              aria-current={view === 'playlist' && activePlaylist?.id === pl.id ? 'page' : undefined}
               onClick={() => openPlaylist(pl.id)}
               className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors ${
                 view === 'playlist' && activePlaylist?.id === pl.id
@@ -1141,7 +1171,39 @@ export function MusicPage() {
 
         {/* 视图 1：首页 */}
         {view === 'home' && (
-          <div className="space-y-8">
+          <div className="pv-music-home space-y-8">
+            {isPreview ? (
+              <section className="pv-vinyl">
+                <img src="/preview-vinyl.webp" alt="" fetchPriority="high" />
+                <div>
+                  <div className="pv-kicker">
+                    <Disc3 size={18} />
+                    {hasDaily && dailyData?.dateKey ? dailyData.dateKey.replaceAll('-', ' / ') : '音乐精选'}
+                  </div>
+                  <h1>{spotlightTitle}</h1>
+                  <p>{dailyLoading ? '正在准备今日推荐…' : spotlight.length
+                    ? `${spotlight.length} 首 · ${[...new Set(spotlight.slice(0, 5).map(track => track.artist))].slice(0, 3).join('、')}`
+                    : '从精选歌单开始，找到喜欢的声音'}</p>
+                  <div className="pv-actions">
+                    {spotlight.length && !dailyLoading ? (
+                      <button type="button" onClick={() => playQueue(spotlight, 0, spotlightTitle)}>
+                        <Play size={16} fill="currentColor" />{hasDaily ? '播放推荐' : '播放热榜'}
+                      </button>
+                    ) : (
+                      <button type="button" onClick={() => setView('discover')}>
+                        <LayoutGrid size={16} />浏览歌单
+                      </button>
+                    )}
+                    <button type="button" disabled={roamingLoading}
+                      onClick={() => roamingMode !== 'off' ? openNowPlaying('lyrics') : handleStartRoaming()}>
+                      {roamingLoading ? <Loader2 size={16} className="animate-spin" /> : <Radio size={17} />}
+                      {roamingMode !== 'off' ? '漫游中' : '私人漫游'}
+                    </button>
+                  </div>
+                </div>
+              </section>
+            ) : (
+            <>
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
                 <h1 className="text-2xl font-medium tracking-[-0.02em] text-[#ededf0]">音乐</h1>
@@ -1279,9 +1341,14 @@ export function MusicPage() {
               </div>
             </div>
 
+            </>
+            )}
+
             {/* 非对称首屏主推 + 最近播放 */}
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
-              <div className="flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
+            <div hidden={isPreview && !recent.length}
+              className={isPreview ? 'pv-recent' : 'grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]'}>
+              {!isPreview && (
+              <div className="pv-music-banner flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
                 <MusicCover
                   src={featuredTrack?.cover ?? charts[0]?.cover}
                   alt={featuredTrack?.title ?? '今日精选'}
@@ -1342,12 +1409,15 @@ export function MusicPage() {
                 </div>
               </div>
 
+              )}
               <div className="flex flex-col rounded-[14px] border border-white/8 bg-[#171a22] p-4">
                 <div className="flex items-center justify-between px-1 pb-2.5 text-[13px] font-medium text-[#9b9fa8]">
                   <span>最近播放</span>
-                  <span className="font-mono text-[11px] tabular-nums text-[#6c707a]">
-                    {recent.length} 首
-                  </span>
+                  {isPreview ? (
+                    <button type="button" onClick={() => playQueue(recent, 0, '最近播放')}>
+                      <Play size={13} fill="currentColor" />播放全部
+                    </button>
+                  ) : <span className="font-mono text-[11px] tabular-nums text-[#6c707a]">{recent.length} 首</span>}
                 </div>
                 {recent.length === 0 ? (
                   <div className="flex flex-1 items-center justify-center py-8 text-xs text-[#6c707a]">
@@ -1361,7 +1431,8 @@ export function MusicPage() {
                         <button
                           key={t.id}
                           type="button"
-                          onClick={() => playQueue(recent, idx, '最近播放')}
+                          aria-current={isCur ? 'true' : undefined}
+                          onClick={() => isPreview && isCur ? togglePlay() : playQueue(recent, idx, '最近播放')}
                           className={`flex h-11 w-full items-center gap-2.5 rounded-lg px-2 text-left transition-colors ${
                             isCur ? 'bg-[#1f232e]' : 'hover:bg-white/5'
                           }`}
@@ -1397,8 +1468,8 @@ export function MusicPage() {
             </div>
 
             {/* 精选歌单预览 */}
-            <section>
-              <div className="mb-3.5 flex items-baseline justify-between">
+            <section hidden={isPreview && !discoverLoading && !discoverData?.items.length}>
+              <div className="pv-music-section-title mb-3.5 flex items-baseline justify-between">
                 <h2 className="text-base font-medium text-[#ededf0]">精选歌单</h2>
                 <button
                   type="button"
@@ -1420,7 +1491,7 @@ export function MusicPage() {
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-                  {(discoverData?.items ?? []).slice(0, 10).map(pl => {
+                  {(discoverData?.items ?? []).slice(0, isPreview ? 5 : 10).map(pl => {
                     const playText = formatPlayCount(pl.playCount);
                     return (
                       <button
@@ -1457,9 +1528,15 @@ export function MusicPage() {
             </section>
 
             {/* 榜单区 */}
-            <section>
-              <div className="mb-3.5 flex items-baseline justify-between">
+            <section hidden={isPreview && !homeLoading && !charts.length}>
+              <div className="pv-music-section-title mb-3.5 flex items-baseline justify-between">
                 <h2 className="text-base font-medium text-[#ededf0]">榜单</h2>
+                {isPreview && Boolean(chartDetail?.tracks.length) && (
+                  <button type="button" className="pv-play-chart"
+                    onClick={() => chartDetail && playQueue(chartDetail.tracks, 0, chartDetail.title)}>
+                    <Play size={13} fill="currentColor" />播放热榜
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setView('charts')}
@@ -1505,7 +1582,7 @@ export function MusicPage() {
 
             {/* 我的歌单与喜欢 */}
             <section>
-              <div className="mb-3.5 flex items-baseline justify-between">
+              <div className="pv-music-section-title mb-3.5 flex items-baseline justify-between">
                 <h2 className="text-base font-medium text-[#ededf0]">我的歌单</h2>
                 <button
                   type="button"
@@ -1562,7 +1639,7 @@ export function MusicPage() {
         {/* 视图 1.2：每日推荐 */}
         {view === 'daily' && (
           <div className="space-y-5">
-            <div className="flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
+            <div className="pv-music-banner flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
               <div className="relative h-28 w-28 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#13151c] sm:h-32 sm:w-32">
                 {dailyData?.tracks?.[0]?.cover ? (
                   <MusicCover
@@ -1587,13 +1664,13 @@ export function MusicPage() {
 
               <div className="min-w-0 flex-1">
                 <div className="font-mono text-xs text-[#d9a441]">
-                  DAILY MIX · {dailyData?.dateKey || ''}
+                  {!isPreview && 'DAILY MIX · '}{dailyData?.dateKey || ''}
                 </div>
                 <h1 className="mt-1 text-2xl font-medium tracking-[-0.02em] text-[#ededf0]">
                   每日推荐
                 </h1>
                 <p className="mt-1.5 text-[13px] text-[#9b9fa8]">
-                  {dailyData?.seedSummary || '正在根据你的红心收藏与最近常听曲目多路召回…'}
+                  {dailyData?.seedSummary || '正在根据收藏与最近播放挑选歌曲…'}
                 </p>
                 {dailyData?.seedTracks && dailyData.seedTracks.length > 0 && (
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -1602,7 +1679,7 @@ export function MusicPage() {
                         key={s.id}
                         className="rounded-md border border-white/8 bg-[#13151c] px-2 py-0.5 text-[11px] text-[#9b9fa8]"
                       >
-                        种子：{s.title} - {s.artist}
+                        {isPreview ? '常听 · ' : '种子：'}{s.title} - {s.artist}
                       </span>
                     ))}
                   </div>
@@ -1669,7 +1746,7 @@ export function MusicPage() {
             {dailyLoading ? (
               <div className="flex items-center justify-center gap-2 py-20 text-sm text-[#6c707a]">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <span>正在为你多路召回今日推荐曲目…</span>
+                <span>正在准备今日推荐…</span>
               </div>
             ) : dailyError ? (
               <div className="rounded-xl border border-white/8 bg-[#171a22] p-10 text-center text-sm text-[#e5484d]">
@@ -1820,7 +1897,7 @@ export function MusicPage() {
               </div>
             ) : discoverDetail ? (
               <>
-                <div className="flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
+                <div className="pv-music-banner flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
                   <MusicCover
                     src={discoverDetail.cover}
                     alt={discoverDetail.name}
@@ -2615,7 +2692,7 @@ export function MusicPage() {
               </div>
             ) : artistDetail ? (
               <>
-                <div className="flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
+                <div className="pv-music-banner flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
                   <MusicCover
                     src={artistDetail.avatar}
                     alt={artistDetail.name}
@@ -2773,7 +2850,7 @@ export function MusicPage() {
               </div>
             ) : albumDetail ? (
               <>
-                <div className="flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
+                <div className="pv-music-banner flex flex-col gap-5 rounded-[14px] border border-white/8 bg-[#171a22] p-5 sm:flex-row sm:items-center">
                   <MusicCover
                     src={albumDetail.cover}
                     alt={albumDetail.title}

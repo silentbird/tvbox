@@ -5,6 +5,7 @@ import { siteHealthService, type SearchTier } from './siteHealth.js';
 import { runSitePoolSearch } from './siteSearchRunner.js';
 import { spiderService } from './spider.js';
 import { store } from './store.js';
+import { profileId } from './accounts.js';
 
 export type ScanJobMode = 'full' | 'jar' | 'deep' | 'supplement';
 export type ScanJobState = 'starting' | 'searching' | 'done' | 'error' | 'cancelled';
@@ -102,7 +103,13 @@ function toSummary(job: ScanJobInternal): TmdbScanJobSummary {
 }
 
 class TmdbScanJobService {
-  private jobs = new Map<string, ScanJobInternal>();
+  private readonly jobsByUser = new Map<string, Map<string, ScanJobInternal>>();
+
+  private get jobs() {
+    const id = profileId() ?? 'admin';
+    if (!this.jobsByUser.has(id)) this.jobsByUser.set(id, new Map());
+    return this.jobsByUser.get(id)!;
+  }
 
   getActiveJobs(): TmdbScanJobSummary[] {
     const out: TmdbScanJobSummary[] = [];

@@ -1,3 +1,5 @@
+import type { QuarkPlayback } from '../../server/shared/quark';
+
 export type SiteRuntime =
   | 'catnode'
   | 'cms-json'
@@ -229,6 +231,7 @@ export interface MediaProbeInfo {
 
 export interface PlayResolveResponse {
   sessionId: string;
+  quark?: QuarkPlayback;
   proxyUrl: string;
   rawUrl: string;
   rawHeaders?: Record<string, string>;
@@ -250,6 +253,7 @@ export interface WatchHistoryItem {
   vodId: string;
   vodName: string;
   vodPic?: string;
+  vodBackdrop?: string;
   sourceIndex: number;
   episodeIndex: number;
   playFlag?: string;
@@ -435,6 +439,10 @@ export interface VodMetadata {
   backdropPath?: string;
   posterPath?: string;
   logoPath?: string;
+  trailerKey?: string | null;
+  country?: string;
+  backdropPaths?: string[];
+  similar?: TMDBSearchItem[];
   rating?: number;
   voteCount?: number;
   imdbId?: string;
@@ -652,6 +660,11 @@ export interface SitePrefs {
   disabledKeys: string[];
   pinnedKeys: string[];
   searchPolicy?: SiteSearchPolicy;
+}
+
+export interface SiteRanking {
+  score: number;
+  latencyMs: number | null;
 }
 
 export interface SiteHealthRecord {

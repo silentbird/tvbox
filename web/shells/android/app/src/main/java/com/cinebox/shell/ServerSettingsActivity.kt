@@ -46,6 +46,10 @@ class ServerSettingsActivity : AppCompatActivity() {
         bindButtons()
         updateProxyStatusBanner()
         renderEndpointsList()
+        if (DeviceUtils.isAndroidTv(this)) {
+            if (endpoints.isEmpty()) binding.btnAddEndpoint.requestFocus()
+            else binding.btnSaveConnect.requestFocus()
+        }
     }
 
     override fun onDestroy() {
@@ -216,6 +220,7 @@ class ServerSettingsActivity : AppCompatActivity() {
                     }
                 }
                 renderEndpointsList()
+                if (DeviceUtils.isAndroidTv(this)) binding.btnSaveConnect.requestFocus()
             }
             .setNegativeButton("取消", null)
             .show()

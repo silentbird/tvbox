@@ -51,4 +51,17 @@ test('历史接口为旧记录补齐混排期名，保留续播定位，并保�
   assert.equal((await read()).episodeTitle, undefined);
   await save({ episodeTitle: '手动对应的标题' });
   assert.equal((await read()).episodeTitle, '手动对应的标题');
+
+  // 续播横图和竖版海报分别保留，不能改变原来命中的集数、时间或手动期名。
+  const still = await save({ vodPic: 'poster.jpg', vodBackdrop: 'still.jpg', episodeTitle: '手动对应的标题' });
+  assert.equal(still.vodBackdrop, 'still.jpg');
+  assert.deepEqual(await read(), still);
+
+  const movieKey = Buffer.from('tmdb|movie:101|0|zh-CN').toString('base64url');
+  writeFileSync(join(dir, 'tmdb-cache', movieKey + '.json'), JSON.stringify({
+    metadata: { mediaType: 'movie', backdropPath: '/landscape.jpg' },
+  }));
+  const movie = await save({ tmdbType: 'movie', tmdbId: 101, vodPic: 'poster.jpg' });
+  assert.equal(movie.vodBackdrop, undefined);
+  assert.deepEqual(await read(), { ...movie, vodBackdrop: 'https://image.tmdb.org/t/p/w780/landscape.jpg' });
 });

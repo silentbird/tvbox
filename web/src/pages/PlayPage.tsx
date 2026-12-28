@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -12,6 +12,7 @@ import {
   ChevronUp,
   Copy,
   Download,
+  Ellipsis,
   ExternalLink,
   FastForward,
   Flame,
@@ -21,6 +22,8 @@ import {
   Loader2,
   MessageSquareText,
   Moon,
+  PanelRightClose,
+  PanelRightOpen,
   QrCode,
   RefreshCw,
   SkipBack,
@@ -31,7 +34,11 @@ import {
   Tv,
   X,
 } from 'lucide-react';
-import { api, preconnectOrigin, proxyImageUrl, tmdbImageUrl } from '../lib/api';
+import { isPreview } from '../lib/preview';
+import { accountFetch, currentAccount } from '../lib/accountSession';
+import { api, getPreparedPlay, preconnectOrigin, proxyImageUrl, tmdbImageUrl } from '../lib/api';
+import { cancelHoverIntent, playbackParams, scheduleHoverIntent, shouldSkipBackgroundIdlePrefetch, spiderDetailKey } from '../lib/routePrefetch';
+import { warmVodPlaylist } from '../lib/vodPlaylist';
 import {
   applyDirectPlayRule,
   canUseExtensionDirect,
@@ -42,6 +49,7 @@ import {
 } from '../lib/directPlayExtension';
 import {
   castToDlnaDevice,
+  compareShellVersions,
   dlnaStop,
   getAndroidShell,
   getDesktopShell,
@@ -72,7 +80,9 @@ import {
   isEpisodeSeasonMismatch,
   matchEpisodeRef,
   mixedVarietyRefs,
+  resolveHistoryPlayback,
   shouldNumberByOrder,
+  type EpisodeResume,
 } from '../lib/tmdbMatcher';
 import { computeTvSeasonSchedule, getEpisodeUpcomingMeta } from '../lib/tvSchedule';
 import {
@@ -80,15 +90,13 @@ import {
   compareRankedSources,
   evaluateSourceRank,
   findMgtvVideo,
+  isDirectMediaUrl,
+  pairedCmsStream,
   type RankedFlag,
   type SourceRankMeta,
 } from '../lib/sourceRanking';
-import {
-  getCachedRouteProbe,
-  makeRouteProbeKey,
-  markRouteProbeDead,
-  type HlsProbeResult,
-} from '../lib/clientHlsProbe';
+import { markRouteProbeDead } from '../lib/clientHlsProbe';
+import { RouteProbeButton } from '../components/RouteProbeButton';
 import { DanmakuModal } from '../components/DanmakuModal';
 import { SubtitleSearchModal } from '../components/SubtitleSearchModal';
 import { DlnaCastModal, DlnaRemoteBar } from '../components/DlnaCastModal';
@@ -108,6 +116,8 @@ import {
   type PlayerTelemetrySnapshot,
 } from '../components/UnifiedPlayerView';
 import { formatBufferSec, formatSpeedBps } from '../lib/playerTelemetry';
+import { useQuarkQuality } from '../lib/quarkQuality';
+import { tvEpisodes } from '../lib/tvRemote';
 import {
   formatBytesShort,
   parseFormatFromFileName,
@@ -126,9 +136,14 @@ import type {
   SubtitleTrack,
   TMDBMediaType,
   VodInfo,
+  WatchHistoryItem,
 } from '../lib/types';
 
 const EMPTY_SUBS: SubtitleTrack[] = [];
+
+function episodeKey(site: string, vod: string, flag?: string, url?: string) {
+  return flag && url ? JSON.stringify([site, vod, flag, url]) : '';
+}
 
 function inferFileExtHint(episodeName?: string, format?: string): string | undefined {
   const nameMatch = episodeName?.toLowerCase().match(/\.(mkv|mp4|m4v|webm|mov|ts|flv|avi|m3u8|mpd)\b/);
@@ -249,7 +264,12 @@ export function PlayPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const navState = location.state as { fromDetail?: boolean; preloadedInfo?: VodInfo } | null;
+  const navState = location.state as {
+    fromDetail?: boolean;
+    preloadedInfo?: VodInfo;
+    resume?: EpisodeResume;
+    resumeHistory?: WatchHistoryItem;
+  } | null;
   const fromDetail = Boolean(navState?.fromDetail);
   const {
     installed: extInstalled,
@@ -263,6 +283,7 @@ export function PlayPage() {
   extInstalledRef.current = extInstalled;
   const desktopShell = getDesktopShell();
   const androidShell = getAndroidShell();
+  const tvPicker = androidShell?.isTv && compareShellVersions(androidShell.version, '1.0.10') >= 0;
   const iosShell = getIosShell();
   const mobileShell = androidShell || iosShell;
   const separateMobileNative = hasSeparateMobileNativePlayer();
@@ -281,6 +302,8 @@ export function PlayPage() {
   );
   const autoLaunchedMobileEpRef = useRef<string>('');
   const pendingMobileNativeSwitchRef = useRef<boolean>(false);
+  const tvSource = useRef<VodInfo['sources'][number] | null>(null);
+  const [tvFallback, setTvFallback] = useState('');
   const [showDlnaModal, setShowDlnaModal] = useState(false);
   const [activeCastDevice, setActiveCastDevice] = useState<DlnaDevice | null>(null);
   const [activeCastProxyMode, setActiveCastProxyMode] = useState<'direct' | 'lan_proxy'>('direct');
@@ -297,18 +320,11 @@ export function PlayPage() {
   const decodedSiteKey = decodeURIComponent(siteKey);
   const decodedVodId = decodeURIComponent(vodId);
 
-  const rawSourceIdx = Math.max(0, Number.parseInt(searchParams.get('source') ?? '0', 10) || 0);
-  const rawEpIdx = Math.max(0, Number.parseInt(searchParams.get('ep') ?? '0', 10) || 0);
-  const urlFlag = searchParams.get('flag')?.trim() || '';
-
-  // TMDB 上下文：优先读取 URL 透传参数；若旧入口未携带则自动用片名补全匹配
-  const rawTmdbType = searchParams.get('tmdbType');
-  const urlTmdbType: TMDBMediaType | null =
-    rawTmdbType === 'movie' || rawTmdbType === 'tv' ? rawTmdbType : null;
-  const parsedTmdbId = Number.parseInt(searchParams.get('tmdbId') || '', 10);
-  const urlTmdbId = urlTmdbType && Number.isFinite(parsedTmdbId) ? parsedTmdbId : null;
-  const urlTmdbSeason =
-    urlTmdbType === 'tv' ? Math.max(1, Number.parseInt(searchParams.get('season') || '1', 10) || 1) : 1;
+  const {
+    sourceIndex: rawSourceIdx, episodeIndex: rawEpIdx, playFlag: urlFlag = '',
+    tmdbType: urlTmdbType, tmdbId: urlTmdbId, tmdbSeason: urlTmdbSeason = 1,
+    resume: fromHistory,
+  } = playbackParams(searchParams);
 
   const {
     data: detailData,
@@ -318,15 +334,7 @@ export function PlayPage() {
     refetch: refetchDetail,
     isFetching: detailFetching,
   } = useQuery({
-    queryKey: [
-      'spider',
-      'detail',
-      decodedSiteKey,
-      decodedVodId,
-      urlTmdbType ?? '',
-      urlTmdbId ?? '',
-      urlTmdbType === 'tv' ? urlTmdbSeason : '',
-    ],
+    queryKey: spiderDetailKey(decodedSiteKey, decodedVodId, urlTmdbType, urlTmdbId, urlTmdbSeason),
     queryFn: () =>
       api.spiderDetail(
         decodedSiteKey,
@@ -384,10 +392,27 @@ export function PlayPage() {
     staleTime: 10 * 60_000,
   });
 
+  const [ready, setReady] = useState<{ selection: string; key: string } | null>(null);
+  const readyKey = ready?.key;
+  const [loadAlternatives, setLoadAlternatives] = useState(false);
+
+  // 起播先取一个站点，出画后再同步实时详情和其他候选。慢源或失败时仍及时开放换站。
+  useEffect(() => {
+    if (readyKey || loadAlternatives) return;
+    const timer = window.setTimeout(() => setLoadAlternatives(true), 1500);
+    return () => window.clearTimeout(timer);
+  }, [readyKey, loadAlternatives]);
+  const canLoadAlternatives = Boolean(readyKey || loadAlternatives || detailIsError);
+  useEffect(() => {
+    if (canLoadAlternatives && detailData?.fromCache && !detailData.liveError) {
+      void refetchDetail({ cancelRefetch: false });
+    }
+  }, [canLoadAlternatives, detailData?.fromCache, detailData?.liveError, refetchDetail]);
+
   const { data: sourceCacheRes, isLoading: sourceCacheLoading } = useQuery({
     queryKey: ['tmdb', 'sources', 'cache', tmdbType, tmdbId],
     queryFn: () => api.getSourceCache(tmdbType!, tmdbId!),
-    enabled: Boolean(tmdbType && tmdbId),
+    enabled: canLoadAlternatives && Boolean(tmdbType && tmdbId),
     staleTime: 60_000,
   });
 
@@ -399,13 +424,8 @@ export function PlayPage() {
   });
 
   const { data: config } = useQuery({
-    queryKey: ['config'],
-    queryFn: api.getConfig,
-  });
-
-  const { data: siteHealthData } = useQuery({
-    queryKey: ['sites', 'health'],
-    queryFn: () => api.getSiteHealth(),
+    queryKey: ['config', 'summary'],
+    queryFn: api.getConfigSummary,
     staleTime: 60_000,
   });
 
@@ -415,35 +435,23 @@ export function PlayPage() {
   );
 
   const tmdbMeta = tmdbRes?.metadata ?? matchedMeta ?? null;
-  const [routeProbes, setRouteProbes] = useState<Map<string, HlsProbeResult>>(() => new Map());
-
-  const mergeRouteProbes = useCallback(
-    (items: Array<{ siteKey: string; flag: string; url: string; probe: HlsProbeResult }>) => {
-      if (items.length === 0) return;
-      setRouteProbes(prev => {
-        let changed = false;
-        const next = new Map(prev);
-        for (const item of items) {
-          const key = makeRouteProbeKey(item.siteKey, item.flag, item.url);
-          const cur = next.get(key);
-          if (!cur || cur.probedAt !== item.probe.probedAt) {
-            next.set(key, item.probe);
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-    },
-    [],
-  );
-
+  const [probeVersion, refreshProbes] = useReducer(value => value + 1, 0);
+  const [showSiteSwitcher, setShowSiteSwitcher] = useState(false);
+  const [portraitPanelTab, setPortraitPanelTab] = useState<'episodes' | 'sources' | 'tools'>('episodes');
+  const { data: siteHealthData } = useQuery({
+    queryKey: ['sites', 'health', 'ranking'],
+    queryFn: api.getSiteRankings,
+    enabled: showSiteSwitcher || portraitPanelTab === 'sources',
+    staleTime: 60_000,
+  });
+  const crossSiteCount = sourceCacheRes?.entry?.seasons?.[seasonKey]?.length ?? 0;
   const crossSiteSources: Array<StoredResolvedSource & { rank: SourceRankMeta }> = useMemo(() => {
+    if (!showSiteSwitcher && portraitPanelTab !== 'sources') return [];
     const raw = sourceCacheRes?.entry?.seasons?.[seasonKey] ?? [];
     if (raw.length === 0) return [];
     const ctx = buildRankContext(tmdbType === 'movie' ? 'movie' : 'tv', tmdbMeta, {
       pinnedKeys: pinnedKeysSet,
       healthRecords: siteHealthData?.records,
-      hlsProbes: routeProbes,
     });
     return raw
       .map(s => {
@@ -458,7 +466,7 @@ export function PlayPage() {
           'balanced',
         ),
       );
-  }, [sourceCacheRes?.entry, seasonKey, tmdbType, tmdbMeta, pinnedKeysSet, siteHealthData?.records, routeProbes]);
+  }, [sourceCacheRes?.entry, seasonKey, tmdbType, tmdbMeta, pinnedKeysSet, siteHealthData?.records, probeVersion, showSiteSwitcher, portraitPanelTab]);
 
   const [skipConfig, setSkipConfig] = useState<SkipConfig>({
     introSec: 0,
@@ -466,14 +474,14 @@ export function PlayPage() {
     autoNext: true,
   });
   const [showSkipModal, setShowSkipModal] = useState(false);
-  const [showSiteSwitcher, setShowSiteSwitcher] = useState(false);
   const [cinemaLightsOff, setCinemaLightsOff] = useState(false);
+  const [wideScreen, setWideScreen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(!isPreview);
   // 竖屏短剧影院模式（自动识别 videoHeight > videoWidth，同剧切集保持稳定不回弹）
   const portraitShowKey = `${decodedSiteKey}|${decodedVodId}`;
   const [detectedPortraitKey, setDetectedPortraitKey] = useState('');
   const [portraitOverride, setPortraitOverride] = useState<'auto' | 'portrait' | 'standard'>('auto');
   const [portraitPanelOpen, setPortraitPanelOpen] = useState(true);
-  const [portraitPanelTab, setPortraitPanelTab] = useState<'episodes' | 'sources' | 'tools'>('episodes');
   const [portraitAmbient, setPortraitAmbient] = useState(false);
   const [showPortraitEpSheet, setShowPortraitEpSheet] = useState(false);
   const [mobileSheetTab, setMobileSheetTab] = useState<'episodes' | 'tools'>('episodes');
@@ -502,7 +510,7 @@ export function PlayPage() {
     [skipKey, queryClient],
   );
 
-  const { data: serverDanmakuSettings } = useQuery({
+  const { data: serverDanmakuSettings, isPending: danmakuSettingsPending } = useQuery({
     queryKey: ['danmaku', 'settings'],
     queryFn: api.getDanmakuSettings,
     staleTime: 60_000,
@@ -551,8 +559,7 @@ export function PlayPage() {
     null,
   );
   const [selectedParseName, setSelectedParseName] = useState<string>('');
-  const danmakuEnabledRef = useRef<boolean>(true);
-  danmakuEnabledRef.current = danmakuSettings.enabled;
+  const autoDanmakuRef = useRef<AbortController | null>(null);
   const danmakuReqSeqRef = useRef(0);
 
   useEffect(() => {
@@ -596,11 +603,13 @@ export function PlayPage() {
 
   const preloadedInfo =
     navState?.preloadedInfo &&
+    navState.preloadedInfo.siteKey === decodedSiteKey &&
     navState.preloadedInfo.vod_id === decodedVodId &&
     navState.preloadedInfo.sources.length > 0
       ? navState.preloadedInfo
       : undefined;
 
+  const detailResume = preloadedInfo && navState?.resume?.playFlag === urlFlag ? navState.resume : undefined;
   const fallbackCachedInfo =
     cachedSourceMatch?.vodInfo && cachedSourceMatch.vodInfo.sources.length > 0
       ? cachedSourceMatch.vodInfo
@@ -612,15 +621,34 @@ export function PlayPage() {
       (detailIsError || (liveInfo && liveInfo.sources.length === 0)),
   );
   // 优先立即使用从详情页透传的 preloadedInfo（或本地缓存），零等待直接起播，后台静默同步最新详情与历史
-  const info = usingClientCacheFallback
+  const availableInfo = usingClientCacheFallback
     ? fallbackCachedInfo
     : liveInfo && liveInfo.sources.length > 0
       ? liveInfo
       : preloadedInfo ?? liveInfo ?? fallbackCachedInfo;
-  const usingCachedDetail = Boolean(detailData?.fromCache || usingClientCacheFallback);
+  // 若后台更新移除了刚点选的分集，保留详情页已确认的线路，不拿新列表中的同位置条目替代。
+  const info = useMemo(() => {
+    if (!detailResume || !preloadedInfo || availableInfo === preloadedInfo) return availableInfo;
+    const source = availableInfo?.sources.find(s => s.flag === detailResume.playFlag);
+    return source?.episodes.some(ep => ep.name === detailResume.episodeName && ep.url)
+      ? availableInfo : preloadedInfo;
+  }, [availableInfo, preloadedInfo, detailResume]);
+  const usingCachedDetail = Boolean(detailData?.fromCache || usingClientCacheFallback || info !== availableInfo);
   const cachedDetailErrorMsg =
     detailData?.liveError ||
     (detailError instanceof Error && detailError.message ? detailError.message : '');
+
+  // 保留点选时的分集身份。新标签页没有路由 state，可从站点详情恢复记录。
+  const historyItem = fromHistory ? navState?.resumeHistory ?? detailData?.history : null;
+  const requestedResume = useMemo(() => {
+    if (!fromHistory) return detailResume;
+    if (!historyItem || !info) return null;
+    if (historyItem.tmdbType && urlTmdbType && historyItem.tmdbType !== urlTmdbType) return null;
+    if (historyItem.tmdbId && urlTmdbId && historyItem.tmdbId !== urlTmdbId) return null;
+    if (historyItem.tmdbSeason && urlTmdbType === 'tv' && historyItem.tmdbSeason !== urlTmdbSeason) return null;
+    return resolveHistoryPlayback(historyItem, info, tmdbMeta, tmdbLoading);
+  }, [fromHistory, detailResume, historyItem, info, urlTmdbId, urlTmdbType, urlTmdbSeason, tmdbMeta, tmdbLoading]);
+  const checkingHistory = fromHistory && !requestedResume && (tmdbLoading || detailFetching);
 
   // 线路/分集下标容错：防止缓存线路数与实时详情不一致导致 source/ep 越界卡死在空播放器
   const { sourceIdx, epIdx } = useMemo(() => {
@@ -628,10 +656,16 @@ export function PlayPage() {
     if (!sources || sources.length === 0) {
       return { sourceIdx: rawSourceIdx, epIdx: rawEpIdx };
     }
+    if (fromHistory) {
+      if (requestedResume) return { sourceIdx: requestedResume.sourceIndex, epIdx: requestedResume.episodeIndex };
+      // 未确认目标时只展示选集，不自动播放原序号或第一条视频。
+      const idx = urlFlag ? sources.findIndex(s => s.flag === urlFlag) : rawSourceIdx;
+      return { sourceIdx: sources[idx] ? idx : 0, epIdx: -1 };
+    }
 
     const cachedSource = cachedSourceMatch?.vodInfo.sources[rawSourceIdx];
     const intendedFlag = urlFlag || cachedSource?.flag || '';
-    const intendedEpName = cachedSource?.episodes[rawEpIdx]?.name || '';
+    const intendedEpName = requestedResume?.episodeName || cachedSource?.episodes[rawEpIdx]?.name || '';
 
     let nextSourceIdx = rawSourceIdx;
     const directSource = sources[rawSourceIdx];
@@ -660,7 +694,7 @@ export function PlayPage() {
     let nextEpIdx = rawEpIdx;
     const routeChanged = nextSourceIdx !== rawSourceIdx;
 
-    if (routeChanged && intendedEpName) {
+    if ((routeChanged || requestedResume) && intendedEpName && targetEpisodes[rawEpIdx]?.name !== intendedEpName) {
       const exactIdx = targetEpisodes.findIndex(e => e.name === intendedEpName);
       if (exactIdx >= 0) {
         nextEpIdx = exactIdx;
@@ -701,32 +735,39 @@ export function PlayPage() {
     rawSourceIdx,
     rawEpIdx,
     urlFlag,
+    fromHistory,
+    requestedResume,
     cachedSourceMatch,
     tmdbMeta,
   ]);
 
   useEffect(() => {
-    if (!info || info.sources.length === 0) return;
-    if (sourceIdx === rawSourceIdx && epIdx === rawEpIdx) return;
+    if (!info || info.sources.length === 0 || epIdx < 0) return;
+    const resolvedFlag = info.sources[sourceIdx]?.flag;
+    if (sourceIdx === rawSourceIdx && epIdx === rawEpIdx && (!fromHistory || urlFlag === resolvedFlag)) return;
     const next = new URLSearchParams(searchParams);
     next.set('source', String(sourceIdx));
     next.set('ep', String(epIdx));
-    const resolvedFlag = info.sources[sourceIdx]?.flag;
     if (resolvedFlag) next.set('flag', resolvedFlag);
     else next.delete('flag');
     setSearchParams(next, { replace: true, state: location.state });
-  }, [info, sourceIdx, epIdx, rawSourceIdx, rawEpIdx, searchParams, setSearchParams, location.state]);
+  }, [info, sourceIdx, epIdx, rawSourceIdx, rawEpIdx, fromHistory, urlFlag, searchParams, setSearchParams, location.state]);
 
-  const currentSite = config?.sites.find(s => s.key === decodedSiteKey);
-  const siteName = currentSite?.name || decodedSiteKey;
+  const currentSite = detailData?.site;
+  const siteName = currentSite?.name || cachedSourceMatch?.siteName || decodedSiteKey;
   const isAndroidJarSite = currentSite?.runtime === 'android-jar';
   const currentSource = info?.sources[sourceIdx];
   const currentEpisode = currentSource?.episodes[epIdx];
   const currentSourceFlag = currentSource?.flag ?? '';
   const currentEpisodeUrl = currentEpisode?.url ?? '';
   const currentEpisodeName = currentEpisode?.name ?? '';
+  const pairedUrl = useMemo(() => info && pairedCmsStream(info.sources, sourceIdx, epIdx),
+    [info, sourceIdx, epIdx]);
+  const directUrl = !selectedParseName && currentSite?.direct
+    ? pairedUrl ?? (isDirectMediaUrl(currentEpisodeUrl) ? currentEpisodeUrl : undefined)
+    : undefined;
 
-  const [resolved, setResolved] = useState<PlayResolveResponse | null>(null);
+  const [baseResolved, setResolved] = useState<PlayResolveResponse | null>(null);
   const [resolvedEpKey, setResolvedEpKey] = useState<string>('');
   const [mediaInfo, setMediaInfo] = useState<PlayerMediaInfo | null>(null);
   const [headerFormat, setHeaderFormat] = useState<ClientMediaFormatInfo | null>(null);
@@ -735,6 +776,14 @@ export function PlayPage() {
   const [resolving, setResolving] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [resolveRetryKey, setResolveRetryKey] = useState(0);
+  // 站点后台刷新可能只更换临时签名。已起播的同一集继续使用当前连接，重试或换集时取新地址。
+  const selection = JSON.stringify([
+    decodedSiteKey, decodedVodId, currentSourceFlag, epIdx, currentEpisodeName, selectedParseName, resolveRetryKey,
+  ]);
+  const currentEpKey = ready?.selection === selection
+    ? ready.key
+    : episodeKey(decodedSiteKey, decodedVodId, currentSourceFlag, currentEpisodeUrl);
+  const tvNative = androidShell?.isTv && mobileAutoNative && tvFallback !== currentEpKey;
   const forceRefreshNextRef = useRef(false);
   const triggerResolveRetry = useCallback(() => {
     forceRefreshNextRef.current = true;
@@ -755,12 +804,16 @@ export function PlayPage() {
     [currentSourceFlag, currentEpisodeUrl, info?.vod_id, decodedSiteKey, siteName, resolveError],
   );
 
-  const [activeUrl, setActiveUrl] = useState<string>('');
+  const [baseUrl, setActiveUrl] = useState<string>('');
   const [playerNotice, setPlayerNotice] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const currentProgressRef = useRef<number>(0);
+  const playerWrapRef = useRef<HTMLDivElement>(null);
+  const switchResumeRef = useRef<{ key: string; time: number } | null>(null);
+  const playbackPosition = useCallback(() =>
+    playerWrapRef.current?.querySelector('video')?.currentTime || currentProgressRef.current, []);
   const knownDurationRef = useRef<number>(0);
   const triedExtCorsRef = useRef(false);
   const playedSuccessfullyRef = useRef(false);
@@ -812,41 +865,58 @@ export function PlayPage() {
   useEffect(() => {
     if (typeof window !== 'undefined' && window.innerWidth < 1024) return;
     const rafId = requestAnimationFrame(() => {
-      activeEpisodeBtnRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      activeEpisodeBtnRef.current?.scrollIntoView({
+        block: 'nearest',
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+      });
     });
     return () => cancelAnimationFrame(rafId);
-  }, [epIdx, sourceIdx, decodedSiteKey, decodedVodId, currentSource?.episodes.length]);
+  }, [epIdx, sourceIdx, decodedSiteKey, decodedVodId, currentSource?.episodes.length, wideScreen]);
 
-  const initialTime = useMemo(() => {
-    const h = detailData?.history;
-    const sameRoute = Boolean(
-      h && (h.sourceIndex === sourceIdx || (h.playFlag && h.playFlag === currentSourceFlag)),
+  // 播放可能比实时详情更早就绪，优先使用详情页 / 观看历史已拿到的同站同集进度。
+  const episodeHistory = useMemo(() => {
+    const cached = queryClient.getQueryData<{ items: WatchHistoryItem[] }>(['history'])?.items.find(
+      h => h.siteKey === decodedSiteKey && h.vodId === decodedVodId,
     );
-    const sameEp = Boolean(
-      h && (h.episodeIndex === epIdx || (h.episodeName && h.episodeName === currentEpisodeName)),
-    );
-    if (h && sameRoute && sameEp && h.progress > 5) {
-      // 已看完的剧集再次点开时从头播放，而不是跳到片尾结束处
-      if (h.duration > 0 && h.progress >= h.duration * 0.95) {
-        return 0;
-      }
-      return h.progress;
-    }
-    return 0;
-  }, [detailData?.history, sourceIdx, epIdx, currentSourceFlag, currentEpisodeName]);
+    const detail = detailData?.history ?? queryClient.getQueryData<{ history: WatchHistoryItem | null }>(
+      ['spider', 'detail', decodedSiteKey, decodedVodId],
+    )?.history;
+    const h = cached && (!detail || cached.updatedAt > detail.updatedAt) ? cached : detail;
+    const resume = requestedResume?.playFlag === currentSourceFlag && requestedResume.episodeName === currentEpisodeName
+      ? requestedResume : undefined;
+    if (!h || (h.tmdbSeason && tmdbType === 'tv' && h.tmdbSeason !== tmdbSeason)) return resume;
+    if (h.playFlag ? h.playFlag !== currentSourceFlag : h.sourceIndex !== sourceIdx) return resume;
+    if (h.episodeName ? h.episodeName !== currentEpisodeName : h.episodeIndex !== epIdx) return resume;
+    return resume && resume.updatedAt > h.updatedAt ? resume : h;
+  }, [queryClient, detailData?.history, decodedSiteKey, decodedVodId, sourceIdx, epIdx,
+    currentSourceFlag, currentEpisodeName, tmdbType, tmdbSeason, requestedResume]);
+
+  const initialTime = episodeHistory && episodeHistory.progress > 5 &&
+    !(episodeHistory.duration > 0 && episodeHistory.progress >= episodeHistory.duration * 0.95)
+      ? episodeHistory.progress : 0;
+
+  const quarkSource = !inNativeShell && baseUrl && resolvedEpKey === currentEpKey && !selectedParseName
+    ? baseResolved?.quark : undefined;
+  const quality = useQuarkQuality({
+    source: quarkSource, player: playerWrapRef, position: currentProgressRef, duration: knownDurationRef,
+    casting: Boolean(activeCastDevice), onNotice: setPlayerNotice,
+  });
+  const variant = quality.stream;
+  const activeUrl = variant?.url ?? baseUrl;
+  const resolved = useMemo<PlayResolveResponse | null>(() => {
+    if (!baseResolved || !variant) return baseResolved;
+    return {
+      ...baseResolved, rawUrl: variant.url, format: variant.format,
+      streamType: variant.format.includes('mpegurl') ? 'hls' : 'auto',
+    };
+  }, [baseResolved, variant]);
+  const quarkCloud = Boolean(variant || (quarkSource && !quarkSource.original));
 
   useEffect(() => {
-    const h = detailData?.history;
-    const sameRoute = Boolean(
-      h && (h.sourceIndex === sourceIdx || (h.playFlag && h.playFlag === currentSourceFlag)),
-    );
-    const sameEp = Boolean(
-      h && (h.episodeIndex === epIdx || (h.episodeName && h.episodeName === currentEpisodeName)),
-    );
-    if (h && sameRoute && sameEp && h.duration > 0) {
-      knownDurationRef.current = Math.max(knownDurationRef.current, h.duration);
+    if (episodeHistory?.duration) {
+      knownDurationRef.current = Math.max(knownDurationRef.current, episodeHistory.duration);
     }
-  }, [detailData?.history, sourceIdx, epIdx, currentSourceFlag, currentEpisodeName]);
+  }, [episodeHistory]);
 
   // 解析当前剧集的直链地址（纯前端直连播放，严禁服务端拉流代理、转码与探测）
   useEffect(() => {
@@ -862,10 +932,17 @@ export function PlayPage() {
       setHeaderFormat(null);
       return;
     }
+    if (directUrl && activeUrl === directUrl && readyKey && !fatalError && !forceRefreshNextRef.current) {
+      setReady({ selection, key: currentEpKey });
+      setResolvedEpKey(currentEpKey);
+      return;
+    }
     let cancelled = false;
 
     const run = async () => {
       setResolving(true);
+      setReady(null);
+      setResolved(null);
       setResolveError(null);
       setPlayerNotice(null);
       setFatalError(null);
@@ -880,8 +957,14 @@ export function PlayPage() {
       setActiveEngine(embedded ? (embedded.platform === 'ios' ? 'ios-native' : 'mpv') : 'native');
       triedExtCorsRef.current = false;
       playedSuccessfullyRef.current = false;
-      currentProgressRef.current = 0;
-      knownDurationRef.current = 0;
+      const resume = switchResumeRef.current;
+      switchResumeRef.current = null;
+      currentProgressRef.current = resolvedEpKey === currentEpKey
+        ? playbackPosition()
+        : resume?.key === currentEpKey ? resume.time : 0;
+      knownDurationRef.current = episodeHistory?.duration || 0;
+      danmakuReqSeqRef.current += 1;
+      setDanmakuLoading(false);
       setDanmakuItems([]);
       setDanmakuSourceLabel(null);
       setDanmakuCandidates([]);
@@ -893,47 +976,63 @@ export function PlayPage() {
       outroTriggeredRef.current = false;
       setActiveUrl('');
 
-      const epKey = `${currentSourceFlag}|${currentEpisodeUrl}`;
-
       try {
         const shouldForceRefresh = forceRefreshNextRef.current;
         forceRefreshNextRef.current = false;
+        const prepared = !shouldForceRefresh && getPreparedPlay(
+          decodedSiteKey, currentSourceFlag, currentEpisodeUrl, selectedParseName,
+        );
         let res: PlayResolveResponse;
-        try {
-          res = await api.resolvePlay(
-            decodedSiteKey,
-            currentSourceFlag,
-            currentEpisodeUrl,
-            false,
-            selectedParseName || undefined,
-            shouldForceRefresh,
-          );
-        } catch (firstErr) {
-          const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
-          const isTransient =
-            msg.includes('fetch failed') ||
-            msg.includes('failed to fetch') ||
-            msg.includes('load failed') ||
-            msg.includes('networkerror') ||
-            msg.includes('桥接连接中断') ||
-            msg.includes('502') ||
-            msg.includes('504');
-          if (!isTransient || cancelled) throw firstErr;
-          await new Promise(r => setTimeout(r, 900));
-          if (cancelled) return;
-          res = await api.resolvePlay(
-            decodedSiteKey,
-            currentSourceFlag,
-            currentEpisodeUrl,
-            false,
-            selectedParseName || undefined,
-            true,
-          );
+        if (!shouldForceRefresh && directUrl) {
+          // 服务端已确认该 CMS 将媒体地址原样返回。保留下方直连、扩展和原生壳的检查。
+          res = {
+            rawUrl: directUrl, proxyUrl: '', sessionId: '', parse: 0,
+            availableParses: currentSite?.availableParses, subs: EMPTY_SUBS, probe: null,
+          };
+        } else if (prepared) {
+          res = prepared;
+        } else {
+          try {
+            res = await api.resolvePlay(
+              decodedSiteKey,
+              currentSourceFlag,
+              currentEpisodeUrl,
+              false,
+              selectedParseName || undefined,
+              shouldForceRefresh,
+            );
+          } catch (firstErr) {
+            const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+            const isTransient =
+              msg.includes('fetch failed') ||
+              msg.includes('failed to fetch') ||
+              msg.includes('load failed') ||
+              msg.includes('networkerror') ||
+              msg.includes('桥接连接中断') ||
+              msg.includes('502') ||
+              msg.includes('504');
+            if (!isTransient || cancelled) throw firstErr;
+            await new Promise(r => setTimeout(r, 900));
+            if (cancelled) return;
+            res = await api.resolvePlay(
+              decodedSiteKey,
+              currentSourceFlag,
+              currentEpisodeUrl,
+              false,
+              selectedParseName || undefined,
+              true,
+            );
+          }
         }
         if (cancelled) return;
+        // 从详情页透传的快照可先于站点信息到达，仅对服务端原样返回的分享页使用配对结果。
+        if (pairedUrl && !selectedParseName && res.parse === 0 && !res.rawHeaders &&
+            res.rawUrl === currentEpisodeUrl && currentSite?.direct !== false) {
+          res = { ...res, rawUrl: pairedUrl, streamType: 'hls' };
+        }
         preconnectOrigin(res.rawUrl);
         setResolved(res);
-        setResolvedEpKey(epKey);
+        setResolvedEpKey(currentEpKey);
 
         // Windows 桌面端（Tauri + libmpv）：直连所有非本机流，由 libmpv 原生注入请求头（0 插件 / 0 VPS 流量）
         if (desktopShell) {
@@ -1049,15 +1148,14 @@ export function PlayPage() {
       cancelled = true;
     };
   }, [
-    decodedSiteKey,
-    currentSourceFlag,
-    currentEpisodeUrl,
+    currentEpKey,
     selectedParseName,
     resolveRetryKey,
   ]);
 
   const handleFatalError = useCallback(
     (msg: string) => {
+      if (quality.recover()) return;
       if (
         mobileShell &&
         !triedExtCorsRef.current &&
@@ -1101,23 +1199,20 @@ export function PlayPage() {
 
       // 将起播即致命报错的线路标记为失效（如 avformat can't open input / 404），同步反映到外层线路列表
       if (decodedSiteKey && currentSourceFlag && currentEpisodeUrl) {
-        const deadProbe = markRouteProbeDead(decodedSiteKey, currentSourceFlag, currentEpisodeUrl, msg);
-        mergeRouteProbes([
-          { siteKey: decodedSiteKey, flag: currentSourceFlag, url: currentEpisodeUrl, probe: deadProbe },
-        ]);
+        markRouteProbeDead(decodedSiteKey, currentSourceFlag, currentEpisodeUrl, msg);
+        refreshProbes();
       }
 
-      // 首帧尚未出画且同站还有未试过的非失效线路时，自动无缝切换至最佳可用线路
+      // 起播失败只自动切到同一集，不能用备用线路的第一集覆盖原观看记录。
       if (!playedSuccessfullyRef.current && goToEpisodeRef.current) {
         autoTriedRoutesRef.current.add(sourceIdx);
-        const candidates = routeItemsRef.current.filter(
+        const nextRoute = routeItemsRef.current.find(
           r =>
             r.sourceIdx !== sourceIdx &&
+            r.hasCurrentEpisode &&
             !r.isDead &&
             !autoTriedRoutesRef.current.has(r.sourceIdx),
         );
-        const preferred = candidates.filter(r => r.hasCurrentEpisode);
-        const nextRoute = (preferred[0] ?? candidates[0]) ?? null;
         if (nextRoute) {
           setPlayerNotice(`线路「${currentSourceFlag}」无法播放，已自动切换至「${nextRoute.flag}」`);
           goToEpisodeRef.current(nextRoute.sourceIdx, nextRoute.targetEpIdx);
@@ -1140,7 +1235,8 @@ export function PlayPage() {
       currentSourceFlag,
       currentEpisodeUrl,
       sourceIdx,
-      mergeRouteProbes,
+      refreshProbes,
+      quality.recover,
     ],
   );
 
@@ -1255,14 +1351,16 @@ export function PlayPage() {
 
   const historyEpisode = useMemo(() => {
     if (!info || !currentSourceFlag || !currentEpisodeName) return null;
+    const imageBase = (tmdbMeta?.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '');
+    const still = currentCanonical?.tmdbEp.stillPath;
     return {
       siteKey: decodedSiteKey,
       siteName,
       vodId: info.vod_id,
       vodName: tmdbMeta?.title || info.vod_name,
-      vodPic: tmdbMeta?.posterPath
-        ? `${(tmdbMeta.imageBase || 'https://image.tmdb.org').replace(/\/+$/, '')}/t/p/w342${tmdbMeta.posterPath}`
-        : info.vod_pic,
+      vodPic: tmdbMeta?.posterPath ? `${imageBase}/t/p/w342${tmdbMeta.posterPath}` : info.vod_pic,
+      vodBackdrop: still ? `${imageBase}/t/p/w300${still}`
+        : tmdbMeta?.backdropPath ? `${imageBase}/t/p/w780${tmdbMeta.backdropPath}` : info.vod_pic_slide,
       sourceIndex: sourceIdx,
       episodeIndex: epIdx,
       playFlag: currentSourceFlag,
@@ -1283,6 +1381,7 @@ export function PlayPage() {
     currentSourceFlag,
     currentEpisodeName,
     currentCanonical?.title,
+    currentCanonical?.tmdbEp.stillPath,
   ]);
 
   useEffect(() => {
@@ -1293,10 +1392,10 @@ export function PlayPage() {
           progress: currentProgressRef.current,
           duration: knownDurationRef.current,
         };
-        navigator.sendBeacon?.(
-          '/api/history',
-          new Blob([JSON.stringify(payload)], { type: 'application/json' }),
-        );
+        void accountFetch('/api/history', {
+          method: 'POST', keepalive: true, credentials: 'include',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+        }).catch(() => {});
       }
     };
     window.addEventListener('pagehide', flushOnLeave);
@@ -1346,6 +1445,7 @@ export function PlayPage() {
   }, [tmdbGrouping, activePlayableIdx, epIdx]);
 
   const nextTargetIdx = useMemo(() => {
+    if (epIdx < 0) return null;
     if (tmdbGrouping.isTmdbCanonical && activePlayableIdx >= 0) {
       return activePlayableIdx + 1 < tmdbGrouping.playableItems.length
         ? (tmdbGrouping.playableItems[activePlayableIdx + 1]?.primary?.idx ?? null)
@@ -1363,43 +1463,6 @@ export function PlayPage() {
 
   const hasNext = nextTargetIdx !== null;
 
-  // 当前集进入稳定播放后静默预热下一集（网盘提前转存取直链 + CDN TLS 预连接，切集实现秒播）
-  const nextEpisodeUrl =
-    nextTargetIdx !== null ? (currentSource?.episodes[nextTargetIdx]?.url ?? '') : '';
-  useEffect(() => {
-    if (
-      !activeUrl ||
-      resolving ||
-      fatalError ||
-      resolveError ||
-      !decodedSiteKey ||
-      !currentSourceFlag ||
-      !nextEpisodeUrl ||
-      nextEpisodeUrl === currentEpisodeUrl
-    ) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      void api.prefetchPlay(
-        decodedSiteKey,
-        currentSourceFlag,
-        nextEpisodeUrl,
-        selectedParseName || undefined,
-      );
-    }, 3_000);
-    return () => window.clearTimeout(timer);
-  }, [
-    activeUrl,
-    resolving,
-    fatalError,
-    resolveError,
-    decodedSiteKey,
-    currentSourceFlag,
-    nextEpisodeUrl,
-    currentEpisodeUrl,
-    selectedParseName,
-  ]);
-
   // 当前集若包含多个视频候选，默认展开其内联视频源抽屉
   const currentCanonicalRef = currentCanonical?.ref ?? null;
   const currentCanonicalCandidateCount = currentCanonical?.candidates.length ?? 0;
@@ -1411,182 +1474,15 @@ export function PlayPage() {
     }
   }, [currentCanonicalRef, currentCanonicalCandidateCount, sourceIdx]);
 
-  // 当前站点的线路综合评测（供线路下拉框展示 256KB 实测清晰度 / 失效状态，并优先排好线路）
+  // 当前站点的线路综合评测（供线路下拉框展示本机实测清晰度 / 失效状态，并优先排好线路）
   const currentSiteRank = useMemo(() => {
     if (!info) return null;
     const ctx = buildRankContext(tmdbType === 'movie' ? 'movie' : 'tv', tmdbMeta, {
       pinnedKeys: pinnedKeysSet,
       healthRecords: siteHealthData?.records,
-      hlsProbes: routeProbes,
     });
     return evaluateSourceRank(decodedSiteKey, siteName, info, ctx, 'balanced');
-  }, [info, tmdbType, tmdbMeta, pinnedKeysSet, siteHealthData?.records, routeProbes, decodedSiteKey, siteName]);
-
-  // 自动对当前站点的全部非网盘线路执行 256KB 探测（命中详情页缓存时 0ms 瞬出）
-  useEffect(() => {
-    if (!info || !currentSiteRank || !decodedSiteKey) return;
-    const routes = currentSiteRank.rankedFlags
-      .filter(rf => !rf.pan)
-      .map(rf => ({
-        flag: rf.source.flag,
-        url: rf.source.episodes[0]?.url?.trim() ?? '',
-      }))
-      .filter(r => r.url.length > 0)
-      .slice(0, 10);
-    if (routes.length === 0) return;
-
-    const immediate: Array<{ siteKey: string; flag: string; url: string; probe: HlsProbeResult }> = [];
-    const pending: Array<{ flag: string; url: string }> = [];
-    for (const r of routes) {
-      const hit = getCachedRouteProbe(decodedSiteKey, r.flag, r.url);
-      if (hit) immediate.push({ siteKey: decodedSiteKey, flag: r.flag, url: r.url, probe: hit });
-      else pending.push(r);
-    }
-    if (immediate.length > 0) mergeRouteProbes(immediate);
-    if (pending.length === 0) return;
-
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      void api
-        .probeSpiderRoutes([{ siteKey: decodedSiteKey, siteName, routes: pending }])
-        .then(res => {
-          if (!cancelled) mergeRouteProbes(res.results ?? []);
-        })
-        .catch(() => {
-          // ignore
-        });
-    }, 300);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [info, currentSiteRank, decodedSiteKey, siteName, mergeRouteProbes]);
-
-  // “换站”弹窗中全部非网盘候选站的稳定队列（分批顺序每批 2 站，测完一批继续测下一批直到全部测完）
-  const siteSwitcherProbeTargets = useMemo(() => {
-    if (!showSiteSwitcher || crossSiteSources.length === 0) return [];
-    const out: Array<{
-      siteKey: string;
-      siteName: string;
-      routes: Array<{ flag: string; url: string }>;
-      priority: number;
-    }> = [];
-    const seen = new Set<string>();
-    for (const src of crossSiteSources) {
-      if (src.rank.isNonVideo || seen.has(src.siteKey)) continue;
-      const panIdxSet = new Set<number>();
-      let hasCompleteNonPan = false;
-      for (const rf of src.rank.rankedFlags) {
-        if (rf.pan) panIdxSet.add(rf.flagIdx);
-        else if (rf.completeness.isComplete) hasCompleteNonPan = true;
-      }
-      const routes: Array<{ flag: string; url: string }> = [];
-      src.vodInfo.sources.forEach((s, idx) => {
-        if (panIdxSet.has(idx)) return;
-        const url = s.episodes[0]?.url?.trim() ?? '';
-        if (!url) return;
-        routes.push({ flag: s.flag, url });
-      });
-      const sliced = routes.slice(0, 8);
-      if (sliced.length === 0) continue;
-      seen.add(src.siteKey);
-      const pri =
-        (src.siteKey === decodedSiteKey ? 10_000 : 0) +
-        (src.confidence === 'sure' ? 1_000 : 0) +
-        (src.rank.isPinned ? 200 : 0) +
-        (hasCompleteNonPan ? 100 : 0) +
-        src.rank.healthScore;
-      out.push({ siteKey: src.siteKey, siteName: src.siteName, routes: sliced, priority: pri });
-    }
-    out.sort((a, b) => b.priority - a.priority || a.siteKey.localeCompare(b.siteKey));
-    return out;
-  }, [showSiteSwitcher, crossSiteSources, decodedSiteKey]);
-
-  const siteSwitcherProbeKey = useMemo(
-    () =>
-      siteSwitcherProbeTargets
-        .map(
-          t =>
-            `${t.siteKey}\u0001${t.siteName}\u0001${t.routes.map(r => `${r.flag}\u0002${r.url}`).join('\u0003')}`,
-        )
-        .join('\n'),
-    [siteSwitcherProbeTargets],
-  );
-
-  const siteSwitcherProbeProgress = useMemo(() => {
-    const total = siteSwitcherProbeTargets.length;
-    if (total === 0) return { done: 0, total: 0 };
-    let done = 0;
-    for (const t of siteSwitcherProbeTargets) {
-      const allCached = t.routes.every(r => {
-        const key = makeRouteProbeKey(t.siteKey, r.flag, r.url);
-        return routeProbes.has(key) || getCachedRouteProbe(t.siteKey, r.flag, r.url) !== null;
-      });
-      if (allCached) done += 1;
-    }
-    return { done, total };
-  }, [siteSwitcherProbeTargets, routeProbes]);
-
-  useEffect(() => {
-    if (!showSiteSwitcher || !siteSwitcherProbeKey) return;
-    const parsedTargets = siteSwitcherProbeKey
-      .split('\n')
-      .filter(Boolean)
-      .map(line => {
-        const [siteKey, siteName, rawRoutes = ''] = line.split('\u0001');
-        const routes = rawRoutes
-          .split('\u0003')
-          .filter(Boolean)
-          .map(pair => {
-            const [flag, url] = pair.split('\u0002');
-            return { flag: flag ?? '', url: url ?? '' };
-          })
-          .filter(r => r.url.length > 0);
-        return { siteKey, siteName, routes };
-      })
-      .filter(t => t.routes.length > 0);
-    if (parsedTargets.length === 0) return;
-
-    const immediate: Array<{ siteKey: string; flag: string; url: string; probe: HlsProbeResult }> = [];
-    const pendingTargets: Array<{
-      siteKey: string;
-      siteName: string;
-      routes: Array<{ flag: string; url: string }>;
-    }> = [];
-    for (const target of parsedTargets) {
-      const uncached: Array<{ flag: string; url: string }> = [];
-      for (const r of target.routes) {
-        const hit = getCachedRouteProbe(target.siteKey, r.flag, r.url);
-        if (hit) immediate.push({ siteKey: target.siteKey, flag: r.flag, url: r.url, probe: hit });
-        else uncached.push(r);
-      }
-      if (uncached.length > 0) {
-        pendingTargets.push({ siteKey: target.siteKey, siteName: target.siteName, routes: uncached });
-      }
-    }
-    if (immediate.length > 0) mergeRouteProbes(immediate);
-    if (pendingTargets.length === 0) return;
-
-    let cancelled = false;
-    void (async () => {
-      for (let i = 0; i < pendingTargets.length; i += 2) {
-        if (cancelled) return;
-        try {
-          const res = await api.probeSpiderRoutes(pendingTargets.slice(i, i + 2));
-          if (!cancelled) mergeRouteProbes(res.results ?? []);
-        } catch {
-          // 单批失败继续下一批
-        }
-        if (!cancelled && i + 2 < pendingTargets.length) {
-          await new Promise(resolve => window.setTimeout(resolve, 50));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [showSiteSwitcher, siteSwitcherProbeKey, mergeRouteProbes]);
+  }, [info, tmdbType, tmdbMeta, pinnedKeysSet, siteHealthData?.records, probeVersion, decodedSiteKey, siteName]);
 
   // 线路维度列表（严格按 src.flag 聚合，不把单集多视频混进线路栏）+ 空资源集的跨线路可播索引
   const { routeItems, otherRoutesByEpisodeRef } = useMemo(() => {
@@ -1616,7 +1512,7 @@ export function PlayPage() {
       const rankEntry = rankByIdx.get(sIdx);
       const rankedFlag = rankEntry?.rf ?? null;
       const rankOrder = rankEntry?.order ?? sIdx;
-      const isDead = Boolean(rankedFlag?.isDead);
+      const isDead = Boolean(rankedFlag?.isDead && !(currentSite?.direct && pairedCmsStream(info.sources, sIdx, 0)));
 
       if (tmdbGrouping.isTmdbCanonical) {
         const grouping =
@@ -1683,13 +1579,14 @@ export function PlayPage() {
         : -1;
       const fallbackIdx =
         sameNameIdx >= 0 ? sameNameIdx : Math.min(epIdx, Math.max(0, src.episodes.length - 1));
+      const hasCurrentEpisode = sameNameIdx >= 0 || (tmdbType === 'movie' && src.episodes.length === 1);
       routes.push({
         sourceIdx: sIdx,
         flag: src.flag,
         playableCount: src.episodes.length,
         totalCount: src.episodes.length,
-        currentEpCount: src.episodes.length > 0 ? 1 : 0,
-        hasCurrentEpisode: src.episodes.length > 0,
+        currentEpCount: hasCurrentEpisode ? 1 : 0,
+        hasCurrentEpisode,
         targetEpIdx: sIdx === sourceIdx ? epIdx : fallbackIdx,
         isActive: sIdx === sourceIdx,
         rankedFlag,
@@ -1700,7 +1597,7 @@ export function PlayPage() {
 
     routes.sort((a, b) => a.rankOrder - b.rankOrder);
     return { routeItems: routes, otherRoutesByEpisodeRef: altMap };
-  }, [info, currentSiteRank, epOverridesRes?.overrides, tmdbGrouping, currentCanonical, sourceIdx, tmdbMeta, aiMatches, epIdx, currentEpisode]);
+  }, [info, currentSite, currentSiteRank, epOverridesRes?.overrides, tmdbGrouping, currentCanonical, sourceIdx, tmdbMeta, tmdbType, aiMatches, epIdx, currentEpisode]);
 
   routeItemsRef.current = routeItems;
 
@@ -1840,30 +1737,52 @@ export function PlayPage() {
     currentSource,
   ]);
 
+  // 切换同一集的不同线路时保留进度，切到另一集或线路缺集时不带入上集的时间。
+  const rememberPosition = useCallback((key: string, sameEpisode: boolean) => {
+    const time = playbackPosition() || (!playedSuccessfullyRef.current ? initialTime : 0);
+    switchResumeRef.current = sameEpisode && time > 0.5 ? { key, time } : null;
+  }, [playbackPosition, initialTime]);
+
   const goToEpisode = useCallback(
     (sIdx: number, eIdx: number) => {
+      const target = info?.sources[sIdx];
+      const episode = target?.episodes[eIdx];
+      if (!target || !episode) return;
+      const sameEpisode = sIdx !== sourceIdx && (
+        episode.name === currentEpisodeName ||
+        routeItems.some(r => r.sourceIdx === sIdx && r.hasCurrentEpisode && r.targetEpIdx === eIdx)
+      );
+      if (sameEpisode) autoSwitchEpisodeKeyRef.current = `${decodedSiteKey}|${decodedVodId}|${episode.name}`;
+      rememberPosition(episodeKey(decodedSiteKey, decodedVodId, target.flag, episode.url), sameEpisode);
       setSelectedParseName('');
       setNextCountdown(null);
       outroTriggeredRef.current = false;
       const next = new URLSearchParams(searchParams);
+      next.delete('resume');
       next.set('source', String(sIdx));
       next.set('ep', String(eIdx));
-      const nextFlag = info?.sources[sIdx]?.flag;
-      if (nextFlag) next.set('flag', nextFlag);
+      if (target.flag) next.set('flag', target.flag);
       else next.delete('flag');
-      setSearchParams(next, { replace: true, state: location.state });
+      setSearchParams(next, {
+        replace: true,
+        state: navState?.resume || navState?.resumeHistory
+          ? { ...navState, resume: undefined, resumeHistory: undefined } : location.state,
+      });
     },
-    [searchParams, setSearchParams, location.state, info?.sources],
+    [searchParams, setSearchParams, location.state, navState, info?.sources, sourceIdx, currentEpisodeName,
+      routeItems, rememberPosition, decodedSiteKey, decodedVodId],
   );
 
   const switchToCrossSite = useCallback(
     (target: StoredResolvedSource, targetFlagIdx: number) => {
       const targetEps = target.vodInfo.sources[targetFlagIdx]?.episodes ?? [];
       let nextEpIdx = -1;
+      let sameEpisode = false;
       if (tmdbMeta) {
         const targetGrouping = groupEpisodesByTmdb(targetEps, tmdbMeta);
         if (currentCanonical) {
           nextEpIdx = targetGrouping.byRef.get(currentCanonical.ref)?.primary?.idx ?? -1;
+          sameEpisode = nextEpIdx >= 0;
         }
         if (nextEpIdx < 0 && targetGrouping.isTmdbCanonical) {
           nextEpIdx = targetGrouping.playableItems[0]?.primary?.idx ?? -1;
@@ -1881,6 +1800,11 @@ export function PlayPage() {
       });
       const targetFlag = target.vodInfo.sources[targetFlagIdx]?.flag;
       if (targetFlag) q.set('flag', targetFlag);
+      rememberPosition(
+        episodeKey(target.siteKey, target.vodInfo.vod_id, targetFlag, targetEps[nextEpIdx]?.url),
+        sameEpisode || targetEps[nextEpIdx]?.name === currentEpisodeName,
+      );
+      setSelectedParseName('');
       if (tmdbType && tmdbId) {
         q.set('tmdbType', tmdbType);
         q.set('tmdbId', String(tmdbId));
@@ -1889,23 +1813,86 @@ export function PlayPage() {
       setShowSiteSwitcher(false);
       navigate(
         `/play/${encodeURIComponent(target.siteKey)}/${encodeURIComponent(target.vodInfo.vod_id)}?${q.toString()}`,
-        { replace: true, state: location.state },
+        { replace: true, state: { fromDetail, preloadedInfo: target.vodInfo } },
       );
     },
-    [currentCanonical, tmdbMeta, currentEpisodeName, epIdx, tmdbType, tmdbId, tmdbSeason, navigate, location.state],
+    [currentCanonical, tmdbMeta, currentEpisodeName, epIdx, tmdbType, tmdbId, tmdbSeason, navigate, fromDetail, rememberPosition],
   );
 
-  const switchToNextSource = useCallback(() => {
-    if (routeItems.length > 1) {
-      const alive = routeItems.filter(r => !r.isDead || r.isActive);
-      const preferred = alive.filter(r => r.hasCurrentEpisode);
-      const pool = preferred.length > 1 ? preferred : alive.length > 1 ? alive : routeItems;
-      const currentIdx = pool.findIndex(r => r.isActive);
-      const next = pool[(currentIdx + 1) % pool.length];
-      if (next) {
-        setRouteDropdownOpen(false);
-        goToEpisode(next.sourceIdx, next.targetEpIdx);
+  const nextRoute = useMemo(() => {
+    if (routeItems.length < 2) return null;
+    const alive = routeItems.filter(r => !r.isDead || r.isActive);
+    const preferred = alive.filter(r => r.hasCurrentEpisode);
+    const pool = preferred.length > 1 ? preferred : alive.length > 1 ? alive : routeItems;
+    return pool[(pool.findIndex(r => r.isActive) + 1) % pool.length];
+  }, [routeItems]);
+
+  const preparingRef = useRef(new Set<Promise<PlayResolveResponse>>());
+  const prepareEpisode = useCallback((sIdx: number, eIdx: number, allowPan = false) => {
+    if (document.hidden || shouldSkipBackgroundIdlePrefetch()) return;
+    const source = info?.sources[sIdx];
+    const paired = currentSite?.direct && info ? pairedCmsStream(info.sources, sIdx, eIdx) : undefined;
+    const url = paired ?? source?.episodes[eIdx]?.url;
+    if (!source || !url || (sIdx === sourceIdx && eIdx === epIdx)) return;
+    const route = routeItems.find(r => r.sourceIdx === sIdx);
+    if (route?.isDead || (!allowPan && route?.rankedFlag?.pan)) return;
+    const warm = (rawUrl: string) => {
+      preconnectOrigin(rawUrl);
+      if (!inNativeShell && !document.hidden && isPublicHttpUrlForBrowser(rawUrl)) {
+        void warmVodPlaylist(rawUrl);
       }
+    };
+    if (currentSite?.direct && isDirectMediaUrl(url)) {
+      if (url !== activeUrl) warm(url);
+      return;
+    }
+    const preparing = preparingRef.current;
+    if (preparing.size >= 2) return;
+    const task = api.resolvePlay(decodedSiteKey, source.flag, url);
+    if (preparing.has(task)) return;
+    preparing.add(task);
+    void task.then(result => {
+      if (!playerWrapRef.current || getPreparedPlay(decodedSiteKey, source.flag, url) !== result) return;
+      if (!result.hasCustomHeaders && !result.rawHeaders) warm(result.rawUrl);
+      else preconnectOrigin(result.rawUrl);
+    }).catch(() => {}).finally(() => preparing.delete(task));
+  }, [info, sourceIdx, epIdx, routeItems, currentSite, decodedSiteKey, inNativeShell, activeUrl]);
+
+  // 出画后只预热下一集和一条同集备用线路，避免抢占当前集的解析和网络。
+  useEffect(() => {
+    if (!currentEpKey || readyKey !== currentEpKey || fatalError || resolving || quarkSource || tvNative) return;
+    const next = window.setTimeout(() => {
+      if (nextTargetIdx !== null) prepareEpisode(sourceIdx, nextTargetIdx, true);
+    }, 380);
+    const backup = window.setTimeout(() => {
+      if (nextRoute?.hasCurrentEpisode) prepareEpisode(nextRoute.sourceIdx, nextRoute.targetEpIdx);
+    }, 720);
+    return () => {
+      window.clearTimeout(next);
+      window.clearTimeout(backup);
+    };
+  }, [currentEpKey, readyKey, fatalError, resolving, quarkSource, tvNative, nextTargetIdx, sourceIdx, nextRoute, prepareEpisode]);
+
+  const prepareOnIntent = (sIdx: number, eIdx: number) => ({
+    onPointerMove: (event: React.PointerEvent) => {
+      if (event.pointerType === 'mouse') {
+        const button = event.currentTarget;
+        scheduleHoverIntent(button, () => {
+          if (button.isConnected) prepareEpisode(sIdx, eIdx);
+        }, 140);
+      }
+    },
+    onPointerLeave: (event: React.PointerEvent) => cancelHoverIntent(event.currentTarget),
+    onPointerDown: (event: React.PointerEvent) => {
+      cancelHoverIntent(event.currentTarget);
+      if (event.button === 0) prepareEpisode(sIdx, eIdx);
+    },
+  });
+
+  const switchToNextSource = useCallback(() => {
+    if (nextRoute) {
+      setRouteDropdownOpen(false);
+      goToEpisode(nextRoute.sourceIdx, nextRoute.targetEpIdx);
       return;
     }
     if (currentCanonical && currentCanonical.candidates.length > 1) {
@@ -1913,10 +1900,11 @@ export function PlayPage() {
       const nextCand = currentCanonical.candidates[(idx + 1) % currentCanonical.candidates.length];
       if (nextCand) goToEpisode(sourceIdx, nextCand.idx);
     }
-  }, [routeItems, currentCanonical, epIdx, sourceIdx, goToEpisode]);
+  }, [nextRoute, currentCanonical, epIdx, sourceIdx, goToEpisode]);
 
   goToEpisodeRef.current = goToEpisode;
 
+  const warmedEndingRef = useRef('');
   // 1 秒心跳：检测进入片尾区间时启动 5 秒自动连播倒计时
   const handleTimeTick = useCallback(
     (time: number, duration: number) => {
@@ -1929,6 +1917,12 @@ export function PlayPage() {
 
       if (effectiveTime >= 5) {
         tryAutoMarkWatching();
+      }
+      // 长视频播到片尾时，开播时预热的短期地址可能已经过期。
+      if (effectiveDuration > 90 && nextTargetIdx !== null && warmedEndingRef.current !== currentEpKey &&
+          effectiveDuration - effectiveTime <= 35 + (skipConfig.autoNext ? skipConfig.outroSec : 0)) {
+        warmedEndingRef.current = currentEpKey;
+        prepareEpisode(sourceIdx, nextTargetIdx, true);
       }
       if (effectiveDuration > 60 && effectiveTime >= effectiveDuration * 0.95) {
         tryAutoMarkWatched();
@@ -1946,7 +1940,8 @@ export function PlayPage() {
         setNextCountdown(5);
       }
     },
-    [skipConfig.autoNext, skipConfig.outroSec, hasNext, tryAutoMarkWatching, tryAutoMarkWatched],
+    [skipConfig.autoNext, skipConfig.outroSec, hasNext, tryAutoMarkWatching, tryAutoMarkWatched,
+      currentEpKey, nextTargetIdx, sourceIdx, prepareEpisode],
   );
 
   const handleEnded = useCallback(() => {
@@ -1987,14 +1982,18 @@ export function PlayPage() {
   const runAutoDanmaku = useCallback(
     async (opts?: { sourceId?: string; ignoreBinding?: boolean; preferSiteDanmakuUrl?: string }) => {
       if (!info?.vod_name) return;
+      autoDanmakuRef.current?.abort();
+      const controller = new AbortController();
+      autoDanmakuRef.current = controller;
+      const { signal } = controller;
       const reqSeq = ++danmakuReqSeqRef.current;
       setDanmakuLoading(true);
       setDanmakuNotice(null);
       try {
         if (opts?.preferSiteDanmakuUrl) {
           try {
-            const dm = await api.fetchDanmakuUrl(opts.preferSiteDanmakuUrl);
-            if (reqSeq !== danmakuReqSeqRef.current) return;
+            const dm = await api.fetchDanmakuUrl(opts.preferSiteDanmakuUrl, signal);
+            if (signal.aborted || reqSeq !== danmakuReqSeqRef.current) return;
             if (dm.items.length > 0) {
               setDanmakuItems(dm.items);
               setDanmakuSourceLabel('源站自带弹幕');
@@ -2003,6 +2002,7 @@ export function PlayPage() {
               return;
             }
           } catch {
+            if (signal.aborted || reqSeq !== danmakuReqSeqRef.current) return;
             // 源站自带弹幕拉取失败时继续走弹幕库自动匹配
           }
         }
@@ -2022,8 +2022,8 @@ export function PlayPage() {
           bindingKey: skipKey,
           sourceId: opts?.sourceId,
           ignoreBinding: opts?.ignoreBinding,
-        });
-        if (reqSeq !== danmakuReqSeqRef.current) return;
+        }, signal);
+        if (signal.aborted || reqSeq !== danmakuReqSeqRef.current) return;
 
         setDanmakuCandidates(autoDm.candidates ?? []);
         setDanmakuNotice(autoDm.notice ?? null);
@@ -2040,7 +2040,8 @@ export function PlayPage() {
       } catch {
         // 弹幕加载失败不影响正常播放
       } finally {
-        if (reqSeq === danmakuReqSeqRef.current) {
+        if (autoDanmakuRef.current === controller) {
+          autoDanmakuRef.current = null;
           setDanmakuLoading(false);
         }
       }
@@ -2062,18 +2063,22 @@ export function PlayPage() {
     ],
   );
 
-  // 独立触发开播自动匹配弹幕：等待当前集播放解析完成且 TMDB 元数据就绪（若有），不干扰视频播放
-  const currentEpKey =
-    currentSourceFlag && currentEpisodeUrl ? `${currentSourceFlag}|${currentEpisodeUrl}` : '';
+  // 只取消旧弹幕请求，不影响正在解析、播放的视频。
+  useEffect(() => () => autoDanmakuRef.current?.abort(), [currentEpKey, danmakuSettings.enabled]);
+
+  // 先等用户设置返回，避免默认开关触发下载。重新开启时保留本集已加载或手动选择的弹幕。
+  const autoDanmakuEnabled =
+    !danmakuSettingsPending && danmakuSettings.enabled && serverDanmakuSettings?.enabled !== false;
   useEffect(() => {
-    if (!currentEpKey || resolvedEpKey !== currentEpKey) return;
-    if (!danmakuEnabledRef.current) return;
+    if (!autoDanmakuEnabled || !currentEpKey || resolvedEpKey !== currentEpKey) return;
+    if (danmakuItems.length) return;
     if (tmdbType && tmdbId && tmdbLoading) return;
     void runAutoDanmaku({ preferSiteDanmakuUrl: resolved?.danmaku || undefined });
-  }, [currentEpKey, resolvedEpKey, resolved?.danmaku, tmdbType, tmdbId, tmdbLoading, runAutoDanmaku]);
+  }, [autoDanmakuEnabled, currentEpKey, resolvedEpKey, resolved?.danmaku, tmdbType, tmdbId, tmdbLoading, runAutoDanmaku]);
 
   const handlePickDanmakuCandidate = useCallback(
     async (cand: DanmakuCandidate, lockShow: boolean) => {
+      autoDanmakuRef.current?.abort();
       const reqSeq = ++danmakuReqSeqRef.current;
       const res = await api.fetchDanmakuEpisode(cand.episodeId, cand.providerId);
       if (reqSeq !== danmakuReqSeqRef.current) return;
@@ -2100,6 +2105,7 @@ export function PlayPage() {
 
   const handlePickSearchEpisode = useCallback(
     async (anime: DanmakuSearchAnime, episodeId: string, episodeTitle: string, lockShow: boolean) => {
+      autoDanmakuRef.current?.abort();
       const reqSeq = ++danmakuReqSeqRef.current;
       const res = await api.fetchDanmakuEpisode(episodeId, anime.providerId);
       if (reqSeq !== danmakuReqSeqRef.current) return;
@@ -2154,8 +2160,8 @@ export function PlayPage() {
   }, [resolved]);
 
   const fileExtHint = useMemo(
-    () => inferFileExtHint(currentEpisodeName, resolved?.format),
-    [currentEpisodeName, resolved?.format],
+    () => inferFileExtHint(quarkCloud ? undefined : currentEpisodeName, resolved?.format),
+    [quarkCloud, currentEpisodeName, resolved?.format],
   );
 
   const launchMobileNative = useCallback(() => {
@@ -2171,6 +2177,7 @@ export function PlayPage() {
         url: s.url || s.proxyUrl,
       }))
       .filter(s => Boolean(s.url));
+    if (tvPicker) tvSource.current = currentSource ?? null;
     const ok = launchMobileNativePlayer({
       url: resolved.rawUrl,
       headers: resolved.rawHeaders ?? {},
@@ -2180,7 +2187,15 @@ export function PlayPage() {
       subs: subsPayload,
       hasNext: nextTargetIdx !== null,
       hasPrev: prevTargetIdx !== null,
+      ...(tvPicker && currentSource ? {
+        episodes: tvEpisodes(currentSource.episodes, tmdbGrouping.isTmdbCanonical ? tmdbGrouping.playableItems : null, epIdx),
+        episodeIndex: epIdx,
+      } : {}),
     });
+    if (androidShell?.isTv) {
+      setTvFallback(ok ? '' : currentEpKey);
+      if (ok) setReady({ selection, key: currentEpKey });
+    }
     if (!ok) {
       setPlayerNotice(
         iosShell
@@ -2191,6 +2206,7 @@ export function PlayPage() {
   }, [
     mobileShell,
     iosShell,
+    androidShell?.isTv, tvPicker, currentSource, tmdbGrouping, epIdx, currentEpKey, selection,
     resolved?.rawUrl,
     resolved?.rawHeaders,
     resolved?.subs,
@@ -2315,6 +2331,24 @@ export function PlayPage() {
   useEffect(() => {
     if (!separateMobileNative) return;
     return subscribeMobilePlayerEvents(detail => {
+      if (androidShell?.isTv && ['episode', 'next', 'prev'].includes(detail.type) && detail.currentTime) {
+        handleProgress(detail.currentTime, detail.duration || knownDurationRef.current);
+      }
+      if (detail.type === 'episode' && androidShell?.isTv) {
+        // 播放期间源站可能增集或重排。以打开原生播放器时的文件校验，而非直接沿用旧下标。
+        const old = tvSource.current;
+        const picked = old?.episodes[detail.episodeIndex ?? -1];
+        if (!picked || !currentSource || old?.flag !== currentSource.flag) return;
+        const matches = currentSource.episodes.filter(ep => ep.name === picked.name);
+        const target = matches.find(ep => ep.url === picked.url) ?? (matches.length === 1 ? matches[0] : null);
+        if (!target?.url) {
+          setPlayerNotice('片源列表已更新，请重新选集');
+          return;
+        }
+        pendingMobileNativeSwitchRef.current = true;
+        goToEpisode(sourceIdx, currentSource.episodes.indexOf(target));
+        return;
+      }
       if (detail.type === 'progress') {
         const cur = typeof detail.currentTime === 'number' ? detail.currentTime : 0;
         const dur =
@@ -2364,7 +2398,17 @@ export function PlayPage() {
           currentProgressRef.current = cur;
           handleProgress(cur, dur);
         }
+        if (androidShell?.isTv) {
+          requestAnimationFrame(() => {
+            const button = playerWrapRef.current?.querySelector<HTMLElement>('[data-tv-native]');
+            if (button) {
+              window.scrollTo(0, 0);
+              button.focus({ preventScroll: true });
+            }
+          });
+        }
       } else if (detail.type === 'error') {
+        if (androidShell?.isTv) setTvFallback(currentEpKey);
         const prefix = iosShell ? 'iOS 原生播放器提示：' : '安卓原生播放器提示：';
         setPlayerNotice(
           detail.message
@@ -2376,6 +2420,7 @@ export function PlayPage() {
   }, [
     separateMobileNative,
     iosShell,
+    androidShell?.isTv, currentSource, currentEpKey,
     handleTimeTick,
     handleProgress,
     handleEnded,
@@ -2390,7 +2435,7 @@ export function PlayPage() {
 
   // 纯前端直连 CDN 拉取前 64KB 文件头解析真实容器/编码/帧率/体积（0 VPS 流量）
   useEffect(() => {
-    if (!activeUrl) {
+    if (!activeUrl || readyKey !== currentEpKey || tvNative || quarkCloud || quarkSource?.sizeBytes) {
       setHeaderFormat(null);
       return;
     }
@@ -2401,7 +2446,7 @@ export function PlayPage() {
       }
     });
     return () => ctrl.abort();
-  }, [activeUrl, resolved?.rawHeaders]);
+  }, [activeUrl, resolved?.rawHeaders, readyKey, currentEpKey, tvNative, quarkCloud, quarkSource?.sizeBytes]);
 
   useEffect(() => {
     setTelemetry(null);
@@ -2410,14 +2455,15 @@ export function PlayPage() {
     setPlayerSubTracks([]);
     setSelectedSubTrackId(-1);
     setSubSelectRequest(null);
-  }, [activeUrl, playerReloadKey]);
+  }, [currentEpKey, selectedParseName, resolveRetryKey, playerReloadKey]);
 
   const parsedFileFormat = useMemo(
     () => parseFormatFromFileName(currentEpisodeName, resolved?.format),
     [currentEpisodeName, resolved?.format],
   );
 
-  const knownFileSizeBytes = headerFormat?.fileSizeBytes || parsedFileFormat.fileSizeBytes;
+  const knownFileSizeBytes = variant ? variant.sizeBytes || undefined : quarkSource?.sizeBytes ||
+    (!quarkCloud ? headerFormat?.fileSizeBytes || parsedFileFormat.fileSizeBytes : undefined);
   const knownSourceFps = mediaInfo?.fps || headerFormat?.fps || parsedFileFormat.fps;
 
   const baseRouteLabel =
@@ -2466,7 +2512,7 @@ export function PlayPage() {
     const aCodec = mediaInfo?.audioCodec || headerFormat?.audioCodec || fromName.audioCodec;
     const aCh = mediaInfo?.audioChannels || headerFormat?.audioChannels || fromName.audioChannels;
     const fps = mediaInfo?.fps || headerFormat?.fps || fromName.fps;
-    const sizeText = formatBytesShort(headerFormat?.fileSizeBytes || fromName.fileSizeBytes);
+    const sizeText = formatBytesShort(knownFileSizeBytes);
 
     const parts: string[] = [];
     if (mediaInfo && mediaInfo.width > 0 && mediaInfo.height > 0) {
@@ -2481,7 +2527,7 @@ export function PlayPage() {
     if (fps) parts.push(`${fps}fps`);
     if (sizeText) parts.push(sizeText);
     return parts.join(' · ');
-  }, [mediaInfo, headerFormat, parsedFileFormat, streamKind]);
+  }, [mediaInfo, headerFormat, parsedFileFormat, streamKind, knownFileSizeBytes]);
 
   // 自动识别竖屏（如 720x1280 短剧）且切集不闪烁；兼容 Web、iOS 原生壳与 Windows mpv（内嵌原生壳时保持舞台透明透出底层硬解视频）
   const isEmbeddedNative = activeEngine === 'mpv' || activeEngine === 'ios-native';
@@ -2513,25 +2559,11 @@ export function PlayPage() {
       onClose={() => setShowSiteSwitcher(false)}
       ariaLabel="切换其他站点片源"
     >
-      <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
+      <div className="pv-switch-station flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
         <div>
           <h2 className="text-base font-medium text-white">切换其他站点片源</h2>
           <p className="mt-0.5 flex items-center gap-2 text-xs text-zinc-400 tabular-nums">
             <span>自动对齐当前集数，无需退回详情页</span>
-            {siteSwitcherProbeProgress.total > 0 && (
-              <span
-                className={`inline-flex items-center gap-1 ${
-                  siteSwitcherProbeProgress.done < siteSwitcherProbeProgress.total
-                    ? 'text-emerald-300'
-                    : 'text-zinc-500'
-                }`}
-              >
-                {siteSwitcherProbeProgress.done < siteSwitcherProbeProgress.total && (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                )}
-                256K实测 {siteSwitcherProbeProgress.done}/{siteSwitcherProbeProgress.total}
-              </span>
-            )}
           </p>
         </div>
         <button
@@ -2624,7 +2656,10 @@ export function PlayPage() {
                       {src.vodInfo.vod_name}
                     </span>
                   </div>
-                  {isCurrentSite && <Check className="h-4 w-4 shrink-0 text-amber-400" />}
+                  <div className="flex shrink-0 items-center gap-2">
+                    <RouteProbeButton siteKey={src.siteKey} rank={src.rank} onMeasured={refreshProbes} />
+                    {isCurrentSite && <Check className="h-4 w-4 shrink-0 text-amber-400" />}
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {src.rank.rankedFlags.map(rf => {
@@ -2649,6 +2684,7 @@ export function PlayPage() {
                       <button
                         key={`${rf.source.flag}_${rf.flagIdx}`}
                         type="button"
+                        data-tv-default={isCurrentSite && rf.flagIdx === sourceIdx ? '' : undefined}
                         onClick={() => switchToCrossSite(src, rf.flagIdx)}
                         className={`rounded-lg border px-2.5 py-1 text-xs transition ${
                           isCurrentSite && rf.flagIdx === sourceIdx
@@ -2708,14 +2744,14 @@ export function PlayPage() {
             <RefreshCw className={`h-3.5 w-3.5 ${detailFetching ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             {detailFetching ? '正在重试…' : '重试加载'}
           </button>
-          {crossSiteSources.length > 0 && (
+          {crossSiteCount > 0 && (
             <button
               type="button"
               onClick={() => setShowSiteSwitcher(true)}
               className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-400/12 px-3.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20"
             >
               <Layers className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
-              <span className="tabular-nums">换站 ({crossSiteSources.length})</span>
+              <span className="tabular-nums">换站 ({crossSiteCount})</span>
             </button>
           )}
           <button
@@ -2733,6 +2769,27 @@ export function PlayPage() {
   }
 
   const showExtensionAction = extSupported && !inNativeShell && (!extInstalled || extNeedsUpdate);
+  const quarkHeight = variant?.height || quarkSource?.height;
+  const qualityControl = quarkSource && !activeCastDevice && (
+    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+      <span className="inline-flex items-center gap-1.5 text-zinc-300" aria-live="polite">
+        {quality.busy && <Loader2 size={13} className="animate-spin text-amber-300" />}
+        {quality.busy ? '正在获取夸克画质' : `夸克 · ${quarkHeight ? quarkHeight + 'p' : quarkCloud ? '云端' : '原画'}`}
+      </span>
+      <div role="group" aria-label="夸克画质" className="inline-flex rounded-xl border border-white/10 bg-black/30 p-0.5">
+        {([['auto', '自动'], ['smooth', '流畅'], ['original', quarkSource.original ? '原画' : '默认']] as const).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={quality.mode === id}
+            disabled={quality.busy && id === 'smooth'}
+            onClick={() => quality.choose(id)}
+            className="min-h-8 rounded-[9px] px-3 font-medium text-zinc-400 hover:text-white aria-pressed:bg-amber-400/15 aria-pressed:text-amber-300 disabled:opacity-60"
+          >{label}</button>
+        ))}
+      </div>
+    </div>
+  );
   const showKeyboardHints = !isTouchPrimaryDevice();
   const playAmbientThumbUrl =
     tmdbImageUrl(tmdbMeta?.imageBase, tmdbMeta?.posterPath || tmdbMeta?.backdropPath, 'w185') ||
@@ -2784,16 +2841,18 @@ export function PlayPage() {
 
   return (
     <div
+      data-wide={wideScreen || undefined}
+      data-dimmed={cinemaLightsOff || undefined}
       className={
         isPortraitTheater
-          ? `fixed inset-0 z-20 flex overflow-hidden overscroll-none sm:relative sm:inset-auto sm:z-auto sm:h-[calc(100dvh-3.75rem)] sm:w-full ${
+          ? `pv-short-player fixed inset-0 z-20 flex overflow-hidden overscroll-none sm:relative sm:inset-auto sm:z-auto sm:h-[calc(100dvh-3.75rem)] sm:w-full ${
               isEmbeddedNative ? 'bg-transparent' : 'bg-black'
             }`
-          : 'safe-top relative mx-auto max-w-[1440px] px-4 pb-10 pt-2 sm:px-6 sm:pb-12 sm:pt-4 xl:max-w-[min(96vw,2360px)]'
+          : 'pv-player safe-top relative mx-auto max-w-[1440px] px-4 pb-10 pt-2 sm:px-6 sm:pb-12 sm:pt-4 xl:max-w-[min(96vw,2360px)]'
       }
     >
       {/* #5 播放页动态海报氛围光晕（内嵌透明原生壳及竖屏全高剧场时不渲染） */}
-      {!isPortraitTheater && playAmbientThumbUrl && activeEngine !== 'mpv' && activeEngine !== 'ios-native' && (
+      {!isPreview && !isPortraitTheater && playAmbientThumbUrl && activeEngine !== 'mpv' && activeEngine !== 'ios-native' && (
         <div
           aria-hidden="true"
           className="pointer-events-none fixed inset-x-0 top-0 -z-10 h-[360px] overflow-hidden opacity-[0.18]"
@@ -2811,8 +2870,8 @@ export function PlayPage() {
       )}
       {/* 顶部标题条与快捷操作（标准模式展示；竖屏剧场已收入左右黑区与右侧面板，吃满整屏高度） */}
       {!isPortraitTheater && (
-      <div className="mb-2 flex flex-col gap-2 sm:mb-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
-        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+      <div className="pv-player-head mb-2 flex flex-col gap-2 sm:mb-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
+        <div className="pv-player-title flex min-w-0 items-center gap-2 sm:gap-3">
           <button
             type="button"
             onClick={handleBack}
@@ -2859,10 +2918,11 @@ export function PlayPage() {
                   · {parseEpisodeFileMeta(currentEpisode.name).displayName}
                 </span>
               )}
-              {activeUrl && !fatalError && (
+              {activeUrl && !fatalError && !tvNative && (
                 <button
                   type="button"
                   onClick={() => setStatsPanelOpen(v => !v)}
+                  aria-expanded={statsPanelOpen}
                   title="点击展开/收起实时网速与解码诊断 (快捷键 I)"
                   className={`hidden items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[11px] transition-colors sm:inline-flex ${
                     telemetry?.tone === 'bad'
@@ -2882,7 +2942,9 @@ export function PlayPage() {
                     }`}
                   />
                   <span>
-                    {telemetry ? (
+                    {isPreview ? (
+                      telemetry?.tone === 'bad' ? '缓冲不足' : '播放信息'
+                    ) : telemetry ? (
                       <>
                         {shortRouteName} ·{' '}
                         {activeEngine === 'wasm'
@@ -2904,12 +2966,12 @@ export function PlayPage() {
                   </span>
                 </button>
               )}
-              {detailedFormatText && (
+              {toolsOpen && detailedFormatText && (
                 <span className="hidden text-zinc-500 sm:inline">· {detailedFormatText}</span>
               )}
             </p>
           </div>
-          {activeUrl && !fatalError && (
+          {activeUrl && !fatalError && !tvNative && (
             <button
               type="button"
               onClick={() => setStatsPanelOpen(v => !v)}
@@ -2942,7 +3004,16 @@ export function PlayPage() {
           )}
         </div>
 
-        <div className="hidden flex-wrap items-center gap-2 sm:flex">
+        <div className="pv-player-nav hidden flex-wrap items-center gap-2 sm:flex">
+          {isPreview && (
+            <button type="button" className="pv-wide-toggle" aria-pressed={wideScreen}
+              title={wideScreen ? '恢复右侧选集' : '收起选集，放大画面'}
+              onClick={() => setWideScreen(value => !value)}
+            >
+              {wideScreen ? <PanelRightOpen size={16} /> : <PanelRightClose size={16} />}
+              {wideScreen ? '展开选集' : '宽屏'}
+            </button>
+          )}
           {isPortraitShow && (
             <button
               type="button"
@@ -2956,6 +3027,7 @@ export function PlayPage() {
           )}
           <button
             type="button"
+            aria-pressed={cinemaLightsOff}
             onClick={() => setCinemaLightsOff(v => !v)}
             title={cinemaLightsOff ? '关闭影院熄灯模式' : '开启影院熄灯模式（柔暗周边选集区，悬停即恢复）'}
             className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
@@ -2967,14 +3039,14 @@ export function PlayPage() {
             <Moon className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{cinemaLightsOff ? '开灯' : '熄灯'}</span>
           </button>
-          {crossSiteSources.length > 1 && (
+          {crossSiteCount > 1 && (
             <button
               type="button"
               onClick={() => setShowSiteSwitcher(true)}
               className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/20"
             >
               <Layers className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
-              <span className="tabular-nums">换站 ({crossSiteSources.length})</span>
+              <span className="tabular-nums">换站 ({crossSiteCount})</span>
             </button>
           )}
           {routeItems.length > 1 && (
@@ -3003,6 +3075,7 @@ export function PlayPage() {
               type="button"
               onClick={() => goToEpisode(sourceIdx, nextTargetIdx)}
               className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-white/10"
+              data-next-episode=""
               title="下一集 (快捷键 N)"
             >
               <SkipForward className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -3018,7 +3091,7 @@ export function PlayPage() {
         className={
           isPortraitTheater
             ? 'flex h-full w-full min-w-0'
-            : 'grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_340px] 2xl:grid-cols-[minmax(0,1fr)_380px] min-[2000px]:grid-cols-[minmax(0,1fr)_420px]'
+            : 'pv-player-grid grid grid-cols-1 gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_340px] 2xl:grid-cols-[minmax(0,1fr)_380px] min-[2000px]:grid-cols-[minmax(0,1fr)_420px]'
         }
       >
         <div
@@ -3028,11 +3101,12 @@ export function PlayPage() {
               ? `relative flex h-full min-w-0 flex-1 flex-col ${
                   isEmbeddedNative ? 'bg-transparent' : 'bg-black'
                 }`
-              : 'space-y-3 sm:space-y-4'
+              : 'pv-player-left space-y-3 sm:space-y-4'
           }
         >
           {/* 手机端满宽贴边 + 吸顶播放器；竖屏剧场下直接吃满 100% 高度（保留 cinebox-player-sticky-wrap 以兼容内嵌壳透明规则） */}
           <div
+            ref={playerWrapRef}
             className={
               isPortraitTheater
                 ? `cinebox-player-sticky-wrap relative h-full w-full flex-1 ${
@@ -3041,7 +3115,7 @@ export function PlayPage() {
                 : 'cinebox-player-sticky-wrap sticky top-0 z-30 -mx-4 bg-[#0b0c10] sm:relative sm:mx-0'
             }
           >
-            {resolving ? (
+            {checkingHistory || (resolving && inNativeShell) ? (
               <div
                 className={
                   isPortraitTheater
@@ -3051,7 +3125,7 @@ export function PlayPage() {
               >
                 <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
                 <p className="px-4 text-center text-xs text-zinc-400 sm:text-sm">
-                  正在解析视频直链…
+                  {checkingHistory ? '正在核对上次观看的分集…' : '正在解析视频直链…'}
                 </p>
               </div>
             ) : needsExtension ? (
@@ -3119,7 +3193,7 @@ export function PlayPage() {
                 )}
 
                 <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
-                  {(panDiagnosis.isAuthError || panDiagnosis.provider) && (
+                  {currentAccount()?.role !== 'member' && (panDiagnosis.isAuthError || panDiagnosis.provider) && (
                     <button
                       type="button"
                       onClick={() => setShowPanConfigModal(true)}
@@ -3160,9 +3234,23 @@ export function PlayPage() {
                   </button>
                 </div>
               </div>
-            ) : activeUrl ? (
+            ) : tvNative && resolved?.rawUrl ? (
+              <div className="relative grid aspect-video w-full place-items-center overflow-hidden rounded-xl border border-white/10 bg-[#12141a]">
+                {playAmbientThumbUrl && <img src={playAmbientThumbUrl} alt="" className="absolute inset-0 h-full w-full object-cover opacity-25 blur-sm" />}
+                <div className="relative flex max-w-full flex-col items-center gap-5 px-5">
+                  <span className="line-clamp-2 text-center text-lg font-semibold">{currentEpisodeDisplay}</span>
+                  <button type="button" data-tv-native="" data-tv-default="" onClick={launchMobileNative}
+                    className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[#ffcd60] px-6 font-semibold text-black">
+                    <Tv size={19} />继续播放
+                  </button>
+                  {tvPicker && currentSource && currentSource.episodes.length > 1 && (
+                    <span className="text-sm text-zinc-200">播放时按遥控器下键选集</span>
+                  )}
+                </div>
+              </div>
+            ) : activeUrl || resolving ? (
               <UnifiedPlayerView
-                key={`${activeUrl}_${playerReloadKey}`}
+                key={inNativeShell ? `${activeUrl}_${playerReloadKey}` : playerReloadKey}
                 url={activeUrl}
                 rawUrl={resolved?.rawUrl}
                 headers={resolved?.rawHeaders}
@@ -3171,12 +3259,17 @@ export function PlayPage() {
                 fileSizeBytes={knownFileSizeBytes}
                 sourceFps={knownSourceFps}
                 routeLabel={baseRouteLabel}
+                qualityControl={qualityControl}
+                quarkCloud={quarkCloud}
                 showStatsPanel={statsPanelOpen}
                 onToggleStatsPanel={() => setStatsPanelOpen(v => !v)}
-                onTelemetry={setTelemetry}
+                onTelemetry={sample => {
+                  setTelemetry(sample);
+                  quality.sample(sample);
+                }}
                 title={`${tmdbMeta?.title || info.vod_name} - ${currentEpisodeDisplay}`}
                 poster={proxyImageUrl(info.vod_pic)}
-                initialTime={Math.floor(currentProgressRef.current || initialTime)}
+                initialTime={currentProgressRef.current || initialTime}
                 introSkipSec={skipConfig.introSec}
                 subs={resolved?.subs ?? EMPTY_SUBS}
                 extraSubs={mountedSubs}
@@ -3222,6 +3315,7 @@ export function PlayPage() {
                 }}
                 onReady={() => {
                   playedSuccessfullyRef.current = true;
+                  if (readyKey !== currentEpKey) setReady({ selection, key: currentEpKey });
                   setFatalError(null);
                 }}
                 onTimeTick={handleTimeTick}
@@ -3241,26 +3335,30 @@ export function PlayPage() {
                 <AlertTriangle className="h-7 w-7 text-amber-400" strokeWidth={1.6} />
                 <div className="max-w-md space-y-1">
                   <p className="text-sm font-medium text-white">
-                    {info.sources.length === 0
-                      ? '当前站点暂无可播线路或剧集'
-                      : '当前线路暂无对应可播分集'}
+                    {fromHistory && !requestedResume
+                      ? '未找到上次观看的分集'
+                      : info.sources.length === 0
+                        ? '当前站点暂无可播线路或剧集'
+                        : '当前线路暂无对应可播分集'}
                   </p>
                   <p className="text-xs leading-relaxed text-zinc-400">
-                    可能是源站线路变动或网盘资源已失效，可切换其他线路、换站或重新加载详情。
+                    {fromHistory && !requestedResume
+                      ? '已保留原观看进度，可重新选集或切换片源。'
+                      : '可能是源站线路变动或网盘资源已失效，可切换其他线路、换站或重新加载详情。'}
                   </p>
                 </div>
                 <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
-                  {crossSiteSources.length > 1 && (
+                  {crossSiteCount > 1 && (
                     <button
                       type="button"
                       onClick={() => setShowSiteSwitcher(true)}
                       className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
                     >
                       <Layers className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      <span className="tabular-nums">换站 ({crossSiteSources.length})</span>
+                      <span className="tabular-nums">换站 ({crossSiteCount})</span>
                     </button>
                   )}
-                  {routeItems.length > 1 && (
+                  {routeItems.length > 1 && !fromHistory && (
                     <button
                       type="button"
                       onClick={switchToNextSource}
@@ -3432,7 +3530,7 @@ export function PlayPage() {
                       <span>下集</span>
                     </button>
                   )}
-                  {crossSiteSources.length > 1 && (
+                  {crossSiteCount > 1 && (
                     <button
                       type="button"
                       onClick={() => {
@@ -3444,7 +3542,7 @@ export function PlayPage() {
                       <span className="flex h-9 w-9 items-center justify-center rounded-full border border-white/12 bg-white/[0.08] backdrop-blur-sm">
                         <Layers className="h-4 w-4" />
                       </span>
-                      <span className="tabular-nums">换站 {crossSiteSources.length}</span>
+                      <span className="tabular-nums">换站 {crossSiteCount}</span>
                     </button>
                   )}
                   {routeItems.length > 1 && (
@@ -3512,7 +3610,7 @@ export function PlayPage() {
                       {portraitActiveNum}/{portraitTotalCount}
                     </span>
                   </button>
-                  {crossSiteSources.length > 1 && (
+                  {crossSiteCount > 1 && (
                     <button
                       type="button"
                       onClick={() => setShowSiteSwitcher(true)}
@@ -3521,7 +3619,7 @@ export function PlayPage() {
                       <span className="flex h-10 w-10 items-center justify-center rounded-full border border-amber-400/35 bg-black/55 backdrop-blur-md active:scale-95">
                         <Layers className="h-4 w-4 text-amber-300" />
                       </span>
-                      <span className="tabular-nums">换站 {crossSiteSources.length}</span>
+                      <span className="tabular-nums">换站 {crossSiteCount}</span>
                     </button>
                   )}
                   <button
@@ -3590,14 +3688,14 @@ export function PlayPage() {
                       切换下一条线路
                     </button>
                   )}
-                  {crossSiteSources.length > 1 && (
+                  {crossSiteCount > 1 && (
                     <button
                       type="button"
                       onClick={() => setShowSiteSwitcher(true)}
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-[#14161b] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
                     >
                       <Layers className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      换站 ({crossSiteSources.length})
+                      换站 ({crossSiteCount})
                     </button>
                   )}
                   {separateMobileNative && resolved?.rawUrl && (
@@ -3637,19 +3735,19 @@ export function PlayPage() {
           {!isPortraitTheater && (
           <>
           {/* 手机端视频下方快捷操作条（换站/换线/上下集 + 格式信息） */}
-          <div className="space-y-2 sm:hidden">
-            {detailedFormatText && (
+          <div className="pv-player-quick space-y-2 sm:hidden">
+            {toolsOpen && detailedFormatText && (
               <p className="truncate text-[11px] text-zinc-500 tabular-nums">{detailedFormatText}</p>
             )}
             <div className="scroll-fade-r no-scrollbar flex flex-nowrap items-center gap-2 overflow-x-auto pr-4">
-              {crossSiteSources.length > 1 && (
+              {crossSiteCount > 1 && (
                 <button
                   type="button"
                   onClick={() => setShowSiteSwitcher(true)}
                   className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200"
                 >
                   <Layers className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
-                  <span className="tabular-nums">换站 ({crossSiteSources.length})</span>
+                  <span className="tabular-nums">换站 ({crossSiteCount})</span>
                 </button>
               )}
               {routeItems.length > 1 && (
@@ -3676,6 +3774,7 @@ export function PlayPage() {
                 <button
                   type="button"
                   onClick={() => goToEpisode(sourceIdx, nextTargetIdx)}
+                  data-next-episode=""
                   className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-100"
                 >
                   <SkipForward className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -3685,6 +3784,7 @@ export function PlayPage() {
             </div>
           </div>
 
+          {qualityControl}
           {/* 轻量观影状态提示（可关闭，绝不出现服务端转封装提示） */}
           {playerNotice && !fatalError && (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#14161b] px-3.5 py-2 text-xs text-zinc-300">
@@ -3727,7 +3827,7 @@ export function PlayPage() {
 
           {/* 精简单行控制条（Unslop：移除所有服务端代理/转码/引擎切换按钮，仅在未安装或需更新时展示插件按钮） */}
           {resolved && (
-            <div className="flex flex-col gap-3 rounded-xl border border-white/8 bg-[#14161b] px-3 py-2.5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="pv-player-tools flex flex-col gap-3 rounded-xl border border-white/8 bg-[#14161b] px-3 py-2.5 lg:flex-row lg:items-center lg:justify-between">
               <div className="scroll-fade-r no-scrollbar flex flex-nowrap items-center gap-2 overflow-x-auto pr-4 sm:flex-wrap sm:pr-0">
                 {canShowDlnaCast && (
                   <button
@@ -3781,11 +3881,11 @@ export function PlayPage() {
                     </button>
                   </>
                 )}
-                {showExtensionAction && (
+                {showExtensionAction && (toolsOpen || extNeedsUpdate) && (
                   <button
                     type="button"
                     onClick={() => setExtGuideOpen(true)}
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition-colors hover:bg-white"
+                    className="pv-extension inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition-colors hover:bg-white"
                     title={
                       extNeedsUpdate
                         ? `当前直连插件 v${extVersion}，点击下载并更新至 v${extLatestVersion}`
@@ -3877,9 +3977,16 @@ export function PlayPage() {
                     </select>
                   </label>
                 )}
+                {isPreview && (
+                  <button type="button" className="pv-more-tools" aria-expanded={toolsOpen}
+                    onClick={() => setToolsOpen(open => !open)}
+                  >
+                    <Ellipsis size={17} />{toolsOpen ? '收起工具' : '更多工具'}
+                  </button>
+                )}
               </div>
 
-              <div className="scroll-fade-r no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto border-t border-white/8 pt-2.5 pr-4 sm:flex-wrap sm:pr-0 lg:border-t-0 lg:pt-0">
+              <div hidden={!toolsOpen} className="scroll-fade-r no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto border-t border-white/8 pt-2.5 pr-4 sm:flex-wrap sm:pr-0 lg:border-t-0 lg:pt-0">
                 <span className="mr-1 shrink-0 text-xs text-zinc-500">外置</span>
                 {externalLinks.map(link => (
                   <a
@@ -3918,7 +4025,7 @@ export function PlayPage() {
           )}
 
           {/* 桌面快捷键键帽提示（触控设备自动隐藏） */}
-          {showKeyboardHints && (
+          {showKeyboardHints && toolsOpen && (
           <div className="hidden flex-wrap items-center gap-x-3 gap-y-1.5 px-0.5 text-[11.5px] text-zinc-500 sm:flex">
             <span className="inline-flex items-center gap-1">
               <kbd className="inline-flex h-5 items-center rounded border border-white/10 bg-[#14161b] px-1.5 font-mono text-[10.5px] text-zinc-400">
@@ -3995,7 +4102,7 @@ export function PlayPage() {
                     ? 'w-[368px] opacity-100'
                     : 'pointer-events-none w-0 border-l-0 opacity-0'
                 }`
-              : `flex min-w-0 flex-col rounded-2xl border border-white/8 bg-[#12141a] p-4 transition-all duration-300 lg:max-h-[calc(100dvh-10rem)] ${
+              : `pv-queue flex min-w-0 flex-col rounded-2xl border border-white/8 bg-[#12141a] p-4 transition-all duration-300 lg:max-h-[calc(100dvh-10rem)] ${
                   cinemaLightsOff ? 'lg:opacity-30 lg:saturate-50 lg:hover:opacity-100 lg:hover:saturate-100' : ''
                 }`
           }
@@ -4025,8 +4132,8 @@ export function PlayPage() {
                     }`}
                   >
                     <span>片源</span>
-                    {crossSiteSources.length > 0 && (
-                      <span className="text-xs text-amber-300 tabular-nums">{crossSiteSources.length}</span>
+                    {crossSiteCount > 0 && (
+                      <span className="text-xs text-amber-300 tabular-nums">{crossSiteCount}</span>
                     )}
                     {portraitPanelTab === 'sources' && (
                       <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-amber-400" />
@@ -4133,12 +4240,12 @@ export function PlayPage() {
                 </div>
               )}
 
-              {/* Tab 2: 片源（快速切换站点 + 打开完整 256K 测速换站弹窗） */}
+              {/* Tab 2: 片源（快速切换站点 + 按需本机测速） */}
               {portraitPanelTab === 'sources' && (
                 <div className="flex min-h-0 flex-1 flex-col p-4 pt-3">
                   <div className="mb-2.5 flex shrink-0 items-center justify-between">
                     <span className="text-xs text-zinc-400 tabular-nums">
-                      共 {crossSiteSources.length || 1} 个可用站源
+                      共 {crossSiteCount || 1} 个可用站源
                     </span>
                     <button
                       type="button"
@@ -4146,11 +4253,11 @@ export function PlayPage() {
                       className="inline-flex h-7 items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-400/12 px-2.5 text-[11px] font-medium text-amber-200 hover:bg-amber-400/20"
                     >
                       <Layers className="h-3 w-3" />
-                      完整换站 / 256K 测速
+                      全部片源与本机测速
                     </button>
                   </div>
                   <div className="flex-1 space-y-2 overflow-y-auto pr-0.5">
-                    {crossSiteSources.length > 0 ? (
+                    {crossSiteCount > 0 ? (
                       crossSiteSources.map(src => {
                         const isCur = src.siteKey === decodedSiteKey && src.vodInfo.vod_id === decodedVodId;
                         const firstFlag = src.vodInfo.sources[0];
@@ -4304,8 +4411,13 @@ export function PlayPage() {
             </>
           ) : (
           <>
-          <div className="mb-2.5 flex items-center justify-between gap-2">
-            <h2 className="text-sm font-medium text-white">选集与线路</h2>
+          <div className="pv-queue-title mb-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-medium text-white">选集与线路</h2>
+              {currentSiteRank && (
+                <RouteProbeButton siteKey={decodedSiteKey} rank={currentSiteRank} onMeasured={refreshProbes} />
+              )}
+            </div>
             <div className="flex items-center gap-2">
               <span className="text-xs text-zinc-500 tabular-nums">
                 {tmdbGrouping.isTmdbCanonical
@@ -4319,6 +4431,7 @@ export function PlayPage() {
                 tmdbGrouping.playableItems.length < tmdbGrouping.items.length && (
                   <button
                     type="button"
+                    aria-pressed={onlyPlayableEps}
                     onClick={() => setOnlyPlayableEps(v => !v)}
                     className={`rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors ${
                       onlyPlayableEps
@@ -4358,7 +4471,7 @@ export function PlayPage() {
                         }`}
                       />
                       <span className="truncate text-xs font-medium text-white" title={activeRouteItem.flag}>
-                        {activeRouteItem.flag}
+                        {activeRouteItem.flag}{pairedUrl && resolved?.rawUrl === pairedUrl ? ' · 同源直连' : ''}
                       </span>
                       {activeRouteItem.isDead ? (
                         <span className="shrink-0 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">
@@ -4423,6 +4536,7 @@ export function PlayPage() {
               {routeDropdownOpen && routeItems.length > 1 && (
                 <div
                   role="listbox"
+                  data-tv-layer=""
                   aria-label="切换播放线路"
                   className="absolute inset-x-0 top-[calc(100%+6px)] z-30 max-h-[280px] space-y-1 overflow-y-auto rounded-xl border border-white/14 bg-[#171a23] p-1.5 shadow-2xl shadow-black/70"
                 >
@@ -4432,6 +4546,7 @@ export function PlayPage() {
                       type="button"
                       role="option"
                       aria-selected={route.isActive}
+                      {...prepareOnIntent(route.sourceIdx, route.targetEpIdx)}
                       onClick={() => {
                         setRouteDropdownOpen(false);
                         goToEpisode(route.sourceIdx, route.targetEpIdx);
@@ -4562,7 +4677,7 @@ export function PlayPage() {
           )}
 
           {tmdbGrouping.isTmdbCanonical ? (
-            <div className="flex-1 space-y-2 overflow-y-auto pr-1">
+            <div className="pv-queue-list flex-1 space-y-2 overflow-y-auto pr-1">
               {visibleTmdbItems.map(item => {
                 const playable = item.primary !== null;
                 const active = playable && item.candidates.some(c => c.idx === epIdx);
@@ -4581,6 +4696,7 @@ export function PlayPage() {
                 return (
                   <div
                     key={item.ref}
+                    aria-current={active ? 'true' : undefined}
                     ref={
                       active
                         ? el => {
@@ -4607,8 +4723,11 @@ export function PlayPage() {
                     <button
                       type="button"
                       disabled={!playable}
+                      data-tv-episode={item.primary?.idx}
+                      {...(item.primary && prepareOnIntent(sourceIdx, item.primary.idx))}
                       onClick={() => {
                         if (!item.primary) return;
+                        if (active && tvNative && !hasMultiVideos) return launchMobileNative();
                         if (active && hasMultiVideos) {
                           setExpandedEpisodeRef(prev => (prev === item.ref ? null : item.ref));
                           return;
@@ -4635,6 +4754,8 @@ export function PlayPage() {
                             src={still}
                             alt=""
                             loading="lazy"
+                            decoding="async"
+                            onError={event => { event.currentTarget.hidden = true; }}
                             className={`h-full w-full object-cover ${
                               playable ? '' : upcoming ? 'opacity-70 grayscale-[20%]' : 'grayscale-[55%]'
                             }`}
@@ -4805,6 +4926,7 @@ export function PlayPage() {
                         </span>
                         <button
                           type="button"
+                          {...prepareOnIntent(otherRoutes[0].sourceIdx, otherRoutes[0].epIdx)}
                           onClick={() => goToEpisode(otherRoutes[0].sourceIdx, otherRoutes[0].epIdx)}
                           className="shrink-0 rounded-md bg-amber-400/15 px-2 py-0.5 font-medium text-amber-300 transition-colors hover:bg-amber-400/25 hover:text-amber-200"
                         >
@@ -4829,6 +4951,7 @@ export function PlayPage() {
                             <button
                               key={`${item.ref}_cand_${cand.idx}`}
                               type="button"
+                              {...prepareOnIntent(sourceIdx, cand.idx)}
                               onClick={() => goToEpisode(sourceIdx, cand.idx)}
                               title={cand.ep.name}
                               className={`flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors ${
@@ -4893,7 +5016,10 @@ export function PlayPage() {
                         : undefined
                     }
                     type="button"
-                    onClick={() => goToEpisode(sourceIdx, idx)}
+                    {...prepareOnIntent(sourceIdx, idx)}
+                    data-tv-episode={idx}
+                    onClick={() => active && tvNative ? launchMobileNative() : goToEpisode(sourceIdx, idx)}
+                    aria-current={active ? 'true' : undefined}
                     title={ep.name}
                     className={`min-h-[40px] truncate rounded-lg border px-2 py-2 text-center text-xs font-medium transition-colors ${
                       active
@@ -5137,12 +5263,14 @@ export function PlayPage() {
         onPickSearchEpisode={handlePickSearchEpisode}
         onClearBinding={handleClearDanmakuBinding}
         onLoadDanmaku={(items, label) => {
+          autoDanmakuRef.current?.abort();
           setDanmakuItems(items);
           setDanmakuSourceLabel(label);
           setActiveDanmakuCandidateId(null);
           setDanmakuNotice(null);
         }}
         onClearDanmaku={() => {
+          autoDanmakuRef.current?.abort();
           setDanmakuItems([]);
           setDanmakuSourceLabel(null);
           setActiveDanmakuCandidateId(null);

@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   useSyncExternalStore,
@@ -11,9 +12,7 @@ import { createPortal } from 'react-dom';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowLeft,
   Check,
-  Clock,
   Layers,
   Loader2,
   Play,
@@ -24,10 +23,12 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { api, tmdbImageUrl } from '../lib/api';
+import { isPreview } from '../lib/preview';
+import { api, proxyImageUrl, tmdbImageUrl } from '../lib/api';
 import {
   cancelHoverIntent,
   prefetchPersonDetail,
+  prepareVodStart,
   preloadRouteChunk,
   scheduleHoverIntent,
 } from '../lib/routePrefetch';
@@ -46,6 +47,7 @@ import {
   groupEpisodesByTmdb,
   isEpisodeSeasonMismatch,
   matchEpisodeRef,
+  resolveEpisodeResume,
   matchSource,
   shouldNumberByOrder,
   verifyResolvedSourceMatch,
@@ -61,13 +63,10 @@ import {
   type SourceRankMeta,
   type SourceSortMode,
 } from '../lib/sourceRanking';
-import {
-  getCachedRouteProbe,
-  makeRouteProbeKey,
-  setCachedRouteProbe,
-  type HlsProbeResult,
-} from '../lib/clientHlsProbe';
+import { RouteProbeButton } from '../components/RouteProbeButton';
 import { EpisodeShelf, TMDBPlaceholderShelf } from '../components/EpisodeShelf';
+import { WorkHeader } from '../components/WorkHeader';
+import { WorkGallery } from '../components/WorkGallery';
 import { MultiRatingBar } from '../components/MultiRatingBar';
 import { SlidingTabs } from '../components/SlidingTabs';
 import { SwipeableSheet } from '../components/SwipeableSheet';
@@ -88,14 +87,12 @@ import type {
 
 const EMPTY_CANDIDATES: MovieItem[] = [];
 const EMPTY_PROGRESS = { finished: 0, total: 0 };
-const AUTO_PROBE_CLOSED_LIMIT = 8;
-const AUTO_PROBE_OPEN_LIMIT = 24;
-const AUTO_PROBE_POSSIBLE_LIMIT = 6;
 const PICKER_INITIAL_SURE_LIMIT = 36;
 const PICKER_INITIAL_POSSIBLE_LIMIT = 16;
 
 interface RouterState {
   searchItem?: TMDBSearchItem;
+  previewItem?: Pick<MovieItem, 'vod_name' | 'vod_pic'>;
   candidates?: MovieItem[];
   searchedAllSites?: boolean;
   preferSource?: {
@@ -115,10 +112,10 @@ interface ResolvedVodSource {
 }
 
 const SORT_MODE_OPTIONS: Array<{ value: SourceSortMode; label: string; hint: string }> = [
-  { value: 'balanced', label: '综合推荐', hint: '置顶 › 集数完整 › 网盘(按体积) › 256KB实测清晰度 › 健康速度' },
-  { value: 'direct', label: '直链秒播', hint: '非网盘直链 › 集数完整 › 256KB实测画质 › 实测速度' },
+  { value: 'balanced', label: '综合推荐', hint: '置顶 › 集数完整 › 网盘(按体积) › 本机实测清晰度 › 健康速度' },
+  { value: 'direct', label: '直链秒播', hint: '非网盘直链 › 集数完整 › 本机实测画质 › 实测速度' },
   { value: 'pan', label: '网盘优先', hint: '夸克 › 百度 › UC › 单集体积推算清晰度' },
-  { value: 'quality', label: '清晰度优先', hint: '256KB实测/网盘体积推算清晰度 › 码率体积 › 完整度' },
+  { value: 'quality', label: '清晰度优先', hint: '本机实测/网盘体积推算清晰度 › 码率体积 › 完整度' },
   { value: 'episodes', label: '集数最全', hint: '正片完整度 › 总条目数 › 网盘' },
 ];
 
@@ -247,8 +244,8 @@ export function TMDBDetailPage() {
     initialDataUpdatedAt: cachedConfigSummary?.savedAt,
   });
   const { data: siteHealthData } = useQuery({
-    queryKey: ['sites', 'health'],
-    queryFn: () => api.getSiteHealth(),
+    queryKey: ['sites', 'health', 'ranking'],
+    queryFn: api.getSiteRankings,
     staleTime: 60_000,
   });
 
@@ -258,9 +255,7 @@ export function TMDBDetailPage() {
   );
   const healthRecords = siteHealthData?.records;
 
-  // 256KB 媒体头多节点实测结果（覆盖 HLS + MP4 + token 线路；按 siteKey\0flag\0url 索引）
-  const [hlsProbes, setHlsProbes] = useState<Map<string, HlsProbeResult>>(() => new Map());
-  const [probingSiteKeys, setProbingSiteKeys] = useState<Set<string>>(() => new Set());
+  const [probeVersion, refreshProbes] = useReducer(value => value + 1, 0);
 
   const meta = tmdbRes?.metadata ?? null;
   useDocumentTitle(meta?.title || state.searchItem?.title || undefined);
@@ -316,7 +311,6 @@ export function TMDBDetailPage() {
   const [showKeywordModal, setShowKeywordModal] = useState(false);
   const [keywordDraft, setKeywordDraft] = useState('');
   const [togglingFav, setTogglingFav] = useState(false);
-  const [overviewExpanded, setOverviewExpanded] = useState(false);
   const keywordBackdropDownRef = useRef(false);
 
   useBodyScrollLock(showSourcePicker || showKeywordModal);
@@ -523,9 +517,8 @@ export function TMDBDetailPage() {
       buildRankContext(mediaType, meta, {
         pinnedKeys: pinnedKeysSet,
         healthRecords,
-        hlsProbes,
       }),
-    [mediaType, meta, pinnedKeysSet, healthRecords, hlsProbes],
+    [mediaType, meta, pinnedKeysSet, healthRecords, probeVersion],
   );
 
   // 当前季全部可用片源（含集数复查、非影视降权、以及集数完整度/网盘/清晰度综合排序）
@@ -669,261 +662,6 @@ export function TMDBDetailPage() {
       rank: evaluateSourceRank(cachedSource.siteKey, cachedSource.siteName, vodInfo, rankContext, sourceSortMode),
     };
   }, [cachedSource, refreshVariety, liveDetail, rankContext, sourceSortMode]);
-
-  const mergeRouteProbes = useCallback(
-    (items: Array<{ siteKey: string; flag: string; url: string; probe: HlsProbeResult }>) => {
-      if (items.length === 0) return;
-      for (const item of items) {
-        setCachedRouteProbe(item.siteKey, item.flag, item.url, item.probe);
-      }
-      setHlsProbes(prev => {
-        let changed = false;
-        const next = new Map(prev);
-        for (const item of items) {
-          const key = makeRouteProbeKey(item.siteKey, item.flag, item.url);
-          const cur = next.get(key);
-          if (!cur || cur.probedAt !== item.probe.probedAt) {
-            next.set(key, item.probe);
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-    },
-    [],
-  );
-
-  const probeSiteAllRoutes = useCallback(
-    async (src: ResolvedVodSource) => {
-      const routes = src.rank.rankedFlags
-        .filter(rf => !rf.pan)
-        .map(rf => ({
-          flag: rf.source.flag,
-          url: rf.source.episodes[0]?.url?.trim() ?? '',
-        }))
-        .filter(r => r.url.length > 0)
-        .slice(0, 10);
-      if (routes.length === 0) return;
-      setProbingSiteKeys(prev => {
-        const next = new Set(prev);
-        next.add(src.siteKey);
-        return next;
-      });
-      try {
-        const res = await api.probeSpiderRoutes([
-          { siteKey: src.siteKey, siteName: src.siteName, routes },
-        ]);
-        mergeRouteProbes(res.results ?? []);
-      } catch {
-        // ignore probe error
-      } finally {
-        setProbingSiteKeys(prev => {
-          if (!prev.has(src.siteKey)) return prev;
-          const next = new Set(prev);
-          next.delete(src.siteKey);
-          return next;
-        });
-      }
-    },
-    [mergeRouteProbes],
-  );
-
-  // 按优先级收敛自动 256KB 实测队列：默认仅测当前片源及前 8 个高优站点，展开切换片源弹窗后再扩测前 24 个（避免百站综艺连续发几十批请求反复重绘）
-  const activeVodSourceId = activeVodSource?.id ?? null;
-  const probeSiteTargets = useMemo(() => {
-    const out: Array<{
-      siteKey: string;
-      siteName: string;
-      routes: Array<{ flag: string; url: string }>;
-      priority: number;
-    }> = [];
-    const seenSites = new Set<string>();
-
-    const collectSite = (src: ResolvedVodSource, basePriority: number, orderBonus: number) => {
-      if (src.rank.isNonVideo || seenSites.has(src.siteKey)) return;
-      const panFlagIdxSet = new Set<number>();
-      let hasCompleteNonPan = false;
-      for (const rf of src.rank.rankedFlags) {
-        if (rf.pan) {
-          panFlagIdxSet.add(rf.flagIdx);
-        } else if (rf.completeness.isComplete) {
-          hasCompleteNonPan = true;
-        }
-      }
-      // 按原始 vodInfo.sources 顺序取线路，确保批次返回引发重排时队列 key 保持稳定不中断
-      const routes: Array<{ flag: string; url: string }> = [];
-      src.vodInfo.sources.forEach((s, idx) => {
-        if (panFlagIdxSet.has(idx)) return;
-        const url = s.episodes[0]?.url?.trim() ?? '';
-        if (!url) return;
-        routes.push({ flag: s.flag, url });
-      });
-      const sliced = routes.slice(0, 8);
-      if (sliced.length === 0) return;
-      seenSites.add(src.siteKey);
-      const isActivePick = activeVodSourceId !== null && src.id === activeVodSourceId;
-      const isExplicitPick =
-        (selectedSourceId !== null && src.id === selectedSourceId) ||
-        (Boolean(preferSiteParam) && src.siteKey === preferSiteParam);
-      const pri =
-        basePriority +
-        (isActivePick ? 20_000 : 0) +
-        (isExplicitPick ? 10_000 : 0) +
-        (src.rank.isPinned ? 200 : 0) +
-        (hasCompleteNonPan ? 100 : 0) +
-        orderBonus +
-        src.rank.healthScore;
-      out.push({ siteKey: src.siteKey, siteName: src.siteName, routes: sliced, priority: pri });
-    };
-
-    if (activeVodSource) {
-      collectSite(activeVodSource, 2_000, 100);
-    }
-    sureSources.forEach((src, idx) => {
-      collectSite(src, 1_000, Math.max(0, 60 - idx));
-    });
-    if (showSourcePicker) {
-      possibleSources.slice(0, AUTO_PROBE_POSSIBLE_LIMIT).forEach((src, idx) => {
-        collectSite(src, 0, Math.max(0, 20 - idx));
-      });
-    }
-
-    out.sort((a, b) => b.priority - a.priority || a.siteKey.localeCompare(b.siteKey));
-    const maxAutoSites = showSourcePicker ? AUTO_PROBE_OPEN_LIMIT : AUTO_PROBE_CLOSED_LIMIT;
-    return out.slice(0, maxAutoSites);
-  }, [
-    activeVodSource,
-    activeVodSourceId,
-    sureSources,
-    possibleSources,
-    showSourcePicker,
-    selectedSourceId,
-    preferSiteParam,
-  ]);
-
-  const probeTargetsKey = useMemo(
-    () =>
-      probeSiteTargets
-        .map(
-          t =>
-            `${t.siteKey}\u0001${t.siteName}\u0001${t.routes.map(r => `${r.flag}\u0002${r.url}`).join('\u0003')}`,
-        )
-        .join('\n'),
-    [probeSiteTargets],
-  );
-
-  const probeOverallProgress = useMemo(() => {
-    const total = probeSiteTargets.length;
-    if (total === 0) return { done: 0, total: 0 };
-    let done = 0;
-    for (const t of probeSiteTargets) {
-      const allCached = t.routes.every(r => {
-        const key = makeRouteProbeKey(t.siteKey, r.flag, r.url);
-        return hlsProbes.has(key) || getCachedRouteProbe(t.siteKey, r.flag, r.url) !== null;
-      });
-      if (allCached) done += 1;
-    }
-    return { done, total };
-  }, [probeSiteTargets, hlsProbes]);
-
-  useEffect(() => {
-    if (!probeTargetsKey) return;
-    const parsedTargets = probeTargetsKey
-      .split('\n')
-      .filter(Boolean)
-      .map(line => {
-        const [siteKey, siteName, rawRoutes = ''] = line.split('\u0001');
-        const routes = rawRoutes
-          .split('\u0003')
-          .filter(Boolean)
-          .map(pair => {
-            const [flag, url] = pair.split('\u0002');
-            return { flag: flag ?? '', url: url ?? '' };
-          })
-          .filter(r => r.url.length > 0);
-        return { siteKey, siteName, routes };
-      })
-      .filter(t => t.routes.length > 0);
-    if (parsedTargets.length === 0) return;
-
-    let cancelled = false;
-    const immediateHits: Array<{ siteKey: string; flag: string; url: string; probe: HlsProbeResult }> = [];
-    const pendingTargets: Array<{
-      siteKey: string;
-      siteName: string;
-      routes: Array<{ flag: string; url: string }>;
-    }> = [];
-
-    for (const target of parsedTargets) {
-      const uncachedRoutes: Array<{ flag: string; url: string }> = [];
-      for (const r of target.routes) {
-        const hit = getCachedRouteProbe(target.siteKey, r.flag, r.url);
-        if (hit) {
-          immediateHits.push({ siteKey: target.siteKey, flag: r.flag, url: r.url, probe: hit });
-        } else {
-          uncachedRoutes.push(r);
-        }
-      }
-      if (uncachedRoutes.length > 0) {
-        pendingTargets.push({
-          siteKey: target.siteKey,
-          siteName: target.siteName,
-          routes: uncachedRoutes,
-        });
-      }
-    }
-
-    if (immediateHits.length > 0) {
-      mergeRouteProbes(immediateHits);
-    }
-    if (pendingTargets.length === 0) return;
-
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      void (async () => {
-        const batches: Array<typeof pendingTargets> = [];
-        if (pendingTargets.length > 0) {
-          batches.push([pendingTargets[0]]);
-        }
-        for (let i = 1; i < pendingTargets.length; i += 2) {
-          batches.push(pendingTargets.slice(i, i + 2));
-        }
-
-        for (let bi = 0; bi < batches.length; bi += 1) {
-          if (cancelled) return;
-          const batch = batches[bi];
-          const keys = batch.map(b => b.siteKey);
-          setProbingSiteKeys(prev => {
-            const next = new Set(prev);
-            for (const k of keys) next.add(k);
-            return next;
-          });
-          try {
-            const res = await api.probeSpiderRoutes(batch);
-            if (!cancelled) {
-              mergeRouteProbes(res.results ?? []);
-            }
-          } catch {
-            // 单批失败不影响后续站点继续顺序探测
-          } finally {
-            setProbingSiteKeys(prev => {
-              const next = new Set(prev);
-              for (const k of keys) next.delete(k);
-              return next;
-            });
-          }
-          if (!cancelled && bi + 1 < batches.length) {
-            await new Promise(resolve => window.setTimeout(resolve, 120));
-          }
-        }
-      })();
-    }, 260);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [probeTargetsKey, mergeRouteProbes]);
 
   const effectiveFlagIdx =
     selectedFlagIdx !== null && activeVodSource?.vodInfo.sources[selectedFlagIdx]
@@ -1202,29 +940,13 @@ export function TMDBDetailPage() {
   );
 
   const activeHistory = useMemo(() => {
-    const list = historyData?.items ?? [];
-    if (activeVodSource) {
-      const exact = list.find(
-        h => h.siteKey === activeVodSource.siteKey && h.vodId === activeVodSource.vodInfo.vod_id,
-      );
-      if (exact) return exact;
-    }
-    if (
-      tmdbHistory &&
-      (mediaType === 'movie' || !tmdbHistory.tmdbSeason || tmdbHistory.tmdbSeason === season)
-    ) {
-      return tmdbHistory;
-    }
-    return null;
-  }, [historyData?.items, activeVodSource, tmdbHistory, mediaType, season]);
-
-  const activeHistoryMatchesCurrentSource = Boolean(
-    activeHistory &&
-      activeVodSource &&
-      activeHistory.siteKey === activeVodSource.siteKey &&
-      activeHistory.vodId === activeVodSource.vodInfo.vod_id &&
-      activeHistory.sourceIndex === effectiveFlagIdx,
-  );
+    if (!activeVodSource || !activeTmdbGrouping || !meta) return null;
+    const history = historyData?.items.find(
+      h => h.siteKey === activeVodSource.siteKey && h.vodId === activeVodSource.vodInfo.vod_id,
+    ) ?? tmdbHistory;
+    if (!history || (mediaType === 'tv' && history.tmdbSeason && history.tmdbSeason !== season)) return null;
+    return resolveEpisodeResume(history, activeVodSource.vodInfo, effectiveFlagIdx, meta, activeTmdbGrouping);
+  }, [historyData?.items, tmdbHistory, activeVodSource, effectiveFlagIdx, meta, activeTmdbGrouping, mediaType, season]);
 
   const watchingSeasonNum =
     mediaType === 'tv'
@@ -1307,34 +1029,27 @@ export function TMDBDetailPage() {
     });
   };
 
-  const primaryPlayEpIdx = useMemo(() => {
-    if (!activeFlag || activeFlag.episodes.length === 0) return 0;
-    if (activeHistory) {
-      return Math.min(
-        Math.max(0, activeHistory.episodeIndex),
-        Math.max(0, activeFlag.episodes.length - 1),
-      );
-    }
-    if (activeTmdbGrouping?.isTmdbCanonical && activeTmdbGrouping.playableItems[0]?.primary) {
-      return activeTmdbGrouping.playableItems[0].primary.idx;
-    }
-    return 0;
-  }, [activeFlag, activeHistory, activeTmdbGrouping]);
+  const primaryPlayEpIdx = activeHistory?.episodeIndex ?? activeTmdbGrouping?.playableItems[0]?.primary?.idx ?? 0;
 
-  // 详情页选中可播片源后静默预热首播分集 + PlayPage 路由 chunk（网盘提前转存取直链 + CDN 预连接，点播放即可秒开）
-  useEffect(() => {
+  const preparePlay = useCallback((eIdx: number, intent: 'hover' | 'selected' = 'selected') => {
     if (!activeVodSource || !activeFlag) return;
+    void prepareVodStart(activeVodSource.vodInfo, effectiveFlagIdx, eIdx, liveDetail?.site?.direct, intent);
+  }, [activeVodSource, activeFlag, effectiveFlagIdx, liveDetail?.site?.direct]);
+
+  useEffect(() => {
+    if (!activeFlag?.episodes.length) return;
     preloadRouteChunk('play');
-    const ep = activeFlag.episodes[primaryPlayEpIdx];
-    if (!ep?.url) return;
-    const timer = window.setTimeout(() => {
-      void api.prefetchPlay(activeVodSource.siteKey, activeFlag.flag, ep.url);
-    }, 350);
+    const timer = window.setTimeout(() => preparePlay(primaryPlayEpIdx), 100);
     return () => window.clearTimeout(timer);
-  }, [activeVodSource, activeFlag, primaryPlayEpIdx]);
+  }, [activeFlag, preparePlay, primaryPlayEpIdx]);
 
   const openPlay = (eIdx: number) => {
     if (!activeVodSource || !activeFlag) return;
+    preparePlay(eIdx);
+    const entry = tmdbScanManager.getSavedEntry(workKey);
+    if (entry?.seasons[seasonKey]?.length) {
+      queryClient.setQueryData(['tmdb', 'sources', 'cache', mediaType, tmdbId], { entry });
+    }
     const sIdx = Math.max(0, activeVodSource.vodInfo.sources.indexOf(activeFlag));
     const q = new URLSearchParams({
       source: String(sIdx),
@@ -1350,165 +1065,29 @@ export function TMDBDetailPage() {
     }
     navigate(
       `/play/${encodeURIComponent(activeVodSource.siteKey)}/${encodeURIComponent(activeVodSource.vodInfo.vod_id)}?${q.toString()}`,
-      { state: { fromDetail: true, preloadedInfo: activeVodSource.vodInfo } },
+      { state: {
+        fromDetail: true,
+        preloadedInfo: activeVodSource.vodInfo,
+        resume: eIdx === activeHistory?.episodeIndex ? activeHistory : undefined,
+      } },
     );
   };
 
-  const handleGoBack = () => {
-    navigateBackWithPosterTransition(navigate, '/', `${mediaType}_${tmdbId}`);
-  };
+  const handleGoBack = useCallback(() => navigateBackWithPosterTransition(navigate, '/'), [navigate]);
 
   if (tmdbLoading) {
     const preview = state.searchItem;
-    if (preview) {
-      const previewBackdrop = tmdbImageUrl(preview.imageBase, preview.backdropPath, 'w1280');
-      const previewPoster = tmdbImageUrl(preview.imageBase, preview.posterPath, 'w500');
-      const previewAmbient = tmdbImageUrl(
-        preview.imageBase,
-        preview.posterPath || preview.backdropPath,
-        'w185',
-      );
-      return (
-        <div className="relative pb-12 sm:pb-20">
-          {previewAmbient && (
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-x-0 top-0 h-[440px] overflow-hidden sm:h-[560px]"
-            >
-              <img
-                src={previewAmbient}
-                alt=""
-                decoding="async"
-                referrerPolicy="no-referrer"
-                className="h-full w-full scale-125 object-cover opacity-[0.26] blur-[68px] saturate-150"
-              />
-              <div className="absolute inset-0 bg-gradient-to-b from-transparent via-[#0b0c10]/65 to-[#0b0c10]" />
-            </div>
-          )}
-          {previewBackdrop && (
-            <div className="pointer-events-none absolute inset-x-0 top-0 h-[360px] overflow-hidden sm:h-[480px]">
-              <img
-                src={previewBackdrop}
-                alt=""
-                className="h-full w-full object-cover object-top opacity-40"
-              />
-              <div className="absolute inset-0 bg-gradient-to-b from-[#0b0c10]/35 via-[#0b0c10]/75 to-[#0b0c10]" />
-              <div className="absolute inset-0 bg-gradient-to-r from-[#0b0c10]/90 via-[#0b0c10]/30 to-transparent" />
-            </div>
-          )}
-          <div className="relative mx-auto max-w-[1320px] px-4 pt-4 sm:px-6 sm:pt-6">
-            <div className="mb-4 flex items-center justify-between gap-3 sm:mb-6">
-              <button
-                type="button"
-                onClick={handleGoBack}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-black/50 px-3 text-xs font-medium text-zinc-200 backdrop-blur-sm transition-colors hover:bg-white/12 hover:text-white"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
-                返回
-              </button>
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-3 py-1.5 text-xs text-zinc-400">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
-                正在加载完整资料…
-              </span>
-            </div>
-
-            <div className="flex flex-col gap-5 md:flex-row md:gap-8">
-              <div className="flex items-start gap-4 md:block">
-                <div
-                  style={{ viewTransitionName: 'cb-poster' }}
-                  className="w-28 shrink-0 overflow-hidden rounded-xl bg-[#16181f] shadow-2xl shadow-black/60 ring-1 ring-white/14 sm:w-36 md:w-52 md:rounded-2xl"
-                >
-                  {previewPoster ? (
-                    <img
-                      src={previewPoster}
-                      alt={preview.title}
-                      className="aspect-[2/3] w-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex aspect-[2/3] items-center justify-center text-xs text-zinc-600">
-                      暂无海报
-                    </div>
-                  )}
-                </div>
-                <div className="min-w-0 flex-1 md:hidden">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="rounded bg-white/10 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200">
-                      {preview.mediaType === 'tv' ? '剧集' : '电影'}
-                    </span>
-                    {preview.year && (
-                      <span className="rounded bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-300 tabular-nums">
-                        {preview.year}
-                      </span>
-                    )}
-                    {preview.rating ? (
-                      <span className="rounded bg-amber-400/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 tabular-nums">
-                        TMDB {preview.rating.toFixed(1)}
-                      </span>
-                    ) : null}
-                  </div>
-                  <h1 className="mt-2 text-lg font-semibold leading-snug tracking-tight text-white sm:text-xl">
-                    {preview.title}
-                  </h1>
-                  {preview.originalTitle && preview.originalTitle !== preview.title && (
-                    <p className="mt-0.5 truncate text-xs text-zinc-400">{preview.originalTitle}</p>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex min-w-0 flex-1 flex-col gap-4">
-                <div className="hidden md:block">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded bg-white/10 px-2 py-0.5 text-xs font-medium text-zinc-200">
-                      TMDB · {preview.mediaType === 'tv' ? '剧集' : '电影'}
-                    </span>
-                    {preview.year && (
-                      <span className="rounded bg-white/8 px-2 py-0.5 text-xs text-zinc-300 tabular-nums">
-                        {preview.year}
-                      </span>
-                    )}
-                    {preview.rating ? (
-                      <span className="rounded bg-amber-400/15 px-2 py-0.5 text-xs font-medium text-amber-300 tabular-nums">
-                        TMDB {preview.rating.toFixed(1)}
-                      </span>
-                    ) : null}
-                  </div>
-                  <h1 className="mt-3 text-3xl font-bold tracking-tight text-white">
-                    {preview.title}
-                  </h1>
-                  {preview.originalTitle && preview.originalTitle !== preview.title && (
-                    <p className="mt-1 text-sm text-zinc-400">{preview.originalTitle}</p>
-                  )}
-                </div>
-
-                {preview.overview && (
-                  <p className="line-clamp-3 max-w-3xl text-sm leading-relaxed text-zinc-300">
-                    {preview.overview}
-                  </p>
-                )}
-
-                <div className="mt-1 flex flex-wrap items-center gap-2.5">
-                  <div className="h-11 w-36 animate-pulse rounded-xl bg-white/10" />
-                  <div className="h-11 w-28 animate-pulse rounded-xl bg-white/[0.06]" />
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
-              {Array.from({ length: 6 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="h-11 animate-pulse rounded-xl border border-white/6 bg-[#12141a]"
-                />
-              ))}
-            </div>
-          </div>
-        </div>
-      );
-    }
     return (
-      <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 text-zinc-400">
-        <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
-        <p className="text-sm">正在加载 TMDB 作品资料...</p>
+      <div data-tv-pending="" className="pv-work relative">
+        <div className="pv-work-body">
+          <WorkHeader
+            title={preview?.title || state.previewItem?.vod_name || ''} originalTitle={preview?.originalTitle}
+            backdrop={preview && tmdbImageUrl(preview.imageBase, preview.backdropPath, 'w1280')}
+            poster={preview ? tmdbImageUrl(preview.imageBase, preview.posterPath, 'w500') : proxyImageUrl(state.previewItem?.vod_pic)}
+            overview={preview?.overview} onBack={handleGoBack}
+            facts={preview && <><span>{preview.mediaType === 'tv' ? '剧集' : '电影'}</span><span>{preview.year}</span></>}
+          />
+        </div>
       </div>
     );
   }
@@ -1532,345 +1111,153 @@ export function TMDBDetailPage() {
 
   const backdropUrl = tmdbImageUrl(meta.imageBase, meta.backdropPath, 'w1280');
   const posterUrl = tmdbImageUrl(meta.imageBase, meta.posterPath, 'w500');
-  const ambientThumbUrl = tmdbImageUrl(meta.imageBase, meta.posterPath || meta.backdropPath, 'w185');
   const logoUrl = tmdbImageUrl(meta.imageBase, meta.logoPath, 'w500');
   const relativeDateText = formatRelativeTime(lastSearchDate);
 
   return (
-    <div className="relative pb-12 sm:pb-20">
-      {/* #5 动态海报氛围光晕（Ambient Backdrop Bleed） */}
-      {ambientThumbUrl && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 h-[440px] overflow-hidden sm:h-[560px]"
-        >
-          <img
-            key={ambientThumbUrl}
-            src={ambientThumbUrl}
-            alt=""
-            decoding="async"
-            referrerPolicy="no-referrer"
-            className="cb-fade-in h-full w-full scale-125 object-cover opacity-[0.26] blur-[68px] saturate-150 transition-opacity duration-500"
-          />
-          <div className="absolute inset-0 bg-gradient-to-b from-transparent via-[#0b0c10]/65 to-[#0b0c10]" />
-        </div>
-      )}
-      {backdropUrl && (
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-[360px] overflow-hidden sm:h-[480px]">
-          <img
-            src={backdropUrl}
-            alt=""
-            className="h-full w-full object-cover object-top opacity-40"
-          />
-          <div className="absolute inset-0 bg-gradient-to-b from-[#0b0c10]/35 via-[#0b0c10]/75 to-[#0b0c10]" />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#0b0c10]/90 via-[#0b0c10]/30 to-transparent" />
-        </div>
-      )}
-
-      <div className="relative mx-auto max-w-[1320px] px-4 pt-4 sm:px-6 sm:pt-6">
-        <div className="mb-4 flex items-center justify-between gap-3 sm:mb-6">
-          <button
-            type="button"
-            onClick={handleGoBack}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-black/50 px-3 text-xs font-medium text-zinc-200 backdrop-blur-sm transition-colors hover:bg-white/12 hover:text-white"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
-            返回
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
+    <div className="pv-work relative pb-12 sm:pb-20">
+      <div className="pv-work-body">
+        <WorkHeader
+          title={meta.title} originalTitle={meta.originalTitle} logo={logoUrl}
+          trailerKey={showSourcePicker || showKeywordModal ? null : meta.trailerKey}
+          backdrop={backdropUrl} poster={posterUrl} overview={meta.overview} onBack={handleGoBack}
+          tool={(
+            <button type="button" onClick={() => {
               setKeywordDraft(customSearchQuery || meta.title);
               setShowKeywordModal(true);
-            }}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-black/50 px-3 text-xs font-medium text-zinc-300 backdrop-blur-sm transition-colors hover:border-amber-400/40 hover:text-amber-200"
-          >
-            <Search className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
-            换片名找源
-          </button>
-        </div>
-
-        {/* 头部信息区：手机端左海报右标题紧凑排布，首屏即可直达播放按钮 */}
-        <div className="flex flex-col gap-5 md:flex-row md:gap-8">
-          <div className="flex items-start gap-4 md:block">
-            <div
-              style={{ viewTransitionName: 'cb-poster' }}
-              className="w-28 shrink-0 overflow-hidden rounded-xl bg-[#16181f] shadow-2xl shadow-black/60 ring-1 ring-white/14 sm:w-36 md:w-52 md:rounded-2xl"
-            >
-              {posterUrl ? (
-                <img src={posterUrl} alt={meta.title} className="aspect-[2/3] w-full object-cover" />
-              ) : (
-                <div className="flex aspect-[2/3] items-center justify-center text-xs text-zinc-600">
-                  暂无海报
-                </div>
-              )}
-            </div>
-
-            {/* 手机端海报右侧核心信息 */}
-            <div className="min-w-0 flex-1 md:hidden">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="rounded bg-white/10 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200">
-                  {meta.mediaType === 'tv' ? '剧集' : '电影'}
-                </span>
-                {meta.certification && (
-                  <span className="rounded border border-white/20 px-1.5 py-0.5 text-[11px] text-zinc-200">
-                    {meta.certification}
-                  </span>
-                )}
-                {meta.releaseDate && (
-                  <span className="rounded bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-300 tabular-nums">
-                    {meta.releaseDate.slice(0, 4)}
-                  </span>
-                )}
-                {meta.runtime && (
-                  <span className="inline-flex items-center gap-1 rounded bg-white/8 px-1.5 py-0.5 text-[11px] text-zinc-300 tabular-nums">
-                    {meta.runtime} 分钟
-                  </span>
-                )}
-                {tvSchedule && <TvScheduleStatusPill schedule={tvSchedule} compact />}
-              </div>
-
-              <h1 className="mt-2 text-lg font-semibold leading-snug tracking-tight text-white sm:text-xl">
-                {meta.title}
-              </h1>
-              {meta.originalTitle && meta.originalTitle !== meta.title && (
-                <p className="mt-0.5 truncate text-xs text-zinc-400">{meta.originalTitle}</p>
-              )}
-              {meta.genres.length > 0 && (
-                <div className="mt-2 flex flex-wrap items-center gap-1">
-                  {meta.genres.slice(0, 4).map(g => (
-                    <span
-                      key={g}
-                      className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[11px] text-zinc-300"
-                    >
-                      {g}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="flex min-w-0 flex-1 flex-col justify-between">
-            <div>
-              {/* 手机端多平台评分单独全宽横向展示，避免在 200px 窄列折成 4-5 行挤走播放按钮 */}
-              <div className="mb-3 md:hidden">
-                <MultiRatingBar meta={meta} />
-              </div>
-
-              {/* 桌面端完整标题与元信息 */}
-              <div className="hidden md:block">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded bg-white/10 px-2 py-0.5 text-xs font-medium text-zinc-200">
-                    TMDB · {meta.mediaType === 'tv' ? '剧集' : '电影'}
-                  </span>
-                  {meta.certification && (
-                    <span className="rounded border border-white/20 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200">
-                      {meta.certification}
-                    </span>
-                  )}
-                  {meta.releaseDate && (
-                    <span className="rounded bg-white/8 px-2 py-0.5 text-xs text-zinc-300 tabular-nums">
-                      {meta.releaseDate}
-                    </span>
-                  )}
-                  {meta.runtime && (
-                    <span className="inline-flex items-center gap-1 rounded bg-white/8 px-2 py-0.5 text-xs text-zinc-300 tabular-nums">
-                      <Clock className="h-3 w-3 text-zinc-400" />
-                      {meta.runtime} 分钟
-                    </span>
-                  )}
-                  {tvSchedule && <TvScheduleStatusPill schedule={tvSchedule} />}
-                  {activeVodSource && (
-                    <button
-                      type="button"
-                      onClick={() => setShowSourcePicker(true)}
-                      className="rounded bg-amber-400/15 px-2 py-0.5 text-xs font-medium text-amber-300 ring-1 ring-amber-400/25 transition-colors hover:bg-amber-400/25"
-                      title="点击切换其他站点片源"
-                    >
-                      当前片源：{activeVodSource.siteName}
-                    </button>
-                  )}
-                </div>
-
-                {logoUrl ? (
-                  <div className="mt-4">
-                    <img
-                      src={logoUrl}
-                      alt={meta.title}
-                      className="max-h-20 max-w-xs object-contain drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)] sm:max-w-md"
-                    />
-                    <p className="mt-2 text-xs text-zinc-400">
-                      {meta.title}
-                      {meta.originalTitle && meta.originalTitle !== meta.title
-                        ? ` · ${meta.originalTitle}`
-                        : ''}
-                    </p>
-                  </div>
-                ) : (
-                  <div className="mt-3">
-                    <h1 className="text-3xl font-semibold tracking-tight text-white lg:text-4xl">
-                      {meta.title}
-                    </h1>
-                    {meta.originalTitle && meta.originalTitle !== meta.title && (
-                      <p className="mt-1 text-sm text-zinc-400">{meta.originalTitle}</p>
-                    )}
-                  </div>
-                )}
-
-                <MultiRatingBar meta={meta} className="mt-3" />
-              </div>
-
-              {meta.genres.length > 0 && (
-                <div className="hidden flex-wrap items-center gap-1.5 md:mt-3 md:flex">
-                  {meta.genres.map(g => (
-                    <span
-                      key={g}
-                      className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-xs text-zinc-300"
-                    >
-                      {g}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {meta.overview && (
-                <div className="mt-2 max-w-3xl md:mt-4">
-                  <p
-                    className={`text-sm leading-6 text-zinc-200/90 ${
-                      overviewExpanded ? '' : 'line-clamp-3 md:line-clamp-none'
-                    }`}
-                  >
-                    {meta.overview}
-                  </p>
-                  {meta.overview.length > 72 && (
-                    <button
-                      type="button"
-                      onClick={() => setOverviewExpanded(v => !v)}
-                      className="mt-1 inline-flex h-7 items-center text-xs font-medium text-amber-300 md:hidden"
-                    >
-                      {overviewExpanded ? '收起简介' : '展开全部简介'}
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* 多季选择器 */}
-              {meta.seasons.length > 1 && (
-                <div className="scroll-fade-r no-scrollbar mt-3.5 flex items-center gap-2 overflow-x-auto pb-1 pr-4 md:mt-5 md:pr-0">
-                  {meta.seasons.map(s => {
-                    const active = s.number === season;
-                    const isWatchingSeason = watchingSeasonNum === s.number;
-                    return (
-                      <button
-                        key={s.number}
-                        type="button"
-                        onClick={() => setSearchParams({ season: String(s.number) }, { replace: true })}
-                        className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors tabular-nums sm:h-8 ${
-                          active
-                            ? 'bg-white text-zinc-950'
-                            : 'border border-white/10 bg-[#12141a] text-zinc-300 hover:bg-white/10 hover:text-white'
-                        }`}
-                      >
-                        {isWatchingSeason && (
-                          <span
-                            className="h-1.5 w-1.5 rounded-full bg-emerald-400"
-                            title="上次观看到这一季"
-                          />
-                        )}
-                        {s.name || `第 ${s.number} 季`}
-                        {active && tvSchedule?.seasonCountText
-                          ? ` (${tvSchedule.seasonCountText})`
-                          : s.episodeCount
-                            ? ` (${s.episodeCount})`
-                            : ''}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* 剧集更新进度与下次更新时间提示条 */}
-              {tvSchedule && (
-                <TvScheduleStrip
-                  schedule={tvSchedule}
-                  seasonCount={meta.seasons.length}
-                  playableRegularCount={
-                    activeTmdbGrouping?.isTmdbCanonical ? activeTmdbGrouping.regularCount : undefined
-                  }
-                  todayEpisodePlayable={todayEpisodePlayable}
-                />
-              )}
-            </div>
-
-            {/* 操作按钮栏：手机端主播放按钮全宽 */}
-            <div className="mt-5 flex flex-col gap-2.5 sm:mt-6 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
-              {activeVodSource && activeFlag && (
-                <button
-                  type="button"
-                  onMouseEnter={() => {
-                    const ep = activeFlag.episodes[primaryPlayEpIdx];
-                    if (ep?.url) {
-                      void api.prefetchPlay(activeVodSource.siteKey, activeFlag.flag, ep.url);
-                    }
-                  }}
-                  onClick={() => openPlay(primaryPlayEpIdx)}
-                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] sm:h-10 sm:w-auto sm:px-6"
-                >
-                  <Play className="h-4 w-4 shrink-0 fill-current" />
-                  <span className="truncate">
-                    {activeHistory
-                      ? `继续播放 · ${
-                          (activeHistoryMatchesCurrentSource
-                            ? activeTmdbGrouping?.byEpisodeIndex.get(activeHistory.episodeIndex)?.title
-                            : null) ||
-                          activeHistory.episodeName ||
-                          `第 ${activeHistory.episodeIndex + 1} 集`
-                        }${
-                          activeHistory.duration > 0 &&
-                          activeHistory.progress >= activeHistory.duration * 0.95
-                            ? ' (已看完)'
-                            : activeHistory.progress > 5
-                              ? ` (${formatDuration(activeHistory.progress)})`
-                              : ''
-                        }`
-                      : `立即播放 · ${activeVodSource.siteName}`}
-                  </span>
-                  {activeHistory && (
-                    <span className="hidden text-xs font-medium opacity-75 sm:inline">
-                      · {activeVodSource.siteName}
-                    </span>
-                  )}
-                </button>
-              )}
-
+            }}><Search size={17} />换片名找源</button>
+          )}
+          facts={(
+            <>
+              {meta.releaseDate && <span>{meta.releaseDate.replace(/^(\d{4})-0?(\d+)-0?(\d+)$/, '$1年$2月$3日')}</span>}
+              <span>{meta.country || (meta.mediaType === 'tv' ? '剧集' : '电影')}</span>
+              {!!meta.runtime && <span>{meta.runtime} 分钟</span>}
+              {meta.certification && <span>{meta.certification}</span>}
+              {tvSchedule && <TvScheduleStatusPill schedule={tvSchedule} compact />}
+            </>
+          )}
+          ratings={<MultiRatingBar meta={meta} />}
+        >
+          <div data-tv-pending={!activeFlag && isFindingSources ? '' : undefined} className="pv-work-actions mt-5 flex flex-col gap-2.5 sm:mt-6 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
+            {activeVodSource && activeFlag && (
               <button
                 type="button"
-                onClick={() => setShowSourcePicker(true)}
-                className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#12141a] px-4 text-sm font-medium text-zinc-100 transition-colors hover:bg-white/10 sm:w-auto"
+                onPointerEnter={() => preparePlay(primaryPlayEpIdx)}
+                onFocus={() => preparePlay(primaryPlayEpIdx)}
+                onClick={() => openPlay(primaryPlayEpIdx)}
+                data-tv-default=""
+                className="pv-primary inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 active:scale-[0.98] sm:h-10 sm:w-auto sm:px-6"
               >
-                <Layers className="h-4 w-4 text-amber-400" strokeWidth={1.75} />
-                <span className="tabular-nums">切换片源 ({resolvedSources.length})</span>
-                {isFindingSources && <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />}
+                <Play className="h-4 w-4 shrink-0 fill-current" />
+                {isPreview && activeHistory && (
+                  <span className="truncate sm:hidden">
+                    续播 · {activeHistory.episodeName || `第 ${activeHistory.episodeIndex + 1} 集`}
+                  </span>
+                )}
+                <span className={isPreview && activeHistory ? 'hidden truncate sm:inline' : 'truncate'}>
+                  {activeHistory
+                    ? `继续播放 · ${
+                        activeTmdbGrouping?.byEpisodeIndex.get(activeHistory.episodeIndex)?.title ||
+                        activeHistory.episodeName ||
+                        `第 ${activeHistory.episodeIndex + 1} 集`
+                      }${
+                        activeHistory.duration > 0 &&
+                        activeHistory.progress >= activeHistory.duration * 0.95
+                          ? ' (已看完)'
+                          : activeHistory.progress > 5
+                            ? ` (${formatDuration(activeHistory.progress)})`
+                            : ''
+                      }`
+                    : isPreview ? '立即播放' : `立即播放 · ${activeVodSource.siteName}`}
+                </span>
+                {activeHistory && !isPreview && (
+                  <span className="hidden text-xs font-medium opacity-75 sm:inline">
+                    · {activeVodSource.siteName}
+                  </span>
+                )}
               </button>
+            )}
 
-              <WatchStatusControl
-                favorite={currentFavorite}
-                busy={togglingFav}
-                onSelectStatus={handleSetWatchStatus}
-                onSaveMeta={handleSaveWatchMeta}
-                onRemove={handleRemoveWatchStatus}
-              />
-            </div>
+            {isPreview && !activeVodSource && !isFindingSources && (
+              <button type="button" className="pv-primary" onClick={() => triggerDeepExpand()}>
+                <Sparkles size={17} />深度找源
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowSourcePicker(true)}
+              className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#12141a] px-4 text-sm font-medium text-zinc-100 transition-colors hover:bg-white/10 sm:w-auto"
+            >
+              <Layers className="h-4 w-4 text-amber-400" strokeWidth={1.75} />
+              <span className="tabular-nums">
+                {isPreview && !resolvedSources.length ? (isFindingSources ? '正在查找片源' : '查看片源') : `切换片源 (${resolvedSources.length})`}
+              </span>
+              {isFindingSources && <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />}
+            </button>
+
+            <WatchStatusControl
+              favorite={currentFavorite}
+              busy={togglingFav}
+              onSelectStatus={handleSetWatchStatus}
+              onSaveMeta={handleSaveWatchMeta}
+              onRemove={handleRemoveWatchStatus}
+            />
           </div>
-        </div>
+        </WorkHeader>
+
+        {/* 多季选择器 */}
+        {meta.seasons.length > 1 && (
+          <div className="pv-seasons scroll-fade-r no-scrollbar mt-3.5 flex items-center gap-2 overflow-x-auto pb-1 pr-4 md:mt-5 md:pr-0">
+            {meta.seasons.map(s => {
+              const active = s.number === season;
+              const isWatchingSeason = watchingSeasonNum === s.number;
+              return (
+                <button
+                  key={s.number}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setSearchParams({ season: String(s.number) }, { replace: true })}
+                  className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors tabular-nums sm:h-8 ${
+                    active
+                      ? 'bg-white text-zinc-950'
+                      : 'border border-white/10 bg-[#12141a] text-zinc-300 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  {isWatchingSeason && (
+                    <span
+                      className="h-1.5 w-1.5 rounded-full bg-emerald-400"
+                      title="上次观看到这一季"
+                    />
+                  )}
+                  {s.name || `第 ${s.number} 季`}
+                  {active && tvSchedule?.seasonCountText
+                    ? ` (${tvSchedule.seasonCountText})`
+                    : s.episodeCount
+                      ? ` (${s.episodeCount})`
+                      : ''}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* 剧集更新进度与下次更新时间提示条 */}
+        {tvSchedule && (!isPreview || tvSchedule.nextEpisode) && (
+          <TvScheduleStrip
+            schedule={tvSchedule}
+            seasonCount={meta.seasons.length}
+            playableRegularCount={
+              activeTmdbGrouping?.isTmdbCanonical ? activeTmdbGrouping.regularCount : undefined
+            }
+            todayEpisodePlayable={todayEpisodePlayable}
+          />
+        )}
 
         {/* 线路与分集画廊区 */}
-        <section className="mt-8 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:mt-10 sm:p-5">
-          <div className="mb-4 flex flex-col gap-3 border-b border-white/8 pb-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+        <section className="pv-work-sources mt-8 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:mt-10 sm:p-5">
+          <div className="pv-source-line mb-4 flex flex-col gap-3 border-b border-white/8 pb-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <h2 className="text-sm font-medium text-white">线路</h2>
+              <h2 className="text-sm font-medium text-white">{isPreview ? (meta.mediaType === 'tv' ? '选集' : '播放线路') : '线路'}</h2>
 
               {activeVodSource && (
                 <>
@@ -1886,6 +1273,7 @@ export function TMDBDetailPage() {
                       </span>
                     )}
                   </button>
+                  <RouteProbeButton siteKey={activeVodSource.siteKey} rank={activeVodSource.rank} onMeasured={refreshProbes} />
 
                   <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto">
                     {activeVodSource.rank.rankedFlags.map(rf => {
@@ -1900,6 +1288,7 @@ export function TMDBDetailPage() {
                         <button
                           key={`${rf.source.flag}_${rf.flagIdx}`}
                           type="button"
+                          aria-pressed={rf.flagIdx === effectiveFlagIdx}
                           onClick={() => handlePickSource(activeVodSource.id, rf.flagIdx)}
                           className={`h-8 shrink-0 rounded-lg px-3 text-xs font-medium transition-colors tabular-nums ${
                             rf.flagIdx === effectiveFlagIdx
@@ -1919,12 +1308,6 @@ export function TMDBDetailPage() {
                         </button>
                       );
                     })}
-                    {probingSiteKeys.has(activeVodSource.siteKey) && (
-                      <span className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-white/[0.04] px-2.5 text-[11px] text-zinc-400">
-                        <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
-                        256K实测中
-                      </span>
-                    )}
                   </div>
                 </>
               )}
@@ -1950,7 +1333,9 @@ export function TMDBDetailPage() {
                                     ? '扩展检索'
                                     : '检索站点'
                           } ${searchProgress.finished}/${searchProgress.total || '…'}`
-                        : '加载线路中…'}
+                        : activeFlag?.episodes.length
+                          ? `${resolvedSources.length} 个片源 · 后台补充中`
+                          : '加载线路中…'}
                 </span>
               ) : (
                 <>
@@ -1979,6 +1364,7 @@ export function TMDBDetailPage() {
                   )}
                   <button
                     type="button"
+                    hidden={isPreview && !activeVodSource}
                     onClick={() => triggerDeepExpand()}
                     title={
                       expandInfo
@@ -2074,7 +1460,13 @@ export function TMDBDetailPage() {
           )}
 
           {!activeVodSource ? (
-            <div>
+            <div className="pv-upcoming">
+              <TMDBPlaceholderShelf
+                episodes={meta.episodes}
+                imageBase={meta.imageBase}
+                posterUrl={posterUrl}
+                schedule={tvSchedule}
+              />
               {!isFindingSources && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.03] px-4 py-3 text-xs text-zinc-300">
                   <span>
@@ -2089,6 +1481,7 @@ export function TMDBDetailPage() {
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
+                      hidden={isPreview}
                       onClick={() => triggerDeepExpand()}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 px-3 py-1.5 font-medium text-sky-200 ring-1 ring-sky-400/35 hover:bg-sky-500/30"
                     >
@@ -2127,13 +1520,6 @@ export function TMDBDetailPage() {
                   </div>
                 </div>
               )}
-
-              <TMDBPlaceholderShelf
-                episodes={meta.episodes}
-                imageBase={meta.imageBase}
-                posterUrl={posterUrl}
-                schedule={tvSchedule}
-              />
             </div>
           ) : activeFlag && activeFlag.episodes.length > 0 ? (
             <EpisodeShelf
@@ -2142,19 +1528,12 @@ export function TMDBDetailPage() {
               posterUrl={posterUrl}
               schedule={tvSchedule}
               tmdbGrouping={activeTmdbGrouping}
-              activeIndex={
-                activeHistoryMatchesCurrentSource && activeHistory
-                  ? activeHistory.episodeIndex
-                  : undefined
-              }
-              activeProgress={
-                activeHistoryMatchesCurrentSource && activeHistory
-                  ? { progress: activeHistory.progress, duration: activeHistory.duration }
-                  : null
-              }
+              activeIndex={activeHistory?.episodeIndex}
+              activeProgress={activeHistory}
               episodeOverrides={episodeOverrides}
               aiMatches={aiMatches}
               isAiMatching={isAiMatching}
+              onPrepare={idx => preparePlay(idx, 'hover')}
               onPlay={openPlay}
               onSetEpisodeOverride={handleSetEpisodeOverride}
             />
@@ -2163,7 +1542,7 @@ export function TMDBDetailPage() {
 
         {/* 演职员画廊 */}
         {meta.cast.length > 0 && (
-          <section className="mt-10">
+          <section className="pv-cast mt-10">
             <h2 className="mb-4 text-base font-semibold text-white">演职员</h2>
             <div className="no-scrollbar flex gap-3.5 overflow-x-auto pb-2">
               {meta.cast.map((person, idx) => {
@@ -2202,11 +1581,12 @@ export function TMDBDetailPage() {
                     }}
                     className="group w-28 shrink-0 rounded-2xl border border-white/6 bg-white/[0.025] p-2.5 text-center transition-colors hover:border-amber-400/35 hover:bg-white/[0.05] focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
                   >
-                    <div className="mx-auto h-20 w-20 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10 transition-colors group-hover:ring-amber-400/50">
+                    <div data-initial={person.name.slice(0, 1)} className="mx-auto h-20 w-20 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10 transition-colors group-hover:ring-amber-400/50">
                       {avatar ? (
                         <img
                           src={avatar}
                           alt={person.name}
+                          onError={e => { e.currentTarget.hidden = true; }}
                           loading="lazy"
                           className="h-full w-full object-cover"
                         />
@@ -2228,16 +1608,17 @@ export function TMDBDetailPage() {
             </div>
           </section>
         )}
+        <WorkGallery key={workKey} meta={meta} />
       </div>
 
       {/* 切换片源弹窗（#9 支持手机端下拉跟手阻尼关闭；关闭时不构建内部上百个片源节点） */}
-      {showSourcePicker && (
       <SwipeableSheet
         open={showSourcePicker}
         onClose={() => setShowSourcePicker(false)}
         ariaLabel="选择站点与线路"
       >
-        <div className="flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
+        {() => <>
+        <div className="pv-source-picker flex items-center justify-between border-b border-white/8 px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="min-w-0">
                   <h2 className="text-base font-medium text-white">选择站点与线路</h2>
                   <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-zinc-400 tabular-nums">
@@ -2257,20 +1638,6 @@ export function TMDBDetailPage() {
                             : searchingSites
                               ? `${searchTier === 'curated' ? '精选检索' : searchTier === 'rest' ? '扩展检索' : '检索中'} ${searchProgress.finished}/${searchProgress.total || '…'}`
                               : '加载线路中…'}
-                      </span>
-                    )}
-                    {probeOverallProgress.total > 0 && (
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1 ${
-                          probeOverallProgress.done < probeOverallProgress.total
-                            ? 'text-emerald-300'
-                            : 'text-zinc-500'
-                        }`}
-                      >
-                        {probeOverallProgress.done < probeOverallProgress.total && (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        )}
-                        256K实测 {probeOverallProgress.done}/{probeOverallProgress.total}
                       </span>
                     )}
                   </p>
@@ -2425,7 +1792,7 @@ export function TMDBDetailPage() {
                                         best &&
                                         !best.isDead && (
                                           <span
-                                            title={`已 256KB 实测 ${src.rank.probedCount}/${src.rank.totalNonPanCount} 条线路，综合推荐「${best.source.flag}」`}
+                                            title={`本机已实测 ${src.rank.probedCount}/${src.rank.totalNonPanCount} 条线路，综合推荐「${best.source.flag}」`}
                                             className="cb-pill-in rounded bg-amber-400/18 px-1.5 py-0.5 text-[10px] font-medium text-amber-200"
                                           >
                                             最优: {best.source.flag}
@@ -2435,7 +1802,7 @@ export function TMDBDetailPage() {
                                         <span
                                           title={
                                             best.quality.source === 'probe'
-                                              ? '256KB 媒体头实测真实像素分辨率'
+                                              ? '本机直测的分辨率'
                                               : best.quality.source === 'size'
                                                 ? '按网盘单集文件体积与片长推算清晰度'
                                                 : '画质提示'
@@ -2462,7 +1829,7 @@ export function TMDBDetailPage() {
                                         <span
                                           title={
                                             best?.probeMs !== null
-                                              ? '256KB 实测响应耗时'
+                                              ? '本机直测的响应耗时'
                                               : `站点健康分 ${src.rank.healthScore} · 平均响应耗时`
                                           }
                                           className={`cb-pill-in rounded px-1.5 py-0.5 text-[10px] tabular-nums ${
@@ -2492,24 +1859,7 @@ export function TMDBDetailPage() {
                                   </span>
                                 </div>
                                 <div className="flex shrink-0 items-center gap-1.5">
-                                  {src.rank.totalNonPanCount > 0 &&
-                                    src.rank.probedCount < src.rank.totalNonPanCount && (
-                                      <button
-                                        type="button"
-                                        disabled={probingSiteKeys.has(src.siteKey)}
-                                        onClick={() => void probeSiteAllRoutes(src)}
-                                        className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] text-zinc-300 transition hover:border-amber-400/40 hover:text-amber-200 disabled:opacity-60"
-                                      >
-                                        {probingSiteKeys.has(src.siteKey) ? (
-                                          <>
-                                            <Loader2 className="h-2.5 w-2.5 animate-spin text-amber-400" />
-                                            测速中
-                                          </>
-                                        ) : (
-                                          <>测全线 ({src.rank.totalNonPanCount})</>
-                                        )}
-                                      </button>
-                                    )}
+                                  <RouteProbeButton siteKey={src.siteKey} rank={src.rank} onMeasured={refreshProbes} />
                                   {isCurrent && <Check className="h-4 w-4 shrink-0 text-amber-400" />}
                                 </div>
                               </div>
@@ -2526,6 +1876,7 @@ export function TMDBDetailPage() {
                                     <button
                                       key={`${rf.source.flag}_${rf.flagIdx}`}
                                       type="button"
+                                      data-tv-default={isPickedFlag ? '' : undefined}
                                       onClick={() => handlePickSource(src.id, rf.flagIdx)}
                                       className={`rounded-lg border px-2.5 py-1 text-xs transition ${
                                         isPickedFlag
@@ -2652,8 +2003,8 @@ export function TMDBDetailPage() {
                 </>
               )}
               </div>
+        </>}
       </SwipeableSheet>
-      )}
 
       {/* 换个片名找源弹窗 */}
       {showKeywordModal &&

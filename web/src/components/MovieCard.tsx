@@ -12,7 +12,8 @@ interface MovieCardProps {
   watchStatus?: WatchStatus | null;
   subtitle?: string;
   priority?: boolean;
-  onClick: () => void;
+  posterKey: string;
+  onClick: (poster: HTMLElement | null) => void;
   onPointerEnter?: PointerEventHandler<HTMLButtonElement>;
   onPointerLeave?: PointerEventHandler<HTMLButtonElement>;
   onPointerDown?: PointerEventHandler<HTMLButtonElement>;
@@ -43,6 +44,7 @@ export function MovieCard({
   watchStatus,
   subtitle,
   priority = false,
+  posterKey,
   onClick,
   onPointerEnter,
   onPointerLeave,
@@ -62,13 +64,14 @@ export function MovieCard({
   return (
     <button
       type="button"
-      onClick={onClick}
+      onClick={event => onClick(event.currentTarget.querySelector('[data-poster-key]'))}
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       onPointerDown={onPointerDown}
       className="cb-card group relative flex flex-col text-left focus:outline-none"
     >
       <div
+        data-poster-key={posterKey}
         className={`cb-card-frame relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-gradient-to-br ${posterGradientForTitle(title)} ring-1 ring-white/8 group-hover:ring-amber-400/55 ${
           src && !imgFailed && !imgLoaded ? 'cb-sweep' : ''
         }`}

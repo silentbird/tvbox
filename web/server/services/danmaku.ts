@@ -1094,7 +1094,7 @@ class DanmakuService {
     return out;
   }
 
-  async fetchFromUrl(rawUrl: string): Promise<DanmakuItem[]> {
+  async fetchFromUrl(rawUrl: string, signal?: AbortSignal): Promise<DanmakuItem[]> {
     const trimmed = rawUrl.trim();
     if (!/^https?:\/\//i.test(trimmed)) {
       throw new Error('弹幕地址必须以 http:// 或 https:// 开头');
@@ -1103,6 +1103,7 @@ class DanmakuService {
       method: 'GET',
       headers: { 'User-Agent': DEFAULT_UA, Accept: 'application/xml, text/xml, application/json, */*' },
       timeoutMs: 15_000,
+      signal,
       allowCatNodeLocal: true,
     });
     if (!response.ok) {
@@ -1115,6 +1116,7 @@ class DanmakuService {
     provider: ResolvedProvider,
     keyword: string,
     episode?: string,
+    signal?: AbortSignal,
   ): Promise<DanmakuSearchAnime[]> {
     const url = new URL(`${provider.base}/api/v2/search/episodes`);
     url.searchParams.set('anime', keyword);
@@ -1126,6 +1128,7 @@ class DanmakuService {
       method: 'GET',
       headers: { 'User-Agent': DEFAULT_UA, Accept: 'application/json' },
       timeoutMs: 15_000,
+      signal,
       allowCatNodeLocal: provider.allowLocal,
     });
     if (!response.ok) {
@@ -1162,6 +1165,7 @@ class DanmakuService {
     provider: ResolvedProvider,
     animeId: string,
     fallbackTitle: string,
+    signal?: AbortSignal,
   ): Promise<DanmakuSearchAnime | null> {
     try {
       const url = `${provider.base}/api/v2/bangumi/${encodeURIComponent(animeId)}`;
@@ -1169,6 +1173,7 @@ class DanmakuService {
         method: 'GET',
         headers: { 'User-Agent': DEFAULT_UA, Accept: 'application/json' },
         timeoutMs: 12_000,
+        signal,
         allowCatNodeLocal: provider.allowLocal,
       });
       if (response.ok) {
@@ -1202,7 +1207,7 @@ class DanmakuService {
     }
 
     try {
-      const animes = await this.searchOnProvider(provider, stripBracketsAndNoise(fallbackTitle) || fallbackTitle);
+      const animes = await this.searchOnProvider(provider, stripBracketsAndNoise(fallbackTitle) || fallbackTitle, undefined, signal);
       return animes.find(a => a.animeId === animeId) ?? animes.find(a => a.animeTitle === fallbackTitle) ?? null;
     } catch {
       return null;
@@ -1214,12 +1219,13 @@ class DanmakuService {
     provider: ResolvedProvider,
     target: ParsedTarget,
     video?: string,
+    signal?: AbortSignal,
   ): Promise<DanmakuCandidate[]> {
     if (provider.id !== 'catnode' || !video || !/^\d{1,12}\/\d{1,12}$/.test(video)) return [];
     const label = getEpisodeMetaSegment(target.episodeTitle).replace(/^第\s*\d+\s*季\s*/, '');
     if (!/第\s*\d+\s*期/.test(label)) return [];
     const page = `https://www.mgtv.com/b/${video}.html`;
-    const results = await this.searchOnProvider(provider, page);
+    const results = await this.searchOnProvider(provider, page, undefined, signal);
     for (const anime of results) {
       if (anime.animeTitle !== page) continue;
       for (const ep of anime.episodes) {
@@ -1239,6 +1245,7 @@ class DanmakuService {
   private async tryStructuredMatchOnProvider(
     provider: ResolvedProvider,
     target: ParsedTarget,
+    signal?: AbortSignal,
   ): Promise<DanmakuCandidate[]> {
     const primaryTitle = target.searchKeywords[0];
     if (!primaryTitle) return [];
@@ -1272,6 +1279,7 @@ class DanmakuService {
         },
         body: JSON.stringify({ fileName }),
         timeoutMs: 10_000,
+        signal,
         allowCatNodeLocal: provider.allowLocal,
       });
       if (!response.ok) return [];
@@ -1323,12 +1331,17 @@ class DanmakuService {
     }
   }
 
-  private async fetchCommentOnProvider(provider: ResolvedProvider, episodeId: string): Promise<DanmakuItem[]> {
+  private async fetchCommentOnProvider(
+    provider: ResolvedProvider,
+    episodeId: string,
+    signal?: AbortSignal,
+  ): Promise<DanmakuItem[]> {
     const url = `${provider.base}/api/v2/comment/${encodeURIComponent(episodeId)}?withRelated=true&format=json`;
     const { response } = await fetchWithSafeRedirects(url, {
       method: 'GET',
       headers: { 'User-Agent': DEFAULT_UA, Accept: 'application/json, application/xml, */*' },
       timeoutMs: 15_000,
+      signal,
       allowCatNodeLocal: provider.allowLocal,
     });
     if (!response.ok) {
@@ -1337,7 +1350,12 @@ class DanmakuService {
     return parseTextDanmaku(await response.text());
   }
 
-  async search(keyword: string, episode?: string, sourceId?: string): Promise<DanmakuSearchAnime[]> {
+  async search(
+    keyword: string,
+    episode?: string,
+    sourceId?: string,
+    signal?: AbortSignal,
+  ): Promise<DanmakuSearchAnime[]> {
     const q = keyword.trim();
     if (!q) return [];
     const providers = this.resolveProviders(sourceId);
@@ -1351,7 +1369,7 @@ class DanmakuService {
 
     for (const provider of providers) {
       try {
-        const animes = await this.searchOnProvider(provider, q, episode);
+        const animes = await this.searchOnProvider(provider, q, episode, signal);
         if (animes.length > 0) {
           allResults.push(...animes);
           // 非 auto 或已经搜到足够多结果时直接返回，保持响应速度
@@ -1360,6 +1378,7 @@ class DanmakuService {
           }
         }
       } catch (err) {
+        signal?.throwIfAborted();
         lastErr = err instanceof Error ? err : new Error(String(err));
       }
     }
@@ -1371,7 +1390,7 @@ class DanmakuService {
     return [];
   }
 
-  async fetchByEpisodeId(episodeId: string, providerId?: string): Promise<DanmakuItem[]> {
+  async fetchByEpisodeId(episodeId: string, providerId?: string, signal?: AbortSignal): Promise<DanmakuItem[]> {
     const id = episodeId.trim();
     if (!id) return [];
 
@@ -1386,9 +1405,10 @@ class DanmakuService {
     let lastErr: Error | null = null;
     for (const provider of providers) {
       try {
-        const items = await this.fetchCommentOnProvider(provider, id);
+        const items = await this.fetchCommentOnProvider(provider, id, signal);
         if (items.length > 0) return items;
       } catch (err) {
+        signal?.throwIfAborted();
         lastErr = err instanceof Error ? err : new Error(String(err));
       }
     }
@@ -1459,7 +1479,8 @@ class DanmakuService {
    * 2. 结合 POST /api/v2/match 与 GET /api/v2/search/episodes 收集多源候选并按片名/季号/年份/类型/分集多维打分
    * 3. 自动拉取排名最高且过阈值的弹幕（若为空自动顺延 Top2/Top3），同时返回 Top 备选列表供播放页一键切换
    */
-  async autoMatch(input: DanmakuAutoMatchInput): Promise<DanmakuAutoMatchResult> {
+  async autoMatch(input: DanmakuAutoMatchInput, signal?: AbortSignal): Promise<DanmakuAutoMatchResult> {
+    signal?.throwIfAborted();
     const target = parseAutoMatchTarget(input);
     if (target.searchKeywords.length === 0) {
       return {
@@ -1523,6 +1544,7 @@ class DanmakuService {
           boundProvider,
           binding.animeId,
           binding.animeTitle,
+          signal,
         );
         if (boundAnime) {
           const boundCands = this.collectBestCandidatesFromAnimes([boundAnime], target, true);
@@ -1537,6 +1559,7 @@ class DanmakuService {
     );
 
     for (const provider of providers) {
+      signal?.throwIfAborted();
       // 如果同剧绑定已精准命中，仍然只补充拉取当前提供方的备选（避免多余外部请求拖慢开播）
       if (hasStrongBindingHit && binding && provider.id !== binding.providerId) {
         continue;
@@ -1545,10 +1568,11 @@ class DanmakuService {
       try {
         // 并行调用结构化 match + 主关键词 search/episodes
         const [matchCands, primaryAnimes, pageCands] = await Promise.all([
-          this.tryStructuredMatchOnProvider(provider, target),
-          this.searchOnProvider(provider, target.searchKeywords[0]).catch(() => [] as DanmakuSearchAnime[]),
-          hasStrongBindingHit ? [] : this.matchMgtvPage(provider, target, input.mgtvVideo).catch(() => []),
+          this.tryStructuredMatchOnProvider(provider, target, signal),
+          this.searchOnProvider(provider, target.searchKeywords[0], undefined, signal).catch(() => [] as DanmakuSearchAnime[]),
+          hasStrongBindingHit ? [] : this.matchMgtvPage(provider, target, input.mgtvVideo, signal).catch(() => []),
         ]);
+        signal?.throwIfAborted();
         addCandidates(pageCands);
         addCandidates(matchCands);
 
@@ -1556,7 +1580,7 @@ class DanmakuService {
         // 主关键词无结果或没命中同季条目时，尝试次优关键词（如带季号 / 原名 / 副标题前缀）
         if (animes.length === 0 && target.searchKeywords.length > 1) {
           for (const kw of target.searchKeywords.slice(1, 3)) {
-            const extra = await this.searchOnProvider(provider, kw).catch(() => [] as DanmakuSearchAnime[]);
+            const extra = await this.searchOnProvider(provider, kw, undefined, signal).catch(() => [] as DanmakuSearchAnime[]);
             if (extra.length > 0) {
               animes = extra;
               break;
@@ -1567,7 +1591,7 @@ class DanmakuService {
           if (!hasSeasonCandidate) {
             const seasonKw = target.searchKeywords.find(kw => kw.includes(`第${target.season}季`)) ?? target.searchKeywords[1];
             if (seasonKw && seasonKw !== target.searchKeywords[0]) {
-              const extra = await this.searchOnProvider(provider, seasonKw).catch(() => [] as DanmakuSearchAnime[]);
+              const extra = await this.searchOnProvider(provider, seasonKw, undefined, signal).catch(() => [] as DanmakuSearchAnime[]);
               if (extra.length > 0) {
                 animes = [...animes, ...extra];
               }
@@ -1577,6 +1601,7 @@ class DanmakuService {
 
         addCandidates(this.collectBestCandidatesFromAnimes(animes, target, false));
       } catch {
+        signal?.throwIfAborted();
         // 尝试下一个提供方
       }
 
@@ -1590,6 +1615,7 @@ class DanmakuService {
       }
     }
 
+    signal?.throwIfAborted();
     const ranked = [...candidateMap.values()]
       .sort((a, b) => b.rawScore - a.rawScore)
       .slice(0, MAX_RETURNED_CANDIDATES);
@@ -1628,7 +1654,7 @@ class DanmakuService {
       const provider = this.getProviderById(cand.providerId);
       if (!provider) continue;
       try {
-        const items = await this.fetchCommentOnProvider(provider, cand.episodeId);
+        const items = await this.fetchCommentOnProvider(provider, cand.episodeId, signal);
         if (items.length > 0) {
           return {
             items,
@@ -1643,6 +1669,7 @@ class DanmakuService {
           };
         }
       } catch {
+        signal?.throwIfAborted();
         // 尝试下一个高分候选
       }
     }

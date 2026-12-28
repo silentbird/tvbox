@@ -1,3 +1,4 @@
+import { accountKey, currentAccount } from '../lib/accountSession';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -108,6 +109,7 @@ export function LiveIptvPage() {
   useDocumentTitle('电视 IPTV · 频道直播');
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const canManageSources = currentAccount()?.role !== 'member';
 
   const playerRef = useRef<LivePlayerHandle | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -120,7 +122,7 @@ export function LiveIptvPage() {
   const [httpsOnly, setHttpsOnly] = useState<boolean>(isHttpsBrowser);
   const [sortMode, setSortMode] = useState<IptvSortMode>(() => {
     try {
-      const saved = localStorage.getItem(SORT_MODE_KEY);
+      const saved = localStorage.getItem(accountKey(SORT_MODE_KEY));
       if (saved === 'default' || saved === 'name' || saved === 'lines' || saved === 'https') {
         return saved;
       }
@@ -134,7 +136,7 @@ export function LiveIptvPage() {
 
   const [activeChannelId, setActiveChannelId] = useState<string>(() => {
     try {
-      return localStorage.getItem(LAST_CHANNEL_KEY) || '';
+      return localStorage.getItem(accountKey(LAST_CHANNEL_KEY)) || '';
     } catch {
       return '';
     }
@@ -189,6 +191,7 @@ export function LiveIptvPage() {
   const cachedSourcesMeta = readSwrCache<IptvSourcesResponse>('iptv:sources', 12 * 3600_000);
   const { data: sourcesMeta } = useQuery({
     queryKey: ['iptv', 'sources'],
+    enabled: canManageSources,
     queryFn: wrapSwrQuery('iptv:sources', liveApi.getIptvSources),
     staleTime: 60_000,
     initialData: cachedSourcesMeta?.data,
@@ -251,7 +254,7 @@ export function LiveIptvPage() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(SORT_MODE_KEY, sortMode);
+      localStorage.setItem(accountKey(SORT_MODE_KEY), sortMode);
     } catch {
       // ignore
     }
@@ -273,7 +276,7 @@ export function LiveIptvPage() {
     setSelectedLineIdx(0);
     setPlayingLineIdx(0);
     try {
-      localStorage.setItem(LAST_CHANNEL_KEY, activeChannel.id);
+      localStorage.setItem(accountKey(LAST_CHANNEL_KEY), activeChannel.id);
     } catch {
       // ignore
     }
@@ -409,13 +412,14 @@ export function LiveIptvPage() {
     <LiveShell
       fullBleed
       rightSlot={
-        <div className="flex items-center gap-2">
+        <div className="pv-iptv-tools flex items-center gap-2">
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-zinc-500" />
             <input
               type="text"
               value={searchInput}
               onChange={e => setSearchInput(e.target.value)}
+              aria-label="搜索频道或节目"
               placeholder="搜频道或正在播出的节目…"
               className="h-8 w-44 rounded-lg border border-white/[0.08] bg-[#141720] pl-8 pr-7 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-[#4cc38a]/50 focus:outline-none sm:w-56"
             />
@@ -448,6 +452,7 @@ export function LiveIptvPage() {
 
           <button
             type="button"
+            aria-pressed={httpsOnly}
             onClick={() => setHttpsOnly(v => !v)}
             title={
               httpsOnly
@@ -467,6 +472,7 @@ export function LiveIptvPage() {
           <div className="hidden items-center rounded-lg border border-white/[0.08] bg-[#141720] p-0.5 sm:inline-flex">
             <button
               type="button"
+              aria-pressed={viewMode === 'split'}
               onClick={() => setViewMode('split')}
               title="电视换台视图"
               className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs transition-colors ${
@@ -480,6 +486,7 @@ export function LiveIptvPage() {
             </button>
             <button
               type="button"
+              aria-pressed={viewMode === 'grid'}
               onClick={() => setViewMode('grid')}
               title="频道墙总览"
               className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs transition-colors ${
@@ -493,40 +500,45 @@ export function LiveIptvPage() {
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={refreshMut.isPending || isFetching}
-            onClick={() => refreshMut.mutate()}
-            title="刷新直播源列表与 EPG"
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#141720] px-2.5 text-xs text-zinc-200 transition-colors hover:bg-[#1d212e] disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${refreshMut.isPending || isFetching ? 'animate-spin' : ''}`}
-            />
-            <span className="hidden md:inline">刷新</span>
-          </button>
+          {canManageSources && (
+            <>
+              <button
+                type="button"
+                disabled={refreshMut.isPending || isFetching}
+                onClick={() => refreshMut.mutate()}
+                title="刷新直播源列表与 EPG"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#141720] px-2.5 text-xs text-zinc-200 transition-colors hover:bg-[#1d212e] disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${refreshMut.isPending || isFetching ? 'animate-spin' : ''}`}
+                />
+                <span className="hidden md:inline">刷新</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setSourceModalOpen(true)}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#4cc38a] px-3 text-xs font-medium text-[#07140d] transition-colors hover:bg-[#5ed39c]"
-          >
-            <Settings2 className="h-3.5 w-3.5" />
-            <span>源管理</span>
-            {enabledSourceCount > 0 && (
-              <span className="rounded bg-black/20 px-1 font-mono text-[10px]">
-                {enabledSourceCount}
-              </span>
-            )}
-          </button>
+              <button
+                type="button"
+                onClick={() => setSourceModalOpen(true)}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#4cc38a] px-3 text-xs font-medium text-[#07140d] transition-colors hover:bg-[#5ed39c]"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                <span>源管理</span>
+                {enabledSourceCount > 0 && (
+                  <span className="rounded bg-black/20 px-1 font-mono text-[10px]">
+                    {enabledSourceCount}
+                  </span>
+                )}
+              </button>
+            </>
+          )}
         </div>
       }
     >
       {/* Group Filter Strip */}
-      <div className="border-b border-white/[0.06] bg-[#0e1016]/90">
+      <div className="pv-iptv-groups border-b border-white/[0.06] bg-[#0e1016]/90">
         <div className="mx-auto flex max-w-[1680px] items-center gap-1.5 overflow-x-auto px-4 py-2.5 no-scrollbar sm:px-6">
           <button
             type="button"
+            aria-pressed={selectedGroup === 'favorites'}
             onClick={() => setSelectedGroup('favorites')}
             className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors ${
               selectedGroup === 'favorites'
@@ -541,6 +553,7 @@ export function LiveIptvPage() {
 
           <button
             type="button"
+            aria-pressed={selectedGroup === 'all'}
             onClick={() => setSelectedGroup('all')}
             className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors ${
               selectedGroup === 'all'
@@ -556,6 +569,7 @@ export function LiveIptvPage() {
             <button
               key={g.name}
               type="button"
+              aria-pressed={selectedGroup === g.name}
               onClick={() => setSelectedGroup(g.name)}
               className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors ${
                 selectedGroup === g.name
@@ -571,7 +585,7 @@ export function LiveIptvPage() {
       </div>
 
       {/* Main Content */}
-      <div className="mx-auto max-w-[1680px]">
+      <div className="pv-iptv mx-auto max-w-[1680px]">
         {isLoading ? (
           <div className="flex min-h-[55vh] flex-col items-center justify-center gap-3 text-zinc-400">
             <Loader2 className="h-6 w-6 animate-spin text-[#4cc38a]" />
@@ -602,7 +616,7 @@ export function LiveIptvPage() {
                   : '当前没有可显示的频道'}
             </div>
             <p className="max-w-md text-xs text-zinc-500">
-              {httpsOnly
+              {!canManageSources ? '请调整筛选条件，或联系管理员检查直播源。' : httpsOnly
                 ? '你可以关闭「仅 HTTPS」查看全部 IPv4 频道（桌面端 / 移动端 App 支持直接播放 HTTP 源），或在「源管理」添加更多高星源。'
                 : '可以点击右上角「源管理」启用 GitHub 高星直播源或导入自定义 M3U / TVBox TXT 订阅。'}
             </p>
@@ -616,14 +630,16 @@ export function LiveIptvPage() {
                   <span>显示全部 HTTP/HTTPS 频道</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => setSourceModalOpen(true)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#4cc38a] px-3.5 text-xs font-medium text-[#07140d] hover:bg-[#5ed39c]"
-              >
-                <Settings2 className="h-3.5 w-3.5" />
-                <span>打开源管理</span>
-              </button>
+              {canManageSources && (
+                <button
+                  type="button"
+                  onClick={() => setSourceModalOpen(true)}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#4cc38a] px-3.5 text-xs font-medium text-[#07140d] hover:bg-[#5ed39c]"
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                  <span>打开源管理</span>
+                </button>
+              )}
             </div>
           </div>
         ) : viewMode === 'grid' ? (
@@ -636,6 +652,14 @@ export function LiveIptvPage() {
               return (
                 <div
                   key={ch.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-current={isCurrent || undefined}
+                  onKeyDown={e => {
+                    if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+                    e.preventDefault();
+                    selectChannel(ch, true);
+                  }}
                   onClick={() => selectChannel(ch, true)}
                   className={`group flex cursor-pointer flex-col justify-between rounded-xl border p-3.5 transition-all ${
                     isCurrent
@@ -767,6 +791,14 @@ export function LiveIptvPage() {
                   return (
                     <div
                       key={ch.id}
+                      role="button"
+                      tabIndex={0}
+                      aria-current={selected || undefined}
+                      onKeyDown={e => {
+                        if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+                        e.preventDefault();
+                        selectChannel(ch);
+                      }}
                       onClick={() => selectChannel(ch)}
                       className={`group flex cursor-pointer items-center gap-2.5 px-3.5 py-2.5 transition-colors ${
                         selected
@@ -972,7 +1004,7 @@ export function LiveIptvPage() {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="pv-channel-actions flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => toggleFavMut.mutate(activeChannel)}

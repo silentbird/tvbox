@@ -4,8 +4,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { reloadOnceForStaleChunk } from './lib/chunkReload';
+import { installTvRemote } from './lib/tvRemote';
 import './index.css';
+import './preview.css';
+import './tv.css';
 
+installTvRemote();
 window.addEventListener('vite:preloadError', event => {
   event.preventDefault();
   reloadOnceForStaleChunk();

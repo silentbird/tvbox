@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookmarkCheck,
@@ -738,9 +739,16 @@ export function SettingsPage() {
   ];
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5 px-4 pb-10 pt-3 sm:space-y-6 sm:px-6 sm:pb-16 sm:pt-6">
+    <div className="pv-settings mx-auto max-w-4xl space-y-5 px-4 pb-10 pt-3 sm:space-y-6 sm:px-6 sm:pb-16 sm:pt-6">
       <div className="space-y-2.5">
-        <h1 className="text-lg font-semibold text-white sm:text-xl">设置与视频源管理</h1>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h1 className="text-lg font-semibold text-white sm:text-xl">设置与视频源管理</h1>
+          {sysInfo?.passwordEnabled && (
+            <Link to="/account" className="inline-flex min-h-10 items-center gap-1.5 text-sm text-amber-300 hover:text-amber-200">
+              <Lock size={15} />账号管理<ChevronRight size={15} />
+            </Link>
+          )}
+        </div>
         {/* 手机端吸顶分组快跳条，避免在长设置页里反复长距离翻找 */}
         <nav
           aria-label="设置分组跳转"
@@ -2026,6 +2034,7 @@ export function SettingsPage() {
               <h2 className="text-base font-medium text-white">数据备份与恢复</h2>
               <p className="mt-0.5 text-xs text-zinc-400">
                 导出或导入配置源历史、观看历史、收藏、TMDB/分集手动覆盖、站点偏好与弹幕设置。
+                {sysInfo?.passwordEnabled && '此备份不含账号数据库和成员资料，可能包含第三方密钥，请妥善保管。'}
               </p>
             </div>
           </div>
@@ -2209,10 +2218,12 @@ export function SettingsPage() {
               访问安全
             </div>
             <p className="mt-2 text-sm font-medium text-white">
-              密码保护：{sysInfo?.passwordEnabled ? '已开启' : '未开启（仅建议局域网使用）'}
+              {sysInfo?.passwordEnabled ? '已开启账号登录' : '未开启账号登录（仅建议局域网使用）'}
             </p>
             <p className="mt-1 text-xs text-zinc-400">
-              对外网开放前请设置环境变量 <code className="text-zinc-200">TVBOX_PASSWORD</code>
+              {sysInfo?.passwordEnabled ? (
+                <Link to="/account" className="text-amber-300 hover:underline">修改密码或管理成员</Link>
+              ) : <>设置环境变量 <code className="text-zinc-200">TVBOX_PASSWORD</code> 初始化管理员。</>}
             </p>
           </div>
         </div>

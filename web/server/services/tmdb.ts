@@ -21,6 +21,7 @@ import {
   resolveEpisodeByRef,
 } from '../shared/episodes.js';
 import { searchDoubanPersonAliases } from './douban.js';
+import { profileId } from './accounts.js';
 import { store } from './store.js';
 
 const BUILT_IN_API_KEY = '18ecaade61d81dcfbcfd19966163bd7b';
@@ -608,7 +609,55 @@ export function matchEpisodesBatch(
 
 // MARK: - TMDB Service
 
+type RawMultiItem = {
+  id: number;
+  media_type?: string;
+  title?: string;
+  name?: string;
+  original_title?: string;
+  original_name?: string;
+  release_date?: string;
+  first_air_date?: string;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  overview?: string;
+  vote_average?: number;
+  vote_count?: number;
+  genre_ids?: number[];
+  known_for_department?: string;
+  profile_path?: string | null;
+  popularity?: number;
+  known_for?: Array<{
+    id?: number;
+    media_type?: string;
+    title?: string;
+    name?: string;
+    release_date?: string;
+    first_air_date?: string;
+    poster_path?: string | null;
+    vote_average?: number;
+  }>;
+};
+
+interface DetailMedia {
+  original_language?: string;
+  origin_country?: string[];
+  production_countries?: Array<{ iso_3166_1?: string }>;
+  images?: {
+    logos?: Array<{ file_path: string; iso_639_1?: string | null }>;
+    backdrops?: Array<{ file_path: string }>;
+  };
+  videos?: {
+    results?: Array<{ site: string; key: string; type: string; official?: boolean; iso_639_1?: string }>;
+  };
+  similar?: { results?: RawMultiItem[] };
+}
+
 class TMDBService {
+  private multiSearchCache = new Map<
+    string,
+    { expiresAt: number; task: Promise<{ results?: RawMultiItem[] }> }
+  >();
   private memoryCache = new Map<string, CacheEntry>();
   private discoverCache = new Map<
     string,
@@ -663,7 +712,8 @@ class TMDBService {
   }
 
   cacheKey(siteKey: string, vodName: string): string {
-    return `${siteKey}|${vodName}`;
+    const user = profileId();
+    return `${user ? user + '|' : ''}${siteKey}|${vodName}`;
   }
 
   private cacheFile(key: string): string {
@@ -726,6 +776,7 @@ class TMDBService {
 
   clearCache(): void {
     this.memoryCache.clear();
+    this.multiSearchCache.clear();
     this.discoverCache.clear();
     this.personCache.clear();
     this.cacheDirReady = false;
@@ -1214,46 +1265,36 @@ class TMDBService {
     };
   }
 
+  // 联想、首批结果和完整检索共用一次 TMDB 请求。缓存仅在内存中短暂保留。
+  private searchMulti(query: string) {
+    const { apiBase, language, apiKey } = this.getEffectiveSettings();
+    const key = JSON.stringify([apiBase, language, apiKey, query]);
+    const hit = this.multiSearchCache.get(key);
+    if (hit && hit.expiresAt > Date.now()) return hit.task;
+
+    const task = this.getJson<{ results?: RawMultiItem[] }>('/search/multi', { query }).catch(err => {
+      if (this.multiSearchCache.get(key)?.task === task) this.multiSearchCache.delete(key);
+      throw err;
+    });
+    if (this.multiSearchCache.size >= 64) {
+      const oldest = this.multiSearchCache.keys().next().value;
+      if (oldest) this.multiSearchCache.delete(oldest);
+    }
+    this.multiSearchCache.set(key, { expiresAt: Date.now() + 60_000, task });
+    return task;
+  }
+
   async searchWithPeople(
     query: string,
+    quick = false,
   ): Promise<{ items: TMDBSearchItem[]; people: TMDBPersonSearchItem[] }> {
     const settings = this.getEffectiveSettings();
-    type RawMultiItem = {
-      id: number;
-      media_type?: string;
-      title?: string;
-      name?: string;
-      original_title?: string;
-      original_name?: string;
-      release_date?: string;
-      first_air_date?: string;
-      poster_path?: string | null;
-      backdrop_path?: string | null;
-      overview?: string;
-      vote_average?: number;
-      vote_count?: number;
-      genre_ids?: number[];
-      known_for_department?: string;
-      profile_path?: string | null;
-      popularity?: number;
-      known_for?: Array<{
-        id?: number;
-        media_type?: string;
-        title?: string;
-        name?: string;
-        release_date?: string;
-        first_air_date?: string;
-        poster_path?: string | null;
-        vote_average?: number;
-      }>;
-    };
-
     const [multiRes, personRes] = await Promise.allSettled([
-      this.getJson<{ results?: RawMultiItem[] }>('/search/multi', { query }),
-      this.getJson<{ results?: RawMultiItem[] }>('/search/person', { query }),
+      this.searchMulti(query),
+      quick ? null : this.getJson<{ results?: RawMultiItem[] }>('/search/person', { query }),
     ]);
 
-    if (multiRes.status === 'rejected' && personRes.status === 'rejected') {
+    if (multiRes.status === 'rejected' && (quick || personRes.status === 'rejected')) {
       throw multiRes.reason;
     }
 
@@ -1261,7 +1302,7 @@ class TMDBService {
     const peopleMap = new Map<number, TMDBPersonSearchItem>();
 
     if (personRes.status === 'fulfilled') {
-      for (const raw of personRes.value.results ?? []) {
+      for (const raw of personRes.value?.results ?? []) {
         const mapped = this.mapPersonSearchItem(raw, settings.imageBase);
         if (mapped && !peopleMap.has(mapped.id)) {
           peopleMap.set(mapped.id, mapped);
@@ -1313,7 +1354,7 @@ class TMDBService {
 
     // 中文别名/译名/昵称补充（如「赵茹真」「寡姐」「卷福」「小李子」等 TMDB 未收录别名）
     const trimmed = query.trim();
-    if (peopleMap.size < 3 && /[\u4e00-\u9fff]/.test(trimmed) && trimmed.length <= 20) {
+    if (!quick && peopleMap.size < 3 && /[\u4e00-\u9fff]/.test(trimmed) && trimmed.length <= 20) {
       const doubanCandidates = await searchDoubanPersonAliases(trimmed);
       if (doubanCandidates.length > 0) {
         const normQ = normalizeText(trimmed);
@@ -1732,6 +1773,34 @@ class TMDBService {
     return logos[0]?.file_path;
   }
 
+  private detailMedia(detail: DetailMedia, type: TMDBMediaType, id: number) {
+    const settings = this.getEffectiveSettings();
+    const languages = [settings.language.slice(0, 2), detail.original_language, 'en'];
+    const rank = (lang?: string) => {
+      const i = lang ? languages.indexOf(lang) : -1;
+      return i < 0 ? languages.length : i;
+    };
+    // 只接受片方预告与先导片，素材地址由官方播放器生成。
+    const trailer = detail.videos?.results?.filter(v =>
+      v.site === 'YouTube' && v.official === true && /^[a-zA-Z0-9_-]{11}$/.test(v.key) &&
+      (v.type === 'Trailer' || v.type === 'Teaser'),
+    ).sort((a, b) =>
+      Number(a.type === 'Teaser') - Number(b.type === 'Teaser') || rank(a.iso_639_1) - rank(b.iso_639_1),
+    )[0];
+    const country = detail.origin_country?.[0] || detail.production_countries?.[0]?.iso_3166_1;
+    const similar = this.mapDiscoverResults(
+      detail.similar?.results?.filter(item => item.id !== id && (item.backdrop_path || item.poster_path)).slice(0, 10) ?? [],
+      type, settings.imageBase,
+    );
+    return {
+      logoPath: this.pickLogo(detail.images?.logos, detail.original_language),
+      trailerKey: trailer?.key ?? null,
+      country: country && /^[A-Z]{2}$/.test(country) ? new Intl.DisplayNames(['zh-CN'], { type: 'region' }).of(country) : undefined,
+      backdropPaths: [...new Set(detail.images?.backdrops?.map(image => image.file_path).filter(Boolean))].slice(0, 10),
+      similar: similar.map(item => ({ ...item, overview: undefined })),
+    };
+  }
+
   private pickCertification(ratings: Array<[string | undefined, string | undefined]>): string | undefined {
     const valid = ratings.filter(([, r]) => Boolean(r && r.trim()));
     for (const region of ['CN', 'US', 'JP']) {
@@ -1825,6 +1894,8 @@ class TMDBService {
       'aggregate_credits',
       'content_ratings',
       'images',
+      'videos',
+      'similar',
       'external_ids',
       'alternative_titles',
       seasonAppendKey,
@@ -1842,7 +1913,7 @@ class TMDBService {
       air_date?: string | null;
     };
 
-    const detail = await this.getJson<{
+    const detail = await this.getJson<DetailMedia & {
       name: string;
       original_name?: string;
       overview?: string;
@@ -1878,7 +1949,6 @@ class TMDBService {
         episode_type?: string | null;
       } | null;
       networks?: Array<{ name?: string }>;
-      original_language?: string;
       external_ids?: {
         imdb_id?: string | null;
       };
@@ -1905,9 +1975,6 @@ class TMDBService {
       content_ratings?: {
         results?: Array<{ iso_3166_1?: string; rating?: string }>;
       };
-      images?: {
-        logos?: Array<{ file_path: string; iso_639_1?: string | null }>;
-      };
       alternative_titles?: {
         results?: Array<{ iso_3166_1?: string; title?: string }>;
       };
@@ -1915,6 +1982,7 @@ class TMDBService {
     }>(`/tv/${id}`, {
       append_to_response: appendParts.join(','),
       include_image_language: imageLanguages,
+      include_video_language: 'zh,en,ja,ko,null',
     });
 
     let episodes: TMDBEpisode[] = [];
@@ -2049,7 +2117,7 @@ class TMDBService {
       overview: detail.overview?.trim() ? detail.overview : undefined,
       backdropPath: detail.backdrop_path || undefined,
       posterPath: detail.poster_path || undefined,
-      logoPath: this.pickLogo(detail.images?.logos, detail.original_language),
+      ...this.detailMedia(detail, 'tv', id),
       rating: detail.vote_average && detail.vote_average > 0 ? detail.vote_average : undefined,
       voteCount: detail.vote_count && detail.vote_count > 0 ? detail.vote_count : undefined,
       imdbId: detail.external_ids?.imdb_id || undefined,
@@ -2090,7 +2158,7 @@ class TMDBService {
     const settings = this.getEffectiveSettings();
     const imageLanguages = `${settings.language.slice(0, 2)},en,ja,null`;
 
-    const detail = await this.getJson<{
+    const detail = await this.getJson<DetailMedia & {
       title: string;
       original_title?: string;
       overview?: string;
@@ -2102,7 +2170,6 @@ class TMDBService {
       genres?: Array<{ id?: number; name: string }>;
       release_date?: string;
       runtime?: number;
-      original_language?: string;
       external_ids?: {
         imdb_id?: string | null;
       };
@@ -2116,15 +2183,13 @@ class TMDBService {
           release_dates?: Array<{ certification?: string }>;
         }>;
       };
-      images?: {
-        logos?: Array<{ file_path: string; iso_639_1?: string | null }>;
-      };
       alternative_titles?: {
         titles?: Array<{ iso_3166_1?: string; title?: string }>;
       };
     }>(`/movie/${id}`, {
-      append_to_response: 'credits,release_dates,images,external_ids,alternative_titles',
+      append_to_response: 'credits,release_dates,images,external_ids,alternative_titles,videos,similar',
       include_image_language: imageLanguages,
+      include_video_language: 'zh,en,ja,ko,null',
     });
 
     const directors: TMDBPerson[] = (detail.credits?.crew ?? [])
@@ -2164,7 +2229,7 @@ class TMDBService {
       overview: detail.overview?.trim() ? detail.overview : undefined,
       backdropPath: detail.backdrop_path || undefined,
       posterPath: detail.poster_path || undefined,
-      logoPath: this.pickLogo(detail.images?.logos, detail.original_language),
+      ...this.detailMedia(detail, 'movie', id),
       rating: detail.vote_average && detail.vote_average > 0 ? detail.vote_average : undefined,
       voteCount: detail.vote_count && detail.vote_count > 0 ? detail.vote_count : undefined,
       imdbId: detail.external_ids?.imdb_id || detail.imdb_id || undefined,
@@ -2235,8 +2300,8 @@ class TMDBService {
     return `tmdb|${type}:${id}|${type === 'tv' ? season : 0}|${this.getEffectiveSettings().language}`;
   }
 
-  getCachedTvSeason(id: number, season: number): VodMetadata | null {
-    return this.readCache(this.detailKey('tv', id, season))?.metadata ?? null;
+  getCachedDetail(type: TMDBMediaType, id: number, season = 1): VodMetadata | null {
+    return this.readCache(this.detailKey(type, id, season))?.metadata ?? null;
   }
 
   async loadById(type: TMDBMediaType, id: number, season = 1): Promise<VodMetadata | null> {
@@ -2245,7 +2310,7 @@ class TMDBService {
     const imageBase = this.getEffectiveSettings().imageBase;
     const cached = this.readCache(key);
     const hasCompleteCached = Boolean(
-      cached?.metadata && cached.metadata.alternativeTitles !== undefined,
+      cached?.metadata && cached.metadata.alternativeTitles !== undefined && cached.metadata.trailerKey !== undefined,
     );
 
     if (hasCompleteCached && cached && this.isCacheFresh(cached)) {

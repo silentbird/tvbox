@@ -1,4 +1,5 @@
 import {
+  getCachedRouteProbe,
   heightToQualityTier,
   makeRouteProbeKey,
   type HlsProbeResult,
@@ -12,7 +13,7 @@ import {
   parsePlausibleYear,
   shouldNumberByOrder,
 } from './tmdbMatcher';
-import type { SiteHealthRecord, TMDBMediaType, VodInfo, VodMetadata, VodPlaySource } from './types';
+import type { SiteRanking, TMDBMediaType, VodInfo, VodMetadata, VodPlaySource } from './types';
 
 export type SourceSortMode = 'balanced' | 'direct' | 'pan' | 'quality' | 'episodes';
 
@@ -137,7 +138,7 @@ export interface RankContext {
   /** 用户置顶站点集合 */
   pinnedKeys?: ReadonlySet<string>;
   /** 服务端站点健康记录（综合分与延迟） */
-  healthRecords?: Record<string, SiteHealthRecord>;
+  healthRecords?: Record<string, SiteRanking>;
   /** 浏览器端 128KB HLS 实测结果映射（按首集 M3U8 URL 索引） */
   hlsProbes?: ReadonlyMap<string, HlsProbeResult>;
 }
@@ -233,7 +234,7 @@ export function buildRankContext(
   metadata: VodMetadata | null,
   extra?: {
     pinnedKeys?: ReadonlySet<string>;
-    healthRecords?: Record<string, SiteHealthRecord>;
+    healthRecords?: Record<string, SiteRanking>;
     hlsProbes?: ReadonlyMap<string, HlsProbeResult>;
   },
 ): RankContext {
@@ -261,6 +262,29 @@ export function isDirectMediaUrl(rawUrl: string | undefined): boolean {
     cleanPath.endsWith('.ts') ||
     /[?&](?:type|format)=m3u8/i.test(trimmed)
   );
+}
+
+// 部分 CMS 把同一份视频列成分享页和配套 m3u8 两条线路。只接受片源明确给出的同源同集地址。
+export function pairedCmsStream(sources: VodPlaySource[], sourceIndex: number, episodeIndex: number) {
+  const source = sources[sourceIndex];
+  const episode = source?.episodes[episodeIndex];
+  if (!episode?.name || !episode.url.includes('/share/')) return;
+  const sibling = sources.find(s => s.flag.toLowerCase() === source.flag.toLowerCase() + 'm3u8');
+  if (!sibling) return;
+  try {
+    const page = new URL(episode.url);
+    const id = page.pathname.match(/^\/share\/([^/]+\/[^/]+)\/?$/)?.[1];
+    if (!id || page.search || page.hash || !/^https?:$/.test(page.protocol)) return;
+    for (const candidate of sibling.episodes) {
+      if (candidate.name !== episode.name) continue;
+      const stream = new URL(candidate.url);
+      if (stream.origin === page.origin && stream.pathname.endsWith('/' + id + '/index.m3u8')) {
+        return candidate.url;
+      }
+    }
+  } catch {
+    return;
+  }
 }
 
 function tryDecodeBase64Snippet(raw: string): string {
@@ -988,11 +1012,7 @@ export function evaluateSourceRank(
   const isPinned = Boolean(ctx.pinnedKeys?.has(siteKey));
   const healthRec = ctx.healthRecords?.[siteKey];
   const healthScore = healthRec ? healthRec.score : 50;
-  const healthLatencyMs =
-    healthRec?.avgLatencyMs ??
-    healthRec?.lastProbeSearchLatencyMs ??
-    healthRec?.lastProbeHomeLatencyMs ??
-    null;
+  const healthLatencyMs = healthRec?.latencyMs ?? null;
 
   const rankedFlags: RankedFlag[] = vodInfo.sources.map((source, flagIdx) => {
     const pan = detectPanInfo(source.flag, siteKey, siteName, vodInfo, source);
@@ -1001,7 +1021,7 @@ export function evaluateSourceRank(
       !pan && firstUrl
         ? (ctx.hlsProbes?.get(makeRouteProbeKey(siteKey, source.flag, firstUrl)) ??
             ctx.hlsProbes?.get(firstUrl) ??
-            null)
+            getCachedRouteProbe(siteKey, source.flag, firstUrl))
         : null;
     const isDirectStream =
       !pan &&
@@ -1046,7 +1066,7 @@ export function evaluateSourceRank(
       }
     } else {
       totalNonPanCount += 1;
-      if (rf.probe) probedCount += 1;
+      if (rf.probe?.ok || rf.probe?.dead) probedCount += 1;
       if (rf.isDead) deadCount += 1;
       if (!rf.isDead && !rf.isExtraFlag && rf.probe?.ok && rf.probe.durationSec && rf.probe.durationSec > 0) {
         probedDurationCount += 1;

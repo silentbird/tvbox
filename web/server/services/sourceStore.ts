@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { TMDBMediaType, VodInfo } from '../types.js';
 import { configService } from './config.js';
 import { store } from './store.js';
+import { profileId } from './accounts.js';
 
 export interface StoredSourceHit {
   siteKey: string;
@@ -45,7 +46,8 @@ class SourceStoreService {
   }
 
   private key(type: TMDBMediaType, id: number): string {
-    return `${type}_${id}`;
+    const user = profileId();
+    return user ? `${user}_${type}_${id}` : `${type}_${id}`;
   }
 
   private filePath(cacheKey: string): string {
@@ -245,7 +247,9 @@ class SourceStoreService {
     const byFavorite = tryTmdb(favorite?.tmdbType, favorite?.tmdbId, favorite?.tmdbSeason);
     if (byFavorite) return byFavorite;
 
+    const user = profileId();
     for (const [cacheKey, entry] of this.memoryCache.entries()) {
+      if (user ? !cacheKey.startsWith(user + '_') : !/^(?:tv|movie)_/.test(cacheKey)) continue;
       if (triedKeys.has(cacheKey)) continue;
       const found = pickFromEntry(entry);
       if (found) return found;

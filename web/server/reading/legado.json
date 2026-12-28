@@ -1,0 +1,216 @@
+[
+  {
+    "bookSourceName": "古诗集",
+    "bookSourceUrl": "https://www.gushiji.org",
+    "searchUrl": "/guwen",
+    "ruleSearch": { "bookList": "@css:li a[href^='/guwen/b']", "name": "text##^.*《|》$", "author": "tag.em.0@text", "bookUrl": "href" },
+    "ruleToc": { "chapterList": "@css:.plist li a[href^='/guwen/']", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "class.m-article-cn.0@tag.p@text" }
+  },
+  {
+    "bookSourceName": "国学梦",
+    "bookSourceUrl": "https://www.guoxuemeng.com",
+    "searchUrl": "/guoxue/",
+    "ruleSearch": { "bookList": "@css:dd a[href*='/guoxue/']", "name": "text", "bookUrl": "href" },
+    "ruleToc": { "chapterList": "@css:.gxllist4 li a[title]", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "class.lacontent.0@tag.p@text" }
+  },
+  {
+    "bookSourceName": "纵横榜单 · 公开章节",
+    "bookSourceUrl": "https://book.zongheng.com",
+    "searchUrl": "/rank.html",
+    "ruleSearch": { "bookList": "class.rank_i_bname", "name": "class.rank_i_l_a_book@text", "author": "class.rank_i_l_a_author@text", "bookUrl": "class.rank_i_l_a_book@href##/book/##/showchapter/" },
+    "ruleToc": { "chapterList": "@css:.chapter-list li:not(.vip) a[href*='/chapter/']", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "@css:div.content[data-decoder=''] > p@text" }
+  },
+  {
+    "bookSourceName": "笔趣阁 · 5200",
+    "bookSourceUrl": "https://www.biquge5200.cc",
+    "searchUrl": "/modules/article/search.php?searchkey={{key}}",
+    "ruleSearch": { "bookList": "class.grid@tag.tr", "name": "class.odd.0@tag.a.0@text", "author": "class.odd.1@text", "bookUrl": "class.odd.0@tag.a.0@href" },
+    "ruleToc": { "chapterList": ".box_con dt:last-of-type ~ dd a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "id.content@tag.p@text##请收藏本站阅读最新[!！]" },
+    "enabled": true
+  },
+  {
+    "bookSourceName": "顶点小说网",
+    "bookSourceUrl": "https://www.biquge99.cc",
+    "searchUrl": "/s.php?ie=gbk&q={{key}}",
+    "ruleSearch": { "bookList": "class.bookbox", "name": "class.bookname@tag.a@text##\\（.*|\\(.*|免费阅读|全文.*阅读|最新章节|笔趣阁|小说", "author": "class.author@text##作者：|<", "bookUrl": "class.bookname@tag.a@href" },
+    "ruleToc": { "chapterList": "class.listmain@tag.dd@tag.a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "id.content@textNodes##最新网址：[a-zA-Z0-9.]+|请记住本书[^\\n]*" },
+    "enabled": true
+  },
+  {
+    "bookSourceName": "起点中文网 · 免费章节",
+    "bookSourceUrl": "https://m.qidian.com",
+    "searchUrl": "/soushu/{{key}}.html?pageNum={{page}}",
+    "ruleSearch": { "bookList": ".y-list__item a[href*=\"/chapter/\"]", "name": "h2@text", "author": "[class*=\"_searchBookAuthor\"]@text", "bookUrl": "href##/chapter/(\\d+)/0/?$##/book/$1/catalog/" },
+    "ruleToc": { "chapterList": ".y-list__item a[href*=\"/chapter/\"]:not([class*=\"_unPay\"])", "chapterName": "h2@text", "chapterUrl": "href" },
+    "ruleContent": { "content": "main.content p@text" },
+    "enabled": true
+  },
+  {
+    "bookSourceName": "潇湘书院 · 免费章节",
+    "bookSourceUrl": "https://www.xxsy.net",
+    "searchUrl": "/search/{{key}}",
+    "ruleSearch": { "bookList": ".result-list li", "name": "h4 a.0@text", "author": "h4 a.1@ownText", "bookUrl": "h4 a.0@href##/book/##/chapterlist/" },
+    "ruleToc": { "chapterList": ".profile-main li a[href*=\"/chapter/\"]:not(:has(svg))", "chapterName": "title", "chapterUrl": "href" },
+    "ruleContent": { "content": "#content p@text" },
+    "enabled": true
+  },
+  {
+    "bookSourceName": "QQ 阅读 · 免费章节",
+    "bookSourceUrl": "https://book.qq.com",
+    "searchUrl": "/book-search/{{key}}",
+    "ruleSearch": { "bookList": ".result-item", "name": "a.wrap@title", "author": "a[href*=\"/book-writer/\"]@text", "bookUrl": "a.wrap@href##/book-detail/##/book-chapter/" },
+    "ruleToc": { "chapterList": ".book-dir.1@li:not(:has(.lock))", "chapterName": "span.name@text", "chapterUrl": "a@href" },
+    "ruleContent": { "content": "#article p@text" },
+    "enabled": true
+  },
+  {
+    "bookSourceName": "晋江文学城 · 免费章节",
+    "bookSourceUrl": "https://www.jjwxc.net",
+    "searchUrl": "/bookbase.php?searchkeywords={{key}}&page={{page}},{\"charset\":\"gbk\"}",
+    "ruleSearch": { "bookList": "tr:has(a.track[href*=\"novelid\"])", "name": "a.track[href*=\"novelid\"]@text", "author": "a[href*=\"authorid\"].0@text", "bookUrl": "a.track[href*=\"novelid\"]@href" },
+    "ruleToc": { "chapterList": "tr[itemprop=\"chapter\"] a[href*=\"chapterid\"]", "chapterName": "text", "chapterUrl": "href##^http:##https:" },
+    "ruleContent": { "content": "#paragraph_comment_content@html" },
+    "enabled": true
+  },
+  {
+    "bookSourceName": "五六中文网",
+    "bookSourceUrl": "https://www.56yz.com",
+    "searchUrl": "/modules/article/search.php?searchkey={{key}}&searchtype=articlename&page={{page}},{\"charset\":\"gbk\"}",
+    "ruleSearch": { "bookList": "class.grid@id.nr", "name": "tag.td.0@tag.a@text", "author": "tag.td.2@text", "bookUrl": "tag.td.0@tag.a@href" },
+    "ruleToc": { "chapterList": "#list dt:last-of-type ~ dd a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "id.content@html##最新网址：[a-zA-Z0-9.]+" },
+    "enabled": true
+  },
+  {
+    "bookSourceUrl": "https://www.00shuge.com",
+    "bookSourceName": "00 小说网",
+    "searchUrl": "/modules/article/search.php?q={{key}}",
+    "ruleSearch": { "bookList": "class.grid@tr!0", "name": "tag.td.0@a@text", "author": "tag.td.2@text", "bookUrl": "tag.td.0@a@href" },
+    "ruleToc": { "chapterList": "id.list@dd", "chapterName": "a@text", "chapterUrl": "a@href" },
+    "ruleContent": { "content": "id.content@html##最新网址：[a-zA-Z0-9.]+" },
+    "enabled": true
+  },
+  {
+    "bookSourceName": "就爱文学",
+    "bookSourceUrl": "http://www.92xs.info",
+    "searchUrl": "/modules/article/search.php,{\"method\":\"POST\",\"body\":\"searchtype=articlename=author&searchkey={{key}}\"}",
+    "ruleSearch": { "bookList": "#author tr!0", "name": ".odd.0@text", "author": ".odd.1@text", "bookUrl": "a.0@href##/book/(\\d+)\\.html##/html/$1/" },
+    "ruleToc": { "chapterList": ".ccss a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "#ccontent@html##最新网址：[a-zA-Z0-9.]+" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "笔趣阁 · B5200",
+    "bookSourceUrl": "http://www.b5200.net",
+    "searchUrl": "/modules/article/search.php?searchkey={{key}}",
+    "ruleSearch": { "bookList": "class.grid@tag.tr", "name": "class.odd.0@tag.a.0@text", "author": "class.odd.1@text", "bookUrl": "class.odd.0@tag.a.0@href" },
+    "ruleToc": { "chapterList": ".box_con dt:last-of-type ~ dd a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "id.content@tag.p@text##请收藏本站阅读最新[!！]" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "新笔趣阁",
+    "bookSourceUrl": "https://www.biqusan.com",
+    "searchUrl": "/index.php?r=book/search&key={{key}}&page={{page}}",
+    "ruleSearch": { "bookList": "class.item", "name": "tag.a.1@text", "author": "tag.span.0@text", "bookUrl": "tag.a.1@href" },
+    "ruleToc": { "chapterList": "id.list@tag.dd@tag.a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "id.content@textNodes##最新网址：[a-zA-Z0-9.]+" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "必去书库",
+    "bookSourceUrl": "https://www.biqusk.com",
+    "searchUrl": "/s.php?q={{key}}",
+    "ruleSearch": { "bookList": "class.grid@id.nr", "name": "tag.td.0@a@text##\\（.*|\\(.*|免费阅读|全文.*阅读|最新章节|笔趣阁|小说", "author": "tag.td.2@text", "bookUrl": "tag.td.0@a@href" },
+    "ruleToc": { "chapterList": "id.list@tag.dd@tag.a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "id.content@textNodes##最新网址：[a-zA-Z0-9.]+" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "新百强小说",
+    "bookSourceUrl": "http://www.xinbqg.org",
+    "searchUrl": "/modules/article/search.php?s=0000&q={{key}}",
+    "ruleSearch": { "bookList": "class.grid@tag.tr!0", "name": "tag.td.0@tag.a@text", "author": "tag.td.2@text", "bookUrl": "tag.td.0@tag.a@href" },
+    "ruleToc": { "chapterList": "id.list@tag.dd", "chapterName": "tag.a@text", "chapterUrl": "tag.a@href" },
+    "ruleContent": { "content": "id.content@html##最新网址：[a-zA-Z0-9.]+" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "蚂蚁阅读",
+    "bookSourceUrl": "http://www.xmayitxt.com",
+    "searchUrl": "/modules/article/search.php?q={{key}}&searchtype=all&s=17333194950446968473",
+    "ruleSearch": { "bookList": "class.BOX@tag.tr!0", "name": "tag.td.2@text", "author": "tag.td.5@text", "bookUrl": "tag.a.1@href" },
+    "ruleBookInfo": { "tocUrl": "class.button_list@tag.a.2@href" },
+    "ruleToc": { "chapterList": "class.float-list@tag.li", "chapterName": "tag.a@text##正文(\\s+|_)|[\\(（【].*[求更谢乐发推].*[】）\\)]|\\|", "chapterUrl": "tag.a@href" },
+    "ruleContent": { "content": "class.page-content@textNodes##最新网址：[a-zA-Z0-9.]+|免费小说，无弹窗小说网，txt下载，请记住[^\\n]*" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "鬼吹灯",
+    "bookSourceUrl": "http://www.gdbzkz.com",
+    "searchUrl": "/s.php?ie=utf-8&q={{key}}",
+    "ruleSearch": { "bookList": "class.bookbox@class.p10", "name": "class.bookname@tag.a@text##\\（.*|\\(.*|免费阅读|全文.*阅读|最新章节|笔趣阁|小说", "author": "class.author@text##作者：", "bookUrl": "class.bookname@tag.a@href" },
+    "ruleToc": { "chapterList": ".listmain dt:last-of-type ~ dd", "chapterName": "tag.a@text", "chapterUrl": "tag.a@href" },
+    "ruleContent": { "content": "id.content@html##请记住本书首发域名：[^\\n]*|https?://www\\.gdbzkz\\.la/[^\\s]*" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "无极小说",
+    "bookSourceUrl": "https://wujixsw.info",
+    "searchUrl": "/search.html?name={{key}}",
+    "ruleSearch": { "bookList": "class.novelslist2@tag.li!0", "name": "class.s2@tag.a@text", "author": "class.s4@text", "bookUrl": "class.s2@tag.a@href" },
+    "ruleToc": { "chapterList": "#list dt:last-of-type ~ dd a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "id.content@textNodes##http://wujiwx\\.info/最快更新！无广告！|天才一秒记住本站地址：\\[无极小说\\]" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "77 读书",
+    "bookSourceUrl": "http://www.77shuku.net",
+    "searchUrl": "/modules/article/search.php?searchkey={{key}}",
+    "ruleSearch": { "bookList": "class.BOX@tag.tr!0", "name": "tag.td.2@tag.a@text", "author": "tag.td.5@text", "bookUrl": "tag.td.2@tag.a@href" },
+    "ruleToc": { "chapterList": "class.zjlist@tag.dd", "chapterName": "tag.a@text", "chapterUrl": "tag.a@href" },
+    "ruleContent": { "content": "id.ChapterContents@textNodes##最新网址：[a-zA-Z0-9.]+|(?:txt下载地址|手机阅读)：https?://[^\\s]+|全集txt下载，全文免费阅读，电子书，请记住[^\\n]*|77读书手机版阅读网址：[^\\s]*" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "碧曲书库",
+    "bookSourceUrl": "https://www.biqugesk.org",
+    "searchUrl": "/modules/article/search.php?searchkey={{key}}",
+    "ruleSearch": { "bookList": "class.grid@tag.tr!0", "name": "tag.td.0@tag.a@text##\\（.*|\\(.*|免费阅读|全文.*阅读|最新章节|笔趣阁|小说", "author": "tag.td.2@text", "bookUrl": "tag.td.0@tag.a@href" },
+    "ruleToc": { "chapterList": "id.list@tag.dd", "chapterName": "tag.a@text", "chapterUrl": "tag.a@href" },
+    "ruleContent": { "content": "class.content@html##高速文字手打 碧曲书库[^\\n]*|一秒记住.*无弹窗免费阅读！" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "笔尖中文",
+    "bookSourceUrl": "https://www.biquwx.la",
+    "searchUrl": "/modules/article/search.php?searchkey={{key}}",
+    "ruleSearch": { "bookList": "class.grid@tag.tr!0", "name": "class.odd.0@tag.a@text", "author": "class.odd.1@text", "bookUrl": "class.odd.0@tag.a@href" },
+    "ruleToc": { "chapterList": "id.list@tag.dd", "chapterName": "tag.a@text", "chapterUrl": "tag.a@href" },
+    "ruleContent": { "content": "id.content@textNodes##最新网址：[a-zA-Z0-9.]+" },
+    "enabled": false
+  },
+  {
+    "bookSourceName": "亿软小说",
+    "bookSourceUrl": "https://www.yruan.com",
+    "searchUrl": "/modules/article/search.php?searchkey={{key}}",
+    "ruleSearch": { "bookList": "class.grid@tag.tr!0", "name": "tag.td.0@tag.a@text", "author": "tag.td.2@text", "bookUrl": "tag.td.0@tag.a@href" },
+    "ruleToc": { "chapterList": "id.list@tag.dd", "chapterName": "tag.a@text", "chapterUrl": "tag.a@href" },
+    "ruleContent": { "content": "id.content@html##最新网址：[a-zA-Z0-9.]+" },
+    "enabled": false
+  },
+  {
+    "bookSourceUrl": "https://www.mayiwxw.com",
+    "bookSourceName": "蚂蚁文学",
+    "searchUrl": "/modules/article/search.php?searchkey={{key}}",
+    "ruleSearch": { "bookList": "class.grid@tag.tr!0", "name": "tag.td.0@tag.a@text", "author": "tag.td.2@text", "bookUrl": "tag.td.0@tag.a@href" },
+    "ruleToc": { "chapterList": "#list dt:last-of-type ~ dd a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": { "content": "id.content@html##最新网址：[a-zA-Z0-9.]+" },
+    "enabled": false
+  }
+]

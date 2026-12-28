@@ -1,21 +1,43 @@
-import { Suspense, useEffect, useState } from 'react';
-import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Suspense, useEffect, useLayoutEffect, useState } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation, useMatch, useNavigationType } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, RefreshCw, WifiOff } from 'lucide-react';
 import { api } from './lib/api';
-import { readSwrCache, wrapSwrQuery } from './lib/swrCache';
+import { currentAccount, listenForAccountChange, offlineAccount } from './lib/accountSession';
 import { lazyWithRetry } from './lib/chunkReload';
-import { routeLoaders, scheduleIdleRoutePrefetch } from './lib/routePrefetch';
+import { playbackParams, prefetchPlayFromHistory, preloadRouteChunk, routeLoaders } from './lib/routePrefetch';
 import { useOnlineStatus } from './lib/mobile';
-import { getIosShell } from './lib/nativeShellBridge';
-import { AppUpdateManager } from './components/AppUpdateModal';
+import { getIosShell, isNativeShell } from './lib/nativeShellBridge';
+import { routerBase } from './lib/preview';
+import { enterTvPage } from './lib/tvRemote';
+import { onRouteCommit } from './lib/viewTransition';
 import { AuthGate } from './components/AuthGate';
 import { BackgroundScanDock } from './components/BackgroundScanDock';
-import { MobileBottomNav, Navbar } from './components/Navbar';
-import { MusicNowPlayingOverlay } from './components/music/MusicNowPlayingOverlay';
-import { MusicPlayerBar } from './components/music/MusicPlayerBar';
-import { MusicPlayerProvider } from './lib/musicPlayerContext';
+import { MobileBottomNav } from './components/Navbar';
+import PreviewHeader from './components/PreviewHeader';
+import { MusicPlayerProvider, useMusicPlayer } from './lib/musicPlayerContext';
 import { HomePage } from './pages/HomePage';
+
+const AppUpdateManager = lazyWithRetry(() =>
+  import('./components/AppUpdateModal').then(m => ({ default: m.AppUpdateManager })),
+);
+const MusicPlayerBar = lazyWithRetry(() =>
+  import('./components/music/MusicPlayerBar').then(m => ({ default: m.MusicPlayerBar })),
+);
+const MusicNowPlayingOverlay = lazyWithRetry(() =>
+  import('./components/music/MusicNowPlayingOverlay').then(m => ({ default: m.MusicNowPlayingOverlay })),
+);
+
+function MusicControls() {
+  const { currentTrack } = useMusicPlayer();
+  if (!currentTrack) return null;
+  return (
+    <Suspense fallback={null}>
+      <MusicPlayerBar />
+      <MusicNowPlayingOverlay />
+    </Suspense>
+  );
+}
 
 const SearchPage = lazyWithRetry(routeLoaders.search);
 const DetailPage = lazyWithRetry(routeLoaders.detail);
@@ -25,11 +47,13 @@ const PlayPage = lazyWithRetry(routeLoaders.play);
 const HistoryPage = lazyWithRetry(routeLoaders.history);
 const FavoritesPage = lazyWithRetry(routeLoaders.favorites);
 const SettingsPage = lazyWithRetry(routeLoaders.settings);
+const AccountPage = lazyWithRetry(() => import('./pages/AccountPage'));
 const LiveLobbyPage = lazyWithRetry(routeLoaders.liveLobby);
 const LiveWatchPage = lazyWithRetry(routeLoaders.liveWatch);
 const LiveDualStudioPage = lazyWithRetry(routeLoaders.liveDual);
 const LiveMultiPage = lazyWithRetry(routeLoaders.liveMulti);
 const LiveIptvPage = lazyWithRetry(routeLoaders.liveIptv);
+const ReadingPage = lazyWithRetry(routeLoaders.reading);
 const MusicPage = lazyWithRetry(routeLoaders.music);
 
 function RouteFallback() {
@@ -47,11 +71,35 @@ function RouteFallback() {
 }
 
 function AppShell() {
-  const { pathname } = useLocation();
+  const { pathname, state, key } = useLocation();
+  const play = useMatch('/play/:siteKey/:vodId');
+  // 刷新后路由 state 仍在，但详情页提供的内存进度已经丢失。
+  const navigation = useNavigationType();
+  useLayoutEffect(() => onRouteCommit(key), [key]);
+  useLayoutEffect(() => enterTvPage(key, pathname, navigation), [key, pathname, navigation]);
+  const hasPlayContext = navigation !== 'POP' && Boolean(state?.preloadedInfo);
+  const client = useQueryClient();
   const isOnline = useOnlineStatus();
+  const user = currentAccount();
+  // 浏览器前进、后退会还原包含续播信息的路由。禁止新账号接管旧账号的页面快照。
+  const foreignState = user && navigation === 'POP' && state && window.history.state?.accountId !== user.id;
+  useLayoutEffect(() => {
+    if (user && state && navigation !== 'POP') {
+      window.history.replaceState({ ...window.history.state, accountId: user.id }, '');
+    }
+  }, [key, user, state, navigation]);
+
+  // 已通过访问校验的直达入口：在播放页代码下载期间取当前站点的详情和进度。
   useEffect(() => {
-    scheduleIdleRoutePrefetch();
-  }, []);
+    if (foreignState || !play?.params.siteKey || !play.params.vodId || hasPlayContext) return;
+    const params = playbackParams(new URLSearchParams(window.location.search));
+    const history = params.resume && state?.resumeHistory;
+    prefetchPlayFromHistory(client, history || {
+      siteKey: decodeURIComponent(play.params.siteKey),
+      vodId: decodeURIComponent(play.params.vodId),
+      ...params,
+    }, 'selected');
+  }, [client, play, hasPlayContext, state?.resumeHistory, foreignState]);
 
   // 兼容旧版 iOS 壳（contentInsetAdjustmentBehavior=.automatic 导致 env(safe-area-inset-top) 为 0）
   useEffect(() => {
@@ -84,17 +132,19 @@ function AppShell() {
     };
   }, []);
 
+  if (foreignState) return <Navigate to="/" replace />;
   const isLiveWatchRoute = pathname.startsWith('/live/watch/');
   const isPlayRoute =
     pathname.startsWith('/play/') ||
     isLiveWatchRoute ||
     pathname.startsWith('/live/studio');
   const hideMobileNavbar = pathname.startsWith('/play/') || isLiveWatchRoute;
+  const isDetail = pathname.startsWith('/reading/read/') || pathname.startsWith('/tmdb/') || pathname.startsWith('/detail/');
 
   return (
-    <div className="cinebox-app-shell min-h-[100dvh] bg-[#0b0c10] text-zinc-100">
-      <div className={hideMobileNavbar ? 'hidden sm:block' : undefined}>
-        <Navbar />
+    <div className="cinebox-app-shell min-h-[100dvh] bg-[#0b0c10] text-zinc-100" data-ios-shell={getIosShell() ? '' : undefined}>
+      <div className={`sticky top-0 z-40 ${isDetail ? 'hidden' : hideMobileNavbar ? 'hidden sm:block' : ''}`}>
+        <PreviewHeader />
       </div>
       {!isOnline && (
         <div
@@ -105,7 +155,7 @@ function AppShell() {
           <span>当前网络已断开，恢复连接后将自动继续</span>
         </div>
       )}
-      <main className={isLiveWatchRoute ? '' : isPlayRoute ? 'safe-bottom' : 'pb-mobile-nav'}>
+      <main className={isLiveWatchRoute ? '' : isPlayRoute || isDetail ? 'safe-bottom' : 'pb-mobile-nav'}>
         <Suspense fallback={<RouteFallback />}>
           <Routes>
             <Route path="/" element={<HomePage />} />
@@ -119,30 +169,32 @@ function AppShell() {
             <Route path="/live/studio" element={<LiveDualStudioPage />} />
             <Route path="/live/multi" element={<LiveMultiPage />} />
             <Route path="/live/iptv" element={<LiveIptvPage />} />
+            <Route path="/reading" element={<ReadingPage />} />
+            <Route path="/reading/book/:id" element={<ReadingPage />} />
+            <Route path="/reading/read/:id/:chapter" element={<ReadingPage />} />
             <Route path="/music" element={<MusicPage />} />
             <Route path="/history" element={<HistoryPage />} />
             <Route path="/favorites" element={<FavoritesPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/account" element={user ? <AccountPage user={user} /> : <Navigate to="/" replace />} />
+            <Route path="/settings" element={user?.role === 'member' ? <Navigate to="/account" replace /> : <SettingsPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Suspense>
       </main>
       <BackgroundScanDock />
-      <AppUpdateManager />
-      <MusicPlayerBar />
-      <MusicNowPlayingOverlay />
-      {!isPlayRoute && <MobileBottomNav />}
+      {isNativeShell() && <Suspense fallback={null}><AppUpdateManager /></Suspense>}
+      <MusicControls />
+      {!isPlayRoute && !isDetail && <MobileBottomNav />}
     </div>
   );
 }
 
 export function App() {
-  const queryClient = useQueryClient();
-  const cachedAuth = readSwrCache<{
-    passwordEnabled: boolean;
-    authenticated: boolean;
-    siteName: string;
-  }>('auth:status', 7 * 24 * 3600_000);
+  const connected = useOnlineStatus();
+  useEffect(listenForAccountChange, []);
+  useEffect(() => {
+    if (/^\/(?:preview\/)?play\//.test(window.location.pathname)) preloadRouteChunk('play');
+  }, []);
   const {
     data: auth,
     isLoading,
@@ -151,17 +203,25 @@ export function App() {
     isFetching,
   } = useQuery({
     queryKey: ['auth', 'status'],
-    queryFn: wrapSwrQuery('auth:status', api.authStatus),
+    queryFn: api.authStatus,
     staleTime: 60_000,
-    initialData:
-      cachedAuth && (!cachedAuth.data.passwordEnabled || cachedAuth.data.authenticated)
-        ? cachedAuth.data
-        : undefined,
-    initialDataUpdatedAt:
-      cachedAuth && (!cachedAuth.data.passwordEnabled || cachedAuth.data.authenticated)
-        ? cachedAuth.savedAt
-        : undefined,
+    refetchOnWindowFocus: 'always',
+    refetchInterval: 60_000,
   });
+
+  if (!auth && (!connected || isError) && offlineAccount() && /^\/(?:preview\/)?reading(?:\/|$)/.test(location.pathname)) {
+    return <BrowserRouter basename={routerBase}>
+      <div className="cinebox-app-shell min-h-[100dvh] bg-[#101013] text-zinc-100 safe-top">
+        <Suspense fallback={<RouteFallback />}>
+          <Routes>
+            <Route path="/reading" element={<ReadingPage cold />} />
+            <Route path="/reading/book/:id" element={<ReadingPage cold />} />
+            <Route path="/reading/read/:id/:chapter" element={<ReadingPage cold />} />
+          </Routes>
+        </Suspense>
+      </div>
+    </BrowserRouter>;
+  }
 
   if (isLoading) {
     return (
@@ -197,17 +257,11 @@ export function App() {
   }
 
   if (auth?.passwordEnabled && !auth.authenticated) {
-    return (
-      <AuthGate
-        onSuccess={() => {
-          void queryClient.invalidateQueries({ queryKey: ['auth', 'status'] });
-        }}
-      />
-    );
+    return <AuthGate />;
   }
 
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={routerBase}>
       <MusicPlayerProvider>
         <AppShell />
       </MusicPlayerProvider>

@@ -7,7 +7,8 @@ import {
   useState,
 } from 'react';
 import { RotateCcw, SlidersHorizontal } from 'lucide-react';
-import { getEmojiImage, preloadEmojiImage } from '../../lib/liveEmojiCache';
+import { DANMAKU_LAYER_STYLE, DanmakuSprites } from '../../lib/danmakuCanvas';
+import { getEmojiImage, type CachedEmojiEntry } from '../../lib/liveEmojiCache';
 import type { LiveDanmakuSegment } from '../../lib/liveTypes';
 
 export interface LiveDanmakuSettings {
@@ -109,25 +110,30 @@ export interface LiveDanmakuOverlayHandle {
   stepFrame: (now?: number) => void;
 }
 
-interface ActiveBullet {
+interface BulletPart {
   text: string;
-  segments?: LiveDanmakuSegment[];
-  color: string;
-  isSuperchat: boolean;
-  priceLabel: string;
-  track: number;
   x: number;
-  width: number;
-  speedPx: number;
+  emoji?: { entry: CachedEmojiEntry; drawW: number; drawH: number; pending: boolean };
 }
 
-interface QueuedBullet {
-  text: string;
-  segments?: LiveDanmakuSegment[];
-  color: string;
-  isSuperchat: boolean;
-  priceLabel: string;
+interface BulletLayout {
+  width: number;
+  textOffset: number;
+  parts?: BulletPart[];
+}
+
+interface QueuedBullet extends LiveDanmakuBulletInput {
   enqueuedAt: number;
+  priceLabel: string;
+  layout?: BulletLayout;
+}
+
+interface ActiveBullet extends QueuedBullet {
+  layout: BulletLayout;
+  track: number;
+  x: number;
+  speedPx: number;
+  sprite?: HTMLCanvasElement | null;
 }
 
 const EMOJI_GAP_PX = 2;
@@ -158,7 +164,6 @@ function clipBulletSegments(
       charCount += normalized.length;
     } else {
       if (emojiCount >= maxEmojis) break;
-      preloadEmojiImage(seg.url);
       out.push(seg);
       emojiCount += 1;
       charCount += 2;
@@ -183,30 +188,34 @@ function getCanvasEmojiSize(
   return { drawW: Math.round(drawH * clampedRatio), drawH };
 }
 
-function measureBulletSegments(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  segments: LiveDanmakuSegment[] | undefined,
-  fontSize: number,
-): number {
-  if (!segments || segments.length === 0) {
-    return ctx.measureText(text).width;
+function layoutBullet(ctx: CanvasRenderingContext2D, item: QueuedBullet, fontSize: number): BulletLayout {
+  const priceWidth = item.priceLabel ? ctx.measureText(item.priceLabel).width : 0;
+  const textOffset = item.isSuperchat ? 10 + (priceWidth ? priceWidth + 8 : 0) : 0;
+  const pillExtra = item.isSuperchat ? (priceWidth ? priceWidth + 12 : 0) + 22 : 0;
+  const segments = clipBulletSegments(item.segments);
+  if (!segments) {
+    return { width: Math.ceil(ctx.measureText(item.text).width + pillExtra), textOffset };
   }
-  let total = 0;
+
+  let x = textOffset;
+  const parts: BulletPart[] = [];
   for (const seg of segments) {
     if (seg.type === 'text') {
-      total += ctx.measureText(seg.text).width;
+      parts.push({ text: seg.text, x });
+      x += ctx.measureText(seg.text).width;
     } else {
-      const cached = getEmojiImage(seg.url);
-      const { drawW } = getCanvasEmojiSize(seg, fontSize, cached.width, cached.height);
-      if (cached.status === 'loaded') {
-        total += drawW + EMOJI_GAP_PX * 2;
-      } else {
-        total += Math.max(drawW + EMOJI_GAP_PX * 2, ctx.measureText(seg.alt).width);
-      }
+      const entry = getEmojiImage(seg.url);
+      const { drawW, drawH } = getCanvasEmojiSize(seg, fontSize, entry.width, entry.height);
+      parts.push({
+        text: seg.alt,
+        x,
+        emoji: { entry, drawW, drawH, pending: entry.status === 'loading' },
+      });
+      const imageWidth = drawW + EMOJI_GAP_PX * 2;
+      x += entry.img ? imageWidth : Math.max(imageWidth, ctx.measureText(seg.alt).width);
     }
   }
-  return total;
+  return { width: Math.ceil(x - textOffset + pillExtra), textOffset, parts };
 }
 
 function drawStyledTextChunk(
@@ -217,8 +226,8 @@ function drawStyledTextChunk(
   color: string,
   strokeW: number,
   isSuperchat: boolean,
-): number {
-  if (!str) return 0;
+): void {
+  if (!str) return;
   if (isSuperchat) {
     ctx.fillStyle = color;
     ctx.fillText(str, x, y);
@@ -239,49 +248,39 @@ function drawStyledTextChunk(
     ctx.fillStyle = color;
     ctx.fillText(str, x, y);
   }
-  return ctx.measureText(str).width;
 }
 
-function drawBulletSegments(
+function paintBullet(
   ctx: CanvasRenderingContext2D,
-  text: string,
-  segments: LiveDanmakuSegment[] | undefined,
-  startX: number,
+  item: ActiveBullet,
+  x: number,
   y: number,
   fontSize: number,
-  color: string,
   strokeW: number,
-  isSuperchat: boolean,
-): void {
-  if (!segments || segments.length === 0) {
-    drawStyledTextChunk(ctx, text, startX, y, color, strokeW, isSuperchat);
-    return;
+) {
+  const { width, textOffset, parts } = item.layout;
+  const sc = Boolean(item.isSuperchat);
+  if (sc) {
+    const pillH = fontSize + 8;
+    drawRoundedRectPath(ctx, x, y - 3, width, pillH, pillH / 2);
+    ctx.fillStyle = 'rgba(20, 15, 7, 0.82)';
+    ctx.fill();
+    ctx.lineWidth = 1.25;
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.78)';
+    ctx.stroke();
+    y++;
+    if (item.priceLabel) {
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillText(item.priceLabel, x + 10, y);
+    }
   }
-
-  let cursorX = startX;
-  for (const seg of segments) {
-    if (seg.type === 'text') {
-      cursorX += drawStyledTextChunk(ctx, seg.text, cursorX, y, color, strokeW, isSuperchat);
-      continue;
+  const color = sc ? '#fffbeb' : item.color || '#ffffff';
+  if (parts) {
+    for (const part of parts) {
+      if (!part.emoji?.entry.img) drawStyledTextChunk(ctx, part.text, x + part.x, y, color, strokeW, sc);
     }
-
-    const cached = getEmojiImage(seg.url);
-    if (cached.status === 'loaded' && cached.img) {
-      const { drawW, drawH } = getCanvasEmojiSize(seg, fontSize, cached.width, cached.height);
-      const drawY = Math.round(y + (fontSize - drawH) / 2);
-      ctx.shadowColor = 'transparent';
-      ctx.shadowBlur = 0;
-      ctx.shadowOffsetY = 0;
-      try {
-        ctx.drawImage(cached.img, cursorX + EMOJI_GAP_PX, drawY, drawW, drawH);
-      } catch {
-        cursorX += drawStyledTextChunk(ctx, seg.alt, cursorX, y, color, strokeW, isSuperchat);
-        continue;
-      }
-      cursorX += drawW + EMOJI_GAP_PX * 2;
-    } else {
-      cursorX += drawStyledTextChunk(ctx, seg.alt, cursorX, y, color, strokeW, isSuperchat);
-    }
+  } else {
+    drawStyledTextChunk(ctx, item.text, x + textOffset, y, color, strokeW, sc);
   }
 }
 
@@ -365,45 +364,32 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
       const now = performance.now();
       const burstMap = recentBurstRef.current;
 
-      // 清理超过 1.2s 的刷屏记录
-      if (burstMap.size > 48) {
-        for (const [k, v] of burstMap) {
-          if (now - v.at > 1200) burstMap.delete(k);
-        }
-      }
-
+      const queue = queueRef.current;
       for (const b of bullets) {
-        const text = (b.text || '').replace(/\s+/g, ' ').trim();
-        if (!text) continue;
-
-        // 短时间重复刷屏节流（650ms 内相同长文本最多上屏 2 条，避免同一句话霸屏）
+        const raw = (b.text || '').replace(/\s+/g, ' ').trim();
+        if (!raw) continue;
+        const text = raw.length > 72 ? `${raw.slice(0, 71)}…` : raw;
+        // 每 650ms 同文最多两条。限制记录数，避免高峰期每条消息都扫描整个 Map。
         if (!b.isSuperchat) {
-          const prevBurst = burstMap.get(text);
-          if (prevBurst && now - prevBurst.at < 650) {
-            prevBurst.count += 1;
-            if (prevBurst.count > 2) continue;
+          const prev = burstMap.get(text);
+          if (prev && now - prev.at < 650) {
+            if (++prev.count > 2) continue;
           } else {
+            if (prev) burstMap.delete(text);
+            if (burstMap.size >= 512) burstMap.delete(burstMap.keys().next().value!);
             burstMap.set(text, { count: 1, at: now });
           }
         }
 
-        const priceLabel =
-          b.isSuperchat && typeof b.price === 'number' && b.price > 0 ? `¥${b.price}` : '';
-        const clippedSegments = clipBulletSegments(b.segments);
-
-        queueRef.current.push({
-          text: text.length > 72 ? `${text.slice(0, 71)}…` : text,
-          segments: clippedSegments,
-          color: normalizeBulletColor(b.color),
-          isSuperchat: Boolean(b.isSuperchat),
-          priceLabel,
+        if (queue.length === 36) queue.shift();
+        queue.push({
+          text,
+          segments: b.segments,
+          color: b.color,
+          isSuperchat: b.isSuperchat,
+          priceLabel: b.isSuperchat && b.price && b.price > 0 ? `¥${b.price}` : '',
           enqueuedAt: now,
         });
-      }
-
-      // 高峰期保护队列上限，只保留最新弹幕
-      if (queueRef.current.length > 36) {
-        queueRef.current = queueRef.current.slice(-36);
       }
 
       startLoopRef.current();
@@ -420,7 +406,7 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
           recentBurstRef.current.clear();
           clearCanvasRef.current();
         },
-        getCanvas: () => canvasRef.current,
+        getCanvas: () => activeRef.current.length ? canvasRef.current : null,
         stepFrame: (now?: number) => {
           stepFrameRef.current(now);
         },
@@ -463,31 +449,6 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
         rafId = hostWin.requestAnimationFrame(cb);
       };
 
-      const syncSize = () => {
-        const rect = canvas.getBoundingClientRect();
-        // CSS 模拟横屏旋转 90°/-90° 时 getBoundingClientRect 宽高互换，优先取局部逻辑尺寸
-        const logicalW = canvas.clientWidth || rect.width;
-        const logicalH = canvas.clientHeight || rect.height;
-        const hostWin = getHostWindow();
-        const dpr = Math.min(hostWin.devicePixelRatio || 1, 2);
-        const w = Math.max(1, Math.floor(logicalW * dpr));
-        const h = Math.max(1, Math.floor(logicalH * dpr));
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
-        }
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        cachedWidth = logicalW;
-        cachedHeight = logicalH;
-      };
-
-      const clearCanvas = () => {
-        ctx.clearRect(0, 0, cachedWidth, cachedHeight);
-      };
-      clearCanvasRef.current = clearCanvas;
-
-      syncSize();
-
       const getFontSpec = (width: number) => {
         const s = settingsRef.current;
         const scale =
@@ -509,163 +470,204 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
       const getEffectiveTopPad = (width: number) =>
         width < 560 ? Math.min(10, Math.max(6, topPaddingRef.current)) : Math.max(8, topPaddingRef.current);
 
-      const dispatchFromQueue = (now: number, width: number, height: number) => {
-        if (queueRef.current.length === 0 || width <= 80 || height <= 60) return;
+      const sprites = new DanmakuSprites(canvas.ownerDocument);
+      let dpr = 1;
+      let font = '';
+      let fontSize = 0;
+      let lineHeight = 0;
+      let topPad = 0;
+      let maxTracks = 0;
+      let strokeW = 0;
+      let baseCrossSec = 0;
+      let minGap = 0;
+      let opacity = 0;
+      let paintedHeight = 0;
 
-        const s = settingsRef.current;
-        const { fontSize, font } = getFontSpec(width);
-        ctx.font = font;
-
-        const lineHeight = Math.round(fontSize * 1.42);
-        const topPad = getEffectiveTopPad(width);
-        const effectiveArea = width < 560 ? Math.min(s.area, 65) : s.area;
-        const usableHeight = Math.max(lineHeight, (height * effectiveArea) / 100 - topPad);
-        const maxTracks = Math.max(2, Math.floor(usableHeight / lineHeight));
-        const baseCrossSec = Math.max(4.4, 13.5 - s.speed * 0.85);
-        const minGap = Math.max(width < 560 ? 20 : 28, Math.round(fontSize * 1.35));
-
-        // 为每条轨道找到最右侧（最新进入）的在途弹幕
-        const rightmostByTrack = new Array<ActiveBullet | null>(maxTracks).fill(null);
-        for (const a of activeRef.current) {
-          if (a.track < 0 || a.track >= maxTracks) continue;
-          const prev = rightmostByTrack[a.track];
-          if (!prev || a.x + a.width > prev.x + prev.width) {
-            rightmostByTrack[a.track] = a;
-          }
-        }
-
-        const stillPending: QueuedBullet[] = [];
-        let dispatchedCount = 0;
-
-        for (const item of queueRef.current) {
-          // 丢弃积压超过 2.2s 的过期弹幕
-          if (now - item.enqueuedAt > 2200) continue;
-
-          // 单帧最多发射 6 条，保持画面节奏舒展不突兀
-          if (dispatchedCount >= 6) {
-            stillPending.push(item);
-            continue;
-          }
-
-          const pillExtra = item.isSuperchat
-            ? (item.priceLabel ? ctx.measureText(item.priceLabel).width + 12 : 0) + 22
-            : 0;
-          const contentW = measureBulletSegments(ctx, item.text, item.segments, fontSize);
-          const textW = Math.ceil(contentW + pillExtra);
-          const speedPx = (width + textW * 0.65) / baseCrossSec;
-
-          let chosenTrack = -1;
-          for (let t = 0; t < maxTracks; t += 1) {
-            const prev = rightmostByTrack[t];
-            if (!prev) {
-              chosenTrack = t;
-              break;
-            }
-            // 条件 1：前一条弹幕已完整进入画面并留出安全间距
-            const prevTail = prev.x + prev.width;
-            if (prevTail + minGap > width) continue;
-
-            // 条件 2：若当前弹幕更快，保证在前一条离开屏幕前不会追尾重叠
-            if (speedPx > prev.speedPx && prev.speedPx > 0) {
-              const tExit = prevTail / prev.speedPx;
-              const projectedPos = width - speedPx * tExit;
-              if (projectedPos < minGap) continue;
-            }
-
-            chosenTrack = t;
-            break;
-          }
-
-          if (chosenTrack < 0) {
-            stillPending.push(item);
-            continue;
-          }
-
-          const created: ActiveBullet = {
-            text: item.text,
-            segments: item.segments,
-            color: item.color,
-            isSuperchat: item.isSuperchat,
-            priceLabel: item.priceLabel,
-            track: chosenTrack,
-            x: width + 10,
-            width: textW,
-            speedPx,
-          };
-          activeRef.current.push(created);
-          rightmostByTrack[chosenTrack] = created;
-          dispatchedCount += 1;
-        }
-
-        queueRef.current = stillPending;
+      const clearPaint = () => {
+        if (paintedHeight) ctx.clearRect(0, 0, cachedWidth, paintedHeight);
+        paintedHeight = 0;
       };
 
-      const drawFrame = (dt: number, now: number) => {
-        const width = cachedWidth;
-        const height = cachedHeight;
-        ctx.clearRect(0, 0, width, height);
-        if (!enabledRef.current || width <= 80 || height <= 60) return;
-
-        dispatchFromQueue(now, width, height);
-        if (activeRef.current.length === 0) return;
-
+      const syncSize = () => {
+        const oldWidth = cachedWidth;
+        const oldDpr = dpr;
+        const oldFont = font;
+        const oldOpacity = opacity;
+        // CSS 横屏旋转时优先取未旋转的局部尺寸。
+        const width = canvas.clientWidth || canvas.getBoundingClientRect().width;
+        const height = canvas.clientHeight || canvas.getBoundingClientRect().height;
+        dpr = Math.min(getHostWindow().devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.floor(width * dpr));
+        const h = Math.max(1, Math.floor(height * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+          paintedHeight = 0;
+        }
+        cachedWidth = width;
+        cachedHeight = height;
         const s = settingsRef.current;
-        const { fontSize, font } = getFontSpec(width);
-        const lineHeight = Math.round(fontSize * 1.42);
-        const topPad = getEffectiveTopPad(width);
-        const strokeW = Math.max(2.2, Math.min(5, fontSize * 0.165));
-
+        ({ font, fontSize } = getFontSpec(width));
+        opacity = s.opacity;
+        lineHeight = Math.round(fontSize * 1.42);
+        topPad = getEffectiveTopPad(width);
+        const effectiveArea = width < 560 ? Math.min(s.area, 65) : s.area;
+        maxTracks = Math.max(2, Math.floor(((height * effectiveArea) / 100 - topPad) / lineHeight));
+        baseCrossSec = Math.max(4.4, 13.5 - s.speed * 0.85);
+        minGap = Math.max(width < 560 ? 20 : 28, Math.round(fontSize * 1.35));
+        strokeW = Math.max(2.2, Math.min(5, fontSize * 0.165));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.font = font;
         ctx.textBaseline = 'top';
         ctx.lineJoin = 'round';
         ctx.miterLimit = 2;
-        ctx.globalAlpha = s.opacity;
-
-        const remaining: ActiveBullet[] = [];
+        const repaint = font !== oldFont || oldDpr !== dpr || opacity !== oldOpacity;
+        if (repaint) sprites.clear();
+        if (font !== oldFont) {
+          for (const item of queueRef.current) item.layout = undefined;
+        }
         for (const d of activeRef.current) {
-          d.x -= d.speedPx * dt;
-          if (d.x + d.width < -24) continue;
+          if (repaint) d.sprite = undefined;
+          if (oldWidth !== width || font !== oldFont) {
+            const progress = (oldWidth + 10 - d.x) / (oldWidth + d.layout.width + 10);
+            if (font !== oldFont) d.layout = layoutBullet(ctx, d, fontSize);
+            d.x = width + 10 - progress * (width + d.layout.width + 10);
+          }
+          d.speedPx = (width + d.layout.width * 0.65) / baseCrossSec;
+        }
+      };
+      syncSize();
 
-          const y = topPad + d.track * lineHeight;
-          const rx = Math.round(d.x * 2) / 2;
-          const ry = Math.round(y);
+      const rightmost: (ActiveBullet | undefined)[] = [];
+      const available: number[] = [];
+      const dispatchFromQueue = (now: number) => {
+        const queue = queueRef.current;
+        while (queue.length && now - queue[0].enqueuedAt > 2200) queue.shift();
+        if (!queue.length) return;
 
-          if (d.isSuperchat) {
-            const padX = 10;
-            const padY = 3;
-            const pillH = fontSize + padY * 2 + 2;
-            const pillY = ry - padY;
-            ctx.save();
-            drawRoundedRectPath(ctx, rx, pillY, d.width, pillH, pillH / 2);
-            ctx.fillStyle = 'rgba(20, 15, 7, 0.82)';
-            ctx.fill();
-            ctx.lineWidth = 1.25;
-            ctx.strokeStyle = 'rgba(251, 191, 36, 0.78)';
-            ctx.stroke();
+        rightmost.length = maxTracks;
+        rightmost.fill(undefined);
+        for (const d of activeRef.current) {
+          if (d.track >= maxTracks) continue;
+          const prev = rightmost[d.track];
+          if (!prev || d.x + d.layout.width > prev.x + prev.layout.width) rightmost[d.track] = d;
+        }
+        available.length = 0;
+        for (let t = 0; t < maxTracks; t++) {
+          const prev = rightmost[t];
+          if (!prev || prev.x + prev.layout.width + minGap <= cachedWidth) available.push(t);
+        }
+        // 无可用轨道时不测字、不请求表情，也不复制等待队列。
+        if (!available.length) return;
 
-            let textX = rx + padX;
-            if (d.priceLabel) {
-              ctx.fillStyle = '#fbbf24';
-              ctx.fillText(d.priceLabel, textX, ry + 1);
-              textX += ctx.measureText(d.priceLabel).width + 8;
-            }
-            drawBulletSegments(ctx, d.text, d.segments, textX, ry + 1, fontSize, '#fffbeb', strokeW, true);
-            ctx.restore();
-          } else {
-            drawBulletSegments(ctx, d.text, d.segments, rx, ry, fontSize, d.color, strokeW, false);
+        let pending = 0;
+        let dispatched = 0;
+        for (const item of queue) {
+          if (dispatched >= 6 || !available.length) {
+            queue[pending++] = item;
+            continue;
+          }
+          const layout = (item.layout ??= layoutBullet(ctx, item, fontSize));
+          const speedPx = (cachedWidth + layout.width * 0.65) / baseCrossSec;
+          let index = 0;
+          for (; index < available.length; index++) {
+            const prev = rightmost[available[index]];
+            if (!prev || speedPx <= prev.speedPx) break;
+            // 更快的弹幕须等到前一条离屏前也不会追尾。
+            const tExit = (prev.x + prev.layout.width) / prev.speedPx;
+            if (cachedWidth - speedPx * tExit >= minGap) break;
+          }
+          if (index === available.length) {
+            queue[pending++] = item;
+            continue;
           }
 
-          remaining.push(d);
+          const track = available.splice(index, 1)[0];
+          activeRef.current.push({
+            ...item,
+            color: normalizeBulletColor(item.color),
+            layout,
+            track,
+            x: cachedWidth + 10,
+            speedPx,
+          });
+          dispatched++;
         }
+        queue.length = pending;
+      };
 
-        activeRef.current = remaining;
-        ctx.globalAlpha = 1;
+      const drawFrame = (dt: number, now: number) => {
+        if (!enabledRef.current || cachedWidth <= 80 || cachedHeight <= 60) return;
+        dispatchFromQueue(now);
+        clearPaint();
+
+        const active = activeRef.current;
+        let count = 0;
+        for (const d of active) {
+          d.x -= d.speedPx * dt;
+          if (d.x + d.layout.width < -24 || d.track >= maxTracks) {
+            sprites.release(d.sprite);
+            continue;
+          }
+
+          const y = Math.round(topPad + d.track * lineHeight);
+          // 延迟加载的表情到达后仅重新排版一次，动态表情继续逐帧绘制。
+          if (d.layout.parts?.some(p => p.emoji?.pending && p.emoji.entry.img)) {
+            sprites.release(d.sprite);
+            d.sprite = undefined;
+            d.layout = layoutBullet(ctx, d, fontSize);
+          }
+          if (d.sprite === undefined) {
+            const target = sprites.take(d.layout.width, fontSize, dpr);
+            if (target) {
+              target.font = font;
+              target.textBaseline = 'top';
+              target.lineJoin = 'round';
+              target.miterLimit = 2;
+              target.globalAlpha = opacity;
+              paintBullet(target, d, 0, 0, fontSize, strokeW);
+            }
+            d.sprite = target?.canvas ?? null;
+          }
+          if (d.sprite) {
+            sprites.draw(ctx, d.sprite, d.x, y, dpr);
+          } else {
+            ctx.globalAlpha = opacity;
+            paintBullet(ctx, d, d.x, y, fontSize, strokeW);
+            ctx.globalAlpha = 1;
+          }
+
+          if (d.layout.parts) {
+            ctx.globalAlpha = opacity;
+            for (const part of d.layout.parts) {
+              if (!part.emoji?.entry.img) continue;
+              const { drawW, drawH } = part.emoji;
+              const drawY = Math.round(y + (d.isSuperchat ? 1 : 0) + (fontSize - drawH) / 2);
+              try {
+                ctx.drawImage(part.emoji.entry.img, d.x + part.x + EMOJI_GAP_PX, drawY, drawW, drawH);
+              } catch {
+                // 图片解码异常时，下一帧恢复该表情的备用文字。
+                part.emoji = undefined;
+                sprites.release(d.sprite);
+                d.sprite = undefined;
+              }
+            }
+            ctx.globalAlpha = 1;
+          }
+          paintedHeight = Math.max(paintedHeight, y + fontSize + 12);
+          active[count++] = d;
+        }
+        active.length = count;
+        if (!count) {
+          rightmost.length = 0;
+          sprites.clear();
+        }
       };
 
       const tick = () => {
         if (!running) return;
         const hiddenBlocked = !pipActiveRef.current && document.hidden;
-        if (!enabledRef.current || hiddenBlocked) {
+        if (!enabledRef.current || hiddenBlocked || cachedWidth <= 80 || cachedHeight <= 60) {
           running = false;
           rafId = 0;
           return;
@@ -685,16 +687,23 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
 
       const startLoop = () => {
         const hiddenBlocked = !pipActiveRef.current && document.hidden;
-        if (running || !enabledRef.current || hiddenBlocked) return;
+        if (running || !enabledRef.current || hiddenBlocked || cachedWidth <= 80 || cachedHeight <= 60) return;
         if (activeRef.current.length === 0 && queueRef.current.length === 0) return;
         running = true;
         lastFrameAt = performance.now();
         scheduleRaf(tick);
       };
       startLoopRef.current = startLoop;
+      clearCanvasRef.current = () => {
+        running = false;
+        cancelPendingRaf();
+        clearPaint();
+        rightmost.length = 0;
+        sprites.clear();
+      };
 
       stepFrameRef.current = (now = performance.now()) => {
-        if (!enabledRef.current) return;
+        if (!enabledRef.current || (!activeRef.current.length && !queueRef.current.length)) return;
         if (cachedWidth <= 80 || cachedHeight <= 60) {
           syncSize();
         }
@@ -724,6 +733,7 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
           ? new ResizeObserver(() => {
               syncSize();
               drawFrame(0, performance.now());
+              startLoop();
             })
           : null;
       ro?.observe(canvas);
@@ -732,6 +742,8 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
         if (document.hidden) {
           if (!pipActiveRef.current) {
             queueRef.current = [];
+            running = false;
+            cancelPendingRaf();
           }
         } else if (
           enabledRef.current &&
@@ -745,6 +757,7 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
       return () => {
         running = false;
         cancelPendingRaf();
+        sprites.clear();
         ro?.disconnect();
         document.removeEventListener('visibilitychange', onVisibility);
       };
@@ -765,13 +778,14 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
           // ignore
         }
       };
-    }, [pipActive, pipWindow]);
+    }, [pipActive, pipWindow, topPadding, settings.fontSize, settings.opacity, settings.speed, settings.area, settings.bold]);
 
     // 关闭画内弹幕时立即清空并释放渲染循环
     useEffect(() => {
       if (!enabled) {
         activeRef.current = [];
         queueRef.current = [];
+        recentBurstRef.current.clear();
         clearCanvasRef.current();
       }
     }, [enabled]);
@@ -779,8 +793,9 @@ export const LiveDanmakuOverlay = forwardRef<LiveDanmakuOverlayHandle, LiveDanma
     return (
       <canvas
         ref={canvasRef}
+        style={DANMAKU_LAYER_STYLE}
         aria-hidden="true"
-        className={`pointer-events-none absolute inset-0 z-10 h-full w-full ${className}`}
+        className={`z-10 ${className}`}
       />
     );
   },

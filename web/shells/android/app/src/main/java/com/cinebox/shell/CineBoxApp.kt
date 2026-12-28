@@ -8,11 +8,13 @@ data class PlayerBridgeEvent(
     val type: String,
     val currentTime: Double? = null,
     val duration: Double? = null,
-    val message: String? = null
+    val message: String? = null,
+    val episodeIndex: Int? = null
 ) {
     fun toJsonObject(): JSONObject {
         val obj = JSONObject()
         obj.put("type", type)
+        if (episodeIndex != null) obj.put("episodeIndex", episodeIndex)
         if (currentTime != null && !currentTime.isNaN() && !currentTime.isInfinite()) {
             obj.put("currentTime", currentTime)
         }

@@ -130,6 +130,7 @@ final class WebShellViewController: UIViewController {
         wv.isOpaque = false
         wv.backgroundColor = .clear
         wv.scrollView.backgroundColor = .clear
+        wv.scrollView.bounces = false
         wv.scrollView.delegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.allowsBackForwardNavigationGestures = true

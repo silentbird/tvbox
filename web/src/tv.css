@@ -1,0 +1,49 @@
+/* 电视只显示一个高对比焦点，已选中的集数仍沿用原有底色。 */
+html[data-cinebox-tv] {
+  scroll-padding-block: 76px 18px;
+}
+html[data-cinebox-tv] :focus {
+  outline: 3px solid #ffcf62 !important;
+  outline-offset: 2px !important;
+  box-shadow: inset 0 0 0 2px #ffcf62, 0 0 0 2px #0b0c10, 0 0 18px #ffbe344a !important;
+  scroll-margin: 9px;
+}
+html[data-cinebox-tv] .pv-channels a { height: 42px; padding-inline: 6px; border-radius: 8px; }
+html[data-cinebox-tv] .pv-search kbd { display: none; }
+html[data-cinebox-tv] .pv-search:focus-within {
+  border-color: #ffcf62;
+  box-shadow: 0 0 0 2px #ffcf62;
+}
+html[data-cinebox-tv] .pv-search :is(input,button[type=submit]):focus { outline: 0 !important; box-shadow: none !important; }
+html[data-cinebox-tv] .pv-resume .no-scrollbar > div:focus-within {
+  box-shadow: inset 0 0 0 3px #ffcf62 !important;
+  background: #29251e;
+}
+html[data-cinebox-tv] [data-tv-card] > :focus { outline: 0 !important; box-shadow: none !important; }
+html[data-cinebox-tv] [data-tv-row] {
+  mask-image: none !important;
+  scroll-snap-type: none;
+}
+html[data-cinebox-tv] [data-tv-row] > * { content-visibility: visible !important; }
+html[data-cinebox-tv] [data-tv-player]:focus { outline-offset: -3px !important; }
+html[data-cinebox-tv] [data-tv-transport]:focus-within { opacity: 1; }
+html[data-cinebox-tv] .pv-suggestions :focus { background: #ffcf6226; outline-offset: -3px !important; }
+html[data-cinebox-tv] :is(.cb-sheet-in,.cb-backdrop-in) { animation: none; }
+
+/* 部分 1080p 电视的 WebView 仅提供 960×540 的布局视口。 */
+@media (min-width: 800px) and (orientation: landscape) {
+  html[data-cinebox-tv] .pv-player:not([data-wide]) .pv-player-grid {
+    grid-template-columns: minmax(0, 1fr) clamp(284px, 30vw, 420px);
+    align-items: start;
+  }
+  html[data-cinebox-tv] .pv-queue {
+    max-height: calc(100dvh - 142px);
+    min-height: 300px;
+    padding: 12px;
+  }
+  html[data-cinebox-tv] .pv-queue > .grid { overflow-y: auto; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  html[data-cinebox-tv] .pv-queue-list { min-height: 0; padding: 3px; }
+  html[data-cinebox-tv] .pv-queue-list > div > button:focus { outline-offset: -3px !important; }
+  html[data-cinebox-tv] .pv-player-title { min-width: 190px; }
+  html[data-cinebox-tv] .pv-player-head { padding-block: 8px; }
+}

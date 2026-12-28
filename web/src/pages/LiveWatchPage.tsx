@@ -1,4 +1,6 @@
+import { isPreview } from '../lib/preview';
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -6,6 +8,8 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type Dispatch,
+  type SetStateAction,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
@@ -84,6 +88,8 @@ import {
 import { useDanmakuPip } from '../lib/useDanmakuPip';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { useMobileLandscapeFullscreen } from '../lib/useMobileLandscapeFullscreen';
+import { LiveChatBuffer, type LiveChatRow } from '../lib/liveChatBuffer';
+import { isTvShell } from '../lib/tvRemote';
 
 const CHAT_USER_PALETTE = [
   '#67c2ff',
@@ -124,6 +130,101 @@ function normalizeChatTextColor(raw?: string): string {
   return trimmed;
 }
 
+const ChatMessageRow = memo(function ChatMessageRow({
+  m, compactChat, showTimestamps, setChatFilter, setBlockedUsers, showToast,
+}: {
+  m: LiveDanmakuEvent;
+  compactChat: boolean;
+  showTimestamps: boolean;
+  setChatFilter: (name: string) => void;
+  setBlockedUsers: Dispatch<SetStateAction<string[]>>;
+  showToast: (message: string) => void;
+}) {
+  if (m.type === 'superchat') {
+    return (
+      <LiveSuperchatChatCard
+        platform={m.platform}
+        user={m.user}
+        text={m.text}
+        segments={m.segments}
+        price={m.price}
+        scLabel={m.scLabel}
+        scPriority={m.scPriority}
+        compact={compactChat}
+      />
+    );
+  }
+  const uColor = hashUserColor(m.user);
+  return (
+    <div
+      className={`group/msg relative break-words rounded-md transition-colors hover:bg-white/[0.045] ${
+        compactChat
+          ? 'px-2 py-0.5 text-[12px] leading-[1.42]'
+          : 'px-2 py-1 text-[12.5px] leading-[1.52]'
+      }`}
+    >
+      {showTimestamps && (
+        <span className="mr-1.5 font-mono text-[10px] tabular-nums text-zinc-500">
+          {formatChatTime(m.receivedAt)}
+        </span>
+      )}
+      <span
+        className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-[1px] opacity-85"
+        style={{ backgroundColor: uColor }}
+      />
+      {m.user && (
+        <>
+          <button
+            type="button"
+            onClick={() => setChatFilter(m.user || '')}
+            title={`点击只看 ${m.user}`}
+            className="mr-1 font-semibold hover:underline"
+            style={{ color: uColor }}
+          >
+            {m.user}
+          </button>
+          <span className="mr-1.5 text-zinc-600">:</span>
+        </>
+      )}
+      <span style={{ color: normalizeChatTextColor(m.color) }}>
+        <LiveDanmakuContent
+          text={m.text}
+          segments={m.segments}
+          compact={compactChat}
+        />
+      </span>
+
+      {m.user && (
+        <span className="absolute right-1 top-0.5 hidden items-center gap-0.5 rounded-md border border-white/12 bg-[#10121a]/95 px-1 py-0.5 shadow-md group-hover/msg:inline-flex">
+          <button
+            type="button"
+            onClick={() => {
+              setChatFilter(m.user || '');
+              showToast(`已筛选用户：${m.user}`);
+            }}
+            className="rounded px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-white/10 hover:text-white"
+          >
+            只看
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const uname = m.user!;
+              setBlockedUsers(prev =>
+                prev.includes(uname) ? prev : [...prev, uname],
+              );
+              showToast(`已屏蔽 ${uname} 的弹幕`);
+            }}
+            className="rounded px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:bg-white/10 hover:text-rose-300"
+          >
+            屏蔽
+          </button>
+        </span>
+      )}
+    </div>
+  );
+});
+
 export function LiveWatchPage() {
   const { platform: rawPlatform = 'bilibili', roomId: rawRoomId = '' } = useParams();
   const platform = rawPlatform as LivePlatform;
@@ -132,6 +233,11 @@ export function LiveWatchPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const previewRoom = (location.state as { previewRoom?: LiveRoomCard } | null)?.previewRoom;
+
+  const returnToList = () => {
+    if (isPreview && location.state?.fromLobby && window.history.state?.idx > 0) navigate(-1);
+    else navigate(platform === 'iptv' ? '/live/iptv' : '/live');
+  };
 
   const playerRef = useRef<LivePlayerHandle | null>(null);
   const danmakuOverlayRef = useRef<LiveDanmakuOverlayHandle | null>(null);
@@ -171,7 +277,9 @@ export function LiveWatchPage() {
   } = useLiveDanmakuSettings();
 
   const [danmakuStatus, setDanmakuStatus] = useState('未连接');
-  const [messages, setMessages] = useState<LiveDanmakuEvent[]>([]);
+  const [chat] = useState(() => new LiveChatBuffer());
+  const [messages, setMessages] = useState<LiveChatRow[]>([]);
+  const pendingUnreadRef = useRef(0);
   const [activeSuperchats, setActiveSuperchats] = useState<ActiveSuperchatItem[]>([]);
   const [chatFilter, setChatFilter] = useState('');
   const [onlySc, setOnlySc] = useState(false);
@@ -181,7 +289,6 @@ export function LiveWatchPage() {
   const [blockedUsers, setBlockedUsers] = useState<string[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [danmakuRate, setDanmakuRate] = useState(0);
-  const recentTimestampsRef = useRef<number[]>([]);
   const scrollLockedRef = useRef(scrollLocked);
   scrollLockedRef.current = scrollLocked;
   const showStageScRef = useRef(danmakuSettings.showStageSc);
@@ -254,8 +361,35 @@ export function LiveWatchPage() {
     },
   });
 
+  const flushChat = useCallback(() => {
+    if (document.hidden || !chatListRef.current) return;
+    const unread = pendingUnreadRef.current;
+    pendingUnreadRef.current = 0;
+    setMessages(chat.snapshot());
+    if (unread && (scrollLockedRef.current || !stickToBottomRef.current)) {
+      setUnreadCount(c => c + unread);
+    }
+  }, [chat]);
+
+  const clearChat = useCallback(() => {
+    stickToBottomRef.current = true;
+    lastScrollTopRef.current = 0;
+    pendingUnreadRef.current = 0;
+    chat.clear();
+    setMessages([]);
+    setActiveSuperchats([]);
+    setUnreadCount(0);
+  }, [chat]);
+
   // Subscribe live danmaku via SSE
   useEffect(() => {
+    clearChat();
+    chat.reset();
+    setScrollLocked(false);
+    scrollLockedRef.current = false;
+    setDanmakuRate(0);
+    danmakuOverlayRef.current?.clear();
+
     if (
       platform !== 'bilibili' &&
       platform !== 'huya' &&
@@ -268,17 +402,8 @@ export function LiveWatchPage() {
     const targetRoomId = resolved?.roomId || roomId;
     if (!targetRoomId) return;
 
-    setMessages([]);
-    setActiveSuperchats([]);
-    setUnreadCount(0);
-    setScrollLocked(false);
-    scrollLockedRef.current = false;
-    stickToBottomRef.current = true;
-    lastScrollTopRef.current = 0;
-    recentTimestampsRef.current = [];
-    setDanmakuRate(0);
-    danmakuOverlayRef.current?.clear();
-
+    let timer: number | undefined;
+    document.addEventListener('visibilitychange', flushChat);
     const unsub = subscribeLiveDanmaku(platform as WebLivePlatform, targetRoomId, ev => {
       if (ev.type === 'status') {
         setDanmakuStatus(ev.text);
@@ -297,21 +422,14 @@ export function LiveWatchPage() {
         const scItem = toActiveSuperchatItem(ev);
         setActiveSuperchats(prev => upsertSuperchatList(prev, scItem, now));
       }
-      recentTimestampsRef.current.push(now);
-      setMessages(prev => {
-        // 避免服务端 SC 回放或重连造成重复聊天流卡片
-        if (
-          ev.type === 'superchat' &&
-          ev.id &&
-          prev.some(m => m.type === 'superchat' && m.id === ev.id)
-        ) {
-          return prev;
-        }
-        const next = [...prev, ev];
-        return next.length > 260 ? next.slice(-260) : next;
-      });
-      if (scrollLockedRef.current || !stickToBottomRef.current) {
-        setUnreadCount(c => c + 1);
+      chat.push(ev, now);
+      if (scrollLockedRef.current || !stickToBottomRef.current) pendingUnreadRef.current++;
+      // 画内弹幕仍即时入队。聊天区最多每 80ms 提交一次，隐藏或收起时只维护最近 260 行。
+      if (timer === undefined && !document.hidden && chatListRef.current) {
+        timer = window.setTimeout(() => {
+          timer = undefined;
+          flushChat();
+        }, 80);
       }
       // 开启画内停留 SC 卡片时，SC 在左下角稳定停留，不重复作为滚动弹幕飘过
       if (ev.type !== 'superchat' || !showStageScRef.current) {
@@ -327,16 +445,15 @@ export function LiveWatchPage() {
 
     return () => {
       unsub();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', flushChat);
     };
-  }, [platform, resolved?.roomId, roomId]);
+  }, [platform, resolved?.roomId, roomId, chat, clearChat, flushChat]);
 
   // Periodically compute danmaku rate (messages in last 60s) & live edge latency
   useEffect(() => {
     const timer = window.setInterval(() => {
-      const cutoff = Date.now() - 60_000;
-      const arr = recentTimestampsRef.current;
-      while (arr.length > 0 && arr[0] < cutoff) arr.shift();
-      setDanmakuRate(arr.length);
+      setDanmakuRate(chat.rate(Date.now()));
 
       const video = playerRef.current?.getVideo();
       const ranges = playerRef.current?.getBufferedRanges() ?? [];
@@ -349,7 +466,7 @@ export function LiveWatchPage() {
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [chat]);
 
   const scrollToBottomInstant = useCallback(() => {
     const el = chatListRef.current;
@@ -444,6 +561,10 @@ export function LiveWatchPage() {
   const isAnyFullscreen = isFullscreen || webFs.active;
   const showWebFsChat = isWebFullscreen && !webFs.isRotated && webFsChatOpen;
   const chatPanelMounted = (!theaterMode || showWebFsChat) && platform !== 'iptv';
+
+  useEffect(() => {
+    if (chatPanelMounted) flushChat();
+  }, [chatPanelMounted, flushChat]);
 
   // Keep chat list pinned to bottom synchronously on new messages / layout changes
   useLayoutEffect(() => {
@@ -689,7 +810,8 @@ export function LiveWatchPage() {
 
   const visibleMessages = useMemo(() => {
     const kw = chatFilter.trim().toLowerCase();
-    return messages.filter(m => {
+    if (!blockedSet.size && !onlySc && !kw) return messages;
+    return messages.filter(({ event: m }) => {
       if (m.user && blockedSet.has(m.user)) return false;
       if (onlySc && m.type !== 'superchat') return false;
       if (kw) {
@@ -705,6 +827,7 @@ export function LiveWatchPage() {
 
   const jumpToBottom = useCallback(() => {
     stickToBottomRef.current = true;
+    pendingUnreadRef.current = 0;
     scrollLockedRef.current = false;
     setScrollLocked(false);
     setUnreadCount(0);
@@ -718,7 +841,7 @@ export function LiveWatchPage() {
       leftSlot={
         <button
           type="button"
-          onClick={() => navigate(platform === 'iptv' ? '/live/iptv' : '/live')}
+          onClick={returnToList}
           title={platform === 'iptv' ? '返回 IPTV 频道页' : '返回直播大厅'}
           className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#171a24] px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/15 hover:bg-[#202433] hover:text-white"
         >
@@ -775,7 +898,7 @@ export function LiveWatchPage() {
       }
     >
       <div
-        className={`mx-auto flex h-[100dvh] max-w-[1680px] flex-col overflow-hidden bg-[#08090c] sm:h-auto sm:overflow-visible lg:grid lg:h-[calc(100dvh-108px)] lg:min-h-[540px] lg:overflow-hidden ${
+        className={`pv-room-view mx-auto flex h-[100dvh] max-w-[1680px] flex-col overflow-hidden bg-[#08090c] sm:h-auto sm:overflow-visible lg:grid lg:h-[calc(100dvh-108px)] lg:min-h-[540px] lg:overflow-hidden ${
           theaterMode ? 'lg:grid-cols-1' : 'lg:grid-cols-[minmax(0,1fr)_344px]'
         }`}
       >
@@ -803,6 +926,16 @@ export function LiveWatchPage() {
           {/* 直播画布舞台：手机竖屏锁定顶部 16:9，桌面端 flex-1 铺满视口剩余高度；全屏态丝滑旋转铺满 */}
           <div
             ref={stageContainerRef}
+            tabIndex={isTvShell() ? 0 : undefined}
+            data-tv-player={isTvShell() ? 'live' : undefined}
+            data-tv-default={isTvShell() ? '' : undefined}
+            onFocus={isTvShell() ? () => revealHud(3200) : undefined}
+            onKeyDown={event => {
+              if (event.target !== event.currentTarget || !isTvShell() || event.key !== 'Enter') return;
+              event.preventDefault();
+              if (!event.repeat) setPaused(p => !p);
+              revealHud(3200);
+            }}
             style={effectiveStageStyle}
             onMouseMove={() => revealHud(2800)}
             onMouseLeave={() => {
@@ -830,7 +963,7 @@ export function LiveWatchPage() {
             className={
               webFs.active && !isFullscreen
                 ? 'group overflow-hidden bg-[#050608] select-none'
-                : 'group relative aspect-video w-full shrink-0 overflow-hidden bg-[#050608] sm:sticky sm:top-[calc(3.75rem+max(env(safe-area-inset-top),var(--cb-safe-top-fallback,0px)))] sm:z-20 lg:relative lg:top-0 lg:aspect-auto lg:min-h-0 lg:flex-1'
+                : 'cb-live-stage group relative aspect-video w-full shrink-0 overflow-hidden bg-[#050608] sm:sticky sm:top-[calc(3.75rem+max(env(safe-area-inset-top),var(--cb-safe-top-fallback,0px)))] sm:z-20 lg:relative lg:top-0 lg:aspect-auto lg:min-h-0 lg:flex-1'
             }
           >
             {/* 持久化媒体层容器（供 Document PiP 零断流搬移至置顶小窗，直播流与弹幕层不断连） */}
@@ -953,7 +1086,7 @@ export function LiveWatchPage() {
                     } else if (isFullscreen) {
                       handleFullscreen();
                     } else {
-                      navigate(platform === 'iptv' ? '/live/iptv' : '/live');
+                      returnToList();
                     }
                   }}
                   aria-label={
@@ -1064,6 +1197,7 @@ export function LiveWatchPage() {
             {/* 底部悬浮磨砂播控 HUD（手机竖屏采用极简单行渐变条，桌面端及横屏全屏保留完整磨砂胶囊） */}
             <div
               ref={hudPopRootRef}
+              data-tv-transport=""
               data-hud-interactive="true"
               style={webFs.active && !isFullscreen ? webFs.safePaddingStyle.bottomBar : undefined}
               className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-8 transition-opacity duration-200 sm:pt-9 ${
@@ -1519,7 +1653,7 @@ export function LiveWatchPage() {
           </div>
 
           {/* 紧凑主播信息条（位于画布下方，移动端集成收藏与更多设置，桌面端保留清晰流态胶囊） */}
-          <div className="flex shrink-0 items-center justify-between gap-2.5 border-t border-white/[0.08] bg-[#0f1117] px-3 py-2 sm:gap-3 sm:px-4 sm:py-2.5">
+          <div className="pv-room-caption flex shrink-0 items-center justify-between gap-2.5 border-t border-white/[0.08] bg-[#0f1117] px-3 py-2 sm:gap-3 sm:px-4 sm:py-2.5">
             <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
               <div
                 className="relative h-9 w-9 shrink-0 rounded-full p-[2px] sm:h-10 sm:w-10"
@@ -1660,7 +1794,7 @@ export function LiveWatchPage() {
             ) : (
               <>
             {/* 弹幕顶栏：连接状态 + 弹幕速率 + 外观/收起 */}
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] px-3 py-2.5">
+            <div className="pv-chat-head flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] px-3 py-2.5">
               <div className="flex min-w-0 items-center gap-2">
                 <span className="text-[13px] font-semibold text-zinc-100">实时弹幕</span>
                 <span
@@ -1746,6 +1880,7 @@ export function LiveWatchPage() {
                   if (gap <= 24) {
                     stickToBottomRef.current = true;
                     if (!scrollLockedRef.current) {
+                      pendingUnreadRef.current = 0;
                       setUnreadCount(0);
                     }
                   } else if (el.scrollTop < prevTop - 1) {
@@ -1761,7 +1896,8 @@ export function LiveWatchPage() {
                   }`}
                 >
                 {visibleMessages.length === 0 ? (
-                  <div className="my-auto px-4 text-center text-xs text-zinc-500">
+                  <div className="pv-chat-empty my-auto px-4 text-center text-xs text-zinc-500">
+                    {isPreview && <MessageSquare size={25} strokeWidth={1.6} />}
                     {chatFilter.trim()
                       ? '没有匹配当前筛选条件的弹幕'
                       : onlySc
@@ -1769,94 +1905,17 @@ export function LiveWatchPage() {
                         : '等待实时弹幕消息…'}
                   </div>
                 ) : (
-                  visibleMessages.map((m, idx) => {
-                    const key = `${m.receivedAt}_${m.id || idx}`;
-                    if (m.type === 'superchat') {
-                      return (
-                        <LiveSuperchatChatCard
-                          key={key}
-                          platform={m.platform}
-                          user={m.user}
-                          text={m.text}
-                          segments={m.segments}
-                          price={m.price}
-                          scLabel={m.scLabel}
-                          scPriority={m.scPriority}
-                          compact={compactChat}
-                        />
-                      );
-                    }
-                    const uColor = hashUserColor(m.user);
-                    return (
-                      <div
-                        key={key}
-                        className={`group/msg relative break-words rounded-md transition-colors hover:bg-white/[0.045] ${
-                          compactChat
-                            ? 'px-2 py-0.5 text-[12px] leading-[1.42]'
-                            : 'px-2 py-1 text-[12.5px] leading-[1.52]'
-                        }`}
-                      >
-                        {showTimestamps && (
-                          <span className="mr-1.5 font-mono text-[10px] tabular-nums text-zinc-500">
-                            {formatChatTime(m.receivedAt)}
-                          </span>
-                        )}
-                        <span
-                          className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-[1px] opacity-85"
-                          style={{ backgroundColor: uColor }}
-                        />
-                        {m.user && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => setChatFilter(m.user || '')}
-                              title={`点击只看 ${m.user}`}
-                              className="mr-1 font-semibold hover:underline"
-                              style={{ color: uColor }}
-                            >
-                              {m.user}
-                            </button>
-                            <span className="mr-1.5 text-zinc-600">:</span>
-                          </>
-                        )}
-                        <span style={{ color: normalizeChatTextColor(m.color) }}>
-                          <LiveDanmakuContent
-                            text={m.text}
-                            segments={m.segments}
-                            compact={compactChat}
-                          />
-                        </span>
-
-                        {m.user && (
-                          <span className="absolute right-1 top-0.5 hidden items-center gap-0.5 rounded-md border border-white/12 bg-[#10121a]/95 px-1 py-0.5 shadow-md group-hover/msg:inline-flex">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setChatFilter(m.user || '');
-                                showToast(`已筛选用户：${m.user}`);
-                              }}
-                              className="rounded px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-white/10 hover:text-white"
-                            >
-                              只看
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const uname = m.user!;
-                                setBlockedUsers(prev =>
-                                  prev.includes(uname) ? prev : [...prev, uname],
-                                );
-                                showToast(`已屏蔽 ${uname} 的弹幕`);
-                              }}
-                              className="rounded px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:bg-white/10 hover:text-rose-300"
-                            >
-                              屏蔽
-                            </button>
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })
+                  visibleMessages.map(row => (
+                    <ChatMessageRow
+                      key={row.key}
+                      m={row.event}
+                      compactChat={compactChat}
+                      showTimestamps={showTimestamps}
+                      setChatFilter={setChatFilter}
+                      setBlockedUsers={setBlockedUsers}
+                      showToast={showToast}
+                    />
+                  ))
                 )}
                 </div>
               </div>
@@ -1960,13 +2019,7 @@ export function LiveWatchPage() {
 
                 <button
                   type="button"
-                  onClick={() => {
-                    stickToBottomRef.current = true;
-                    lastScrollTopRef.current = 0;
-                    setMessages([]);
-                    setActiveSuperchats([]);
-                    setUnreadCount(0);
-                  }}
+                  onClick={clearChat}
                   aria-label="清空弹幕"
                   title="清空当前弹幕列表"
                   className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-[#171a24] text-zinc-400 transition-colors active:bg-white/10"
@@ -2046,13 +2099,7 @@ export function LiveWatchPage() {
 
                     <button
                       type="button"
-                      onClick={() => {
-                        stickToBottomRef.current = true;
-                        lastScrollTopRef.current = 0;
-                        setMessages([]);
-                        setActiveSuperchats([]);
-                        setUnreadCount(0);
-                      }}
+                      onClick={clearChat}
                       title="清空当前弹幕列表"
                       className="inline-flex h-6 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 text-[11px] text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-200"
                     >

@@ -1,20 +1,13 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { aiMatcherService } from '../services/aiMatcher.js';
-import {
-  checkLoginRateLimit,
-  clearAuthCookie,
-  clearLoginFailures,
-  isAuthenticated,
-  isPasswordEnabled,
-  recordLoginFailure,
-  setAuthCookie,
-  verifyPassword,
-  verifyResourceToken,
-} from '../services/auth.js';
+import { isPasswordEnabled, shareableHeaders } from '../services/auth.js';
+import { memberId } from '../services/accounts.js';
+import { registerAccountRoutes } from './accounts.js';
 import { catNodeRuntime } from '../services/catnode.js';
 import { configService, isSiteExecutable } from '../services/config.js';
 import { jarBridgeService } from '../services/jarBridge.js';
@@ -31,24 +24,21 @@ import {
 } from '../services/douban.js';
 import { getShortsList, getShortsOverview } from '../services/shorts.js';
 import { parserService } from '../services/parser.js';
-import {
-  isDirectMediaStreamUrl,
-  probeMediaStreamOnServer,
-  type ServerHlsProbeResult,
-} from '../services/hlsProbe.js';
 import { proxyService, SsrfBlockedError } from '../services/proxy.js';
+import { quarkPanService } from '../services/quarkPan.js';
 import { ratingsService } from '../services/ratings.js';
 import { siteHealthService, type SearchTier } from '../services/siteHealth.js';
 import { siteProbeJobService } from '../services/siteProbeJob.js';
-import { runSitePoolSearch } from '../services/siteSearchRunner.js';
+import { runSitePoolSearch, withTimeout } from '../services/siteSearchRunner.js';
 import { sourceStore, type SourceStoreEntry } from '../services/sourceStore.js';
-import { spiderService } from '../services/spider.js';
+import { isCmsPlayback, spiderService } from '../services/spider.js';
 import { BUILTIN_PANSOU_SITE_KEY, BUILTIN_PANSOU_SITE_NAME, pansouService } from '../services/pansou.js';
 import { tmdbScanJobService, type ScanJobMode } from '../services/tmdbScanJob.js';
 import { store } from '../services/store.js';
 import { matchEpisodesBatch, parseTitle, tmdbService } from '../services/tmdb.js';
 import { formatTmdbEpisodeTitle, mixedVarietyRefs, resolveEpisodeByRef } from '../shared/episodes.js';
 import { registerLiveRoutes } from './liveApi.js';
+import { registerReadingRoutes } from './readingApi.js';
 import { registerMusicRoutes } from './musicApi.js';
 import { getShellLatestRelease } from '../services/shellRelease.js';
 import { transcodeService, type TranscodeMode } from '../services/transcode.js';
@@ -249,7 +239,7 @@ function withHistoryTitle(item: WatchHistoryItem): WatchHistoryItem {
     return item;
   }
   const season = item.tmdbSeason ?? 1;
-  const meta = tmdbService.getCachedTvSeason(item.tmdbId, season);
+  const meta = tmdbService.getCachedDetail('tv', item.tmdbId, season);
   if (!meta?.genreIds?.includes(10764) || !meta.specials?.length) return item;
   const info = sourceStore.get('tv', item.tmdbId)?.seasons?.[String(season)]?.find(
     src => src.siteKey === item.siteKey && src.vodInfo.vod_id === item.vodId,
@@ -270,80 +260,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   // 健康检查（供 Docker HEALTHCHECK / 反向代理探活，无需鉴权）
   app.get('/api/health', async () => ({ ok: true }));
 
-  // 鉴权接口（公开，附带站点名称供登录页与浏览器标题使用）
-  app.get('/api/auth/status', async req => ({
-    passwordEnabled: isPasswordEnabled(),
-    authenticated: isAuthenticated(req),
-    siteName: store.getSiteName(),
-  }));
-
-  app.post('/api/auth/login', async (req, reply) => {
-    if (!isPasswordEnabled()) {
-      return { ok: true };
-    }
-    const rate = checkLoginRateLimit(req);
-    if (!rate.allowed) {
-      if (rate.retryAfterSec) {
-        reply.header('Retry-After', String(rate.retryAfterSec));
-      }
-      reply.code(429).send({
-        error: `密码尝试次数过多，请 ${Math.ceil((rate.retryAfterSec ?? 60) / 60)} 分钟后再试`,
-      });
-      return;
-    }
-    const body = (req.body ?? {}) as { password?: string };
-    if (!verifyPassword(body.password)) {
-      const fail = recordLoginFailure(req);
-      if (fail.locked && fail.retryAfterSec) {
-        reply.header('Retry-After', String(fail.retryAfterSec));
-        reply.code(429).send({
-          error: `密码连续错误次数过多，请 ${Math.ceil(fail.retryAfterSec / 60)} 分钟后再试`,
-        });
-        return;
-      }
-      reply.code(401).send({ error: '密码错误' });
-      return;
-    }
-    clearLoginFailures(req);
-    setAuthCookie(reply, req);
-    return { ok: true };
-  });
-
-  app.post('/api/auth/logout', async (req, reply) => {
-    clearAuthCookie(reply, req);
-    return { ok: true };
-  });
-
-  // 保护其余 /api/* 路由（视频流与转码切片已禁用；图片/表情/字幕代理须登录鉴权或持有效签名，防公网盗刷 VPS 流量）
-  app.addHook('preHandler', async (req, reply) => {
-    if (!req.url.startsWith('/api/')) return;
-    const urlPath = req.url.split('?')[0];
-    const isTranscodeAsset =
-      (req.method === 'GET' || req.method === 'HEAD') &&
-      /^\/api\/transcode\/[^/]+\/[^/]+$/.test(urlPath);
-    if (
-      urlPath === '/api/health' ||
-      urlPath.startsWith('/api/auth/') ||
-      urlPath.startsWith('/api/proxy/stream/') ||
-      urlPath.startsWith('/api/proxy/live/') ||
-      urlPath.startsWith('/api/proxy/subtitle/') ||
-      urlPath === '/api/fonts/cjk' ||
-      isTranscodeAsset
-    ) {
-      return;
-    }
-    if (urlPath === '/api/subtitles/download') {
-      const q = (req.query ?? {}) as { url?: string; exp?: string; sig?: string };
-      if (isAuthenticated(req) || verifyResourceToken('subtitle', (q.url || '').trim(), q.exp, q.sig)) {
-        return;
-      }
-      reply.code(401).send({ error: '请先登录' });
-      return;
-    }
-    if (!isAuthenticated(req)) {
-      reply.code(401).send({ error: '请先登录' });
-    }
-  });
+  registerAccountRoutes(app);
 
   // 系统信息（已禁止服务端 FFmpeg 转码/代理，不再启动 ffmpeg 探测）
   app.get('/api/system/info', async () => {
@@ -368,7 +285,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   // 轻量配置摘要（供首页、导航栏、详情页免拉 3000+ 站点列表）
-  app.get('/api/config/summary', async () => configService.getSummary());
+  app.get('/api/config/summary', async () => {
+    const summary = configService.getSummary();
+    return memberId() ? { ...summary, apiUrl: '', catNodeConfigCenterPath: null } : summary;
+  });
 
   // 配置管理
   app.get('/api/config', async () => ({
@@ -506,7 +426,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   // Android JAR Bridge（本机无头 ARM64 模拟器按需托管 / 外部局域网设备）
-  app.get('/api/jar-bridge/status', async () => jarBridgeService.getStatus(true));
+  app.get('/api/jar-bridge/status', async () => {
+    const status = await jarBridgeService.getStatus(true);
+    return memberId() ? { enabled: status.enabled, state: status.state } : status;
+  });
 
   app.post('/api/jar-bridge/settings', async req => {
     const body = (req.body ?? {}) as Partial<JarBridgeSettings>;
@@ -662,6 +585,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       tmdbType?: string;
       tmdbId?: string;
       season?: string;
+      cached?: string;
+      source?: string;
+      ep?: string;
+      flag?: string;
     };
     if (!query.siteKey || !query.id) {
       reply.code(400).send({ error: '缺少 siteKey 或 id' });
@@ -683,14 +610,37 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       extra?: { fromCache?: boolean; cacheDate?: number; liveError?: string },
     ) => {
       const favorite = store.findFavorite(query.siteKey!, query.id!) ?? null;
+      const site = configService.getSite(query.siteKey!);
+      const direct = site && isCmsPlayback(site) && !site.playerUrl;
       return {
         info,
+        site: site && {
+          name: site.name,
+          runtime: site.runtime,
+          direct,
+          availableParses: direct ? parserService.getJsonParses().map(p => p.name) : undefined,
+        },
         favorited: Boolean(favorite),
         favorite,
         history: store.getWatchHistoryItem(query.siteKey!, query.id!) ?? null,
         ...extra,
       };
     };
+
+    // 播放入口只需要当前站点。快照必须命中指定季、线路和分集，否则仍向源站取最新详情。
+    if (query.cached === '1' && cacheHint) {
+      const seasonKey = cacheHint.tmdbType === 'tv' ? String(cacheHint.season ?? 1) : '0';
+      const saved = sourceStore.get(cacheHint.tmdbType, cacheHint.tmdbId);
+      const info = saved?.seasons[seasonKey]?.find(s =>
+        s.siteKey === query.siteKey && s.vodInfo.vod_id === query.id,
+      )?.vodInfo;
+      const source = query.flag
+        ? info?.sources.find(s => s.flag === query.flag)
+        : info?.sources[Number(query.source ?? 0)];
+      if (info && source?.episodes[Number(query.ep ?? 0)]?.url) {
+        return buildDetailPayload(info, { fromCache: true, cacheDate: saved?.date });
+      }
+    }
 
     try {
       const info = await spiderService.detail(query.siteKey, query.id);
@@ -750,7 +700,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   app.get('/api/search/history', async () => ({
-    items: store.getState().searchHistory,
+    items: store.getSearchHistory(),
   }));
 
   app.delete('/api/search/history', async () => {
@@ -760,7 +710,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   // SSE 流式并发搜索站点，支持分层精选（curated / rest / full）与分池并发调度
   app.get('/api/spider/search/stream', async (req, reply) => {
-    const query = req.query as { keyword?: string; onlyJar?: string; tier?: string };
+    const query = req.query as { keyword?: string; onlyJar?: string; tier?: string; compact?: string };
     const keyword = (query.keyword || '').trim();
     const onlyJar = query.onlyJar === '1' || query.onlyJar === 'true';
     const requestedTier: SearchTier | undefined =
@@ -838,7 +788,17 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
           total,
           siteKey: site.key,
           siteName: site.name,
-          items,
+          // 搜索卡片和候选匹配只需摘要，完整播放列表由详情接口按需加载。
+          items: query.compact === '1' ? items.map(item => ({
+            vod_id: item.vod_id,
+            vod_name: item.vod_name,
+            vod_year: item.vod_year,
+            vod_pic: item.vod_pic,
+            vod_remarks: item.vod_remarks,
+            type_name: item.type_name,
+            sourceKey: item.sourceKey,
+            sourceName: item.sourceName,
+          })) : items,
           error,
         });
       },
@@ -859,39 +819,50 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   // 批量并发拉取候选站点详情（供 TMDB 详情页 SourceFinder 使用）
-  app.post('/api/spider/details/batch', async req => {
+  app.post('/api/spider/details/batch', async (req, reply) => {
     const body = (req.body ?? {}) as {
       targets?: Array<{ siteKey: string; vodId: string }>;
     };
     const targets = Array.isArray(body.targets) ? body.targets.slice(0, 30) : [];
     const results: Array<{ siteKey: string; siteName: string; vodId: string; info: Awaited<ReturnType<typeof spiderService.detail>> }> = [];
 
+    // 仅首次等待可播线路的 Web 客户端请求流式结果，普通调用保持原 JSON 响应和压缩。
+    const stream = req.headers.accept === 'text/event-stream';
+    if (stream) {
+      reply.hijack();
+      reply.raw.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store, no-transform',
+        'X-Accel-Buffering': 'no',
+      });
+    }
+
     let cursor = 0;
     const concurrency = Math.min(4, Math.max(1, targets.length));
 
     const worker = async () => {
-      while (true) {
+      while (!reply.raw.destroyed) {
         const idx = cursor++;
         if (idx >= targets.length) return;
         const target = targets[idx];
         if (!target?.siteKey || !target?.vodId) continue;
         try {
-          const info = await Promise.race([
-            spiderService.detail(target.siteKey, target.vodId),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000)),
-          ]);
+          const info = await withTimeout(spiderService.detail(target.siteKey, target.vodId), 10_000);
+          if (reply.raw.destroyed) return;
           if (info.sources.length > 0) {
             const site = configService.getSite(target.siteKey);
             const fallbackName =
               target.siteKey === BUILTIN_PANSOU_SITE_KEY
                 ? BUILTIN_PANSOU_SITE_NAME
                 : target.siteKey;
-            results.push({
+            const result = {
               siteKey: target.siteKey,
               siteName: site?.name ?? fallbackName,
               vodId: target.vodId,
               info,
-            });
+            };
+            if (stream) reply.raw.write(`data: ${JSON.stringify(result)}\n\n`);
+            else results.push(result);
           }
         } catch {
           // 单站失败跳过
@@ -900,6 +871,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     };
 
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (stream) {
+      reply.raw.end();
+      return;
+    }
     return { results };
   });
 
@@ -977,6 +952,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       probe?: boolean;
       parseName?: string;
       forceRefresh?: boolean;
+      directOnly?: boolean;
     };
     if (!body.siteKey || !body.id) {
       reply.code(400).send({ error: '缺少 siteKey 或播放 id' });
@@ -1004,21 +980,25 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       }
 
       const { content, finalUrl, finalHeaders, usedParseName } = resolved;
+      if (memberId() && !shareableHeaders(finalHeaders)) {
+        return reply.code(403).send({ error: '该线路需要私人登录凭据，请切换其他线路' });
+      }
       if (!content.url || !finalUrl) {
         reply.code(404).send({ error: content.message || '该剧集未能解析出有效播放地址' });
         return;
       }
 
-      const session = proxyService.createSession({
+      // Web 端预热和直连只有在需要字幕代理时才分配会话，旧客户端沿用原协议。
+      const sessionId = body.directOnly && !content.subs.length ? '' : proxyService.createSession({
         url: finalUrl,
         headers: finalHeaders,
         format: content.format,
         subs: content.subs,
-      });
+      }).id;
 
       const subs = content.subs.map((s, idx) => ({
         ...s,
-        proxyUrl: `/api/proxy/subtitle/${session.id}/${idx}`,
+        proxyUrl: `/api/proxy/subtitle/${sessionId}/${idx}`,
       }));
 
       // 纯字符串判断流类型，严禁服务端拉流嗅探或 ffprobe 探测（0 VPS 媒体流量）
@@ -1028,9 +1008,10 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         finalHeaders && Object.keys(finalHeaders).length > 0 ? finalHeaders : undefined;
 
       return {
-        sessionId: session.id,
+        sessionId,
         proxyUrl: '',
         rawUrl: finalUrl,
+        quark: content.quark,
         rawHeaders,
         hasCustomHeaders: requiresProxyHeaders(finalHeaders),
         streamType,
@@ -1045,6 +1026,13 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     } catch (err) {
       reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  // 只按本次解析过的夸克文件查可用画质。返回签名直链，媒体仍由浏览器直连。
+  app.post('/api/quark/streams', async (req, reply) => {
+    const { key } = (req.body ?? {}) as { key?: string };
+    reply.header('Cache-Control', 'private, no-store');
+    return { streams: typeof key === 'string' ? await quarkPanService.playbackStreams(key) : [] };
   });
 
   // 静默预解析播放直链（供详情页悬停/打开时提前转存网盘、以及播放页后台预热下一集，命中同一缓存与并发去重）
@@ -1082,141 +1070,8 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     }
   });
 
-  // 批量 256KB 真实清晰度与可用性探测（覆盖所有非网盘线路，包括需 play() 解析的 token 线路和 MP4/HLS 直链）
-  const routeProbeCache = new Map<string, { result: ServerHlsProbeResult; expiresAt: number }>();
-  const routeProbeInFlight = new Map<string, Promise<ServerHlsProbeResult>>();
-
-  app.post('/api/spider/probe-routes', async req => {
-    const body = (req.body ?? {}) as {
-      targets?: Array<{
-        siteKey: string;
-        siteName?: string;
-        routes: Array<{ flag: string; url: string }>;
-      }>;
-    };
-    const rawTargets = Array.isArray(body.targets) ? body.targets.slice(0, 16) : [];
-    const flatTasks: Array<{ siteKey: string; siteName: string; flag: string; url: string }> = [];
-    const seen = new Set<string>();
-    for (const t of rawTargets) {
-      if (!t?.siteKey || !Array.isArray(t.routes)) continue;
-      const siteName = t.siteName || configService.getSite(t.siteKey)?.name || t.siteKey;
-      for (const r of t.routes.slice(0, 12)) {
-        const flag = String(r?.flag ?? '').trim();
-        const url = String(r?.url ?? '').trim();
-        if (!url) continue;
-        const dedup = `${t.siteKey}\u0000${flag}\u0000${url}`;
-        if (seen.has(dedup)) continue;
-        seen.add(dedup);
-        flatTasks.push({ siteKey: t.siteKey, siteName, flag, url });
-        if (flatTasks.length >= 48) break;
-      }
-      if (flatTasks.length >= 48) break;
-    }
-
-    const probeOneRoute = async (task: {
-      siteKey: string;
-      siteName: string;
-      flag: string;
-      url: string;
-    }): Promise<ServerHlsProbeResult> => {
-      const cacheKey = `${task.siteKey}\u0000${task.flag}\u0000${task.url}`;
-      const now = Date.now();
-      const cached = routeProbeCache.get(cacheKey);
-      if (cached && cached.expiresAt > now) {
-        return cached.result;
-      }
-      const pending = routeProbeInFlight.get(cacheKey);
-      if (pending) return pending;
-
-      const work = (async (): Promise<ServerHlsProbeResult> => {
-        try {
-          let mediaUrl = task.url;
-          let headers: Record<string, string> | undefined;
-
-          // 非直链（例如 APP 源的 base64 令牌或网页地址）先通过 resolvePlayCore 解析出真实 CDN 流地址
-          if (!isDirectMediaStreamUrl(task.url)) {
-            const resolved = await resolvePlayCore({
-              siteKey: task.siteKey,
-              flag: task.flag,
-              id: task.url,
-              forceRefresh: false,
-            });
-            if (!resolved.finalUrl || !/^https?:\/\//i.test(resolved.finalUrl)) {
-              const fail: ServerHlsProbeResult = {
-                url: task.url,
-                ok: false,
-                dead: true,
-                error: '解析无有效播放地址',
-                latencyMs: -1,
-                width: 0,
-                height: 0,
-                tier: 20,
-                label: null,
-                probedAt: Date.now(),
-              };
-              routeProbeCache.set(cacheKey, { result: fail, expiresAt: Date.now() + 5 * 60_000 });
-              return fail;
-            }
-            mediaUrl = resolved.finalUrl;
-            headers = resolved.finalHeaders;
-          }
-
-          const probe = await probeMediaStreamOnServer(mediaUrl, {
-            headers,
-            timeoutMs: 5_500,
-            sourceUrl: task.url,
-          });
-          const ttl = probe.ok ? 15 * 60_000 : probe.dead ? 8 * 60_000 : 90_000;
-          if (routeProbeCache.size >= 1000) {
-            const oldest = routeProbeCache.keys().next().value;
-            if (oldest) routeProbeCache.delete(oldest);
-          }
-          routeProbeCache.set(cacheKey, { result: probe, expiresAt: Date.now() + ttl });
-          return probe;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const fail: ServerHlsProbeResult = {
-            url: task.url,
-            ok: false,
-            dead: /404|无有效|解析失败|空/.test(msg),
-            error: msg.slice(0, 120),
-            latencyMs: -1,
-            width: 0,
-            height: 0,
-            tier: 20,
-            label: null,
-            probedAt: Date.now(),
-          };
-          routeProbeCache.set(cacheKey, { result: fail, expiresAt: Date.now() + 90_000 });
-          return fail;
-        }
-      })().finally(() => {
-        if (routeProbeInFlight.get(cacheKey) === work) {
-          routeProbeInFlight.delete(cacheKey);
-        }
-      });
-
-      routeProbeInFlight.set(cacheKey, work);
-      return work;
-    };
-
-    const results: Array<{ siteKey: string; flag: string; url: string; probe: ServerHlsProbeResult }> = [];
-    let cursor = 0;
-    const concurrency = Math.min(6, Math.max(1, flatTasks.length));
-    const runWorker = async () => {
-      while (true) {
-        const idx = cursor++;
-        if (idx >= flatTasks.length) return;
-        const task = flatTasks[idx];
-        const probe = await probeOneRoute(task);
-        results.push({ siteKey: task.siteKey, flag: task.flag, url: task.url, probe });
-      }
-    };
-    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
-
-    // 播放/选源阶段的 256K 测速仅用于当前片源筛选排序，严禁回写修改站点健康度
-    return { results };
-  });
+  // 兼容未刷新的旧页面。日常选源不再由 VPS 解析候选地址或下载媒体样本。
+  app.post('/api/spider/probe-routes', async () => ({ results: [] }));
 
   // 已禁止服务端 ffprobe 探测以节省 VPS 流量
   app.get('/api/play/:sessionId/probe', async (_req, reply) => {
@@ -1316,7 +1171,15 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   // 观看历史
   app.get('/api/history', async () => ({
-    items: store.getWatchHistory().map(withHistoryTitle),
+    items: store.getWatchHistory().map((entry, index) => {
+      const item = withHistoryTitle(entry);
+      // 只给最近的旧记录补横图，不请求上游或改写进度。
+      if (index >= 12 || item.vodBackdrop || !item.tmdbId || !item.tmdbType) return item;
+      const meta = tmdbService.getCachedDetail(item.tmdbType, item.tmdbId, item.tmdbSeason);
+      if (!meta?.backdropPath) return item;
+      const base = tmdbService.getEffectiveSettings().imageBase.replace(/\/+$/, '');
+      return { ...item, vodBackdrop: `${base}/t/p/w780${meta.backdropPath}` };
+    }),
   }));
 
   app.post('/api/history', async (req, reply) => {
@@ -1326,6 +1189,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       vodId?: string;
       vodName?: string;
       vodPic?: string;
+      vodBackdrop?: string;
       sourceIndex?: number;
       episodeIndex?: number;
       playFlag?: string;
@@ -1350,6 +1214,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       vodId: body.vodId,
       vodName: body.vodName,
       vodPic: body.vodPic,
+      vodBackdrop: typeof body.vodBackdrop === 'string' ? body.vodBackdrop : undefined,
       sourceIndex: Number(body.sourceIndex ?? 0),
       episodeIndex: Number(body.episodeIndex ?? 0),
       playFlag: body.playFlag,
@@ -1731,7 +1596,16 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       reply.code(400).send({ error: '缺少有效的 type 或 id' });
       return;
     }
-    return { entry: sourceStore.get(mediaType, id) };
+    // 详情页和播放页共用快照。按实际返回内容校验，选线、增集、站点配置变化都会使旧版本失效。
+    const entry = sourceStore.get(mediaType, id);
+    if (!entry) return { entry: null };
+    const body = JSON.stringify({ entry });
+    const etag = `W/"${createHash('sha256').update(body).digest('base64url')}"`;
+    reply.header('Cache-Control', 'private, no-cache');
+    reply.header('Vary', [reply.getHeader('Vary'), 'Cookie', 'Accept-Encoding'].filter(Boolean).join(', '));
+    reply.header('ETag', etag);
+    if (req.headers['if-none-match'] === etag) return reply.code(304).send();
+    return reply.type('application/json; charset=utf-8').send(body);
   });
 
   app.post('/api/tmdb/sources/cache', async (req, reply) => {
@@ -1996,7 +1870,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   app.get('/api/tmdb/search', async (req, reply) => {
-    const query = req.query as { q?: string };
+    const query = req.query as { q?: string; quick?: string };
     const q = (query.q || '').trim();
     if (!q) {
       return { items: [], people: [], parsedQuery: '', season: null };
@@ -2004,7 +1878,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     try {
       const parsed = parseTitle(q);
       const searchWord = parsed.query || q;
-      const { items, people } = await tmdbService.searchWithPeople(searchWord);
+      const { items, people } = await tmdbService.searchWithPeople(searchWord, query.quick === '1');
       return { items, people, parsedQuery: searchWord, season: parsed.season };
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
@@ -2225,7 +2099,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       return;
     }
     try {
-      const items = await danmakuService.fetchFromUrl(query.url);
+      const items = await danmakuService.fetchFromUrl(query.url, req.signal);
       return { items, count: items.length };
     } catch (err) {
       if (err instanceof SsrfBlockedError) {
@@ -2242,7 +2116,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
       return { animes: [] };
     }
     try {
-      const animes = await danmakuService.search(query.keyword, query.episode, query.sourceId);
+      const animes = await danmakuService.search(query.keyword, query.episode, query.sourceId, req.signal);
       return { animes };
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : '搜索弹幕失败' });
@@ -2253,7 +2127,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
     const { episodeId } = req.params as { episodeId: string };
     const query = req.query as { providerId?: string };
     try {
-      const items = await danmakuService.fetchByEpisodeId(episodeId, query.providerId);
+      const items = await danmakuService.fetchByEpisodeId(episodeId, query.providerId, req.signal);
       return { items, count: items.length };
     } catch (err) {
       reply.code(502).send({ error: err instanceof Error ? err.message : '获取分集弹幕失败' });
@@ -2313,7 +2187,7 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
         bindingKey: query.bindingKey,
         sourceId: query.sourceId,
         ignoreBinding: query.ignoreBinding === '1' || query.ignoreBinding === 'true',
-      });
+      }, req.signal);
       return {
         items: res.items,
         count: res.items.length,
@@ -2454,9 +2328,12 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
   });
 
   app.get('/api/sites/health', async req => {
-    const query = req.query as { slowMs?: string };
-    const slowMs = Number.parseInt(query.slowMs || '', 10);
+    const query = req.query as { slowMs?: string; view?: string };
     const execSites = siteProbeJobService.getExecutableSites();
+    if (query.view === 'ranking' || memberId()) {
+      return { records: siteHealthService.getRankingRecords(execSites) };
+    }
+    const slowMs = Number.parseInt(query.slowMs || '', 10);
     const { disabledKeys } = store.getSitePrefs();
     const data = siteHealthService.getOverviewAndRecords(
       execSites,
@@ -2689,4 +2566,5 @@ export async function registerApiRoutes(app: FastifyInstance, port: number): Pro
 
   await registerLiveRoutes(app);
   await registerMusicRoutes(app);
+  await app.register(registerReadingRoutes);
 }

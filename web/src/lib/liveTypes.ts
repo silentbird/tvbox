@@ -1,3 +1,4 @@
+import { accountKey } from './accountSession';
 export type LivePlatform = 'bilibili' | 'huya' | 'douyu' | 'douyin' | 'iptv' | 'direct';
 export type WebLivePlatform = 'bilibili' | 'huya' | 'douyu' | 'douyin';
 
@@ -358,7 +359,7 @@ export interface DualDraft {
 
 export function loadMultiSlots(): LiveSourceRef[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(MULTI_SLOTS_KEY) || '[]');
+    const raw = JSON.parse(localStorage.getItem(accountKey(MULTI_SLOTS_KEY)) || '[]');
     if (Array.isArray(raw)) {
       return raw.filter((x): x is LiveSourceRef => Boolean(x?.platform && x?.roomId)).slice(0, 9);
     }
@@ -370,7 +371,7 @@ export function loadMultiSlots(): LiveSourceRef[] {
 
 export function saveMultiSlots(slots: LiveSourceRef[]): void {
   try {
-    localStorage.setItem(MULTI_SLOTS_KEY, JSON.stringify(slots.slice(0, 9)));
+    localStorage.setItem(accountKey(MULTI_SLOTS_KEY), JSON.stringify(slots.slice(0, 9)));
   } catch {
     // ignore
   }
@@ -386,7 +387,7 @@ export function addRoomToMultiSlots(room: LiveSourceRef): LiveSourceRef[] {
 
 export function loadMultiLayout(): LiveMultiLayout {
   try {
-    const v = localStorage.getItem(MULTI_LAYOUT_KEY);
+    const v = localStorage.getItem(accountKey(MULTI_LAYOUT_KEY));
     if (v === '1+1' || v === '1+3' || v === '2x2' || v === '3x3') return v;
   } catch {
     // ignore
@@ -396,7 +397,7 @@ export function loadMultiLayout(): LiveMultiLayout {
 
 export function saveMultiLayout(layout: LiveMultiLayout): void {
   try {
-    localStorage.setItem(MULTI_LAYOUT_KEY, layout);
+    localStorage.setItem(accountKey(MULTI_LAYOUT_KEY), layout);
   } catch {
     // ignore
   }
@@ -414,7 +415,7 @@ export function loadDualDraft(): DualDraft {
     miniTransparency: 0,
   };
   try {
-    const raw = JSON.parse(localStorage.getItem(DUAL_DRAFT_KEY) || 'null') as Partial<DualDraft> | null;
+    const raw = JSON.parse(localStorage.getItem(accountKey(DUAL_DRAFT_KEY)) || 'null') as Partial<DualDraft> | null;
     if (!raw || typeof raw !== 'object') return fallback;
     return {
       roomA: raw.roomA?.roomId ? raw.roomA : null,
@@ -438,7 +439,7 @@ export function loadDualDraft(): DualDraft {
 
 export function saveDualDraft(draft: DualDraft): void {
   try {
-    localStorage.setItem(DUAL_DRAFT_KEY, JSON.stringify(draft));
+    localStorage.setItem(accountKey(DUAL_DRAFT_KEY), JSON.stringify(draft));
   } catch {
     // ignore
   }
