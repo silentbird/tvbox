@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Bell, BellOff, Download as DownloadIcon, RefreshCw, Trash2, X } from 'lucide-react';
-import type { ReadingLibrary, ReadingBook } from '../../../server/shared/reading';
+import { isRichEbookFormat, type ReadingLibrary, type ReadingBook } from '../../../server/shared/reading';
 import { readingRequest, type Chapter } from '../../lib/readingApi';
 import { clearDownload, downloadRange, localPosition, readerId, type Download } from '../../lib/readingOffline';
 
@@ -23,13 +23,15 @@ export function OfflineList({ items, disconnected }: { items: Download[]; discon
     {items.map(entry => {
       const { book, sizes, chapters } = entry;
       const position = localPosition(owner, book.id, entry) || entry.progress;
+      const isRich = isRichEbookFormat(book.format);
       const count = chapters.filter(c => sizes[c.key]).length;
-      const index = position && sizes[chapters[position.chapter]?.key] ? position.chapter :
-        chapters.findIndex(c => sizes[c.key]);
+      const index = isRich
+        ? (position?.chapter ?? 0)
+        : (position && sizes[chapters[position.chapter]?.key] ? position.chapter : chapters.findIndex(c => sizes[c.key]));
       return <div key={book.id} className="rd-source">
         <div>
           <Link to={'/reading/book/' + book.id + '?offline=1'}><b>{book.title}</b></Link>
-          <span>{count} / {book.count} {book.kind === 'novel' ? '章' : book.format === 'pepper' ? '集' : book.format === 'online' ? '话' : '页'} · {bytes(size(entry))}</span>
+          <span>{isRich ? '整本已缓存（含插图排版）' : `${count} / ${book.count} ${book.kind === 'novel' ? '章' : book.format === 'pepper' ? '集' : book.format === 'online' ? '话' : '页'}`} · {bytes(size(entry))}</span>
         </div>
         <Link className="rd-action" to={'/reading/read/' + book.id + '/' + index + '?offline=1'}>阅读</Link>
         <button title="删除缓存" className="rd-action" disabled={remove.isPending} onClick={() => {
@@ -74,14 +76,21 @@ export function DownloadPanel({ book, chapters, library, item }: {
     }
   }
 
+  const isRich = isRichEbookFormat(book.format);
   const unit = book.kind === 'novel' ? '章' : book.format === 'online' || book.format === 'pepper' ? '话' : '页';
   return <section className="rd-download">
     <div className="rd-actions">
-      <button className="rd-action" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <DownloadIcon size={16} />离线缓存</button>
-      {item && <Link to="/reading?tab=offline">已缓存 {Object.keys(item.sizes).length} {unit} · {bytes(size(item))}</Link>}
+      {isRich ? (
+        <button className="rd-action" disabled={busy} onClick={() => void download()}>
+          <DownloadIcon size={16} />{busy ? '正在缓存…' : item?.hasRawFile ? '重新缓存整本' : '缓存整本离线阅读'}
+        </button>
+      ) : (
+        <button className="rd-action" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <DownloadIcon size={16} />离线缓存</button>
+      )}
+      {item && <Link to="/reading?tab=offline">{isRich ? '已整本缓存' : `已缓存 ${Object.keys(item.sizes).length} ${unit}`} · {bytes(size(item))}</Link>}
     </div>
-    {open && <form onSubmit={e => { e.preventDefault(); void download(); }}>
+    {!isRich && open && <form onSubmit={e => { e.preventDefault(); void download(); }}>
       <div className="rd-actions">
         <label>第 <input aria-label="开始序号" type="number" min={1} max={book.count} value={start || ''} required disabled={busy}
           onChange={e => { const n = Number(e.target.value); setStart(n); setEnd(Math.max(n, end)); }} /></label>

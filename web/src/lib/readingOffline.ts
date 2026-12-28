@@ -1,18 +1,21 @@
 /// <reference types="vite/client" />
 import { accountFetch, currentAccount, offlineAccount } from './accountSession';
 import { readingRequest, type Chapter } from './readingApi';
-import type { OnlineChapter, ReadingBook, ReadingLibrary, ReadingProgress } from '../../server/shared/reading';
+import { isRichEbookFormat, type OnlineChapter, type ReadingBook, type ReadingLibrary, type ReadingProgress } from '../../server/shared/reading';
+import { getBookBlob } from './readingApi';
 
 export interface Download {
   book: ReadingBook;
-  chapters: { key: string; title: string }[];
+  chapters: { key: string; title: string; href?: string; level?: number }[];
   sizes: Record<string, number>;
   episodes?: ReadingLibrary['episodes'];
   progress?: ReadingProgress;
+  hasRawFile?: boolean;
 }
 export interface LocalChapter {
   text?: string;
   pages?: Blob[];
+  file?: Blob;
   source?: string;
   url?: string;
 }
@@ -48,6 +51,11 @@ export async function downloads(owner: string): Promise<Download[]> {
 export async function localChapter(owner: string, id: string, key: string): Promise<LocalChapter | undefined> {
   const db = await open();
   return result(db.transaction('chapters').objectStore('chapters').get([owner, id, key]));
+}
+
+export async function localRawFile(owner: string, id: string): Promise<Blob | undefined> {
+  const rec = await localChapter(owner, id, '__raw__');
+  return rec?.file;
 }
 
 async function write(fn: (books: IDBObjectStore, chapters: IDBObjectStore) => void) {
@@ -125,15 +133,40 @@ export async function downloadRange(
   await enableOffline();
   const previous = (await downloads(owner)).find(item => item.book.id === book.id);
   const meta: Download = {
-    book, chapters: chapters.map((c, i) => ({ title: c.title, key: cacheKey(c, i) })),
+    book, chapters: chapters.map((c, i) => ({ title: c.title, key: cacheKey(c, i), href: c.href, level: c.level })),
     episodes: book.format === 'pepper' ? library.episodes : undefined,
     progress: library.progress[book.id], sizes: { ...previous?.sizes },
+    hasRawFile: previous?.hasRawFile,
   };
-  // TXT, EPUB and built-in classics already have all text in memory. Avoid rewriting
+  // Rich ebooks (EPUB/MOBI/AZW3/KF8/FB2) are cached as a single original file so foliate-js renders them offline with images & formatting intact.
+  if (isRichEbookFormat(book.format)) {
+    if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+    status('正在缓存完整电子书文件…');
+    const blob = await getBookBlob(book.id);
+    if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+    meta.hasRawFile = true;
+    meta.sizes.__raw__ = blob.size;
+    for (let i = 0; i < meta.chapters.length; i++) {
+      meta.sizes[meta.chapters[i].key] = meta.sizes[meta.chapters[i].key] || 1;
+    }
+    return write((books, contents) => {
+      contents.put({ file: blob }, [owner, book.id, '__raw__']);
+      books.put(meta, [owner, book.id]);
+    });
+  }
+  // TXT and built-in classics already have all text in memory. Avoid rewriting
   // a potentially thousands-of-entries directory for every individual paragraph group.
   if (book.kind === 'novel' && book.format !== 'online') {
     if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+    let rawTxt: Blob | undefined;
+    if (book.format === 'txt' && !previous?.hasRawFile) {
+      try { rawTxt = await getBookBlob(book.id); } catch { /* chapters still cached below */ }
+    }
     return write((books, contents) => {
+      if (rawTxt) {
+        meta.hasRawFile = true;
+        contents.put({ file: rawTxt }, [owner, book.id, '__raw__']);
+      }
       for (let i = start; i <= end; i++) {
         const key = meta.chapters[i].key;
         if (meta.sizes[key]) continue;

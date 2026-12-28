@@ -1,9 +1,18 @@
+export const RICH_EBOOK_FORMATS = ['epub', 'mobi', 'azw3', 'kf8', 'fb2'] as const;
+export const IMPORTABLE_FORMATS = ['txt', 'epub', 'mobi', 'azw3', 'kf8', 'fb2', 'cbz', 'zip'] as const;
+export type RichEbookFormat = typeof RICH_EBOOK_FORMATS[number];
+export type ReadingBookFormat = 'classic' | 'pepper' | 'online' | typeof IMPORTABLE_FORMATS[number];
+
+export function isRichEbookFormat(format: string): format is RichEbookFormat {
+  return (RICH_EBOOK_FORMATS as readonly string[]).includes(format);
+}
+
 export interface ReadingBook {
   id: string;
   title: string;
   author: string;
   kind: 'novel' | 'comic';
-  format: 'classic' | 'pepper' | 'txt' | 'epub' | 'cbz' | 'zip' | 'online';
+  format: ReadingBookFormat;
   sources?: { id: string; name: string }[];
   count: number;
   description?: string;
@@ -15,6 +24,55 @@ export interface ReadingProgress {
   chapter: number;
   offset: number;
   updated: number;
+  anchor?: string;
+  fraction?: number;
+}
+
+export interface CleanupRule {
+  id: string;
+  name: string;
+  pattern: string;
+  replacement: string;
+  isRegex: boolean;
+  enabled: boolean;
+  builtin?: boolean;
+}
+
+export type NovelMode = 'scroll' | 'slide' | 'cover' | 'flip' | 'none';
+export type ComicMode = 'scroll' | 'page' | 'spread';
+export type TapZonePreset = 'standard' | 'onehand-right' | 'onehand-left' | 'vertical';
+export type ColumnMode = 'auto' | '1' | '2';
+export type MarginPreset = 'narrow' | 'medium' | 'wide';
+export type OpenCCMode = 'none' | 't2s' | 's2t';
+export type ReaderTheme = 'night' | 'paper' | 'white' | 'green' | 'sepia' | 'black' | 'eink';
+
+export interface ReaderPrefsData {
+  font: string;
+  size: number;
+  spacing: number;
+  paragraphSpacing: number;
+  letterSpacing: number;
+  fontWeight: number;
+  margin: MarginPreset;
+  textIndent: boolean;
+  justify: boolean;
+  columns: ColumnMode;
+  theme: ReaderTheme;
+  followSystem: boolean;
+  brightness: number;
+  warmth: number;
+  statusBar: boolean;
+  keepAwake: boolean;
+  novelMode: NovelMode;
+  comicMode: ComicMode;
+  rtl: boolean;
+  speed: number;
+  tapZone: TapZonePreset;
+  opencc: OpenCCMode;
+  cleanupEnabled: boolean;
+  cleanupRules: CleanupRule[];
+  txtRule: string;
+  updated?: number;
 }
 
 export interface ReadingFollow {
@@ -30,6 +88,7 @@ export interface ReadingLibrary {
   shelf: string[];
   progress: Record<string, ReadingProgress>;
   episodes: { title: string; url: string; credit: string; pages: number }[];
+  prefs?: Partial<ReaderPrefsData>;
 }
 
 export interface ReadingSource {

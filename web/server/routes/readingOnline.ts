@@ -386,6 +386,13 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     });
 
   app.get<ById>('/api/reading/covers/:id', async (req, reply) => {
+    const localCover = db.prepare('SELECT cover, coverType FROM imports WHERE owner=? AND id=?').get(owner(), req.params.id);
+    if (localCover?.cover) {
+      return reply.type(String(localCover.coverType || 'image/jpeg'))
+        .header('Cache-Control', 'private, max-age=604800')
+        .header('X-Content-Type-Options', 'nosniff')
+        .send(Buffer.from(localCover.cover as Uint8Array));
+    }
     const row = db.prepare('SELECT refs FROM online WHERE owner=? AND id=?').get(owner(), req.params.id);
     if (!row) return reply.code(404).send();
     const refs: Candidate[] = JSON.parse(String(row.refs));

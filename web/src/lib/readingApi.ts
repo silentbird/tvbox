@@ -1,10 +1,12 @@
 import { accountFetch } from './accountSession';
-import type { ReadingBook, ReadingLibrary } from '../../server/shared/reading';
+import { IMPORTABLE_FORMATS, type ReaderPrefsData, type ReadingBook, type ReadingLibrary } from '../../server/shared/reading';
 
 export interface Chapter {
   key?: string;
   title: string;
   text?: string;
+  href?: string;
+  level?: number;
   image?: () => Promise<Blob>;
 }
 
@@ -19,33 +21,59 @@ export async function readingRequest(path: string, init?: RequestInit) {
 
 export const getLibrary = async (): Promise<ReadingLibrary> => (await readingRequest('library')).json();
 
-export async function getChapters(book: ReadingBook, library: ReadingLibrary): Promise<Chapter[]> {
+export async function getBookBlob(bookId: string): Promise<Blob> {
+  const response = await readingRequest('books/' + bookId);
+  return response.blob();
+}
+
+export async function getChapters(book: ReadingBook, library: ReadingLibrary, txtRule?: string): Promise<Chapter[]> {
   if (book.format === 'pepper') return library.episodes;
   const response = await readingRequest('books/' + book.id);
   if (book.format === 'classic' || book.format === 'online') return response.json();
   const { parseFile } = await import('./readingFile');
-  return (await parseFile(await response.blob(), book.format)).chapters;
+  return (await parseFile(await response.blob(), book.format, txtRule)).chapters;
 }
 
-export async function saveReading(id: string, value: { saved: boolean } | { chapter: number; offset: number; key?: string }) {
+export async function saveReading(
+  id: string,
+  value: { saved: boolean } | { chapter: number; offset: number; key?: string; anchor?: string; fraction?: number },
+) {
   return (await readingRequest('books/' + id, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value), keepalive: true,
   })).json();
 }
 
-export async function importBook(file: File) {
+export async function saveReadingPrefs(prefs: Partial<ReaderPrefsData>): Promise<Partial<ReaderPrefsData>> {
+  return (await readingRequest('prefs', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(prefs), keepalive: true,
+  })).json();
+}
+
+export async function importBook(file: File, txtRule?: string) {
   if (file.size > 50 * 1024 * 1024) throw new Error('文件不能超过 50 MB');
-  const format = file.name.split('.').pop()!.toLowerCase();
-  if (!['txt', 'epub', 'zip', 'cbz'].includes(format)) throw new Error('请选择 TXT、EPUB、CBZ 或 ZIP 文件');
+  const format = (file.name.split('.').pop() || '').toLowerCase();
+  if (!(IMPORTABLE_FORMATS as readonly string[]).includes(format)) {
+    throw new Error('请选择 EPUB、MOBI、AZW3、KF8、FB2、TXT、CBZ 或 ZIP 文件');
+  }
   const { parseFile } = await import('./readingFile');
-  const { chapters, title, author } = await parseFile(file, format);
-  if (!chapters.length || chapters.length > 20000) throw new Error('未找到可读内容或章节超过 2 万条');
+  const { chapters, title, author, cover, sectionCount } = await parseFile(file, format, txtRule);
+  const count = sectionCount ?? chapters.length;
+  if (!chapters.length || count < 1 || count > 20000) throw new Error('未找到可读内容或章节超过 2 万条');
   const params = new URLSearchParams({
     format, title: (title || file.name.replace(/\.[^.]+$/, '')).slice(0, 150),
-    author: (author || '').slice(0, 150), count: String(chapters.length),
+    author: (author || '').slice(0, 150), count: String(count),
   });
   const response = await readingRequest('import?' + params, {
     method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' },
   });
-  return { id: (await response.json()).id as string, chapters };
+  const id = (await response.json()).id as string;
+  if (cover && cover.size > 0 && cover.size <= 2 * 1024 * 1024) {
+    const type = (cover.type || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    if (/^image\/(jpeg|png|webp|gif|avif)$/.test(type)) {
+      await readingRequest('import/' + id + '/cover?type=' + encodeURIComponent(type), {
+        method: 'PUT', body: cover, headers: { 'Content-Type': 'application/octet-stream' },
+      }).catch(() => { /* cover upload failure should not block book import */ });
+    }
+  }
+  return { id, chapters };
 }

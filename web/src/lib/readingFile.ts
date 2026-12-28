@@ -1,40 +1,111 @@
-import { BlobReader, BlobWriter, TextWriter, ZipReader, type FileEntry } from '@zip.js/zip.js';
+import { BlobReader, BlobWriter, ZipReader, type FileEntry } from '@zip.js/zip.js';
+import { isRichEbookFormat } from '../../server/shared/reading';
+import type { FoliateTOCItem } from 'foliate-js/view.js';
 import type { Chapter } from './readingApi';
+import { splitText } from './readerText';
 
-export function splitText(source: string): Chapter[] {
-  const chapters: Chapter[] = [];
-  let title = '正文';
-  let lines: string[] = [];
-  function flush() {
-    if (lines.length) chapters.push({ title, text: lines.join('\n') });
-    lines = [];
+export { splitText };
+
+function formatLangMap(value: unknown): string {
+  if (!value) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'object') {
+    const map = value as Record<string, string>;
+    for (const key of ['zh', 'zh-CN', 'zh-Hans', 'zh-TW', 'en']) {
+      if (map[key]) return String(map[key]).trim();
+    }
+    const first = Object.values(map).find(Boolean);
+    return first ? String(first).trim() : '';
   }
-  for (const raw of source.split(/\r\n?|\n/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    if (line.length < 90 && /^(第[零〇一二三四五六七八九十百千万两\d０-９]+[章节卷回篇部]|序章|楔子|尾声|番外|chapter\s+\d+)/i.test(line)) {
-      flush();
-      title = line;
-    } else lines.push(line);
-  }
-  flush();
-  return chapters;
+  return '';
 }
 
-function xml(s: string) {
-  const doc = new DOMParser().parseFromString(s.replace(/&nbsp;/g, ' '), 'application/xml');
-  if (doc.querySelector('parsererror')) throw new Error('无法解析 EPUB 文档，请检查文件格式');
-  return doc;
+function formatAuthor(author: unknown): string {
+  if (!author) return '';
+  if (Array.isArray(author)) {
+    return author.map(formatAuthor).filter(Boolean).join(' · ');
+  }
+  if (typeof author === 'string') return author.trim();
+  if (typeof author === 'object' && author !== null && 'name' in author) {
+    return formatLangMap((author as { name?: unknown }).name);
+  }
+  return formatLangMap(author);
 }
 
-export async function parseFile(file: Blob, format: string): Promise<{ chapters: Chapter[]; title?: string; author?: string }> {
+function flattenToc(items: FoliateTOCItem[] | undefined, level = 0, out: Chapter[] = []): Chapter[] {
+  if (!items) return out;
+  for (const item of items) {
+    const title = (item.label || '').trim();
+    if (title || item.href) {
+      out.push({
+        title: title || '第 ' + (out.length + 1) + ' 节',
+        href: item.href,
+        key: item.href || String(out.length),
+        level,
+      });
+    }
+    if (item.subitems?.length) flattenToc(item.subitems, level + 1, out);
+  }
+  return out;
+}
+
+export async function decodeTextBlob(file: Blob): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    text = new TextDecoder('gb18030').decode(buffer);
+  }
+  if (text.includes('\0')) throw new Error('请导入 UTF-8 或 GBK 编码的文本');
+  return text;
+}
+
+export async function parseFile(
+  file: Blob,
+  format: string,
+  txtRule?: string,
+): Promise<{ chapters: Chapter[]; title?: string; author?: string; cover?: Blob; sectionCount?: number }> {
   if (format === 'txt') {
-    const buffer = await file.arrayBuffer();
-    let text: string;
-    try { text = new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
-    catch { text = new TextDecoder('gb18030').decode(buffer); }
-    if (text.includes('\0')) throw new Error('请导入 UTF-8 或 GBK 编码的文本');
-    return { chapters: splitText(text) };
+    const text = await decodeTextBlob(file);
+    return { chapters: splitText(text, txtRule) };
+  }
+
+  if (isRichEbookFormat(format)) {
+    const { makeBook } = await import('foliate-js/view.js');
+    const named = file instanceof File ? file : new File([file], 'book.' + format);
+    let book;
+    try {
+      book = await makeBook(named);
+    } catch {
+      throw new Error('无法解析该电子书文件，请确认文件未损坏且未加密');
+    }
+    try {
+      const sectionCount = Math.max(1, book.sections?.length || 0);
+      const tocChapters = flattenToc(book.toc);
+      const chapters: Chapter[] = tocChapters.length
+        ? tocChapters
+        : Array.from({ length: sectionCount }, (_, i) => ({
+            title: '第 ' + (i + 1) + ' 节',
+            key: String(i),
+          }));
+      let cover: Blob | undefined;
+      try {
+        const rawCover = await book.getCover?.();
+        if (rawCover && rawCover.size > 0) cover = rawCover;
+      } catch {
+        // Cover extraction is optional.
+      }
+      return {
+        chapters,
+        sectionCount,
+        title: formatLangMap(book.metadata?.title) || undefined,
+        author: formatAuthor(book.metadata?.author) || undefined,
+        cover,
+      };
+    } finally {
+      try { book.destroy?.(); } catch { /* ignore cleanup errors */ }
+    }
   }
 
   const zip = new ZipReader(new BlobReader(file), { useWebWorkers: false });
@@ -44,47 +115,12 @@ export async function parseFile(file: Blob, format: string): Promise<{ chapters:
       entries.reduce((sum, e) => sum + e.uncompressedSize, 0) > 256 * 1024 * 1024) {
     throw new Error('不支持加密或解压后过大的文件');
   }
-  if (format !== 'epub') {
-    const pages = entries.filter(e => /\.(png|jpe?g|webp|gif|avif)$/i.test(e.filename))
-      .sort((a, b) => a.filename.localeCompare(b.filename, 'zh', { numeric: true }));
-    return { chapters: pages.map((entry, i) => ({
+  const pages = entries.filter(e => /\.(png|jpe?g|webp|gif|avif)$/i.test(e.filename))
+    .sort((a, b) => a.filename.localeCompare(b.filename, 'zh', { numeric: true }));
+  return {
+    chapters: pages.map((entry, i) => ({
       title: '第 ' + (i + 1) + ' 页',
       image: () => entry.getData(new BlobWriter('image/' + entry.filename.split('.').pop()!.toLowerCase().replace('jpg', 'jpeg'))),
-    })) };
-  }
-
-  const files = new Map(entries.map(e => [e.filename, e]));
-  async function read(name: string) {
-    const entry = files.get(name);
-    if (!entry) throw new Error('EPUB 缺少所需的书籍文件');
-    return xml(await entry.getData(new TextWriter()));
-  }
-  const container = await read('META-INF/container.xml');
-  const path = container.querySelector('rootfile')?.getAttribute('full-path');
-  if (!path) throw new Error('EPUB 缺少目录信息');
-  const pkg = await read(path);
-  const manifest = new Map(Array.from(pkg.querySelectorAll('manifest item'), item =>
-    [item.getAttribute('id'), item.getAttribute('href')]));
-  const chapters: Chapter[] = [];
-  for (const ref of pkg.querySelectorAll('spine itemref')) {
-    const href = manifest.get(ref.getAttribute('idref'));
-    if (!href) continue;
-    const name = decodeURIComponent(new URL(href, 'https://epub.local/' + path).pathname.slice(1));
-    const doc = await read(name);
-    const body = doc.querySelector('body');
-    if (!body) continue;
-    body.querySelectorAll('style, script').forEach(el => el.remove());
-    const heading = body.querySelector('h1,h2,h3');
-    const title = (heading ?? doc.querySelector('title'))?.textContent?.trim();
-    heading?.remove();
-    body.querySelectorAll('p,br,div,li,h2,h3,h4').forEach(el => el.after('\n'));
-    const text = body.textContent?.trim().replace(/\s*\n\s*/g, '\n');
-    if (text) chapters.push({ title: title || '第 ' + (chapters.length + 1) + ' 节', text });
-  }
-  await zip.close();
-  return {
-    chapters,
-    title: pkg.getElementsByTagNameNS('*', 'title')[0]?.textContent?.trim(),
-    author: pkg.getElementsByTagNameNS('*', 'creator')[0]?.textContent?.trim(),
+    })),
   };
 }

@@ -86,14 +86,23 @@ function offlineReader(): Plugin {
       order: 'post',
       handler(_, bundle) {
         const files = new Set(['/index.html', '/favicon.svg', '/favicon-32.png', '/apple-touch-icon.png', '/manifest.webmanifest']);
-        function collect(name: string) {
+        function collect(name: string, includeDynamic = false) {
           if (files.has('/' + name)) return;
           files.add('/' + name);
           const chunk = bundle[name];
-          if (chunk?.type === 'chunk') chunk.imports.forEach(collect);
+          if (chunk?.type === 'chunk') {
+            chunk.imports.forEach(imp => collect(imp, includeDynamic));
+            if (includeDynamic) {
+              chunk.dynamicImports
+                .filter(imp => !/opencc|t2cn|cn2t/i.test(imp))
+                .forEach(imp => collect(imp, true));
+            }
+          }
         }
         for (const chunk of Object.values(bundle)) {
-          if (chunk.type === 'chunk' && (chunk.isEntry || chunk.name === 'ReadingPage')) collect(chunk.fileName);
+          if (chunk.type === 'chunk' && (chunk.isEntry || chunk.name === 'ReadingPage')) {
+            collect(chunk.fileName, chunk.name === 'ReadingPage');
+          }
           if (/^assets\/(index|ReadingPage|webview)-.*\.css$/.test(chunk.fileName)) collect(chunk.fileName);
         }
         for (const name of fs.readdirSync(path.join(__dirname, 'public/reading'))) files.add('/reading/' + name);
