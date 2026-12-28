@@ -1119,7 +1119,6 @@ export function TMDBDetailPage() {
       <div className="pv-work-body">
         <WorkHeader
           title={meta.title} originalTitle={meta.originalTitle} logo={logoUrl}
-          trailerKey={showSourcePicker || showKeywordModal ? null : meta.trailerKey}
           backdrop={backdropUrl} poster={posterUrl} overview={meta.overview} onBack={handleGoBack}
           tool={(
             <button type="button" onClick={() => {

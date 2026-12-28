@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { NavLink } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { LayoutGrid, PictureInPicture2, Radio, Tv } from 'lucide-react';
+import { LayoutGrid, PictureInPicture2, Radio, Trophy, Tv } from 'lucide-react';
 import { loadMultiSlots } from '../../lib/liveTypes';
 import { prefetchNavTarget } from '../../lib/routePrefetch';
 
@@ -69,6 +69,15 @@ export function LiveShell({
               <span className="pv-platform-hint hidden font-mono text-[11px] text-zinc-500 lg:inline">
                 B站 / 虎牙 / 斗鱼 / 抖音
               </span>
+            </NavLink>
+            <NavLink
+              to="/live/sports"
+              className={tabClass}
+              onPointerEnter={() => prefetchNavTarget('/live/sports', queryClient)}
+              onTouchStart={() => prefetchNavTarget('/live/sports', queryClient)}
+            >
+              <Trophy className="h-4 w-4 shrink-0" strokeWidth={1.5} />
+              <span>体育赛事</span>
             </NavLink>
             <NavLink
               to="/live/studio"

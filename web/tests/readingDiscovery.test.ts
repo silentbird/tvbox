@@ -5,13 +5,21 @@ import Fastify from 'fastify';
 import { accountScope } from '../server/services/accounts.js';
 import { registerOnline } from '../server/routes/readingOnline.js';
 import { builtins, type Source, type runSource } from '../server/services/readingSources.js';
-import { discoveryTarget, parseNovelChart } from '../server/services/readingDiscovery.js';
+import { discoveryTarget, parseMkzhanChart, parseNovelChart } from '../server/services/readingDiscovery.js';
 import { createSourceHealth } from '../server/services/readingHealth.js';
 
 test('榜单使用站点实际顺序和可读目录地址，拒绝任意 URL 和无效分类', () => {
   assert.equal(discoveryTarget('novel', 'https://example.net'), undefined);
   assert.equal(discoveryTarget('comic', 'toString'), undefined);
   assert.equal(discoveryTarget('comic', 'finished')?.url, 'https://www.kuaikanmanhua.com/ranking/12');
+  assert.equal(discoveryTarget('comic', 'baozi_hot')?.url, 'https://baozimh.org/hots/page/1');
+  assert.equal(discoveryTarget('comic', 'baozi_dayup')?.url, 'https://baozimh.org/dayup/page/1');
+  assert.equal(discoveryTarget('comic', 'mkzhan_hot')?.pageUrl, 'https://comic.mkzhan.com/top/');
+  const mkItems = parseMkzhanChart(JSON.stringify({
+    code: '200',
+    data: { list: [{ comic_id: '207622', title: '妖神记', cover: 'http://oss.mkzcdn.com/a.jpg', author_title: '踏雪动漫', theme_id: '5,12' }] },
+  }));
+  assert.deepEqual(mkItems, [{ id: '207622', title: '妖神记', author: '踏雪动漫', genre: '冒险', cover: 'https://oss.mkzcdn.com/a.jpg' }]);
   const chart = discoveryTarget('novel', 'hot')!;
   const items = parseNovelChart(chart, `<div class="y-list__item">
     <a href="//m.qidian.com/book/23/"><h2>长河</h2><p class="_subTitle_a">甲 · 历史 · 21万字</p></a>
@@ -23,6 +31,22 @@ test('榜单使用站点实际顺序和可读目录地址，拒绝任意 URL 和
   const complete = parseNovelChart(discoveryTarget('novel','finished')!,
     '<div class="rank-book"><a href="//book.qq.com/book-detail/4567" class="wrap" title="回家"><a href="/book-writer/1">乙</a></a></div>');
   assert.equal(complete[0].id, 'https://book.qq.com/book-chapter/4567');
+  const fq = parseNovelChart(discoveryTarget('novel', 'fanqie_hot')!,
+    `<script>window.__INITIAL_STATE__={"home":{"weekList":[{"bookId":"123","bookName":"凡骨","author":"壹更大师","thumbUri":"http://p.test/a.jpg"}]}};</script>`);
+  assert.equal(fq[0].title, '凡骨');
+  assert.equal(fq[0].cover, 'https://p.test/a.jpg');
+  const zh = parseNovelChart(discoveryTarget('novel', 'zongheng_hot')!,
+    `<div class="rank_d_list" bookName="无敌天命" bookId="1336976"><div class="rank_d_book_img"><img src="https://static.zongheng.com/a.jpg"></div><div class="rank_d_b_cate" title="青鸾峰上"><a>青鸾峰上</a><a>玄幻</a></div></div>`);
+  assert.equal(zh[0].id, 'https://book.zongheng.com/showchapter/1336976.html');
+  assert.equal(zh[0].genre, '玄幻');
+  const fl = parseNovelChart(discoveryTarget('novel', 'faloo_hot')!,
+    `<div class="TwoBox02_02"><div class="TwoBox02_03"><img data-original="http://img.faloo.com/1.jpg"></div><div class="TwoBox02_08"><a href="//b.faloo.com/1529442.html" title="示例">示例</a></div><div class="TwoBox02_09"><a>作者甲</a></div><div class="TwoBox02_05"><a href="//b.faloo.com/l_4_14_1.html">都市生活</a></div></div>`);
+  assert.equal(fl[0].id, 'https://b.faloo.com/1529442.html');
+  assert.equal(fl[0].genre, '都市生活');
+  const jj = parseNovelChart(discoveryTarget('novel', 'jjwxc_hot')!,
+    `<table><tr><td>1</td><td><a href="oneauthor.php?authorid=1">藤萝为枝</a></td><td><a href="onebook.php?novelid=3694555" title="偏偏宠爱">偏偏宠爱</a></td><td>原创-言情-近代现代</td></tr></table>`);
+  assert.equal(jj[0].id, 'https://www.jjwxc.net/onebook.php?novelid=3694555');
+  assert.equal(jj[0].author, '藤萝为枝');
 });
 
 test('源连续失败才降级，图片失败和空正文可见，复测成功恢复', async () => {

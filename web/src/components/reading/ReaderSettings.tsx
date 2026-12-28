@@ -110,7 +110,7 @@ export function ReaderSettings({
         <Choices<TapZonePreset> label="点击翻页区" value={prefs.tapZone} select={tapZone => change({ tapZone })}
           options={[['standard', '标准左右'], ['onehand-right', '右手单手'], ['onehand-left', '左手单手'], ['vertical', '上下翻页']]} />
         <Toggle label="阅读时防止息屏" checked={prefs.keepAwake} onChange={keepAwake => change({ keepAwake })} />
-        <p>双击或双指缩放，放大后可拖动查看。{prefs.comicMode === 'spread' && '竖屏显示单页，横屏并排阅读两页。'}</p>
+        <p>桌面快捷键：←/→ / 空格 / PageUp·Down 翻页，Shift+←/→ 切话，分页模式下滚轮可翻页。双击或双指缩放，放大后可拖动查看。{prefs.comicMode === 'spread' && '横屏并排双页，可点顶部「双页对齐」微调封面跨页。'}</p>
       </> : <>
         <Choices<'layout' | 'visual' | 'tools'> label="设置分组" value={tab} select={setTab}
           options={[['layout', '版式字体'], ['visual', '主题护眼'], ['tools', '操控净化']]} />
@@ -253,7 +253,7 @@ export function ReaderSettings({
             </div>
           )}
 
-          <p>桌面快捷键：空格 / 方向键 / PageUp·Down / J·K 翻页，分页模式下滚轮可翻页，Ctrl/⌘+F 书内搜索。</p>
+          <p>桌面快捷键：←/→ / 空格 / PageUp·Down / J·K 翻页（不切章），Shift+←/→ 切换上下章，分页模式下滚轮可翻页，Ctrl/⌘+F 书内搜索。</p>
         </>}
       </>}
     </section>

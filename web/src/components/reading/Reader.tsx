@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { ArrowLeft, ChevronLeft, ChevronRight, List, Maximize2, Pause, Play, Search, Settings2 } from 'lucide-react';
+import {
+  ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, List, Maximize2, Pause, Play, ScrollText, Search, Settings2,
+} from 'lucide-react';
 import type { OnlineChapter, ReaderPrefsData, ReadingBook, ReadingLibrary, ReadingProgress } from '../../../server/shared/reading';
 import type { Chapter } from '../../lib/readingApi';
 import { cacheKey, localChapter, readerId, type Download, type LocalChapter } from '../../lib/readingOffline';
@@ -287,6 +289,7 @@ function ChapterView({
   const clock = useClock(immersive && prefs.statusBar);
 
   const [zoom, setZoom] = useState(100);
+  const [spreadOffset, setSpreadOffset] = useState<0 | 1>(0);
   const [viewport, setViewport] = useState(() => ({ w: innerWidth, h: innerHeight }));
   const [columns, setColumns] = useState(1);
   const [short, setShort] = useState(false);
@@ -307,7 +310,7 @@ function ChapterView({
   );
   const [page, setPage] = useState(0);
 
-  const landscape = viewport.w > viewport.h;
+  const landscape = viewport.w >= 760 && viewport.w > viewport.h;
   const paged = (comic ? prefs.comicMode : prefs.novelMode) !== 'scroll';
   const rtl = comic && paged && prefs.rtl;
   const twoCols = !comic && paged && shouldUseTwoColumns(viewport.w, viewport.h, prefs.columns);
@@ -317,8 +320,9 @@ function ChapterView({
   const archive = book.format === 'cbz' || book.format === 'zip';
   const count = archive ? chapters.length : comic ? cached?.pages?.length ?? online?.pages?.length ?? episode?.pages ?? 1 : columns;
   const available = useCallback((i: number) => !!chapters[i] && (!cached || !!download?.sizes[cacheKey(chapters[i], i)]), [chapters, cached, download]);
+  const singleCover = comic && !archive && step === 2 && spreadOffset === 1 && page === 0;
   const start = archive ? current - (step === 2 && current % 2 && available(current - 1) ? 1 : 0) : page;
-  const pageEnd = step === 2 && start + 1 < count && (!archive || available(start + 1)) ? start + 1 : start;
+  const pageEnd = singleCover ? 0 : step === 2 && start + 1 < count && (!archive || available(start + 1)) ? start + 1 : start;
   const nextIndex = archive && paged ? pageEnd + 1 : activeChapter + 1;
   const previousIndex = archive && paged ? (available(start - step) ? start - step : start - 1) : activeChapter - 1;
   const canNext = (paged && !archive && pageEnd + 1 < count) || available(nextIndex);
@@ -481,7 +485,13 @@ function ChapterView({
       go(delta > 0 ? nextIndex : previousIndex, paged && !archive && delta < 0);
       return;
     }
-    const next = Math.max(0, Math.min(count - 1, page + delta * step));
+    const next = delta > 0
+      ? Math.min(count - 1, pageEnd + 1)
+      : singleCover
+        ? 0
+        : comic && !archive && step === 2 && spreadOffset === 1 && start <= 1
+          ? 0
+          : Math.max(0, start - step);
     const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches || effectiveTheme === 'eink';
     if (paper.current && !reduced && (prefs.novelMode === 'flip' || prefs.novelMode === 'cover')) {
       const frame = paper.current;
@@ -511,7 +521,7 @@ function ChapterView({
     });
     setZoom(100);
     scroll.current?.scrollTo(0, 0);
-  }, [canNext, canPrevious, paged, archive, pageEnd, count, page, go, nextIndex, previousIndex, step, effectiveTheme, prefs.novelMode, detectCurrentAnchor, record, setPlaying]);
+  }, [canNext, canPrevious, paged, archive, pageEnd, count, page, go, nextIndex, previousIndex, step, singleCover, comic, spreadOffset, start, effectiveTheme, prefs.novelMode, detectCurrentAnchor, record, setPlaying]);
 
   useReaderGestures(scroll, {
     comic, rtl, zoom, paged, tapZone: prefs.tapZone, turn, magnify,
@@ -594,14 +604,25 @@ function ChapterView({
       if (settings || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey) return;
       if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
         event.preventDefault();
-        turn((event.key === 'ArrowRight') !== rtl ? 1 : -1);
+        if (event.shiftKey) {
+          const chDir = (event.key === 'ArrowRight') !== rtl ? 1 : -1;
+          const target = activeChapter + chDir;
+          if (available(target)) go(target);
+          return;
+        }
+        if (paged) {
+          turn((event.key === 'ArrowRight') !== rtl ? 1 : -1);
+        } else {
+          const dir = event.key === 'ArrowRight' ? 1 : -1;
+          scroll.current?.scrollBy({ top: dir * scroll.current.clientHeight * 0.88, behavior: 'smooth' });
+        }
       } else if (event.key === 'PageDown' || (event.key === ' ' && !event.shiftKey) || event.key === 'j' || event.key === 'J') {
         if (paged) {
           event.preventDefault();
           turn(1);
         } else if (event.key !== ' ') {
           event.preventDefault();
-          scroll.current?.scrollBy({ top: scroll.current.clientHeight * 0.85, behavior: 'smooth' });
+          scroll.current?.scrollBy({ top: scroll.current.clientHeight * 0.88, behavior: 'smooth' });
         }
       } else if (event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) || event.key === 'k' || event.key === 'K') {
         if (paged) {
@@ -609,7 +630,7 @@ function ChapterView({
           turn(-1);
         } else if (event.key !== ' ') {
           event.preventDefault();
-          scroll.current?.scrollBy({ top: -scroll.current.clientHeight * 0.85, behavior: 'smooth' });
+          scroll.current?.scrollBy({ top: -scroll.current.clientHeight * 0.88, behavior: 'smooth' });
         }
       } else if (paged && event.key === 'ArrowDown') {
         event.preventDefault();
@@ -621,16 +642,16 @@ function ChapterView({
     }
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [comic, settings, paged, rtl, turn, openSearch, setImmersive, setPlaying]);
+  }, [comic, settings, paged, rtl, turn, openSearch, setImmersive, setPlaying, activeChapter, available, go]);
 
   const onWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
     setPlaying(false);
     if (!paged || zoom > 100 || settings) return;
-    if (Math.abs(event.deltaY) < 6 && Math.abs(event.deltaX) < 6) return;
-    const now = Date.now();
-    if (now - lastWheel.current < 180) return;
-    lastWheel.current = now;
     const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    if (Math.abs(delta) < 12) return;
+    const now = Date.now();
+    if (now - lastWheel.current < 240) return;
+    lastWheel.current = now;
     turn(delta > 0 ? 1 : -1);
   }, [paged, zoom, settings, turn, setPlaying]);
 
@@ -764,11 +785,47 @@ function ChapterView({
       : `本章 ${percent}% · 全书 ${stats?.bookPercent.toFixed(1)}%`;
   const microRight = !comic && stats?.chapterRemainingMins ? `本章约余 ${stats.chapterRemainingMins} 分钟` : '';
 
+  const cycleLayout = () => {
+    if (comic) {
+      const next = prefs.comicMode === 'spread' ? 'page' : prefs.comicMode === 'page' ? 'scroll' : 'spread';
+      change({ comicMode: next });
+      return;
+    }
+    if (!paged) {
+      change({ novelMode: 'slide', columns: 'auto' });
+    } else if (twoCols) {
+      change({ novelMode: 'slide', columns: '1' });
+    } else if (viewport.w >= 720 && prefs.columns === '1') {
+      change({ novelMode: 'scroll' });
+    } else {
+      change({ novelMode: 'scroll' });
+    }
+  };
+  const layoutLabel = comic
+    ? (prefs.comicMode === 'spread' ? '双页' : prefs.comicMode === 'page' ? '单页' : '滚动')
+    : (!paged ? '滚动' : twoCols ? '双页' : '单页');
+  const layoutIcon = layoutLabel === '双页' ? <Columns2 size={16} /> : layoutLabel === '单页' ? <BookOpen size={16} /> : <ScrollText size={16} />;
+
   return <section className="rd-reader" data-theme={comic ? 'night' : effectiveTheme}
     data-immersive={immersive || undefined} data-statusbar={(immersive && prefs.statusBar) || undefined}>
     <header className="safe-top">
       <Link aria-label="返回作品" to={'/reading/book/' + book.id + (cached ? '?offline=1' : '')} replace><ArrowLeft /></Link>
       <div><b>{book.title}</b><span>{cached ? '离线 · ' : ''}{chapter.title}</span></div>
+      <button type="button" className="rd-mode-btn" title="点击切换 双页 / 单页 / 滚动 阅读模式"
+        aria-label={'阅读布局：' + layoutLabel + '，点击切换'} onClick={cycleLayout}>
+        {layoutIcon}<span>{layoutLabel}</span>
+      </button>
+      {comic && !archive && step === 2 && (
+        <button type="button" className="rd-mode-btn rd-offset-btn" aria-pressed={spreadOffset === 1}
+          title="调整跨页配对（单页封面/错页对齐）"
+          onClick={() => {
+            const nextOffset: 0 | 1 = spreadOffset === 0 ? 1 : 0;
+            setSpreadOffset(nextOffset);
+            setPage(p => nextOffset === 1 ? (p === 0 ? 0 : p % 2 === 0 ? Math.max(1, p - 1) : p) : p - (p % 2));
+          }}>
+          <span>{spreadOffset === 1 ? '封面单页' : '双页对齐'}</span>
+        </button>
+      )}
       {!comic && <button type="button" aria-label="书内搜索" onClick={openSearch}><Search size={18} /></button>}
       {!comic && !paged && <button type="button" aria-label={playing ? '暂停滚屏' : '自动滚屏'} onClick={() => setPlaying(!playing)}>
         {playing ? <Pause size={18} /> : <Play size={18} />}</button>}
@@ -823,6 +880,28 @@ function ChapterView({
             ))}
           </div>
         )}
+      {paged && zoom <= 100 && (
+        <>
+          <button
+            type="button"
+            className="rd-side-turn rd-side-left"
+            disabled={rtl ? !canNext : !canPrevious}
+            aria-label={rtl ? '下一页' : '上一页'}
+            onClick={e => { e.stopPropagation(); turn(rtl ? 1 : -1); }}
+          >
+            <ChevronLeft size={24} />
+          </button>
+          <button
+            type="button"
+            className="rd-side-turn rd-side-right"
+            disabled={rtl ? !canPrevious : !canNext}
+            aria-label={rtl ? '上一页' : '下一页'}
+            onClick={e => { e.stopPropagation(); turn(rtl ? -1 : 1); }}
+          >
+            <ChevronRight size={24} />
+          </button>
+        </>
+      )}
       {!paged && <div className="rd-end">{cached && !available(lastMountedIndex + 1) ?
         <Link to={'/reading/book/' + book.id + '?offline=1'}>返回离线目录</Link> : lastMountedIndex + 1 >= chapters.length ?
         <Link to="/reading">已读完，返回书库</Link> :

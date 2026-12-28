@@ -544,16 +544,17 @@ function addCandidate(
 function rerankDiverse(
   candidates: ScoredCandidate[],
   limit: number,
-  opts?: { maxPerArtist?: number; jitter?: number; seedArtistKey?: string },
+  opts?: { maxPerArtist?: number; jitter?: number; seedArtistKey?: string; rng?: () => number },
 ): MusicRecommendTrack[] {
   const maxPerArtist = opts?.maxPerArtist ?? 2;
   const jitter = opts?.jitter ?? 0.14;
   const seedArtistKey = opts?.seedArtistKey;
+  const rng = opts?.rng ?? Math.random;
 
   const sorted = candidates
     .map(c => ({
       ...c,
-      sortScore: c.score + (Math.random() - 0.5) * jitter,
+      sortScore: c.score + (rng() - 0.5) * jitter,
     }))
     .sort((a, b) => b.sortScore - a.sortScore);
 
@@ -739,8 +740,19 @@ export async function getSimilarTracks(
   };
 }
 
-function getBeijingDateKey(): string {
-  const now = new Date(Date.now() + 8 * 3600_000);
+function createSeededRandom(seed: string): () => number {
+  const digest = crypto.createHash('sha256').update(seed).digest();
+  let state = digest.readUInt32LE(0) || 0x9e3779b9;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function getBeijingDateKey(nowMs = Date.now()): string {
+  const now = new Date(nowMs + 8 * 3600_000);
   const y = now.getUTCFullYear();
   const m = String(now.getUTCMonth() + 1).padStart(2, '0');
   const d = String(now.getUTCDate()).padStart(2, '0');
@@ -748,7 +760,11 @@ function getBeijingDateKey(): string {
 }
 
 /** 从本地收藏、最近播放、自建歌单里挑选风格分散的种子歌曲 */
-function pickTasteSeeds(count: number, randomize = false): MusicTrack[] {
+function pickTasteSeeds(
+  count: number,
+  randomize = false,
+  rng: () => number = Math.random,
+): MusicTrack[] {
   const favorites = musicStore.getFavorites();
   const recent = musicStore.getRecent();
   const playlists = musicStore.getPlaylists();
@@ -769,7 +785,7 @@ function pickTasteSeeds(count: number, randomize = false): MusicTrack[] {
   }
 
   const all = Array.from(weighted.values()).sort((a, b) => {
-    const jitter = randomize ? (Math.random() - 0.5) * 2.5 : (Math.random() - 0.5) * 0.6;
+    const jitter = randomize ? (rng() - 0.5) * 2.5 : (rng() - 0.5) * 0.6;
     return b.weight - a.weight + jitter;
   });
 
@@ -792,130 +808,212 @@ function pickTasteSeeds(count: number, randomize = false): MusicTrack[] {
   return picked;
 }
 
-/** 今日推荐（基于用户收藏/历史画像多路召回；新用户自动冷启动兜底） */
+const dailyInFlight = new Map<string, Promise<MusicDailyRecommendResponse>>();
+const dailyRevision = new Map<string, number>();
+
+/** 今日推荐（按北京时间自然日持久化锁定；仅在跨日、无记录冷启动升级或手动「换一批」时重新生成） */
 export async function getDailyRecommendations(opts?: {
   refresh?: boolean;
+  nowMs?: number;
+  fetchSimilar?: (
+    seedTrack: MusicTrack,
+    opts?: { limit?: number; excludeIds?: string[]; excludeKeys?: string[]; bypassCache?: boolean },
+  ) => Promise<MusicSimilarResponse>;
 }): Promise<MusicDailyRecommendResponse> {
-  const dateKey = getBeijingDateKey();
+  const nowMs = opts?.nowMs ?? Date.now();
+  const dateKey = getBeijingDateKey(nowMs);
+  const profile = profileId() ?? 'admin';
+  const flightKey = `${profile}:${dateKey}`;
+  const isRefresh = Boolean(opts?.refresh);
+
+  const saved = musicStore.getDailyRecommend();
   const favorites = musicStore.getFavorites();
   const recent = musicStore.getRecent();
-  const tasteSig = [
-    favorites.slice(0, 5).map(t => t.id).join(','),
-    recent.slice(0, 5).map(t => t.id).join(','),
-  ].join('|');
-  const cacheKey = `daily:${profileId() ?? 'admin'}:${dateKey}:${tasteSig}`;
+  const playlists = musicStore.getPlaylists();
+  const hasTasteData =
+    favorites.length > 0 ||
+    recent.length > 0 ||
+    playlists.some(pl => pl.tracks.length > 0);
 
-  if (!opts?.refresh) {
-    const hit = getCached<MusicDailyRecommendResponse>(cacheKey);
-    if (hit) return hit;
+  if (!isRefresh && saved && saved.dateKey === dateKey && saved.tracks.length > 0) {
+    const shouldUpgradeColdStart = saved.seedTracks.length === 0 && hasTasteData;
+    if (!shouldUpgradeColdStart) {
+      return saved;
+    }
   }
 
-  const seeds = pickTasteSeeds(4, Boolean(opts?.refresh));
+  if (!isRefresh) {
+    const pending = dailyInFlight.get(flightKey);
+    if (pending) return pending;
+  }
 
-  // 冷启动兜底：还没有任何听歌记录时，从热歌榜与精选歌单混合挑选
-  if (seeds.length === 0) {
-    const [hotRes, discoverRes] = await Promise.allSettled([
-      getMusicChartDetail('qq:26'),
-      getDiscoverPlaylists('全部精选'),
-    ]);
-    const pool = new Map<string, ScoredCandidate>();
-    const excludeIds = new Set<string>();
-    const excludeKeys = new Set<string>();
+  const nextRev = (dailyRevision.get(flightKey) ?? 0) + (isRefresh ? 1 : 0);
+  if (isRefresh) {
+    dailyRevision.set(flightKey, nextRev);
+  }
+  const startRev = dailyRevision.get(flightKey) ?? 0;
 
-    if (hotRes.status === 'fulfilled') {
-      hotRes.value.tracks.slice(0, 20).forEach((t, idx) => {
-        addCandidate(pool, t, 1.2 - idx * 0.02, 'hot_chart', '今日热歌精选', excludeIds, excludeKeys);
-      });
-    }
-    if (discoverRes.status === 'fulfilled' && discoverRes.value.items.length > 0) {
-      const samplePl = discoverRes.value.items[0];
-      try {
-        const detail = await getDiscoverPlaylistDetail(samplePl.id);
-        detail.tracks.slice(0, 15).forEach((t, idx) => {
-          addCandidate(
-            pool,
-            t,
-            1.15 - idx * 0.02,
-            'discover_pl',
-            `精选歌单 · ${samplePl.name.slice(0, 12)}`,
-            excludeIds,
-            excludeKeys,
-          );
+  const generate = async (): Promise<MusicDailyRecommendResponse> => {
+    const rng = isRefresh ? Math.random : createSeededRandom(`daily:${profile}:${dateKey}`);
+    const seeds = pickTasteSeeds(4, isRefresh, rng);
+    const prevIds =
+      isRefresh && saved && saved.dateKey === dateKey
+        ? new Set(saved.tracks.map(t => t.id))
+        : null;
+
+    // 冷启动兜底：还没有任何听歌记录时，从热歌榜与精选歌单混合挑选
+    if (seeds.length === 0) {
+      const [hotRes, discoverRes] = await Promise.allSettled([
+        getMusicChartDetail('qq:26'),
+        getDiscoverPlaylists('全部精选'),
+      ]);
+      const pool = new Map<string, ScoredCandidate>();
+      const excludeIds = new Set<string>();
+      const excludeKeys = new Set<string>();
+
+      if (hotRes.status === 'fulfilled') {
+        hotRes.value.tracks.slice(0, 20).forEach((t, idx) => {
+          addCandidate(pool, t, 1.2 - idx * 0.02, 'hot_chart', '今日热歌精选', excludeIds, excludeKeys);
         });
-      } catch {
-        // ignore
+      }
+      if (discoverRes.status === 'fulfilled' && discoverRes.value.items.length > 0) {
+        const samplePl = discoverRes.value.items[0];
+        try {
+          const detail = await getDiscoverPlaylistDetail(samplePl.id);
+          detail.tracks.slice(0, 15).forEach((t, idx) => {
+            addCandidate(
+              pool,
+              t,
+              1.15 - idx * 0.02,
+              'discover_pl',
+              `精选歌单 · ${samplePl.name.slice(0, 12)}`,
+              excludeIds,
+              excludeKeys,
+            );
+          });
+        } catch {
+          // ignore
+        }
+      }
+
+      const candidates = Array.from(pool.values()).map(c =>
+        prevIds?.has(c.track.id) ? { ...c, score: c.score - 0.55 } : c,
+      );
+      const tracks = rerankDiverse(candidates, 24, {
+        maxPerArtist: 2,
+        jitter: isRefresh ? 0.35 : 0.18,
+        rng,
+      });
+
+      if (tracks.length === 0 && saved && saved.dateKey === dateKey && saved.tracks.length > 0) {
+        if (isRefresh) throw new Error('暂时无法刷新今日推荐，请稍后重试');
+        return saved;
+      }
+
+      const res: MusicDailyRecommendResponse = {
+        dateKey,
+        seedSummary: '暂无收藏或播放记录，为你精选今日口碑热歌；多听几首后会自动贴合你的口味',
+        seedTracks: [],
+        tracks,
+        generatedAt: nowMs,
+      };
+      if (tracks.length > 0) {
+        if (!isRefresh && (dailyRevision.get(flightKey) ?? 0) !== startRev) {
+          return musicStore.getDailyRecommend() ?? res;
+        }
+        return musicStore.setDailyRecommend(res) ?? res;
+      }
+      return res;
+    }
+
+    // 排除刚听过的最近 12 首，保持每日新鲜感
+    const excludeIds = new Set<string>(recent.slice(0, 12).map(t => t.id));
+    const excludeKeys = new Set<string>(recent.slice(0, 12).map(t => normalizeTrackKey(t.title, t.artist)));
+
+    const similarFn = opts?.fetchSimilar ?? getSimilarTracks;
+    const results = await Promise.allSettled(
+      seeds.map(seed =>
+        similarFn(seed, {
+          limit: 12,
+          excludeIds: Array.from(excludeIds),
+          excludeKeys: Array.from(excludeKeys),
+        }),
+      ),
+    );
+
+    const pool = new Map<string, ScoredCandidate>();
+    results.forEach((res, seedIdx) => {
+      if (res.status !== 'fulfilled') return;
+      const seed = seeds[seedIdx];
+      res.value.tracks.forEach((t, idx) => {
+        addCandidate(
+          pool,
+          t,
+          1.3 - idx * 0.04,
+          `seed_${seedIdx}`,
+          t.reason || `因为你常听《${seed.title.slice(0, 12)}》`,
+          excludeIds,
+          excludeKeys,
+          seed.title,
+        );
+      });
+    });
+
+    // 如果结果偏少，用收藏列表里没近期听过的几首老歌补充穿插
+    if (pool.size < 16) {
+      for (const fav of favorites.slice(0, 30)) {
+        if (excludeIds.has(fav.id)) continue;
+        addCandidate(pool, fav, 0.65, 'favorite_recall', '重温你的红心收藏', excludeIds, excludeKeys);
       }
     }
 
-    const tracks = rerankDiverse(Array.from(pool.values()), 24, { maxPerArtist: 2, jitter: 0.35 });
-    const res: MusicDailyRecommendResponse = {
-      dateKey,
-      seedSummary: '暂无收藏或播放记录，为你精选今日口碑热歌；多听几首后会自动贴合你的口味',
-      seedTracks: [],
-      tracks,
-      generatedAt: Date.now(),
-    };
-    return setCached(cacheKey, res, 30 * 60_000);
-  }
-
-  // 排除刚听过的最近 12 首，保持每日新鲜感
-  const excludeIds = new Set<string>(recent.slice(0, 12).map(t => t.id));
-  const excludeKeys = new Set<string>(recent.slice(0, 12).map(t => normalizeTrackKey(t.title, t.artist)));
-
-  const results = await Promise.allSettled(
-    seeds.map(seed =>
-      getSimilarTracks(seed, {
-        limit: 12,
-        excludeIds: Array.from(excludeIds),
-        excludeKeys: Array.from(excludeKeys),
-      }),
-    ),
-  );
-
-  const pool = new Map<string, ScoredCandidate>();
-  results.forEach((res, seedIdx) => {
-    if (res.status !== 'fulfilled') return;
-    const seed = seeds[seedIdx];
-    res.value.tracks.forEach((t, idx) => {
-      addCandidate(
-        pool,
-        t,
-        1.3 - idx * 0.04,
-        `seed_${seedIdx}`,
-        t.reason || `因为你常听《${seed.title.slice(0, 12)}》`,
-        excludeIds,
-        excludeKeys,
-        seed.title,
-      );
+    const candidates = Array.from(pool.values()).map(c =>
+      prevIds?.has(c.track.id) ? { ...c, score: c.score - 0.55 } : c,
+    );
+    const tracks = rerankDiverse(candidates, 24, {
+      maxPerArtist: 2,
+      jitter: isRefresh ? 0.35 : 0.18,
+      rng,
     });
-  });
 
-  // 如果结果偏少，用收藏列表里没近期听过的几首老歌补充穿插
-  if (pool.size < 16) {
-    for (const fav of favorites.slice(0, 30)) {
-      if (excludeIds.has(fav.id)) continue;
-      addCandidate(pool, fav, 0.65, 'favorite_recall', '重温你的红心收藏', excludeIds, excludeKeys);
+    if (tracks.length === 0 && saved && saved.dateKey === dateKey && saved.tracks.length > 0) {
+      if (isRefresh) throw new Error('暂时无法刷新今日推荐，请稍后重试');
+      return saved;
     }
-  }
 
-  const tracks = rerankDiverse(Array.from(pool.values()), 24, {
-    maxPerArtist: 2,
-    jitter: opts?.refresh ? 0.35 : 0.18,
-  });
+    const artistNames = Array.from(
+      new Set(seeds.map(s => s.artists?.[0]?.name || s.artist.split(/[/、,&]/)[0]).filter(Boolean)),
+    ).slice(0, 3);
 
-  const artistNames = Array.from(
-    new Set(seeds.map(s => s.artists?.[0]?.name || s.artist.split(/[/、,&]/)[0]).filter(Boolean)),
-  ).slice(0, 3);
+    const response: MusicDailyRecommendResponse = {
+      dateKey,
+      seedSummary: `基于你收藏与常听的 ${artistNames.join('、')} 等 ${seeds.length} 组口味多路召回`,
+      seedTracks: seeds.map(s => ({ id: s.id, title: s.title, artist: s.artist })),
+      tracks,
+      generatedAt: nowMs,
+    };
 
-  const response: MusicDailyRecommendResponse = {
-    dateKey,
-    seedSummary: `基于你收藏与常听的 ${artistNames.join('、')} 等 ${seeds.length} 组口味多路召回`,
-    seedTracks: seeds.map(s => ({ id: s.id, title: s.title, artist: s.artist })),
-    tracks,
-    generatedAt: Date.now(),
+    if (tracks.length > 0) {
+      if (!isRefresh && (dailyRevision.get(flightKey) ?? 0) !== startRev) {
+        return musicStore.getDailyRecommend() ?? response;
+      }
+      return musicStore.setDailyRecommend(response) ?? response;
+    }
+
+    return response;
   };
 
-  return setCached(cacheKey, response, 45 * 60_000);
+  if (!isRefresh) {
+    const promise = generate().finally(() => {
+      if (dailyInFlight.get(flightKey) === promise) {
+        dailyInFlight.delete(flightKey);
+      }
+    });
+    dailyInFlight.set(flightKey, promise);
+    return promise;
+  }
+
+  return generate();
 }
 
 /** 私人漫游批次拉取（支持按个人口味无限续播，或按单曲种子漫游） */

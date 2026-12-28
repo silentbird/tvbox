@@ -26,9 +26,12 @@ function QuickSearch() {
   const reading = pathname.startsWith('/reading');
   const scoped = reading || pathname === '/music' || pathname === '/live';
   const compact = pathname === '/';
-  const hint = reading ? '搜索书名、作者或集名' : pathname === '/music' ? '搜索歌曲、歌手或专辑'
-    : pathname === '/live' ? '搜索主播或房间' : '搜索影片、剧集或影人';
   const params = new URLSearchParams(search);
+  const readingTab = reading ? params.get('tab') : null;
+  const hint = reading
+    ? (readingTab === 'comic' ? '搜索漫画名或作者' : readingTab === 'novel' ? '搜索小说名或作者' : '搜索小说、漫画或作者')
+    : pathname === '/music' ? '搜索歌曲、歌手或专辑'
+      : pathname === '/live' ? '搜索主播或房间' : '搜索影片、剧集或影人';
   const submitted = scoped || pathname === '/search' ? params.get('q') ?? '' : '';
   const [value, setValue] = useState(submitted);
   const [open, setOpen] = useState(false);
@@ -111,6 +114,7 @@ function QuickSearch() {
         if (scoped) {
           if (!term) { input.current?.focus(); return; }
           const next = new URLSearchParams({ q: term });
+          if (reading && (readingTab === 'comic' || readingTab === 'novel')) next.set('tab', readingTab);
           if (pathname === '/music') next.set('view', 'search');
           if (pathname === '/live' || params.get('view') === 'search') {
             for (const key of ['platform', 'type']) {

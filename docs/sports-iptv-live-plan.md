@@ -1,7 +1,7 @@
 # CineBox 体育赛事直播 & 电视 IPTV 技术方案
 
-> 状态：方案已记录，待后续立项实施  
-> 覆盖项目：乒乓球 / 足球 / 篮球 / 网球（可扩展至综合体育）  
+> 状态：Phase 1（IPTV + EPG）与 Phase 2（体育赛事大厅 `/live/sports` + 站内比赛直播间 `/live/sports/watch/:matchId`）已上线运行  
+> 覆盖项目：网球 / 篮球 / 足球 / 乒乓球 / 羽毛球 / F1 赛车 / 斯诺克（可扩展至综合体育）  
 > 核心原则：**赛程层与信号层解耦、0 VPS 媒体流量（客户端直连）、复用现有直播播放与双房合流内核**
 
 ---
@@ -256,3 +256,46 @@ https://amg01444-amg01444c2-freelivesports-emea-11541.playouts.now.amagi.tv/ts-e
 - **Phase 3：可插拔体育扩展源与观赛体验打磨（按需迭代）**
   - 定义并支持 `SportsProvider` 自定义脚本/订阅协议；
   - 补充中英文选手/球队别名词典、常用联赛筛选、开赛提醒与画中画小窗比分条。
+
+---
+
+## 8. 实测落地记录与遇到的问题（2026-12-29）
+
+### 8.1 已落地的实现摘要
+
+- **服务端**（`web/server/services/sports/` + `web/server/routes/liveApi.ts`）：
+  - `scores365.ts`：对接 `365Scores`（`webws.365scores.com/web/games/allscores/`），Tencent VPS 直连 `HTTP 200`，覆盖网球（含表演赛如利雅得六王赛）、篮球、足球的实时比分、盘分/节分与小分（进行中 20s 缓存）。
+  - `zhibo90.ts`：解析 `90zhibo` 全项目赛程与按需懒解析 `zhibo.html` → `wikisport.cc/live/browse?token=...`，支持可配置中继（`SPORTS_RELAY_URL` / 页面「源与通道」设置）与客户端 HTML 回传融合（`POST /api/sports/ingest-html`）。
+  - `aliases.ts` & `index.ts`：中英文选手/球队/赛事/状态本地化词典，自动将 `365Scores` 实时比分与 `90zhibo` 中文赛程、现有 IPTV/EPG 体育台融合成统一场次卡片。
+- **双通道抓取兜底**：
+  - 服务端中继脚本：[web/deploy/sports-relay-worker.js](../web/deploy/sports-relay-worker.js)（Cloudflare Worker，含域名白名单、可选 `RELAY_TOKEN` 与 CORS 头）。
+  - 浏览器直连扩展升级至 **`v1.0.3`**（`web/public/direct-play-extension/`）：新增无 Cookie 的公网 `FETCH_HTML` 能力，服务端拉取失败时由桌面浏览器本地兜底抓取并回传服务端融合。
+- **前端页面**：
+  - `/live/sports`（`LiveSportsPage.tsx`）：多项目 Tab、今日/明日与「仅看直播中」筛选、搜索、双通道状态条与「源与通道」设置弹窗。
+  - `/live/sports/watch/:matchId`（`LiveSportsWatchPage.tsx`）：顶部实时比分条（25s 静默轮询）、统一线路切换栏（外链直达 / 自动匹配与自选 IPTV / B站·虎牙·斗鱼·抖音解说房 / 一键双房合流）与右侧三合一侧栏（实时赛况表 / 弹幕聊球 / 同项目换场）。
+
+### 8.2 遇到的问题与排查结论
+
+1. **国内 VPS 访问 `90zhibo.com` 403 且直连 `*.workers.dev` 超时**
+   - **现象**：Tencent VPS（国内机房）直连 `https://www.90zhibo.com` 和 `https://wikisport.cc` 均返回 Cloudflare `HTTP 403`；配置免费 Cloudflare Worker（`*.workers.dev` 默认域名）后，本地代理环境测试 `HTTP 200`，但 Tencent VPS 访问默认 `*.workers.dev` 直接超时（`HTTP 000`，默认域名在国内被阻断）。
+   - **解决**：
+     - 推荐在 Cloudflare Worker 的 **Settings → Domains & Routes → Custom Domains** 绑定自有子域名（如 `sports-relay.flyo.fun`），国内 VPS 即可稳定直连；
+     - 同时在 Worker 脚本补充 `Access-Control-Allow-Origin: *` CORS 响应头，并在前端放宽兜底触发条件（任何 `!ok` 而非仅 `403` 时均触发）：优先尝试浏览器直连 Worker，失败再由直连扩展 `v1.0.3` 本地拉取，最后经 `POST /api/sports/ingest-html` 交由服务端统一融合。
+
+2. **比分源调研：`sofascore.com` 不可服务端直连、`365Scores` 无原生中文语言包**
+   - **现象**：
+     - `api.sofascore.com` / `www.sofascore.com/api/v1/...` 校验 Cloudflare TLS 指纹，本地 curl 与 Tencent VPS 均返回 `HTTP 403 Forbidden`；
+     - ESPN 公开接口不收录商业表演赛（如利雅得六王赛）；
+     - `365Scores`（`webws.365scores.com`）在 Tencent VPS 直连 `HTTP 200` 且连六王赛实时小分（如 `S1 4-6 · S2 4-3 · 本局 0-0`）都完整，但探测 `langId=1..49` 确认无简体中文，且会返回字面量 `roundName: "Round"` 与英文状态 `Ended`/`S2`。
+   - **解决**：以 `365Scores` 为主比分源，在 `aliases.ts` 与 `scores365.ts` 补齐网球/NBA/五大联赛/常见赛事与盘节状态的中文化映射，并过滤无意义的 `Round` 字面量。
+
+3. **`wikisport.cc` 无法在纯网页跨源 `<iframe>` 中内嵌播放（已知限制，待后续决策）**
+   - **现象**：在 `/live/sports/watch/:matchId` 内通过 `<iframe>` 加载已正确解析的 `https://wikisport.cc/live/browse?token=...` 时，页面可跳转至 `/live?id=...` 并渲染头部，但播放器区域永久卡在静态 `Fetching...`。
+   - **根因**：
+     - `wikisport.cc` 的前端脚本（`16c7d6d15a53452ab1b42a8b000bed0b_v1.15.js`）在注册 `$(document).ready(... getStream())` **之前**，同步执行 `DisableDevtool({ ..., disableIframeParents: true })`；
+     - 当处于任意跨源 `<iframe>` 中（`window.top !== window`）时，`DisableDevtool` 无 `try/catch` 直接执行 `window.parent.addEventListener(...)`，触发浏览器同源保护 `SecurityError` 并中止整个脚本，导致 `getStream()` 永远不会执行；
+     - 同时 `wikisport.cc/live` 依赖顶层同源的 `localStorage.browseList` 校验（无记录会报「系統偵測到您來路不明」）。
+   - **当前处理与后续方向**：
+     - 纯网页端在不绕过/篡改目标站脚本的前提下，跨源 `<iframe>` 无法绕开浏览器同源异常，因此当前将 `wikisport.cc` 线路改为「**独立小窗播放 / 新标签页直开**」启动面板（顶层窗口下 `window.top === window`，可正常加载）；
+     - 站内无感无缝播放统一由 `LivePlayer` 承载 **IPTV 体育台** 与 **B站/虎牙/斗鱼/抖音解说房**；
+     - 若后续需要在客户端界面内直接内嵌 `wikisport.cc` 网页，需在**原生壳（iOS `WKWebView` / Android `WebView` / 桌面壳 `WebContentsView`）**中使用独立顶层 WebView 承载。

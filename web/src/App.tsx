@@ -57,6 +57,8 @@ const LiveWatchPage = lazyWithRetry(routeLoaders.liveWatch);
 const LiveDualStudioPage = lazyWithRetry(routeLoaders.liveDual);
 const LiveMultiPage = lazyWithRetry(routeLoaders.liveMulti);
 const LiveIptvPage = lazyWithRetry(routeLoaders.liveIptv);
+const LiveSportsPage = lazyWithRetry(routeLoaders.liveSports);
+const LiveSportsWatchPage = lazyWithRetry(routeLoaders.liveSportsWatch);
 const ReadingPage = lazyWithRetry(routeLoaders.reading);
 const MusicPage = lazyWithRetry(routeLoaders.music);
 
@@ -137,7 +139,8 @@ function AppShell() {
   }, []);
 
   if (foreignState) return <Navigate to="/" replace />;
-  const isLiveWatchRoute = pathname.startsWith('/live/watch/');
+  const isLiveWatchRoute =
+    pathname.startsWith('/live/watch/') || pathname.startsWith('/live/sports/watch/');
   const isPlayRoute =
     pathname.startsWith('/play/') ||
     isLiveWatchRoute ||
@@ -173,6 +176,8 @@ function AppShell() {
             <Route path="/live/studio" element={<LiveDualStudioPage />} />
             <Route path="/live/multi" element={<LiveMultiPage />} />
             <Route path="/live/iptv" element={<LiveIptvPage />} />
+            <Route path="/live/sports" element={<LiveSportsPage />} />
+            <Route path="/live/sports/watch/:matchId" element={<LiveSportsWatchPage />} />
             <Route path="/reading" element={<ReadingPage />} />
             <Route path="/reading/book/:id" element={<ReadingPage />} />
             <Route path="/reading/read/:id/:chapter" element={<ReadingPage />} />

@@ -1,14 +1,22 @@
 import { lazy, Suspense, useCallback, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, ArrowRight, BookOpen, Check, Plus, SlidersHorizontal, Trash2, Upload } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BookOpen, Check, Dices, Plus, SlidersHorizontal, Trash2, Upload } from 'lucide-react';
 import { useOnlineStatus } from '../lib/mobile';
 import { cacheKey, clearDownload, downloads, localPosition, localRawFile, readerId, syncPositions, type Download } from '../lib/readingOffline';
 import { DownloadPanel, FollowControls, OfflineList } from '../components/reading/ReadingTools';
 import { getBookBlob, getChapters, getLibrary, importBook, readingRequest, saveReading } from '../lib/readingApi';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
-import { isRichEbookFormat, type ReaderPrefsData, type ReadingBook as Book, type ReadingLibrary as Library, type ReadingProgress } from '../../server/shared/reading';
+import { isRichEbookFormat, type ReaderPrefsData, type ReadingBook as Book, type ReadingChart as ChartData, type ReadingLibrary as Library, type ReadingProgress, type ReadingSource } from '../../server/shared/reading';
 import { ReadingChart } from '../components/reading/ReadingChart';
+import {
+  ReadingChartShelf,
+  ReadingGenreShelf,
+  ReadingHeroCarousel,
+  ReadingRandomPickBanner,
+  ReadingResumeShelf,
+  useReadingChartQuery,
+} from '../components/reading/ReadingShowcase';
 import { OnlineResults, ReadingSources } from '../components/reading/ReadingSources';
 import { Reader } from '../components/reading/Reader';
 import { loadPrefs } from '../components/reading/readerPrefs';
@@ -63,31 +71,74 @@ function Discovery({ library, refresh, items }: { library: Library; refresh: () 
       navigate(bookPath(id));
     },
   });
-  const { books, shelf, progress, episodes } = library;
-  const results = books.filter(book =>
-    (tab !== 'discover' || q || book.format === 'classic') &&
+  const { books, shelf, progress } = library;
+  const userBooks = books.filter(b => b.format !== 'classic' && b.format !== 'pepper');
+  const results = userBooks.filter(book =>
+    (tab !== 'discover' || q) &&
     (!q || [book.title, book.author, edition(book)].some(s => s.toLowerCase().includes(q))) &&
     (tab === 'shelf' ? shelf.includes(book.id) : tab === 'discover' || tab === book.kind));
   if (tab === 'shelf') results.sort((a,b) =>
     (library.follows[b.id]?.unread.length ?? 0) - (library.follows[a.id]?.unread.length ?? 0));
-  const recent = books.filter(b => progress[b.id]).sort((a, b) => progress[b.id].updated - progress[a.id].updated);
-  const updated = books.filter(b => library.follows[b.id]?.unread.length)
+  const recent = userBooks.filter(b => progress[b.id]).sort((a, b) => progress[b.id].updated - progress[a.id].updated);
+  const updated = userBooks.filter(b => library.follows[b.id]?.unread.length)
     .sort((a, b) => library.follows[b.id].checked - library.follows[a.id].checked);
-  const picks = books.filter(b => b.format === 'classic' || b.format === 'pepper');
-  const featured = recent[0] || picks[Math.floor(Date.now() / 86400000) % picks.length];
-  const resume = progress[featured.id];
+  const featured = recent[0];
   const home = !q && tab === 'discover';
-  const comics = !q && (home || tab === 'comic');
-  const episodeMatches = episodes.map((e, index) => ({ ...e, index })).filter(e => e.title.includes(q));
-  const visible = comics ? results.filter(b => b.format !== 'pepper' && (!home || b.kind === 'novel')) : results;
-  return <div className="rd-home pv-width">
-    <div className="rd-toolbar">
+
+  const sourcesQuery = useQuery<ReadingSource[]>({
+    queryKey: ['reading-sources'],
+    queryFn: async () => (await readingRequest('sources')).json(),
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+  const enabledSourceCount = sourcesQuery.data?.filter(s => s.enabled).length ?? 0;
+
+  const novelHot = useReadingChartQuery('novel', 'hot', home);
+  const fanqieHot = useReadingChartQuery('novel', 'fanqie_hot', home);
+  const baoziHot = useReadingChartQuery('comic', 'baozi_hot', home);
+  const kuaikanHot = useReadingChartQuery('comic', 'hot', home);
+  const mkzhanHot = useReadingChartQuery('comic', 'mkzhan_hot', home);
+
+  const [randomPick, setRandomPick] = useState<{ item: ChartData['items'][number]; kind: Book['kind']; sourceLabel: string } | null>(null);
+  const pickRandom = () => {
+    const pools: { item: ChartData['items'][number]; kind: Book['kind']; sourceLabel: string }[] = [
+      ...(novelHot.data?.items ?? []).map(item => ({ item, kind: 'novel' as const, sourceLabel: novelHot.data!.label })),
+      ...(fanqieHot.data?.items ?? []).map(item => ({ item, kind: 'novel' as const, sourceLabel: fanqieHot.data!.label })),
+      ...(baoziHot.data?.items ?? []).map(item => ({ item, kind: 'comic' as const, sourceLabel: baoziHot.data!.label })),
+      ...(kuaikanHot.data?.items ?? []).map(item => ({ item, kind: 'comic' as const, sourceLabel: kuaikanHot.data!.label })),
+      ...(mkzhanHot.data?.items ?? []).map(item => ({ item, kind: 'comic' as const, sourceLabel: mkzhanHot.data!.label })),
+    ];
+    if (!pools.length) return;
+    const filtered = randomPick && pools.length > 1 ? pools.filter(p => p.item.key !== randomPick.item.key) : pools;
+    setRandomPick(filtered[Math.floor(Math.random() * filtered.length)]);
+  };
+
+  const portalNovelItems = [
+    ...(novelHot.data?.items ?? []),
+    ...(fanqieHot.data?.items ?? []),
+  ];
+  const portalComicItems = [
+    ...(baoziHot.data?.items ?? []),
+    ...(kuaikanHot.data?.items ?? []),
+    ...(mkzhanHot.data?.items ?? []),
+  ];
+
+  return <div className="rd-home pv-width" data-portal={home || undefined}>
+    <div className={'rd-toolbar' + (home ? ' rd-portal-toolbar' : '')}>
       <nav aria-label="阅读分类">{[['discover','精选'], ['novel','小说'], ['comic','漫画'], ['shelf','书架'], ['offline','离线']].map(([key, label]) =>
         <Link key={key} aria-current={!q && tab === key ? 'page' : undefined}
           to={key === 'discover' ? '/reading' : '/reading?tab=' + key}>{label}{key === 'shelf' && Object.values(library.follows).some(f => f.unread.length > 0) &&
           <i className="rd-dot" aria-label="有更新" />}</Link>)}</nav>
+      {home && (portalNovelItems.length > 0 || portalComicItems.length > 0) && (
+        <button type="button" className="rd-action rd-dice-btn" title="从各平台热门榜单随机推荐一本" onClick={pickRandom}>
+          <Dices size={15} /><span>随便挑一本</span>
+        </button>
+      )}
       <Link className="rd-action rd-config" title="书源管理" aria-label="书源管理" aria-current={tab === 'sources' ? 'page' : undefined}
-        to="/reading?tab=sources"><SlidersHorizontal size={16} /><span>书源</span></Link>
+        to="/reading?tab=sources">
+        <SlidersHorizontal size={16} />
+        <span>书源{enabledSourceCount > 0 ? ` ${enabledSourceCount}` : ''}</span>
+      </Link>
       <button className="rd-action" disabled={upload.isPending} title="导入到个人书库 · 单本最大 50 MB"
         onClick={() => picker.current?.click()}><Upload size={16} />{upload.isPending ? '导入中' : '导入'}</button>
       <input ref={picker} hidden type="file" accept=".epub,.mobi,.azw3,.kf8,.fb2,.txt,.cbz,.zip" onChange={e => {
@@ -99,60 +150,74 @@ function Discovery({ library, refresh, items }: { library: Library; refresh: () 
     {tab === 'offline' && <OfflineList items={items} disconnected={false} />}
     {tab === 'sources' && <ReadingSources />}
     {upload.error && <p role="alert">{upload.error.message}</p>}
-    {home && <>
-      <div className="rd-feature">
-        <div>
-          <span>{resume ? '继续阅读' : '今日荐读'}　/　{featured.author || edition(featured)}</span>
-          <h1>{featured.title}</h1>
-          <p>{resume
-            ? (typeof resume.fraction === 'number'
-              ? '全书已读 ' + Math.round(resume.fraction * 100) + '%'
-              : '第 ' + (resume.chapter + 1) + ' ' + unit(featured) + ' · 已读 ' + Math.round(resume.offset * 100) + '%')
-            : featured.description}</p>
-          <div className="rd-actions">
-            <Link className="rd-action rd-primary" to={readPath(featured.id, resume?.chapter)}><BookOpen size={17} />{resume ? '接着读' : '开始阅读'}</Link>
-            <Link className="rd-action" to={bookPath(featured.id)}>查看目录</Link>
-          </div>
+    {home && (
+      <>
+        <ReadingHeroCarousel
+          featured={featured}
+          library={library}
+          novelHot={novelHot.data}
+          fanqieHot={fanqieHot.data}
+          baoziHot={baoziHot.data}
+          kuaikanHot={kuaikanHot.data}
+          mkzhanHot={mkzhanHot.data}
+        />
+        {randomPick && (
+          <ReadingRandomPickBanner
+            pick={randomPick}
+            onReroll={pickRandom}
+            onClose={() => setRandomPick(null)}
+          />
+        )}
+        <ReadingResumeShelf recent={recent} library={library} />
+        {updated.length > 0 && (
+          <section className="rd-updates-section" aria-label="书架更新">
+            <div className="pv-shelf-title">
+              <h2><Link to="/reading?tab=shelf">书架更新<ArrowRight size={16} /></Link></h2>
+            </div>
+            <div className="rd-updates">
+              {updated.slice(0, 8).map(b => (
+                <Link key={b.id} to={readPath(b.id, library.follows[b.id].unread[0])}>
+                  <b>{b.title}</b><span>{library.follows[b.id].unread.length} {unit(b)}更新</span>
+                </Link>
+              ))}
+            </div>
+          </section>
+        )}
+        <ReadingChartShelf kind="novel" filter="hot" title="起点月票榜" sourceTag="起点中文网" eager showRank />
+        <ReadingChartShelf kind="novel" filter="fanqie_hot" title="番茄小说精选" sourceTag="番茄小说" eager showRank />
+        <ReadingChartShelf kind="comic" filter="baozi_hot" title="全站热漫" sourceTag="包子漫画 · 热门" eager showRank />
+        <ReadingChartShelf kind="comic" filter="hot" title="人气国漫" sourceTag="快看 · 人气榜" eager showRank />
+        <ReadingGenreShelf novelItems={portalNovelItems} comicItems={portalComicItems} />
+        <ReadingChartShelf kind="novel" filter="zongheng_hot" title="纵横月票榜" sourceTag="纵横中文网" showRank />
+        <ReadingChartShelf kind="novel" filter="faloo_hot" title="飞卢热门榜" sourceTag="飞卢小说网" showRank />
+        <ReadingChartShelf kind="comic" filter="mkzhan_hot" title="漫客栈热榜" sourceTag="漫客栈 · 国漫" />
+        <div className="pv-charts rd-portal-charts">
+          <ReadingChartShelf kind="novel" filter="finished" title="完结小说佳作" subtitle="QQ 阅读 · 一口气读完的长篇好故事" variant="collage" />
+          <ReadingChartShelf kind="comic" filter="finished" title="完结漫画佳作" subtitle="快看漫画 · 全卷完结追更不等待" variant="collage" />
         </div>
-        <Link to={bookPath(featured.id)} aria-label={featured.title}><Cover book={featured} /></Link>
-      </div>
-      {recent.length > 1 && <div className="rd-recent">
-        <span>最近阅读</span>
-        {recent.slice(1, 7).map(b => <Link key={b.id} to={readPath(b.id, progress[b.id].chapter)}>
-          {b.title} <span>第 {progress[b.id].chapter + 1} {unit(b)}</span>
-        </Link>)}
-      </div>}
-    </>}
-    {home && updated.length > 0 && <>
-      <h2>书架更新 <Link to="/reading?tab=shelf">查看书架 <ArrowRight size={15} /></Link></h2>
-      <div className="rd-updates">
-        {updated.slice(0, 6).map(b => <Link key={b.id} to={readPath(b.id, library.follows[b.id].unread[0])}>
-          <b>{b.title}</b><span>{library.follows[b.id].unread.length} {unit(b)}更新</span>
-        </Link>)}
-      </div>
-    </>}
-    {home && <div className="rd-boards">
-      <ReadingChart kind="novel" preview />
-      <ReadingChart kind="comic" preview />
-    </div>}
+        <ReadingChartShelf kind="novel" filter="qq_female" title="QQ 阅读 · 女生热榜" sourceTag="QQ 阅读" />
+        <ReadingChartShelf kind="novel" filter="new" title="起点新书速递" sourceTag="起点 · 新书榜" />
+        <ReadingChartShelf kind="comic" filter="baozi_dayup" title="漫画今日更新" sourceTag="包子漫画 · 日更" />
+      </>
+    )}
     {!q && (tab === 'novel' || tab === 'comic') && <ReadingChart kind={tab} key={tab} />}
-    {q && visible.length > 0 && <h2>书库中的“{keyword}”</h2>}
+    {q && results.length > 0 && <h2>书库中的“{keyword}”</h2>}
     {tab === 'shelf' && <><h2>我的书架</h2><FollowControls library={library} refresh={refresh} /><p>支持导入 EPUB、MOBI、AZW3、KF8、FB2、TXT 电子书与 CBZ、ZIP 漫画，保留插图、封面与原书排版，保存在当前账号下（单本限 50 MB，共 256 MB）。</p></>}
-    {!q && visible.length > 0 && tab !== 'shelf' && <h2>{home ? '经典小说' : tab === 'novel' ? '书库 · 小说' : '书库 · 漫画'}
-      {home && <Link to="/reading?tab=novel">全部小说 <ArrowRight size={15} /></Link>}</h2>}
-    {visible.length > 0 && <BookGrid books={home ? visible.slice(0, 6) : visible} library={library} />}
-    {comics && <>
-      <h2>小辣椒与萝卜头 <Link to={bookPath('pepper')}>全部 {episodes.length} 集 <ArrowRight size={15} /></Link></h2>
-      <div className="rd-episodes">{[0, 6, 12, 18, 24, 30, 36].map(i =>
-        <Link key={i} to={readPath('pepper', i)}><img src={'/reading/cover' + (i + 1) + '.jpg'} alt="" />
-          <b>{episodes[i].title}</b></Link>)}</div>
-      <p>© David Revoy · <a href="https://www.peppercarrot.com/cn/webcomics/peppercarrot.html" target="_blank" rel="noreferrer">Pepper&amp;Carrot</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a></p>
-    </>}
-    {q && episodeMatches.length > 0 && <><h2>小辣椒与萝卜头</h2><div className="rd-index">
-      {episodeMatches.map(e => <Link key={e.index} to={readPath('pepper', e.index)}>{e.title}</Link>)}
-    </div></>}
-    {q && <OnlineResults key={keyword} query={keyword} />}
-    {!visible.length && !comics && !q && tab === 'shelf' &&
+    {!q && !home && results.length > 0 && tab !== 'shelf' && <h2>{tab === 'novel' ? '书库 · 小说' : '书库 · 漫画'}</h2>}
+    {!home && results.length > 0 && <BookGrid books={results} library={library} />}
+    {q && (
+      <OnlineResults
+        key={`${keyword}:${tab === 'comic' || tab === 'novel' ? tab : 'all'}`}
+        query={keyword}
+        kind={tab === 'comic' || tab === 'novel' ? tab : 'all'}
+        onChangeKind={next => navigate(
+          next === 'all'
+            ? '/reading?q=' + encodeURIComponent(keyword)
+            : '/reading?tab=' + next + '&q=' + encodeURIComponent(keyword),
+        )}
+      />
+    )}
+    {!results.length && !q && tab === 'shelf' &&
       <div className="rd-empty">书架还是空的，打开喜欢的作品就能加入书架。<Link to="/reading">浏览精选</Link></div>}
   </div>;
 }

@@ -18,7 +18,30 @@ export function ReadingChart({ kind, preview = false }: { kind: ReadingBook['kin
   const open = useOpenReadingBook();
   const novel = kind === 'novel';
   const label = novel ? '小说' : '漫画';
-  const ranks = [['hot', '热门'], ['new', novel ? '新书' : '新作'], ['finished', '完结'], ['recent', novel ? '最近更新' : '新上架']];
+  const ranks = novel
+    ? [
+        ['hot', '起点月票'],
+        ['qidian_sell', '起点畅销'],
+        ['fanqie_hot', '番茄精选'],
+        ['fanqie_rank', '番茄热榜'],
+        ['zongheng_hot', '纵横月票'],
+        ['qq_hot', 'QQ男生'],
+        ['qq_female', 'QQ女生'],
+        ['faloo_hot', '飞卢热榜'],
+        ['jjwxc_hot', '晋江月榜'],
+        ['new', '起点新书'],
+        ['finished', 'QQ完结'],
+        ['recent', '最近更新'],
+      ]
+    : [
+        ['hot', '快看人气'],
+        ['baozi_hot', '包子热门'],
+        ['mkzhan_hot', '漫客栈热榜'],
+        ['baozi_dayup', '包子更新'],
+        ['new', '新作'],
+        ['finished', '完结'],
+        ['recent', '新上架'],
+      ];
   const genres = Object.keys(readingGenres[kind]);
   const request = preview ? chosen : params.get('filter') || 'hot';
   const filter = ranks.some(([id]) => id === request) || genres.includes(request) ? request : 'hot';

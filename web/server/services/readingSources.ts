@@ -20,7 +20,7 @@ interface Result {
 
 const base = new URL('../../server/reading/', import.meta.url);
 const read = (name: string) => readFileSync(new URL(name, base), 'utf8');
-interface Preset { key: string; name: string; path: string; sha256: string; enabled: boolean }
+interface Preset { key: string; name: string; path: string; url?: string; sha256: string; enabled: boolean }
 const catalog: { revision: string; sources: Preset[] } = JSON.parse(read('presets.json'));
 const presets = new Map(catalog.sources.map(p => [sourceId('venera', p.key), p]));
 const scripts = new Map<string, string>();
@@ -33,7 +33,7 @@ async function presetRule(id: string) {
   const preset = presets.get(id);
   if (!preset) throw Error('未知内置源');
   const file = 'presets/' + preset.key + '.js';
-  const url = 'https://cdn.jsdelivr.net/gh/ZhiLin-Sam/venera-sources@' + catalog.revision + '/' + preset.path;
+  const url = preset.url || ('https://cdn.jsdelivr.net/gh/ZhiLin-Sam/venera-sources@' + catalog.revision + '/' + preset.path);
   const script = existsSync(new URL(file, base)) ? read(file) : (await sourceRequest(url)).body;
   if (createHash('sha256').update(script).digest('hex') !== preset.sha256) throw Error('源脚本校验失败');
   scripts.set(id, script);
@@ -44,10 +44,12 @@ export const builtins: Source[] = [
   ...JSON.parse(read('legado.json')).map((rule: { bookSourceName: string; bookSourceUrl: string; enabled?: boolean }) => ({
     name: rule.bookSourceName, type: 'legado', enabled: rule.enabled ?? true, id: sourceId('legado', rule.bookSourceUrl), rule: JSON.stringify(rule),
   })),
+  { name: '包子漫画.org', id: sourceId('venera', 'baozimh_org'), type: 'venera', rule: read('baozimh-org.js'), enabled: true },
   { name: '快看漫画', id: sourceId('venera', 'kuaikanmanhua'), type: 'venera', rule: read('kuaikanmanhua.js') },
+  ...Array.from(presets, ([id, p]) => ({ id, name: p.name, type: 'venera', rule: '', enabled: p.enabled })),
+  { name: '漫小肆', id: sourceId('venera', 'mxs12'), type: 'venera', rule: read('mxs12.js'), enabled: false },
   { name: 'xkcd 中文站', id: sourceId('venera', 'xkcd-cn'), type: 'venera', rule: read('xkcd.js') },
   { name: 'xkcd 繁中站', id: sourceId('venera', 'xkcd-tw'), type: 'venera', rule: read('xkcd-tw.js') },
-  ...Array.from(presets, ([id, p]) => ({ id, name: p.name, type: 'venera', rule: '', enabled: p.enabled })),
 ].map(s => ({ enabled: true, ...s, builtin: true }));
 
 export function sourceId(type: string, key: string) {

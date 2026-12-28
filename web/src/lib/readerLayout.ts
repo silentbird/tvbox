@@ -51,8 +51,8 @@ export function resolveTapAction(
 
 export function shouldUseTwoColumns(width: number, height: number, pref: ColumnMode): boolean {
   if (pref === '1') return false;
-  if (pref === '2') return width >= 760;
-  return width >= 1024 && width > height * 1.15;
+  if (pref === '2') return width >= 720;
+  return width >= 900 && width > height * 1.05;
 }
 
 export function marginMetrics(preset: MarginPreset) {

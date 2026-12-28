@@ -7,7 +7,6 @@ import { getTmdbGenreLabel } from '../lib/discoverFilters';
 import { cancelHoverIntent, prefetchTmdbDetail, scheduleHoverIntent } from '../lib/routePrefetch';
 import { navigateWithPosterTransition } from '../lib/viewTransition';
 import { CinemaArt } from './CinemaArt';
-import { TrailerPreview } from './TrailerPreview';
 import { MultiRatingBar } from './MultiRatingBar';
 import type { FavoriteItem, TMDBSearchItem } from '../lib/types';
 
@@ -73,9 +72,6 @@ function HeroSlide({ pick, current }: { pick: TMDBSearchItem; current: boolean }
             !!pick.rating && <div className="pv-score"><b>TMDB</b>{pick.rating.toFixed(1)}</div>}
         </div>
       </Link>
-      {current && settled && meta?.trailerKey && (
-        <TrailerPreview key={meta.trailerKey} videoId={meta.trailerKey} title={pick.title} />
-      )}
     </div>
   );
 }

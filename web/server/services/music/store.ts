@@ -4,8 +4,11 @@ import path from 'node:path';
 import { store } from '../store.js';
 import { MemberSection, memberId } from '../accounts.js';
 import type {
+  MusicArtistRef,
+  MusicDailyRecommendResponse,
   MusicPlaylist,
   MusicQuality,
+  MusicRecommendTrack,
   MusicSourceConfig,
   MusicStoredState,
   MusicTrack,
@@ -339,6 +342,28 @@ function normalizeQuality(raw: unknown): MusicQuality {
   return 'flac';
 }
 
+function sanitizeArtistRefs(raw: unknown): MusicArtistRef[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: MusicArtistRef[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+    if (!name) continue;
+    const platform =
+      rec.platform === 'tx' || rec.platform === 'wy' || rec.platform === 'kw' || rec.platform === 'bili'
+        ? rec.platform
+        : undefined;
+    out.push({
+      name,
+      id: typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : undefined,
+      mid: typeof rec.mid === 'string' && rec.mid.trim() ? rec.mid.trim() : undefined,
+      platform,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function sanitizeTrack(raw: Partial<MusicTrack> | null | undefined): MusicTrack | null {
   if (!raw || typeof raw.id !== 'string' || !raw.id.trim()) return null;
   const platform =
@@ -365,17 +390,73 @@ function sanitizeTrack(raw: Partial<MusicTrack> | null | undefined): MusicTrack 
     songId: typeof raw.songId === 'string' || typeof raw.songId === 'number' ? raw.songId : undefined,
     title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : '未知曲目',
     artist: typeof raw.artist === 'string' ? raw.artist.trim() : '',
+    artists: sanitizeArtistRefs(raw.artists),
     album: typeof raw.album === 'string' ? raw.album.trim() : '',
     albumMid: typeof raw.albumMid === 'string' ? raw.albumMid : undefined,
+    albumId: typeof raw.albumId === 'string' || typeof raw.albumId === 'number' ? raw.albumId : undefined,
     cover: typeof raw.cover === 'string' && raw.cover.trim() ? raw.cover.trim() : null,
     durationSec: Number.isFinite(Number(raw.durationSec)) ? Math.max(0, Math.round(Number(raw.durationSec))) : 0,
     year: Number.isFinite(Number(raw.year)) && Number(raw.year) > 0 ? Math.round(Number(raw.year)) : undefined,
   };
 }
 
-type Library = Pick<MusicStoredState, 'preferredQuality' | 'favorites' | 'recent' | 'playlists'>;
+function sanitizeRecommendTrack(raw: Partial<MusicRecommendTrack> | null | undefined): MusicRecommendTrack | null {
+  const base = sanitizeTrack(raw);
+  if (!base) return null;
+  const reason = typeof raw?.reason === 'string' && raw.reason.trim() ? raw.reason.trim() : undefined;
+  const channels = Array.isArray(raw?.channels)
+    ? raw.channels.filter((c): c is string => typeof c === 'string' && Boolean(c.trim()))
+    : undefined;
+  return {
+    ...base,
+    reason,
+    channels: channels && channels.length > 0 ? channels : undefined,
+  };
+}
+
+function sanitizeDailyRecommend(raw: unknown): MusicDailyRecommendResponse | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const dateKey = typeof rec.dateKey === 'string' ? rec.dateKey.trim() : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return null;
+  const tracks = Array.isArray(rec.tracks)
+    ? rec.tracks
+        .map(t => sanitizeRecommendTrack(t as Partial<MusicRecommendTrack>))
+        .filter((t): t is MusicRecommendTrack => Boolean(t))
+    : [];
+  if (tracks.length === 0) return null;
+  const seedTracks = Array.isArray(rec.seedTracks)
+    ? rec.seedTracks
+        .map(item => {
+          if (!item || typeof item !== 'object') return null;
+          const s = item as Record<string, unknown>;
+          const id = typeof s.id === 'string' ? s.id.trim() : '';
+          const title = typeof s.title === 'string' ? s.title.trim() : '';
+          const artist = typeof s.artist === 'string' ? s.artist.trim() : '';
+          if (!id || !title) return null;
+          return { id, title, artist };
+        })
+        .filter((s): s is { id: string; title: string; artist: string } => Boolean(s))
+    : [];
+  return {
+    dateKey,
+    seedSummary: typeof rec.seedSummary === 'string' ? rec.seedSummary.trim() : '',
+    seedTracks,
+    tracks,
+    generatedAt: Number.isFinite(Number(rec.generatedAt)) ? Number(rec.generatedAt) : Date.now(),
+  };
+}
+
+type Library = Pick<
+  MusicStoredState,
+  'preferredQuality' | 'favorites' | 'recent' | 'playlists' | 'dailyRecommend'
+>;
 const memberLibrary = new MemberSection<Library>('music', () => ({
-  preferredQuality: 'flac', favorites: [], recent: [], playlists: [],
+  preferredQuality: 'flac',
+  favorites: [],
+  recent: [],
+  playlists: [],
+  dailyRecommend: null,
 }));
 
 class MusicStoreService {
@@ -397,6 +478,7 @@ class MusicStoreService {
       favorites: [],
       recent: [],
       playlists: [],
+      dailyRecommend: null,
     };
     try {
       if (!fs.existsSync(this.stateFile)) return fallback;
@@ -468,6 +550,7 @@ class MusicStoreService {
                   : [],
               }))
           : [],
+        dailyRecommend: sanitizeDailyRecommend(parsed.dailyRecommend),
       };
       if (needsSave) {
         this.state = loaded;
@@ -730,6 +813,17 @@ class MusicStoreService {
     pl.updatedAt = Date.now();
     this.saveLibrary();
     return pl;
+  }
+
+  getDailyRecommend(): MusicDailyRecommendResponse | null {
+    return sanitizeDailyRecommend(this.library.dailyRecommend);
+  }
+
+  setDailyRecommend(daily: MusicDailyRecommendResponse | null): MusicDailyRecommendResponse | null {
+    const sanitized = daily ? sanitizeDailyRecommend(daily) : null;
+    this.library.dailyRecommend = sanitized;
+    this.saveLibrary();
+    return sanitized;
   }
 }
 

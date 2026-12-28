@@ -1,6 +1,6 @@
 /* CineBox Direct-Play Extension Content Bridge */
 (() => {
-  const VERSION = '1.0.2';
+  const VERSION = '1.0.3';
   const REQ_CHANNEL = 'cinebox-direct-ext-req';
   const RES_CHANNEL = 'cinebox-direct-ext-res';
 
@@ -25,13 +25,18 @@
       return;
     }
 
-    if (data.action === 'APPLY_RULE' || data.action === 'CLEAR_RULE') {
+    if (
+      data.action === 'APPLY_RULE' ||
+      data.action === 'CLEAR_RULE' ||
+      data.action === 'FETCH_HTML'
+    ) {
       try {
         chrome.runtime.sendMessage(
           {
             action: data.action,
             url: data.url,
             headers: data.headers,
+            referer: data.referer,
             slot: data.slot,
             pageOrigin: window.location.origin,
           },

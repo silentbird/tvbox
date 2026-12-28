@@ -8,6 +8,7 @@ import { warmVodPlaylist } from './vodPlaylist';
 import { resolveHistoryPlayback } from './tmdbMatcher';
 import { liveApi } from './liveApi';
 import { musicApi } from './musicApi';
+import { sportsApi } from './sportsApi';
 import { readSwrCache, wrapSwrQuery, writeSwrCache } from './swrCache';
 import type { LivePlatform } from './liveTypes';
 import type { TMDBMediaType, VodInfo, VodMetadata, WatchHistoryItem } from './types';
@@ -35,6 +36,10 @@ export const routeLoaders = {
     import('../pages/LiveDualStudioPage').then(m => ({ default: m.LiveDualStudioPage })),
   liveMulti: () => import('../pages/LiveMultiPage').then(m => ({ default: m.LiveMultiPage })),
   liveIptv: () => import('../pages/LiveIptvPage').then(m => ({ default: m.LiveIptvPage })),
+  liveSports: () =>
+    import('../pages/LiveSportsPage').then(m => ({ default: m.LiveSportsPage })),
+  liveSportsWatch: () =>
+    import('../pages/LiveSportsWatchPage').then(m => ({ default: m.LiveSportsWatchPage })),
   reading: () => import('../pages/ReadingPage').then(m => ({ default: m.ReadingPage })),
   music: () => import('../pages/MusicPage').then(m => ({ default: m.MusicPage })),
 } as const;
@@ -137,6 +142,19 @@ export function prefetchNavTarget(path: string, queryClient: QueryClient): void 
           liveApi.getIptvChannels({ httpsOnly: false }),
         ),
         staleTime: 60_000,
+      });
+    }
+    return;
+  }
+
+  if (path === '/live/sports') {
+    preloadRouteChunk('liveSports');
+    if (canPrefetchData) {
+      navPrefetchedAt.set(path, now);
+      void queryClient.prefetchQuery({
+        queryKey: ['sports', 'schedule', 'all'],
+        queryFn: () => sportsApi.getSchedule('all', false),
+        staleTime: 25_000,
       });
     }
     return;

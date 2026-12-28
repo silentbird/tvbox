@@ -245,3 +245,22 @@ test('同名书按作者区分，原书名优先于近似书名，可指定作�
   assert.equal((await search('《神通者》'))[0].author,'天蚕土豆');
   assert.equal((await search('神通者 小名叫云云'))[0].author,'小名叫云云');
 });
+
+test('在线搜索支持按 kind=comic 或 kind=novel 精准限定源类型', async t => {
+  const app = Fastify();
+  const db = new DatabaseSync(':memory:');
+  t.after(async () => { await app.close(); db.close(); });
+  app.addHook('preHandler', (_req, _reply, done) => accountScope.run({ id: 'reader', username: 'reader', role: 'member' }, done));
+  const seen: string[] = [];
+  registerOnline(app, db, (async (s: Source) => {
+    seen.push(s.type);
+    return [{ id: s.id, title: '全职猎人', author: s.type }];
+  }) as typeof runSource);
+  const comicRes = (await app.inject('/api/reading/search?q=' + encodeURIComponent('全职猎人') + '&kind=comic')).json();
+  assert.ok(seen.length > 0 && seen.every(type => type === 'venera'));
+  assert.ok(comicRes.results.every((r: { kind: string }) => r.kind === 'comic'));
+  seen.length = 0;
+  const novelRes = (await app.inject('/api/reading/search?q=' + encodeURIComponent('全职猎人') + '&kind=novel')).json();
+  assert.ok(seen.length > 0 && seen.every(type => type === 'legado'));
+  assert.ok(novelRes.results.every((r: { kind: string }) => r.kind === 'novel'));
+});

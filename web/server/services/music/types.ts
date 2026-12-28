@@ -200,6 +200,7 @@ export interface MusicStoredState {
   favorites: MusicTrack[];
   recent: MusicTrack[];
   playlists: MusicPlaylist[];
+  dailyRecommend?: MusicDailyRecommendResponse | null;
 }
 
 export interface MusicRecommendTrack extends MusicTrack {

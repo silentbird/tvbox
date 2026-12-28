@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { ArrowLeft, ChevronLeft, ChevronRight, List, Maximize2, Search, Settings2, X } from 'lucide-react';
+import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, List, Maximize2, ScrollText, Search, Settings2, X } from 'lucide-react';
 import type {
   FoliateLocation, FoliateTOCItem, FoliateViewElement,
 } from 'foliate-js/view.js';
@@ -299,13 +299,32 @@ export function FoliateReader(props: Props) {
       if (latestRef.current.settings || event.altKey || event.metaKey || event.ctrlKey) return;
       if (!view) return;
       const isScroll = latestRef.current.prefs.novelMode === 'scroll';
-      if (event.key === 'ArrowRight' || event.key === 'PageDown' || (event.key === ' ' && !event.shiftKey) || event.key === 'j' || event.key === 'J') {
+      const scrollPage = (dir: number) => {
+        const scroller = view?.renderer?.shadowRoot?.querySelector<HTMLElement>('#container')
+          || view?.renderer?.getContents?.()[0]?.doc?.scrollingElement as HTMLElement | undefined;
+        if (scroller) {
+          scroller.scrollBy({ top: dir * (scroller.clientHeight || window.innerHeight) * 0.88, behavior: 'smooth' });
+        } else {
+          if (dir > 0) void view?.next();
+          else void view?.prev();
+        }
+      };
+      if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
         event.preventDefault();
-        if (event.key === 'ArrowRight') void view.goRight();
+        const dir = event.key === 'ArrowRight' ? 1 : -1;
+        if (isScroll) {
+          scrollPage(dir);
+        } else {
+          if (dir > 0) void view.goRight();
+          else void view.goLeft();
+        }
+      } else if (event.key === 'PageDown' || (event.key === ' ' && !event.shiftKey) || event.key === 'j' || event.key === 'J') {
+        event.preventDefault();
+        if (isScroll) scrollPage(1);
         else void view.next();
-      } else if (event.key === 'ArrowLeft' || event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) || event.key === 'k' || event.key === 'K') {
+      } else if (event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) || event.key === 'k' || event.key === 'K') {
         event.preventDefault();
-        if (event.key === 'ArrowLeft') void view.goLeft();
+        if (isScroll) scrollPage(-1);
         else void view.prev();
       } else if (!isScroll && event.key === 'ArrowDown') {
         event.preventDefault();
@@ -319,12 +338,12 @@ export function FoliateReader(props: Props) {
     function handleWheel(event: WheelEvent) {
       if (!view || latestRef.current.prefs.novelMode === 'scroll' || latestRef.current.settings) return;
       if (tocDialog.current?.open || searchDialog.current?.open) return;
-      if (Math.abs(event.deltaY) < 6 && Math.abs(event.deltaX) < 6) return;
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (Math.abs(delta) < 12) return;
       event.preventDefault();
       const now = Date.now();
-      if (now - lastWheel.current < 180) return;
+      if (now - lastWheel.current < 240) return;
       lastWheel.current = now;
-      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
       if (delta > 0) void view.next();
       else void view.prev();
     }
@@ -562,11 +581,24 @@ export function FoliateReader(props: Props) {
     ? Math.max(1, Math.ceil(((location.location.total - location.location.current) * 1500) / 450))
     : 0;
 
+  const isScrollMode = prefs.novelMode === 'scroll';
+  const layoutLabel = isScrollMode ? '滚动' : twoCols ? '双页' : '单页';
+  const layoutIcon = layoutLabel === '双页' ? <Columns2 size={16} /> : layoutLabel === '单页' ? <BookOpen size={16} /> : <ScrollText size={16} />;
+  const cycleLayout = () => {
+    if (isScrollMode) change({ novelMode: 'slide', columns: 'auto' });
+    else if (twoCols) change({ novelMode: 'slide', columns: '1' });
+    else change({ novelMode: 'scroll' });
+  };
+
   return <section className="rd-reader rd-foliate-shell" data-theme={effectiveTheme}
     data-immersive={immersive || undefined} data-statusbar={(immersive && prefs.statusBar) || undefined}>
     <header className="safe-top">
       <Link aria-label="返回作品" to={'/reading/book/' + book.id + (offline ? '?offline=1' : '')} replace><ArrowLeft /></Link>
       <div><b>{book.title}</b><span>{offline ? '离线 · ' : ''}{chapterTitle}</span></div>
+      <button type="button" className="rd-mode-btn" title="点击切换 双页 / 单页 / 滚动 阅读模式"
+        aria-label={'阅读布局：' + layoutLabel + '，点击切换'} onClick={cycleLayout}>
+        {layoutIcon}<span>{layoutLabel}</span>
+      </button>
       <button type="button" aria-label="书内搜索" onClick={openSearch}><Search size={18} /></button>
       <button type="button" aria-label="沉浸阅读" onClick={() => { setSettings(false); setImmersive(true); }}><Maximize2 size={18} /></button>
       <button type="button" onClick={() => {
@@ -585,7 +617,19 @@ export function FoliateReader(props: Props) {
 
     <div className="rd-foliate-stage">
       <div className="rd-foliate-host" ref={hostRef} />
-      {twoCols && prefs.novelMode !== 'scroll' && <div className="rd-spine-shadow" aria-hidden />}
+      {twoCols && !isScrollMode && <div className="rd-spine-shadow" aria-hidden />}
+      {!isScrollMode && ready && (
+        <>
+          <button type="button" className="rd-side-turn rd-side-left" aria-label="上一页"
+            onClick={() => void viewRef.current?.goLeft()}>
+            <ChevronLeft size={24} />
+          </button>
+          <button type="button" className="rd-side-turn rd-side-right" aria-label="下一页"
+            onClick={() => void viewRef.current?.goRight()}>
+            <ChevronRight size={24} />
+          </button>
+        </>
+      )}
       {!ready && <div className="rd-foliate-loading">正在排版…</div>}
     </div>
 

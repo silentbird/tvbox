@@ -99,19 +99,20 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
   app.get<{ Querystring: { kind: string; filter: string } }>('/api/reading/chart', async (req, reply) => {
     const target = discoveryTarget(req.query.kind, req.query.filter);
     if (!target) return reply.code(400).send({ error: '未知榜单或分类' });
-    const source = sources().find(s => s.id === target.source && s.enabled && s.builtin);
-    if (!source) return reply.code(409).send({ error: '该榜单的内置源已停用或被替换' });
+    const aggregate = target.source === 'aggregate';
+    const source = aggregate ? undefined : sources().find(s => s.id === target.source && s.enabled && s.builtin);
+    if (!aggregate && !source) return reply.code(409).send({ error: '该榜单的内置源已停用或被替换' });
     try {
       const { items, stale, updated } = await discovery(target, source);
       const expires = Date.now() + 900000;
       // Keep the same identity as normal search. Kuaikan search omits author names.
       const refs = items.map(item => [{ id: item.id, title: item.title, cover: webUrl(item.cover),
-        author: target.kind === 'comic' ? '' : item.author, artist: item.author, source: source.id }]);
+        author: target.kind === 'comic' ? '' : item.author, artist: item.author, source: target.source }]);
       const token = cache(searches, { owner: owner(), refs, expires });
-      const pages = items.map(item => ({ url: webUrl(item.cover), referer: target.url }));
-      const covers = cache(images, { owner: owner(), pages, source: source.id, id: '', chapter: '', expires });
+      const pages = items.map(item => ({ url: webUrl(item.cover), referer: target.pageUrl || target.url }));
+      const covers = cache(images, { owner: owner(), pages, source: source?.id || 'aggregate', id: '', chapter: '', expires });
       const chart: ReadingChart = {
-        label: target.label, url: target.url, stale, updated,
+        label: target.label, url: target.pageUrl || target.url, stale, updated,
         items: items.map((item, i) => ({ key: token + '.' + i, title: item.title, genre: item.genre,
           author: item.author, cover: pages[i].url ? '/api/reading/images/' + covers + '/' + i : '' })),
       };
@@ -193,15 +194,34 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     return { ok: true };
   });
 
-  app.get<{ Querystring: { q: string; stream?: string } }>('/api/reading/search', async (req, reply) => {
+  app.get<{ Querystring: { q: string; stream?: string; kind?: string } }>('/api/reading/search', async (req, reply) => {
     const input = clean(req.query.q, 80).replace(/^《([^》]+)》(?=\s|$)/, '$1').trim();
     const pair = /^(\p{Script=Han}{2,})\s+(\p{Script=Han}{2,})$/u.exec(input);
     const keyword = pair?.[1] || input;
     if (!keyword) return reply.code(400).send({ error: '请填写关键词' });
-    const list = sources().filter(s => s.enabled).sort(priority);
-    // Let both formats participate in the first four requests.
-    const comic = list.findIndex(s => s.type === 'venera' && !health.degraded(s.id));
-    if (comic >= 4) list.splice(3, 0, ...list.splice(comic, 1));
+    const kind = req.query.kind === 'comic' || req.query.kind === 'novel' ? req.query.kind : 'all';
+    const enabled = sources().filter(s => s.enabled && (kind === 'all' || (kind === 'comic' ? s.type === 'venera' : s.type === 'legado')));
+    let list: Source[];
+    if (kind === 'all') {
+      // Interleave healthy novels and comics so both formats stream in immediately instead of novels starving comics.
+      const interleave = (pool: Source[]) => {
+        const novels = pool.filter(s => s.type === 'legado');
+        const comics = pool.filter(s => s.type === 'venera');
+        const out: Source[] = [];
+        const max = Math.max(novels.length, comics.length);
+        for (let i = 0; i < max; i++) {
+          if (i < novels.length) out.push(novels[i]);
+          if (i < comics.length) out.push(comics[i]);
+        }
+        return out;
+      };
+      list = [
+        ...interleave(enabled.filter(s => !health.degraded(s.id))),
+        ...interleave(enabled.filter(s => health.degraded(s.id))),
+      ];
+    } else {
+      list = enabled.sort(priority);
+    }
     async function search(s: Source) {
       try {
         const hits = await execute(s, 'search', { keyword: s.type === 'legado' ? keyword : input });
@@ -292,11 +312,46 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
   app.post<ById>('/api/reading/open/:id', async (req, reply) => {
     const [token, n] = req.params.id.split('.');
     const batch = searches.get(token);
-    const refs = batch?.refs[Number(n)];
+    let refs = batch?.refs[Number(n)];
     if (!refs || batch?.owner !== owner() || batch.expires < Date.now()) {
       return reply.code(410).send({ error: '搜索结果已过期，请重新搜索' });
     }
     const all = sources();
+    // Aggregate-only charts (e.g. Fanqie rankings) resolve against enabled novel sources on open.
+    if (refs[0]?.source === 'aggregate') {
+      const targetTitle = refs[0].title;
+      const targetAuthor = refs[0].author || '';
+      const targetCover = refs[0].cover;
+      const normTitle = normalize(targetTitle);
+      const normAuthor = normalize(targetAuthor);
+      const novelSources = all
+        .filter(s => s.enabled && s.type === 'legado' && !['古诗集', '国学梦', '纵横榜单 · 公开章节'].includes(s.name))
+        .sort(priority)
+        .slice(0, 8);
+      const settled = await Promise.all(novelSources.map(async s => {
+        try {
+          const hits = await execute(s, 'search', { keyword: targetTitle });
+          const exact = hits.find(h =>
+            normalize(h.title) === normTitle && (!normAuthor || !h.author || normalize(h.author) === normAuthor),
+          ) || hits.find(h => normalize(h.title) === normTitle);
+          if (!exact?.id) return null;
+          return {
+            id: clean(exact.id, 4096),
+            title: targetTitle,
+            author: clean(exact.author) || targetAuthor,
+            source: s.id,
+            cover: targetCover || webUrl(exact.cover),
+          } as Candidate;
+        } catch {
+          return null;
+        }
+      }));
+      const matched = settled.filter((item): item is Candidate => !!item);
+      if (!matched.length) {
+        return { search: targetTitle, kind: 'novel' as const };
+      }
+      refs = matched;
+    }
     const list = all.filter(s => s.enabled && refs.some(r => r.source === s.id)).sort(priority);
     if (!list.length) return reply.code(400).send({ error: '对应源已停用，请重新搜索' });
     const author = refs.find(h => h.author)?.author || '';

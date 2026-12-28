@@ -160,6 +160,60 @@
       "path": "sources/mirror/venera_comic_source/mikagogo.js",
       "sha256": "cb3c96f259cf31e7688aa309866e3e7a43489211c84684d3151d444afb6c51ed",
       "enabled": false
+    },
+    {
+      "key": "mkzhan",
+      "name": "漫客栈",
+      "version": "1.2.0",
+      "path": "mkzhan.js",
+      "url": "https://cdn.jsdelivr.net/gh/xswlsbhhh/venera-comic-sources@9fd7925ad670a54c0403ecc7d999ed5c0ee5de9b/mkzhan.js",
+      "sha256": "6fd4117905960804745c38d3e9da4239abce945b2909bda14eacdbf11398d875",
+      "enabled": true
+    },
+    {
+      "key": "mhkami",
+      "name": "漫神",
+      "version": "1.0.2",
+      "path": "mhkami.js",
+      "url": "https://cdn.jsdelivr.net/gh/yujunluo/venera-sources@e29bf41e86b34cf28fc343e232ab66b10d0d0255/mhkami.js",
+      "sha256": "f28c2394f63839fdab1d5037e6fab07bb04c9bdb1f6e673799d4c3e53125bae9",
+      "enabled": true
+    },
+    {
+      "key": "dogemanga",
+      "name": "漫畫狗",
+      "version": "1.0.2",
+      "path": "dogemanga.js",
+      "url": "https://cdn.jsdelivr.net/gh/yujunluo/venera-sources@e29bf41e86b34cf28fc343e232ab66b10d0d0255/dogemanga.js",
+      "sha256": "02b3d834a8109ef3548efb03e7437824becbd82c06b40863f7d97a2e1f28e9bb",
+      "enabled": true
+    },
+    {
+      "key": "laimanhua_split",
+      "name": "来漫画（分流）",
+      "version": "1.2.2",
+      "path": "laimanhua_split_hosts_v1.2.1_configurable.js",
+      "url": "https://cdn.jsdelivr.net/gh/Olivia-183/comic-sources@2a024e4e9e495130bbc4bc974cff0741210c0a69/laimanhua_split_hosts_v1.2.1_configurable.js",
+      "sha256": "fc7d4c461c237b180b8ed7bbfe18a7325a268a352df8e1b19c115ca6fadbb0a3",
+      "enabled": false
+    },
+    {
+      "key": "acgn",
+      "name": "動漫戲說",
+      "version": "1.0.1",
+      "path": "acgn.js",
+      "url": "https://cdn.jsdelivr.net/gh/yujunluo/venera-sources@e29bf41e86b34cf28fc343e232ab66b10d0d0255/acgn.js",
+      "sha256": "db919123ba6f56abf167d15b5d267ccf6947a890328fb6549a03fdc5eeba9e73",
+      "enabled": false
+    },
+    {
+      "key": "baihehui",
+      "name": "百合会",
+      "version": "1.0.2",
+      "path": "baihehui.js",
+      "url": "https://cdn.jsdelivr.net/gh/Olivia-183/comic-sources@2a024e4e9e495130bbc4bc974cff0741210c0a69/baihehui.js",
+      "sha256": "f7c4bc03fb06906818a51436672adad0b1d354544c10a0a8ae96101c5b203323",
+      "enabled": false
     }
   ]
 }

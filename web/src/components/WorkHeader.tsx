@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, Loader2 } from 'lucide-react';
 import { CinemaArt } from './CinemaArt';
-import { TrailerPreview } from './TrailerPreview';
 
 interface WorkHeaderProps {
   title: string;
@@ -9,7 +8,6 @@ interface WorkHeaderProps {
   backdrop?: string;
   poster?: string;
   logo?: string;
-  trailerKey?: string | null;
   overview?: string;
   onBack: () => void;
   tool?: ReactNode;
@@ -19,7 +17,7 @@ interface WorkHeaderProps {
 }
 
 export function WorkHeader({
-  title, originalTitle, backdrop, poster, logo, trailerKey, overview, onBack, tool, facts, ratings, children,
+  title, originalTitle, backdrop, poster, logo, overview, onBack, tool, facts, ratings, children,
 }: WorkHeaderProps) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -38,7 +36,6 @@ export function WorkHeader({
   return (
     <>
       <CinemaArt src={backdrop} fallback={poster} />
-      {trailerKey && <TrailerPreview key={trailerKey} videoId={trailerKey} title={title} />}
       <div className="pv-work-nav">
         <button type="button" aria-label="返回" onClick={onBack}><ChevronLeft /></button>
         {collapsed && <span className="truncate">{title}</span>}

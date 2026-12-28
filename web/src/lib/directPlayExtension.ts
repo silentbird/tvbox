@@ -11,13 +11,16 @@ const REQ_CHANNEL = 'cinebox-direct-ext-req';
 const RES_CHANNEL = 'cinebox-direct-ext-res';
 
 export const DIRECT_PLAY_EXT_DOWNLOAD_URL = '/api/extension/direct-play.zip';
-export const LATEST_DIRECT_PLAY_EXT_VERSION = '1.0.2';
+export const LATEST_DIRECT_PLAY_EXT_VERSION = '1.0.3';
 
 interface ExtMessageResponse {
   ok: boolean;
   version?: string;
   ruleId?: number;
   domains?: string[];
+  status?: number;
+  url?: string;
+  text?: string;
   error?: string;
 }
 
@@ -162,6 +165,32 @@ export async function clearDirectPlayRule(slot?: number): Promise<void> {
     slot === undefined ? { action: 'CLEAR_RULE' } : { action: 'CLEAR_RULE', slot },
     400,
   );
+}
+
+/** 通过已安装的 CineBox 直连扩展（>=1.0.3）使用本地浏览器网络拉取公开页面 HTML（兜底服务端 403） */
+export async function fetchHtmlViaExtension(
+  url: string,
+  referer?: string,
+  timeoutMs = 12_000,
+): Promise<{ ok: boolean; status?: number; text?: string; url?: string; error?: string }> {
+  const ver = getInstalledExtensionVersionSync();
+  if (!ver) {
+    return { ok: false, error: '未检测到 CineBox 直连扩展' };
+  }
+  if (compareSemver(ver, '1.0.3') < 0) {
+    return { ok: false, error: `当前直连扩展版本 v${ver} 过旧，请更新至 v1.0.3` };
+  }
+  const res = await sendToExtension({ action: 'FETCH_HTML', url, referer }, timeoutMs);
+  if (!res) {
+    return { ok: false, error: '直连扩展请求超时或未响应' };
+  }
+  return {
+    ok: Boolean(res.ok),
+    status: res.status,
+    text: res.text,
+    url: res.url,
+    error: res.error,
+  };
 }
 
 export function isPublicHttpUrlForBrowser(rawUrl: string): boolean {

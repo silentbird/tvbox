@@ -179,6 +179,57 @@ async function clearTabRule(tabId, slot) {
   });
 }
 
+function isSafePublicUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !h ||
+      h === 'localhost' ||
+      h === '::1' ||
+      h.endsWith('.local') ||
+      h.endsWith('.localhost') ||
+      /^127\./.test(h) ||
+      /^10\./.test(h) ||
+      /^192\.168\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchPublicHtml(rawUrl, referer) {
+  if (!isSafePublicUrl(rawUrl)) {
+    throw new Error('仅支持抓取公网 HTTP(S) 页面');
+  }
+  const headers = {
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+  };
+  if (typeof referer === 'string' && isSafePublicUrl(referer)) {
+    headers.Referer = referer;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await fetch(rawUrl, {
+      method: 'GET',
+      credentials: 'omit',
+      headers,
+      signal: controller.signal,
+    });
+    const text = (await res.text()).slice(0, 2 * 1024 * 1024);
+    return { status: res.status, url: res.url || rawUrl, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const tabId = sender?.tab?.id;
   if (typeof tabId !== 'number') {
@@ -196,6 +247,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.action === 'CLEAR_RULE') {
     clearTabRule(tabId, message.slot)
       .then(() => sendResponse({ ok: true }))
+      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true;
+  }
+
+  if (message?.action === 'FETCH_HTML') {
+    fetchPublicHtml(message.url, message.referer)
+      .then(res => sendResponse({ ok: true, ...res }))
       .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     return true;
   }

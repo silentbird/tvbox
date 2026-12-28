@@ -103,22 +103,35 @@ export function useOpenReadingBook() {
   const client = useQueryClient();
   const navigate = useNavigate();
   return useMutation({
-    mutationFn: async (key: string) => (await readingRequest('open/' + key, { method: 'POST' })).json() as Promise<{ id: string }>,
-    onSuccess: async ({ id }) => {
-      client.removeQueries({ queryKey: ['reading-content', id] });
-      await client.invalidateQueries({ queryKey: ['reading-library'] });
-      navigate('/reading/book/' + id);
+    mutationFn: async (key: string) => (await readingRequest('open/' + key, { method: 'POST' })).json() as Promise<{ id?: string; search?: string; kind?: 'novel' | 'comic' }>,
+    onSuccess: async ({ id, search, kind }) => {
+      if (id) {
+        client.removeQueries({ queryKey: ['reading-content', id] });
+        await client.invalidateQueries({ queryKey: ['reading-library'] });
+        navigate('/reading/book/' + id);
+      } else if (search) {
+        navigate(`/reading?tab=${kind || 'novel'}&q=${encodeURIComponent(search)}`);
+      }
     },
   });
 }
 
-export function OnlineResults({ query }: { query: string }) {
+export function OnlineResults({
+  query,
+  kind = 'all',
+  onChangeKind,
+}: {
+  query: string;
+  kind?: 'all' | 'comic' | 'novel';
+  onChangeKind?: (next: 'all' | 'comic' | 'novel') => void;
+}) {
   const open = useOpenReadingBook();
   const [partial, setPartial] = useState<ReadingSearch>();
   const search = useQuery<ReadingSearch>({
-    queryKey: ['reading-search', query], retry: false, staleTime: 90000,
+    queryKey: ['reading-search', query, kind], retry: false, staleTime: 90000,
     queryFn: async ({ signal }) => {
-      const response = await readingRequest('search?stream=1&q=' + encodeURIComponent(query), { signal });
+      const qs = 'search?stream=1&q=' + encodeURIComponent(query) + (kind === 'all' ? '' : '&kind=' + kind);
+      const response = await readingRequest(qs, { signal });
       if (!response.headers.get('content-type')?.includes('text/event-stream')) return response.json();
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
@@ -141,11 +154,33 @@ export function OnlineResults({ query }: { query: string }) {
     },
   });
   const data = search.isFetching || search.error ? partial || search.data : search.data;
+  const comicCount = data?.results.filter(r => r.kind === 'comic').length ?? 0;
+  const novelCount = data?.results.filter(r => r.kind === 'novel').length ?? 0;
 
   return <section className="rd-online">
     <h2>在线搜索 <Link to="/reading?tab=sources">管理源 <ChevronRight size={15} /></Link></h2>
+    {onChangeKind && (
+      <div className="rd-search-tabs" role="tablist" aria-label="按类型筛选在线搜索">
+        {([
+          ['all', '全部', kind === 'all' ? data?.results.length : undefined],
+          ['comic', '只搜漫画', kind === 'comic' ? data?.results.length : (kind === 'all' && data ? comicCount : undefined)],
+          ['novel', '只搜小说', kind === 'novel' ? data?.results.length : (kind === 'all' && data ? novelCount : undefined)],
+        ] as const).map(([value, label, count]) => (
+          <button
+            key={value}
+            type="button"
+            role="tab"
+            aria-selected={kind === value}
+            onClick={() => onChangeKind(value)}
+          >
+            {label}
+            {typeof count === 'number' && <small>{count}</small>}
+          </button>
+        ))}
+      </div>
+    )}
     <div className="rd-status">
-      {search.isFetching && <span role="status"><Loader2 size={14} className="animate-spin" /> 正在搜索{data ? ' ' + data.status.length + '/' + data.total : '…'}</span>}
+      {search.isFetching && <span role="status"><Loader2 size={14} className="animate-spin" /> 正在搜索{kind === 'comic' ? '漫画源' : kind === 'novel' ? '小说源' : ''}{data ? ' ' + data.status.length + '/' + data.total : '…'}</span>}
       {data && <details className="rd-search-progress">
         <summary>{data.results.length} 部作品 · {data.status.filter(s => s.count).length} 个源命中</summary>
         <div>{data.status.map((s, i) => <span key={i} data-failed={s.failed}>{s.name} · {s.failed ? '未响应' : s.count}</span>)}</div>
@@ -157,7 +192,10 @@ export function OnlineResults({ query }: { query: string }) {
     <div className="rd-hits">
       {data?.results.map(hit => <button key={hit.key} className="rd-source" disabled={open.isPending}
         onClick={() => open.mutate(hit.key)}>
-        <div><b>{hit.title}</b><span>{[hit.kind === 'comic' ? '漫画' : '小说', hit.author, ...hit.sources].filter(Boolean).join(' · ')}</span></div>
+        <div>
+          <b><em className="rd-kind-pill" data-kind={hit.kind}>{hit.kind === 'comic' ? '漫画' : '小说'}</em>{hit.title}</b>
+          <span>{[hit.author, ...hit.sources].filter(Boolean).join(' · ')}</span>
+        </div>
         {hit.sources.length > 1 && <small>{hit.sources.length} 个源</small>}
         {open.isPending && open.variables === hit.key ? <Loader2 className="animate-spin" size={16} /> : <ChevronRight size={16} />}
       </button>)}

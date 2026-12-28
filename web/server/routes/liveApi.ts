@@ -9,6 +9,15 @@ import { fetchProxiedEmojiImage, normalizeAllowedEmojiUrl } from '../services/li
 import { iptvService } from '../services/live/iptv.js';
 import type { IptvSourceConfig } from '../services/live/iptvTypes.js';
 import {
+  getSportsConfig,
+  getSportsMatchById,
+  getSportsSchedule,
+  ingestClientZhibo90Html,
+  resolveSportsExternalLink,
+  updateSportsConfig,
+} from '../services/sports/index.js';
+import type { SportCategory } from '../services/sports/types.js';
+import {
   checkFavoritesStatus,
   getLiveRecommend,
   getLiveRoomStatus,
@@ -649,5 +658,116 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
       return { ...data, channel: { ...data.channel, lines: data.channel.lines.filter(line => shareableHeaders(line.headers)) } };
     }
     return data;
+  });
+
+  // ==================== Sports Schedule & Live Match Routes ====================
+  const VALID_SPORTS = new Set<SportCategory>([
+    'all',
+    'tennis',
+    'football',
+    'basketball',
+    'table_tennis',
+    'badminton',
+    'f1',
+    'snooker',
+    'other',
+  ]);
+  const toSportCategory = (v?: string): SportCategory => {
+    const k = String(v || 'all').toLowerCase() as SportCategory;
+    return VALID_SPORTS.has(k) ? k : 'all';
+  };
+
+  app.get('/api/sports/config', async () => {
+    const cfg = getSportsConfig();
+    if (memberId()) {
+      return {
+        ...cfg,
+        relayUrl: cfg.relayUrl ? 'configured' : '',
+        relayToken: '',
+      };
+    }
+    return cfg;
+  });
+
+  app.put('/api/sports/config', async (req, reply) => {
+    if (memberId()) {
+      reply.code(403).send({ error: '仅管理员可修改体育数据源配置' });
+      return;
+    }
+    const body = (req.body ?? {}) as Partial<{
+      zhibo90BaseUrl: string;
+      relayUrl: string;
+      relayToken: string;
+      enableZhibo90: boolean;
+      enable365Scores: boolean;
+    }>;
+    return updateSportsConfig(body);
+  });
+
+  app.get<{ Querystring: { sport?: string; refresh?: string } }>(
+    '/api/sports/schedule',
+    async req => {
+      const sport = toSportCategory(req.query.sport);
+      const refresh = req.query.refresh === '1';
+      return getSportsSchedule(sport, refresh);
+    },
+  );
+
+  app.post('/api/sports/ingest-html', async (req, reply) => {
+    const body = (req.body ?? {}) as { sport?: string; html?: string; via?: string };
+    const html = typeof body.html === 'string' ? body.html : '';
+    if (!html || html.length > 2 * 1024 * 1024) {
+      reply.code(400).send({ error: '无效的 HTML 载荷' });
+      return;
+    }
+    const sport = toSportCategory(body.sport);
+    const via = body.via === 'relay' ? 'relay' : 'extension';
+    return ingestClientZhibo90Html(sport, html, via);
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { sport?: string; refresh?: string } }>(
+    '/api/sports/match/:id',
+    async (req, reply) => {
+      const id = decodeURIComponent(req.params.id);
+      const sport = toSportCategory(req.query.sport);
+      const refresh = req.query.refresh === '1';
+      const match = await getSportsMatchById(id, sport, refresh);
+      if (!match) {
+        reply.code(404).send({ error: '未找到该场次，可能已过期或赛程尚未同步' });
+        return;
+      }
+      return { match };
+    },
+  );
+
+  app.get<{ Querystring: { provider?: string; id?: string } }>(
+    '/api/sports/resolve-link',
+    async (req, reply) => {
+      const rawId = String(req.query.id || '').trim();
+      if (!rawId) {
+        reply.code(400).send({ error: '缺少信号 id 参数' });
+        return;
+      }
+      return resolveSportsExternalLink(rawId);
+    },
+  );
+
+  app.get<{ Querystring: { provider?: string; id?: string } }>(
+    '/api/sports/go',
+    async (req, reply) => {
+      const rawId = String(req.query.id || '').trim();
+      if (!rawId) {
+        reply.code(400).send({ error: '缺少信号 id 参数' });
+        return;
+      }
+      const res = await resolveSportsExternalLink(rawId);
+      reply.redirect(res.url || res.fallbackUrl);
+    },
+  );
+
+  app.get<{ Querystring: { q?: string } }>('/api/sports/rooms', async req => {
+    const q = String(req.query.q || '').trim();
+    if (!q) return { items: [], errors: {} };
+    return searchLiveRooms(q, 'all', 1);
   });
 }
