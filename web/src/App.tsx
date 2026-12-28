@@ -27,14 +27,18 @@ const MusicPlayerBar = lazyWithRetry(() =>
 const MusicNowPlayingOverlay = lazyWithRetry(() =>
   import('./components/music/MusicNowPlayingOverlay').then(m => ({ default: m.MusicNowPlayingOverlay })),
 );
+const MusicSoundPanel = lazyWithRetry(() =>
+  import('./components/music/MusicSoundPanel').then(m => ({ default: m.MusicSoundPanel })),
+);
 
 function MusicControls() {
-  const { currentTrack } = useMusicPlayer();
-  if (!currentTrack) return null;
+  const { currentTrack, soundPanelOpen } = useMusicPlayer();
+  if (!currentTrack && !soundPanelOpen) return null;
   return (
     <Suspense fallback={null}>
-      <MusicPlayerBar />
-      <MusicNowPlayingOverlay />
+      {currentTrack && <MusicPlayerBar />}
+      {currentTrack && <MusicNowPlayingOverlay />}
+      {soundPanelOpen && <MusicSoundPanel />}
     </Suspense>
   );
 }

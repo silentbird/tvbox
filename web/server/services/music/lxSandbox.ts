@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import zlib from 'node:zlib';
+import { parseAudioProbeSpec } from './audioSpec.js';
 import { normKey, searchKuwoTracks } from './metadata.js';
 import { musicStore } from './store.js';
 import type {
   MusicAlternativeResult,
+  MusicAudioSpec,
   MusicPlatform,
   MusicQuality,
   MusicResolvedAudio,
@@ -206,15 +208,22 @@ function inferActualQuality(
   format: string,
   sizeBytes: number | null,
   durationSec: number,
+  spec?: MusicAudioSpec,
 ): string {
-  if (format === 'FLAC') return 'FLAC';
-  if (sizeBytes !== null && durationSec >= 30) {
-    const kbps = (sizeBytes * 8) / durationSec / 1000;
+  if (format === 'FLAC' || format === 'WAV') {
+    if (spec?.isHiRes) return 'Hi-Res';
+    return format;
+  }
+  const kbps =
+    spec?.bitrateKbps ??
+    (sizeBytes !== null && durationSec >= 30 ? (sizeBytes * 8) / durationSec / 1000 : null);
+  if (kbps !== null) {
     if (kbps >= 240) return '320K';
     if (kbps >= 160) return '192K';
     return '128K';
   }
-  if (requestedQ.toLowerCase() === 'flac') {
+  const qLower = requestedQ.toLowerCase();
+  if (qLower === 'hires' || qLower === 'flac24bit' || qLower === 'master' || qLower === 'flac') {
     return format !== 'AUDIO' && format !== 'unknown' ? format : '320K';
   }
   return requestedQ.toUpperCase();
@@ -242,14 +251,17 @@ function isMismatchedAudioUrl(rawUrl: string, track: MusicTrack): boolean {
 }
 
 function qualityRank(audio: MusicResolvedAudio): number {
-  if (audio.format === 'FLAC' || audio.actualQuality === 'FLAC') return 3;
+  const srTie = audio.spec?.sampleRate ? Math.min(0.4, audio.spec.sampleRate / 1_000_000) : 0;
+  if (audio.spec?.isHiRes || audio.actualQuality === 'Hi-Res') return 4 + srTie;
+  if (audio.format === 'FLAC' || audio.format === 'WAV' || audio.actualQuality === 'FLAC') return 3 + srTie;
   if (audio.actualQuality === '320K') return 2;
   if (audio.actualQuality === '192K' || audio.actualQuality === 'AAC 192k') return 1.5;
   return 1;
 }
 
 function meetsPreferredQuality(audio: MusicResolvedAudio, preferred: MusicQuality): boolean {
-  if (preferred === 'flac') return audio.format === 'FLAC' || audio.actualQuality === 'FLAC';
+  if (preferred === 'hires') return qualityRank(audio) >= 4;
+  if (preferred === 'flac') return qualityRank(audio) >= 3;
   if (preferred === '320k') return qualityRank(audio) >= 2;
   return true;
 }
@@ -630,9 +642,11 @@ export interface AudioProbeResult {
   status?: number;
   latencyMs: number;
   reason?: string;
+  spec?: MusicAudioSpec;
+  corsOk?: boolean;
 }
 
-/** 真实音频头 + 体积下限体检（自动剔除 0.18MB 酷我提示音 / 0.92MB QQ 30 秒试听切片） */
+/** 真实音频头 + 规格（采样率/位深/码率）+ 体积下限体检（自动剔除 0.18MB 酷我提示音 / 0.92MB QQ 30 秒试听切片） */
 export async function probeAudioStream(
   url: string,
   durationSec = 0,
@@ -659,6 +673,8 @@ export async function probeAudioStream(
       return { ok: false, format: 'unknown', sizeBytes: null, status: res.status, latencyMs, reason: `HTTP ${res.status}` };
     }
     const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const acao = (res.headers.get('access-control-allow-origin') || '').trim();
+    const corsOk = acao === '*';
     const cr = res.headers.get('content-range') || '';
     const cl = res.headers.get('content-length') || '';
     let sizeBytes: number | null = null;
@@ -667,19 +683,14 @@ export async function probeAudioStream(
     else if (cl && res.status === 200) sizeBytes = Number(cl);
 
     const chunk = Buffer.from(await res.arrayBuffer());
-    const ascii4 = chunk.slice(0, 4).toString('ascii');
-    const ascii4_8 = chunk.slice(4, 8).toString('ascii');
-    let format = 'unknown';
-    if (ascii4 === 'fLaC') format = 'FLAC';
-    else if (ascii4.startsWith('ID3') || (chunk.length >= 2 && chunk[0] === 0xff && (chunk[1] & 0xe0) === 0xe0)) format = 'MP3';
-    else if (ascii4_8 === 'ftyp') format = 'M4A';
-    else if (ascii4 === 'OggS') format = 'OGG';
-    else if (ascii4 === 'RIFF') format = 'WAV';
-    else if (/flac/i.test(ct)) format = 'FLAC';
-    else if (/mpeg|mp3/i.test(ct)) format = 'MP3';
-    else if (/mp4|aac|m4a/i.test(ct)) format = 'M4A';
+    const { format, spec } = parseAudioProbeSpec({
+      chunk,
+      contentType: ct,
+      sizeBytes,
+      durationSec,
+    });
 
-    const isAudioCt = /audio|octet-stream|mpeg|flac|mp4|aac|ogg/i.test(ct);
+    const isAudioCt = /audio|octet-stream|mpeg|flac|mp4|aac|ogg|wav/i.test(ct);
     if (format === 'unknown' && !isAudioCt) {
       return { ok: false, format: 'html', sizeBytes, status: res.status, latencyMs, reason: '非音频内容' };
     }
@@ -711,7 +722,15 @@ export async function probeAudioStream(
       }
     }
 
-    return { ok: true, format: format === 'unknown' ? 'AUDIO' : format, sizeBytes, status: res.status, latencyMs };
+    return {
+      ok: true,
+      format: format === 'unknown' ? 'AUDIO' : format,
+      sizeBytes,
+      status: res.status,
+      latencyMs,
+      spec: Object.keys(spec).length > 0 ? spec : undefined,
+      corsOk,
+    };
   } catch (err) {
     return {
       ok: false,
@@ -723,15 +742,31 @@ export async function probeAudioStream(
   }
 }
 
+const LX_HIRES_QUALITIES = ['flac24bit', 'hires', 'master', 'atmos'] as const;
+
 function buildQualityOrder(preferred: MusicQuality, supported: string[]): string[] {
-  const prefList: MusicQuality[] =
-    preferred === 'flac'
-      ? ['flac', '320k', '128k']
-      : preferred === '320k'
-        ? ['320k', 'flac', '128k']
-        : ['128k', '320k', 'flac'];
+  const prefList: string[] =
+    preferred === 'hires'
+      ? [...LX_HIRES_QUALITIES, 'flac', '320k', '128k']
+      : preferred === 'flac'
+        ? ['flac', 'flac24bit', 'hires', '320k', '128k']
+        : preferred === '320k'
+          ? ['320k', 'flac', '128k']
+          : ['128k', '320k', 'flac'];
   const filtered = prefList.filter(q => supported.includes(q));
   return filtered.length > 0 ? filtered : supported.slice(0, 2);
+}
+
+/** 针对目标档位（尤其是 hires）为单个洛雪脚本挑选 1~2 个最匹配的实际脚本 quality key */
+function pickLxTargetKeys(target: MusicQuality, supported: string[]): string[] {
+  if (target === 'hires') {
+    const out: string[] = [];
+    const hiKey = LX_HIRES_QUALITIES.find(k => supported.includes(k));
+    if (hiKey) out.push(hiKey);
+    if (supported.includes('flac')) out.push('flac');
+    return out;
+  }
+  return supported.includes(target) ? [target] : [];
 }
 
 function buildLxMusicInfo(track: MusicTrack): Record<string, unknown> {
@@ -837,11 +872,13 @@ async function resolveLxAtQuality(
       sourceId: source.id,
       sourceName: source.name,
       requestedQuality: preferredQuality,
-      actualQuality: inferActualQuality(q, probe.format, probe.sizeBytes, checkDuration),
+      actualQuality: inferActualQuality(q, probe.format, probe.sizeBytes, checkDuration, probe.spec),
       format: probe.format,
       sizeBytes: probe.sizeBytes,
       latencyMs: Date.now() - t0,
       needsProxy,
+      corsOk: probe.corsOk,
+      spec: probe.spec,
       resolvedPlatform: track.platform,
     };
   } catch (err) {
@@ -851,11 +888,40 @@ async function resolveLxAtQuality(
   }
 }
 
+/** 面向逻辑音质档位解析单个洛雪源：请求 hires 时自动优先尝试 flac24bit/hires/master，未命中再平滑退回 flac */
+async function resolveLxForTargetQuality(
+  source: MusicSourceConfig,
+  track: MusicTrack,
+  targetQuality: MusicQuality,
+  preferredQuality: MusicQuality,
+  timeoutMs = 4500,
+  probeTimeoutMs = 3500,
+  expectedDurationSec?: number,
+): Promise<MusicResolvedAudio | null> {
+  const inst = await loadLxInstance(source);
+  const supported = inst.platforms[track.platform];
+  if (!supported || supported.length === 0) return null;
+  const keys = pickLxTargetKeys(targetQuality, supported);
+  for (const key of keys) {
+    const hit = await resolveLxAtQuality(
+      source,
+      track,
+      key,
+      preferredQuality,
+      timeoutMs,
+      probeTimeoutMs,
+      expectedDurationSec,
+    );
+    if (hit) return hit;
+  }
+  return null;
+}
+
 async function resolveViaLxSource(
   source: MusicSourceConfig,
   track: MusicTrack,
   preferredQuality: MusicQuality,
-  maxQualities = 2,
+  maxQualities = 3,
   timeoutMs = 4500,
 ): Promise<MusicResolvedAudio | null> {
   const inst = await loadLxInstance(source);
@@ -886,7 +952,12 @@ async function resolveViaHttpSource(
 
   try {
     if (source.kind === 'gd') {
-      const br = preferredQuality === 'flac' ? '999' : preferredQuality === '320k' ? '320' : '128';
+      const br =
+        preferredQuality === 'hires' || preferredQuality === 'flac'
+          ? '999'
+          : preferredQuality === '320k'
+            ? '320'
+            : '128';
       const url = `${base}${base.includes('?') ? '&' : '?'}types=url&source=${serverName}&id=${encodeURIComponent(track.songmid)}&br=${br}`;
       const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
       const json = (await res.json()) as { url?: string };
@@ -918,11 +989,19 @@ async function resolveViaHttpSource(
     sourceId: source.id,
     sourceName: source.name,
     requestedQuality: preferredQuality,
-    actualQuality: inferActualQuality(preferredQuality, probe.format, probe.sizeBytes, track.durationSec),
+    actualQuality: inferActualQuality(
+      preferredQuality,
+      probe.format,
+      probe.sizeBytes,
+      track.durationSec,
+      probe.spec,
+    ),
     format: probe.format,
     sizeBytes: probe.sizeBytes,
     latencyMs: Date.now() - t0,
     needsProxy,
+    corsOk: probe.corsOk,
+    spec: probe.spec,
     resolvedPlatform: track.platform,
   };
 }
@@ -1101,16 +1180,41 @@ async function resolveViaBilibiliDash(
     );
     const playData = (playJson.data || {}) as Record<string, unknown>;
     const dash = (playData.dash || {}) as Record<string, unknown>;
+    const flacBlock = dash.flac as { audio?: Record<string, unknown> | null } | undefined;
+    const flacAudio =
+      flacBlock?.audio && typeof flacBlock.audio === 'object' ? flacBlock.audio : null;
     const audios = Array.isArray(dash.audio) ? (dash.audio as Array<Record<string, unknown>>) : [];
-    const order = [30280, 30232, 30216];
-    const sorted = audios
-      .filter(a => order.includes(Number(a.id)))
-      .sort((a, b) => order.indexOf(Number(a.id)) - order.indexOf(Number(b.id)));
-    const picked = sorted[0] || audios[0];
+
+    // 优先尝试 B 站 Hi-Res FLAC（30251），再回落至 AAC 192k/128k
+    const preferFlac = preferredQuality === 'hires' || preferredQuality === 'flac';
+    let picked: Record<string, unknown> | undefined;
+    let isFlacPick = false;
+    if (preferFlac && flacAudio) {
+      const flacUrl = String(flacAudio.baseUrl || flacAudio.base_url || '');
+      if (flacUrl) {
+        picked = flacAudio;
+        isFlacPick = true;
+      }
+    }
+    if (!picked) {
+      const order = preferFlac ? [30251, 30280, 30232, 30216] : [30280, 30232, 30216];
+      const sorted = audios
+        .filter(a => order.includes(Number(a.id)))
+        .sort((a, b) => order.indexOf(Number(a.id)) - order.indexOf(Number(b.id)));
+      picked = sorted[0] || audios[0];
+      isFlacPick = Number(picked?.id) === 30251;
+    }
+
     const audioUrl = String(picked?.baseUrl || picked?.base_url || '');
     if (!audioUrl) return null;
 
-    const qualityLabel = Number(picked?.id) === 30280 ? 'AAC 192k' : 'AAC 128k';
+    const bandwidth = Number(picked?.bandwidth) || 0;
+    const estKbps = bandwidth > 0 ? Math.round(bandwidth / 1000) : undefined;
+    const qualityLabel = isFlacPick
+      ? 'Hi-Res'
+      : Number(picked?.id) === 30280
+        ? 'AAC 192k'
+        : 'AAC 128k';
     const { playUrl } = buildPlayableUrl(audioUrl, true, BILI_REFERER);
     return {
       url: audioUrl,
@@ -1119,10 +1223,14 @@ async function resolveViaBilibiliDash(
       sourceName: source.name,
       requestedQuality: preferredQuality,
       actualQuality: qualityLabel,
-      format: 'M4A',
+      format: isFlacPick ? 'FLAC' : 'M4A',
       sizeBytes: null,
       latencyMs: Date.now() - t0,
       needsProxy: true,
+      spec: {
+        bitrateKbps: estKbps ?? (isFlacPick ? undefined : Number(picked?.id) === 30280 ? 192 : 128),
+        isHiRes: isFlacPick ? true : undefined,
+      },
       resolvedPlatform: 'bili',
     };
   } catch {
@@ -1206,7 +1314,7 @@ export async function resolveTrackAudio(
   const round1OrigPromise = racePreferQuality(
     tier1Sources.map(src =>
       src.kind === 'lx'
-        ? resolveLxAtQuality(src, track, quality, quality, 4500).catch(() => null)
+        ? resolveLxForTargetQuality(src, track, quality, quality, 4500).catch(() => null)
         : resolveViaHttpSource(src, track, quality).catch(() => null),
     ),
     quality,
@@ -1225,7 +1333,7 @@ export async function resolveTrackAudio(
       return racePreferQuality(
         kwCandidates.map(src =>
           src.kind === 'lx'
-            ? resolveLxAtQuality(src, kwTrack, quality, quality, 4000, 3500, track.durationSec).catch(() => null)
+            ? resolveLxForTargetQuality(src, kwTrack, quality, quality, 4000, 3500, track.durationSec).catch(() => null)
             : resolveViaHttpSource(src, kwTrack, quality).catch(() => null),
         ),
         quality,
@@ -1247,14 +1355,14 @@ export async function resolveTrackAudio(
     const batch = tier2Sources.slice(i, i + BACKUP_BATCH_SIZE);
     const origBatchTasks = batch.map(src =>
       src.kind === 'lx'
-        ? resolveLxAtQuality(src, track, quality, quality, 4000).catch(() => null)
+        ? resolveLxForTargetQuality(src, track, quality, quality, 4000).catch(() => null)
         : resolveViaHttpSource(src, track, quality).catch(() => null),
     );
     const kwBatchTasks = kwTrack
       ? batch
           .filter(src => src.kind === 'lx' && !isSourcePlatformCooledDown(src.id, 'kw'))
           .map(src =>
-            resolveLxAtQuality(src, kwTrack, quality, quality, 3800, 3500, track.durationSec).catch(() => null),
+            resolveLxForTargetQuality(src, kwTrack, quality, quality, 3800, 3500, track.durationSec).catch(() => null),
           )
       : [];
     const batchHit =
@@ -1271,8 +1379,9 @@ export async function resolveTrackAudio(
     }
   }
 
-  // 第三轮：降级音质（如 flac → 320k，取前 8 个优质源）+ B 站 DASH 纯音频并发竞速兜底
-  const fallbackQual: MusicQuality = quality === 'flac' ? '320k' : quality === '320k' ? '128k' : '320k';
+  // 第三轮：降级音质（如 hires/flac → 320k，取前 8 个优质源）+ B 站 DASH 纯音频并发竞速兜底
+  const fallbackQual: MusicQuality =
+    quality === 'hires' || quality === 'flac' ? '320k' : quality === '320k' ? '128k' : '320k';
   const round3Tasks: Array<Promise<MusicResolvedAudio | null>> = [];
 
   for (const src of primarySources.slice(0, 8)) {
@@ -1331,9 +1440,11 @@ function toAlternativeResult(
   }
   const crossNote =
     res.resolvedPlatform === 'kw' && trackPlatform !== 'kw'
-      ? res.actualQuality === 'FLAC'
-        ? '跨源无损匹配'
-        : '跨源匹配'
+      ? res.actualQuality === 'Hi-Res'
+        ? '跨源 Hi-Res 匹配'
+        : res.actualQuality === 'FLAC'
+          ? '跨源无损匹配'
+          : '跨源匹配'
       : '';
   return {
     sourceId: src.id,
@@ -1348,6 +1459,8 @@ function toAlternativeResult(
     playUrl: res.playUrl,
     rawUrl: res.url,
     needsProxy: res.needsProxy,
+    corsOk: res.corsOk,
+    spec: res.spec,
   };
 }
 
@@ -1424,7 +1537,7 @@ export async function resolveTrackAlternatives(
           const kwTimeout = isSourcePlatformCooledDown(src.id, 'kw') ? 1600 : 2800;
           const probeTimeout = 2200;
 
-          const tryOrig = resolveLxAtQuality(
+          const tryOrig = resolveLxForTargetQuality(
             src,
             track,
             quality,
@@ -1436,7 +1549,7 @@ export async function resolveTrackAlternatives(
           if (track.platform !== 'kw') {
             const tryKw = kwTrackPromise.then(kw =>
               kw
-                ? resolveLxAtQuality(
+                ? resolveLxForTargetQuality(
                     src,
                     kw,
                     quality,
@@ -1454,7 +1567,12 @@ export async function resolveTrackAlternatives(
           }
 
           // 仅在首轮快速明确无损未命中（非超时卡死）时尝试降级 320k，避免慢源二次翻倍超时
-          if (!res && quality === 'flac' && !opts.signal?.aborted && Date.now() - t0 < 2200) {
+          if (
+            !res &&
+            (quality === 'hires' || quality === 'flac') &&
+            !opts.signal?.aborted &&
+            Date.now() - t0 < 2200
+          ) {
             const kwTrack = await withDeadline(kwTrackPromise, 300, null);
             const fallbackOrig = resolveLxAtQuality(src, track, '320k', quality, 2200, 2000).catch(
               () => null,

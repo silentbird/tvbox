@@ -95,6 +95,9 @@ class MainActivity : AppCompatActivity() {
         PlayerEventBus.setListener { event ->
             dispatchPlayerEventToWebView(event)
         }
+        MusicEventBus.setListener { eventJson ->
+            dispatchMusicEventToWebView(eventJson)
+        }
 
         connectBestEndpoint()
     }
@@ -111,6 +114,7 @@ class MainActivity : AppCompatActivity() {
             appUpdater.destroy()
         }
         PlayerEventBus.setListener(null)
+        MusicEventBus.setListener(null)
         startupJob?.cancel()
         uiScope.cancel()
         binding.webView.apply {
@@ -491,6 +495,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun dispatchMusicEventToWebView(eventJson: JSONObject) {
+        val json = eventJson.toString()
+        val js = "if (window.__cineboxAndroidMusicDispatch) { window.__cineboxAndroidMusicDispatch($json); }"
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                binding.webView.evaluateJavascript(js, null)
+            }
+        }
+    }
+
     private fun buildBridgeBootstrapJs(): String {
         val tvFlag = if (isTvDevice) "true" else "false"
         val appVersion = BuildConfig.VERSION_NAME
@@ -498,13 +512,20 @@ class MainActivity : AppCompatActivity() {
             (function() {
               var native = window.$NATIVE_BRIDGE_NAME;
               if (!native) return;
-              if (window.__CINEBOX_ANDROID__ && window.__CINEBOX_ANDROID__.dlna && window.__CINEBOX_ANDROID__.updater && typeof window.__CINEBOX_ANDROID__.updater.startDownload === 'function') return;
+              if (window.__CINEBOX_ANDROID__ && window.__CINEBOX_ANDROID__.dlna && window.__CINEBOX_ANDROID__.music && window.__CINEBOX_ANDROID__.updater && typeof window.__CINEBOX_ANDROID__.updater.startDownload === 'function') return;
               var pendingDlna = {};
               var dlnaSeq = 1;
               var updaterListeners = new Set();
+              var musicListeners = new Set();
               window.__cineboxAndroidUpdaterDispatch = function(ev) {
                 if (!ev || typeof ev !== 'object') return;
                 updaterListeners.forEach(function(cb) {
+                  try { cb(ev); } catch (_) {}
+                });
+              };
+              window.__cineboxAndroidMusicDispatch = function(ev) {
+                if (!ev || typeof ev !== 'object') return;
+                musicListeners.forEach(function(cb) {
                   try { cb(ev); } catch (_) {}
                 });
               };
@@ -639,6 +660,54 @@ class MainActivity : AppCompatActivity() {
                   getState: function(deviceId) {
                     return callAndroidDlna('getState', { deviceId: String(deviceId || '') });
                   }
+                },
+                music: {
+                  load: function(payload) {
+                    if (typeof native.musicAction !== 'function') return Promise.resolve(false);
+                    var json = typeof payload === 'string' ? payload : JSON.stringify(payload || {});
+                    native.musicAction('load', json);
+                    return Promise.resolve(true);
+                  },
+                  play: function() {
+                    if (typeof native.musicAction === 'function') native.musicAction('play', '{}');
+                    return Promise.resolve(true);
+                  },
+                  pause: function() {
+                    if (typeof native.musicAction === 'function') native.musicAction('pause', '{}');
+                    return Promise.resolve(true);
+                  },
+                  stop: function() {
+                    if (typeof native.musicAction === 'function') native.musicAction('stop', '{}');
+                    return Promise.resolve(true);
+                  },
+                  seek: function(sec) {
+                    if (typeof native.musicAction === 'function') {
+                      native.musicAction('seek', JSON.stringify({ sec: Number(sec) || 0 }));
+                    }
+                    return Promise.resolve(true);
+                  },
+                  setVolume: function(vol01, muted) {
+                    if (typeof native.musicAction === 'function') {
+                      var clamped = Math.max(0, Math.min(1, Number(vol01)));
+                      native.musicAction('setVolume', JSON.stringify({
+                        vol01: isFinite(clamped) ? clamped : 0.85,
+                        muted: Boolean(muted)
+                      }));
+                    }
+                    return Promise.resolve(true);
+                  },
+                  setDsp: function(payload) {
+                    if (typeof native.musicAction === 'function') {
+                      var json = typeof payload === 'string' ? payload : JSON.stringify(payload || {});
+                      native.musicAction('setDsp', json);
+                    }
+                    return Promise.resolve(true);
+                  },
+                  onEvent: function(cb) {
+                    if (typeof cb !== 'function') return function() {};
+                    musicListeners.add(cb);
+                    return function() { musicListeners.delete(cb); };
+                  }
                 }
               };
               try {
@@ -701,11 +770,65 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun playNative(payloadJson: String?) {
             if (payloadJson.isNullOrBlank()) return
+            NativeMusicService.dispatchCommand(this@MainActivity, NativeMusicService.ACTION_PAUSE)
             runOnUiThread {
                 val intent = Intent(this@MainActivity, NativePlayerActivity::class.java).apply {
                     putExtra(NativePlayerActivity.EXTRA_PAYLOAD_JSON, payloadJson)
                 }
                 startActivity(intent)
+            }
+        }
+
+        @JavascriptInterface
+        fun musicAction(action: String?, payloadJson: String?) {
+            val act = action ?: return
+            val safeJson = payloadJson ?: "{}"
+            when (act) {
+                "load" -> NativeMusicService.dispatchCommand(
+                    this@MainActivity,
+                    NativeMusicService.ACTION_LOAD,
+                ) {
+                    putExtra(NativeMusicService.EXTRA_PAYLOAD_JSON, safeJson)
+                }
+                "play" -> NativeMusicService.dispatchCommand(
+                    this@MainActivity,
+                    NativeMusicService.ACTION_PLAY,
+                )
+                "pause" -> NativeMusicService.dispatchCommand(
+                    this@MainActivity,
+                    NativeMusicService.ACTION_PAUSE,
+                )
+                "stop" -> NativeMusicService.dispatchCommand(
+                    this@MainActivity,
+                    NativeMusicService.ACTION_STOP,
+                )
+                "seek" -> {
+                    val sec = try { JSONObject(safeJson).optDouble("sec", 0.0) } catch (_: Exception) { 0.0 }
+                    NativeMusicService.dispatchCommand(
+                        this@MainActivity,
+                        NativeMusicService.ACTION_SEEK,
+                    ) {
+                        putExtra(NativeMusicService.EXTRA_SEEK_SEC, sec)
+                    }
+                }
+                "setVolume" -> {
+                    val obj = try { JSONObject(safeJson) } catch (_: Exception) { JSONObject() }
+                    val vol = obj.optDouble("vol01", 0.85).toFloat()
+                    val muted = obj.optBoolean("muted", false)
+                    NativeMusicService.dispatchCommand(
+                        this@MainActivity,
+                        NativeMusicService.ACTION_SET_VOLUME,
+                    ) {
+                        putExtra(NativeMusicService.EXTRA_VOLUME, vol)
+                        putExtra(NativeMusicService.EXTRA_MUTED, muted)
+                    }
+                }
+                "setDsp" -> NativeMusicService.dispatchCommand(
+                    this@MainActivity,
+                    NativeMusicService.ACTION_SET_DSP,
+                ) {
+                    putExtra(NativeMusicService.EXTRA_PAYLOAD_JSON, safeJson)
+                }
             }
         }
 

@@ -11,6 +11,7 @@
 		128465AB2EB047ED88378E6F /* EmbeddedShellPlayerController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 643514655919FBE0C638F359 /* EmbeddedShellPlayerController.swift */; };
 		1F8E360FB6B62D05F3184532 /* NetworkResilience.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2C703190F15EBE08D879A45 /* NetworkResilience.swift */; };
 		2FD2BD818354FC42ED6B9554 /* NativePlayPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 871C9CEFC7A1EBD215ACE659 /* NativePlayPayload.swift */; };
+		3A91C4E78F21406BB50E7D21 /* NativeMusicAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C42D1B86E345A90F12E881A /* NativeMusicAudioEngine.swift */; };
 		4B52AAAE2DE81CD4D5EF6E7D /* CineBoxShellApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B259AA909E9DE1A1EAED4F43 /* CineBoxShellApp.swift */; };
 		63328636C6EEA88E2C0BD2D0 /* ServerConfigStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 023E90409C17A3AA1720EBE2 /* ServerConfigStore.swift */; };
 		693073558B12688211FC016A /* WebShellViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3311F1D32C3CC17E2867144F /* WebShellViewController.swift */; };
@@ -45,6 +46,7 @@
 		643514655919FBE0C638F359 /* EmbeddedShellPlayerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedShellPlayerController.swift; sourceTree = "<group>"; };
 		6AD85DA023C0E706346CB8FE /* ShellPlayerEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellPlayerEngine.swift; sourceTree = "<group>"; };
 		871C9CEFC7A1EBD215ACE659 /* NativePlayPayload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePlayPayload.swift; sourceTree = "<group>"; };
+		9C42D1B86E345A90F12E881A /* NativeMusicAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMusicAudioEngine.swift; sourceTree = "<group>"; };
 		911C78C5F7850A676DDB952D /* CineBoxShellTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CineBoxShellTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B1179D2F0BEFDB81F3D16B7A /* OrientationController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrientationController.swift; sourceTree = "<group>"; };
 		B24C9A57F4F7AB09A8B659CA /* CineBoxShellTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CineBoxShellTests.swift; sourceTree = "<group>"; };
@@ -114,6 +116,7 @@
 				643514655919FBE0C638F359 /* EmbeddedShellPlayerController.swift */,
 				C5783DE0FD24668D6BB9945B /* ExternalSubtitleParser.swift */,
 				B2C87D6A682B0F23A4800EA3 /* NativePlayerViewController.swift */,
+				9C42D1B86E345A90F12E881A /* NativeMusicAudioEngine.swift */,
 				871C9CEFC7A1EBD215ACE659 /* NativePlayPayload.swift */,
 				6AD85DA023C0E706346CB8FE /* ShellPlayerEngine.swift */,
 			);
@@ -258,6 +261,7 @@
 				FBA0C1756604CDA98A05524D /* ExternalSubtitleParser.swift in Sources */,
 				891580DAF3F8ACD8B13CB0D3 /* LocalStreamProxy.swift in Sources */,
 				2FD2BD818354FC42ED6B9554 /* NativePlayPayload.swift in Sources */,
+				3A91C4E78F21406BB50E7D21 /* NativeMusicAudioEngine.swift in Sources */,
 				AE26813F82BE76CB9C5E5B5E /* NativePlayerViewController.swift in Sources */,
 				1F8E360FB6B62D05F3184532 /* NetworkResilience.swift in Sources */,
 				7F5FD1DF347B3B6CE55CBB1D /* OrientationController.swift in Sources */,

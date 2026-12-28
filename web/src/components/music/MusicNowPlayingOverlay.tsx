@@ -23,7 +23,8 @@ import { useBodyScrollLock } from '../../lib/mobile';
 import { isPreview } from '../../lib/preview';
 import { MusicSeekBar } from './MusicSeekBar';
 import { musicApi } from '../../lib/musicApi';
-import { MUSIC_EQ_PRESETS, useMusicPlayer } from '../../lib/musicPlayerContext';
+import { formatMusicAudioSpec } from '../../lib/musicDspConfig';
+import { useMusicPlayer } from '../../lib/musicPlayerContext';
 import type { MusicAlternativeResult, MusicArtistRef } from '../../lib/musicTypes';
 import { formatAudioSize, formatMusicTime, MusicCover } from './MusicCover';
 import {
@@ -59,7 +60,10 @@ export function MusicNowPlayingOverlay() {
     volume,
     muted,
     repeatMode,
-    eqPreset,
+    dspActive,
+    dspBadgeLabel,
+    soundPanelOpen,
+    openSoundPanel,
     sleepAt,
     sleepAfterTrack,
     preferredQuality,
@@ -76,7 +80,6 @@ export function MusicNowPlayingOverlay() {
     setVolume,
     toggleMute,
     cycleRepeatMode,
-    cycleEqPreset,
     cycleSleepOption,
     switchSource,
     toggleFavorite,
@@ -109,6 +112,7 @@ export function MusicNowPlayingOverlay() {
           first?.focus();
         }
       } else if (e.key === 'Escape') {
+        if (soundPanelOpen) return;
         e.preventDefault();
         closeNowPlaying();
       } else if (
@@ -122,7 +126,7 @@ export function MusicNowPlayingOverlay() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [closeNowPlaying, nowPlayingOpen, togglePlay]);
+  }, [closeNowPlaying, nowPlayingOpen, soundPanelOpen, togglePlay]);
 
   // 同步歌词查询
   const { data: lyricsData, isLoading: lyricsLoading } = useQuery({
@@ -186,6 +190,8 @@ export function MusicNowPlayingOverlay() {
               playUrl: curResolved.playUrl,
               rawUrl: curResolved.url,
               needsProxy: curResolved.needsProxy,
+              corsOk: curResolved.corsOk,
+              spec: curResolved.spec,
             },
           ]
         : [];
@@ -298,8 +304,12 @@ export function MusicNowPlayingOverlay() {
   const pct = durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0;
   const liked = isFavorite(currentTrack.id);
   const isSpinning = status === 'playing';
-  const isFlac = resolved?.actualQuality === 'FLAC' || resolved?.format === 'FLAC';
-  const eqLabel = MUSIC_EQ_PRESETS.find(p => p.id === eqPreset)?.label ?? '原声';
+  const isHiRes = Boolean(resolved?.spec?.isHiRes || resolved?.actualQuality === 'Hi-Res');
+  const isFlac =
+    isHiRes || resolved?.actualQuality === 'FLAC' || resolved?.format === 'FLAC';
+  const specCompact = formatMusicAudioSpec(resolved?.spec, { compact: true });
+  const specFull = formatMusicAudioSpec(resolved?.spec);
+  const eqLabel = dspBadgeLabel;
   const sleepLabel = sleepAfterTrack
     ? '放完本首'
     : sleepAt
@@ -355,6 +365,8 @@ export function MusicNowPlayingOverlay() {
         sizeBytes: item.sizeBytes ?? null,
         latencyMs: item.latencyMs,
         needsProxy: Boolean(item.needsProxy),
+        corsOk: item.corsOk,
+        spec: item.spec,
       });
     } else {
       void switchSource(item.sourceId);
@@ -394,15 +406,26 @@ export function MusicNowPlayingOverlay() {
             <button
               type="button"
               onClick={() => setNowPlayingTab('sources')}
-              title={`${resolved.actualQuality} · ${resolved.sourceName}（点击切换当前曲目音源）`}
+              title={`${resolved.actualQuality}${specFull ? ` · ${specFull}` : ''} · ${resolved.sourceName}（点击切换当前曲目音源）`}
               className="inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/8 bg-[#13151c] px-2 font-mono text-[11px] leading-none tabular-nums text-[#9b9fa8] transition-colors hover:border-white/16 hover:text-[#ededf0]"
             >
               <span
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${isFlac ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'}`}
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  isHiRes ? 'bg-[#d9a441]' : isFlac ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'
+                }`}
               />
-              <span className="shrink-0 whitespace-nowrap font-medium text-[#ededf0]">
+              <span
+                className={`shrink-0 whitespace-nowrap font-medium ${
+                  isHiRes ? 'text-[#d9a441]' : 'text-[#ededf0]'
+                }`}
+              >
                 {resolved.actualQuality}
               </span>
+              {specCompact && (
+                <span className="hidden shrink-0 text-[10px] text-[#9b9fa8] sm:inline">
+                  {specCompact}
+                </span>
+              )}
               <span className="max-w-[110px] truncate">{resolved.sourceName}</span>
             </button>
           )}
@@ -538,6 +561,7 @@ export function MusicNowPlayingOverlay() {
               {resolved
                 ? [
                     resolved.format,
+                    specFull,
                     formatAudioSize(resolved.sizeBytes),
                     `${resolved.latencyMs} ms`,
                   ]
@@ -810,18 +834,31 @@ export function MusicNowPlayingOverlay() {
                           <div className="flex items-center gap-2 text-[13px] font-medium text-[#ededf0]">
                             <span
                               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                item.quality === 'FLAC' ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'
+                                item.quality === 'Hi-Res' || item.spec?.isHiRes
+                                  ? 'bg-[#d9a441]'
+                                  : item.quality === 'FLAC'
+                                    ? 'bg-[#4cc38a]'
+                                    : 'bg-[#d9a441]'
                               }`}
                             />
                             <span className="truncate">{item.sourceName}</span>
                             {item.quality && (
-                              <span className="font-mono text-[11px] text-[#d9a441]">
+                              <span
+                                className={`font-mono text-[11px] ${
+                                  item.quality === 'Hi-Res' || item.spec?.isHiRes
+                                    ? 'text-[#d9a441]'
+                                    : item.quality === 'FLAC'
+                                      ? 'text-[#4cc38a]'
+                                      : 'text-[#d9a441]'
+                                }`}
+                              >
                                 {item.quality}
                               </span>
                             )}
                           </div>
                           <div className="mt-1 truncate font-mono text-[11px] tabular-nums text-[#6c707a]">
                             {[
+                              formatMusicAudioSpec(item.spec),
                               formatAudioSize(item.sizeBytes),
                               item.host,
                               item.note,
@@ -913,9 +950,13 @@ export function MusicNowPlayingOverlay() {
               </button>
               <button
                 type="button"
-                onClick={cycleEqPreset}
-                title={isPreview ? `切换音效，当前为${eqLabel}` : '切换音效预设'}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#9b9fa8] transition-colors hover:bg-white/6 hover:text-[#ededf0]"
+                onClick={openSoundPanel}
+                title={`打开音质与音效工作台（当前：${eqLabel}）`}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors hover:bg-white/6 ${
+                  dspActive
+                    ? 'text-[#d9a441]'
+                    : 'text-[#9b9fa8] hover:text-[#ededf0]'
+                }`}
               >
                 <Sliders className="h-4 w-4" strokeWidth={1.5} />
                 <span className="hidden sm:inline">{eqLabel}</span>

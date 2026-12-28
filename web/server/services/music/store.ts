@@ -335,7 +335,7 @@ export function buildDefaultMusicSources(): MusicSourceConfig[] {
 }
 
 function normalizeQuality(raw: unknown): MusicQuality {
-  if (raw === 'flac' || raw === '320k' || raw === '128k') return raw;
+  if (raw === 'hires' || raw === 'flac' || raw === '320k' || raw === '128k') return raw;
   return 'flac';
 }
 

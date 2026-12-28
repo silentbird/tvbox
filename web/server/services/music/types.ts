@@ -1,6 +1,14 @@
 export type MusicPlatform = 'tx' | 'wy' | 'kw' | 'bili';
 
-export type MusicQuality = 'flac' | '320k' | '128k';
+export type MusicQuality = 'hires' | 'flac' | '320k' | '128k';
+
+export interface MusicAudioSpec {
+  sampleRate?: number;
+  bitDepth?: number;
+  channels?: number;
+  bitrateKbps?: number;
+  isHiRes?: boolean;
+}
 
 export interface MusicArtistRef {
   name: string;
@@ -124,6 +132,10 @@ export interface MusicResolvedAudio {
   sizeBytes: number | null;
   latencyMs: number;
   needsProxy: boolean;
+  /** 上游直链是否自带 Access-Control-Allow-Origin: *，支持免代理挂载 Web Audio DSP */
+  corsOk?: boolean;
+  /** 真实音频帧头解析出的采样率/位深/码率规格 */
+  spec?: MusicAudioSpec;
   /** 匹配到的真实平台（例如跨平台走 kw） */
   resolvedPlatform?: string;
 }
@@ -141,6 +153,8 @@ export interface MusicAlternativeResult {
   playUrl?: string;
   rawUrl?: string;
   needsProxy?: boolean;
+  corsOk?: boolean;
+  spec?: MusicAudioSpec;
 }
 
 export interface MusicLyricLine {

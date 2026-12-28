@@ -1,3 +1,54 @@
+import type { MusicDspConfig, MusicPeqBand } from './musicTypes';
+
+export interface NativeMusicLoadPayload {
+  url: string;
+  headers?: Record<string, string>;
+  title: string;
+  artist: string;
+  album?: string;
+  cover?: string | null;
+  durationSec?: number;
+  seekSec?: number;
+  autoplay?: boolean;
+  volume: number;
+  muted: boolean;
+  dsp: MusicDspConfig;
+  effectiveBands: number[];
+  peqFilters: MusicPeqBand[];
+  effectivePreampDb: number;
+}
+
+export interface NativeMusicDspPayload {
+  dsp: MusicDspConfig;
+  effectiveBands: number[];
+  peqFilters: MusicPeqBand[];
+  effectivePreampDb: number;
+}
+
+export interface NativeMusicEvent {
+  type: 'time' | 'state' | 'ended' | 'error' | 'remote' | 'route';
+  positionSec?: number;
+  durationSec?: number;
+  status?: 'loading' | 'playing' | 'paused' | 'idle';
+  action?: 'play' | 'pause' | 'next' | 'prev' | 'seek';
+  seekSec?: number;
+  message?: string;
+  outputDevice?: string;
+  sampleRate?: number;
+  bitDepth?: number;
+}
+
+export interface NativeMusicEngineApi {
+  load(payload: NativeMusicLoadPayload): Promise<boolean> | boolean | void;
+  play(): Promise<boolean> | boolean | void;
+  pause(): Promise<boolean> | boolean | void;
+  stop(): Promise<boolean> | boolean | void;
+  seek(sec: number): Promise<boolean> | boolean | void;
+  setVolume(vol01: number, muted: boolean): Promise<boolean> | boolean | void;
+  setDsp(payload: NativeMusicDspPayload): Promise<boolean> | boolean | void;
+  onEvent(cb: (ev: NativeMusicEvent) => void): () => void;
+}
+
 export type DesktopMpvEventType =
   | 'time'
   | 'duration'
@@ -245,6 +296,7 @@ export interface CineBoxAndroidBridge {
   setSystemVolume?(val01: number): Promise<number> | void;
   updater?: ShellUpdaterApi;
   dlna?: NativeDlnaApi;
+  music?: NativeMusicEngineApi;
 }
 
 export interface CineBoxIosBridge {
@@ -274,6 +326,7 @@ export interface CineBoxIosBridge {
   setSystemVolume?(val01: number): Promise<number>;
   player?: EmbeddedNativePlayerApi;
   dlna?: NativeDlnaApi;
+  music?: NativeMusicEngineApi;
 }
 
 declare global {
@@ -880,6 +933,22 @@ export const GITHUB_MIRROR_PRESETS: Array<{ label: string; prefix: string }> = [
   { label: 'gh-proxy.com', prefix: 'https://gh-proxy.com/' },
   { label: 'ghproxy.net', prefix: 'https://ghproxy.net/' },
 ];
+
+export function getNativeMusicEngine(): NativeMusicEngineApi | null {
+  const ios = getIosShell();
+  if (ios?.music && typeof ios.music.load === 'function') {
+    return ios.music;
+  }
+  const android = getAndroidShell();
+  if (android?.music && typeof android.music.load === 'function') {
+    return android.music;
+  }
+  return null;
+}
+
+export function hasNativeMusicEngine(): boolean {
+  return getNativeMusicEngine() !== null;
+}
 
 export function getShellUpdater(): ShellUpdaterApi | null {
   const desktop = getDesktopShell();

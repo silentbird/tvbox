@@ -1,10 +1,117 @@
 export type MusicPlatform = 'tx' | 'wy' | 'kw' | 'bili';
 
-export type MusicQuality = 'flac' | '320k' | '128k';
+export type MusicQuality = 'hires' | 'flac' | '320k' | '128k';
 
 export type MusicRepeatMode = 'all' | 'one' | 'shuffle';
 
-export type MusicEqPresetId = 'original' | 'vinyl' | 'bass' | 'night';
+export type MusicEqPresetId =
+  | 'original'
+  | 'vinyl'
+  | 'hifi'
+  | 'vocal'
+  | 'bass'
+  | 'live'
+  | 'classical'
+  | 'acg'
+  | 'night'
+  | 'custom';
+
+export type MusicReverbPresetId = 'off' | 'studio' | 'vinyl_room' | 'livehouse' | 'concert_hall';
+
+export type MusicDeviceProfileId =
+  | 'none'
+  | 'airpods_pro'
+  | 'over_ear_anc'
+  | 'desktop_speaker'
+  | 'tv_speaker';
+
+export type MusicPeqFilterType = 'peaking' | 'lowshelf' | 'highshelf';
+
+export interface MusicPeqBand {
+  type: MusicPeqFilterType;
+  /** 中心频率 Hz（20 ~ 20000） */
+  freq: number;
+  /** 增益 dB（-15 ~ +15） */
+  gainDb: number;
+  /** 品质因数 Q（0.3 ~ 12.0） */
+  q: number;
+}
+
+export interface MusicHeadphoneProfile {
+  id: string;
+  brand: string;
+  model: string;
+  variant?: string;
+  formFactor: 'iem' | 'tws' | 'over_ear' | 'speaker';
+  source: string;
+  preampDb: number;
+  filters: MusicPeqBand[];
+  recommendedCrossfeed?: number;
+  matchHints?: string[];
+  pinned?: boolean;
+  isCustom?: boolean;
+}
+
+export interface MusicDeviceBinding {
+  deviceKey: string;
+  deviceLabel: string;
+  headphoneProfileId: string;
+  headphoneIntensity: number;
+  crossfeed: number;
+  deviceProfileId: MusicDeviceProfileId;
+  enabled: boolean;
+  updatedAt: number;
+}
+
+export type MusicAudioPathKind =
+  | 'bypass'
+  | 'web_dsp_direct'
+  | 'web_dsp_local_proxy'
+  | 'web_dsp_server_proxy'
+  | 'native_engine';
+
+export interface MusicAudioSpec {
+  sampleRate?: number;
+  bitDepth?: number;
+  channels?: number;
+  bitrateKbps?: number;
+  isHiRes?: boolean;
+}
+
+export interface MusicDspConfig {
+  enabled: boolean;
+  presetId: MusicEqPresetId;
+  /** 10 段参量均衡器增益 dB（31Hz ~ 16kHz），范围 [-12, +12] */
+  bands: number[];
+  /** 自动净空衰减，防止正增益导致削波失真 */
+  preampAuto: boolean;
+  /** 手动前置增益 dB，范围 [-12, +6] */
+  preampDb: number;
+  /** 防削波真峰值软限幅器 */
+  limiterEnabled: boolean;
+  /** 智能响度均衡（缩小不同平台/年代歌曲响度落差） */
+  loudnessNormalize: boolean;
+  /** 声场宽度：0 = 单声道，1 = 原声，1.5 = 宽广声场 */
+  stereoWidth: number;
+  /** 耳机交叉馈送：0 = 关闭，1 = 最强 */
+  crossfeed: number;
+  /** 空间混响预设 */
+  reverbPreset: MusicReverbPresetId;
+  /** 空间混响干湿比 0 ~ 0.45 */
+  reverbWet: number;
+  /** 黑胶/胆机温暖谐波 0 ~ 1 */
+  tubeWarmth: number;
+  /** 播放设备声学补偿曲线 */
+  deviceProfileId: MusicDeviceProfileId;
+  /** 真 PEQ 耳机型号校准 ID（'none' 表示关闭） */
+  headphoneProfileId: string;
+  /** 耳机 PEQ 校准强度（0.25 ~ 1.25，默认 1.0 = 100%） */
+  headphoneIntensity: number;
+  /** 是否按连接的输出设备自动记忆与切换耳机校准配置 */
+  autoSwitchByOutputDevice: boolean;
+  /** 切歌交叉淡化时长（秒），0 表示关闭 */
+  crossfadeSec: number;
+}
 
 export interface MusicArtistRef {
   name: string;
@@ -122,6 +229,8 @@ export interface MusicResolvedAudio {
   sizeBytes: number | null;
   latencyMs: number;
   needsProxy: boolean;
+  corsOk?: boolean;
+  spec?: MusicAudioSpec;
   resolvedPlatform?: string;
 }
 
@@ -138,6 +247,8 @@ export interface MusicAlternativeResult {
   playUrl?: string;
   rawUrl?: string;
   needsProxy?: boolean;
+  corsOk?: boolean;
+  spec?: MusicAudioSpec;
 }
 
 export interface MusicLyricLine {

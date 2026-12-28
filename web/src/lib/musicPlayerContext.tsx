@@ -12,8 +12,45 @@ import {
 import { useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { musicApi } from './musicApi';
+import { MusicAudioEngine } from './musicAudioEngine';
+import {
+  DEFAULT_DSP_CONFIG,
+  MUSIC_DSP_PRESETS,
+  applyDspPreset,
+  computeEffectiveBands,
+  computeEffectivePeqFilters,
+  computeEffectivePreampDb,
+  getDspBadgeLabel,
+  isDspProcessingActive,
+  readStoredDspConfig,
+  sanitizeDspConfig,
+  volumeToPerceptualGain,
+  writeStoredDspConfig,
+} from './musicDspConfig';
+import {
+  findHeadphoneProfile,
+  formatHeadphoneLabel,
+  isSpeakerOutputDevice,
+  matchBuiltinHeadphoneForDevice,
+  normalizeOutputDeviceKey,
+  parseAutoEqParametricText,
+  readStoredCustomHeadphones,
+  readStoredDeviceBindings,
+  writeStoredCustomHeadphones,
+  writeStoredDeviceBindings,
+} from './musicHeadphonePeq';
+import {
+  getNativeMusicEngine,
+  isLocalShellProxyUrl,
+  isNativeShell,
+  rewriteUrlForNativeShell,
+} from './nativeShellBridge';
 import type {
+  MusicAudioPathKind,
+  MusicDeviceBinding,
+  MusicDspConfig,
   MusicEqPresetId,
+  MusicHeadphoneProfile,
   MusicQuality,
   MusicRepeatMode,
   MusicResolvedAudio,
@@ -26,19 +63,14 @@ export type MusicRoamingMode = 'off' | 'taste' | 'track';
 
 export type NowPlayingTab = 'lyrics' | 'similar' | 'queue' | 'sources';
 
-export const MUSIC_EQ_PRESETS: Array<{
-  id: MusicEqPresetId;
-  label: string;
-  bassDb: number;
-  voiceDb: number;
-  trebleDb: number;
-  leveler: boolean;
-}> = [
-  { id: 'original', label: '原声', bassDb: 0, voiceDb: 0, trebleDb: 0, leveler: false },
-  { id: 'vinyl', label: '黑胶暖声', bassDb: 3, voiceDb: 1.5, trebleDb: -2, leveler: false },
-  { id: 'bass', label: '低频增强', bassDb: 6, voiceDb: 0, trebleDb: 1, leveler: false },
-  { id: 'night', label: '夜间均衡', bassDb: -1, voiceDb: 2.5, trebleDb: 0, leveler: true },
-];
+export interface MusicOutputDeviceInfo {
+  outputDevice?: string;
+  sampleRate?: number;
+  bitDepth?: number;
+}
+
+/** 保持旧导出兼容，同时升级为完整的 9 场景精选预设 */
+export const MUSIC_EQ_PRESETS = MUSIC_DSP_PRESETS;
 
 export const MUSIC_SLEEP_OPTIONS = [
   { minutes: 0, label: '定时' },
@@ -62,6 +94,17 @@ interface MusicPlayerContextValue {
   muted: boolean;
   repeatMode: MusicRepeatMode;
   eqPreset: MusicEqPresetId;
+  dspConfig: MusicDspConfig;
+  dspActive: boolean;
+  dspBadgeLabel: string;
+  customHeadphones: MusicHeadphoneProfile[];
+  deviceBindings: Record<string, MusicDeviceBinding>;
+  autoSwitchNotice: string | null;
+  audioPath: MusicAudioPathKind;
+  outputDeviceInfo: MusicOutputDeviceInfo | null;
+  soundPanelOpen: boolean;
+  nativeEngineAvailable: boolean;
+  useNativeEngine: boolean;
   sleepAt: number | null;
   sleepAfterTrack: boolean;
   preferredQuality: MusicQuality;
@@ -89,6 +132,18 @@ interface MusicPlayerContextValue {
   toggleMute: () => void;
   cycleRepeatMode: () => void;
   cycleEqPreset: () => void;
+  setDspConfig: (next: MusicDspConfig) => void;
+  updateDspConfig: (patch: Partial<MusicDspConfig>) => void;
+  selectDspPreset: (presetId: Exclude<MusicEqPresetId, 'custom'>) => void;
+  selectHeadphoneProfile: (profileId: string) => void;
+  importAutoEqProfile: (rawText: string, nameHint?: string) => { ok: boolean; profile?: MusicHeadphoneProfile; error?: string };
+  deleteCustomHeadphone: (profileId: string) => void;
+  toggleDspEnabled: () => void;
+  resetDspEq: () => void;
+  openSoundPanel: () => void;
+  closeSoundPanel: () => void;
+  setUseNativeEngine: (enabled: boolean) => void;
+  getSpectrumBins: (target: Uint8Array<ArrayBuffer>) => boolean;
   setSleepMinutes: (minutes: number) => void;
   cycleSleepOption: () => void;
   switchSource: (sourceId: string, directAudio?: MusicResolvedAudio) => Promise<void>;
@@ -106,7 +161,7 @@ const MusicPlayerContext = createContext<MusicPlayerContextValue | null>(null);
 const STORAGE_VOL = 'cinebox:music:vol';
 const STORAGE_MUTED = 'cinebox:music:muted';
 const STORAGE_REPEAT = 'cinebox:music:repeat';
-const STORAGE_EQ = 'cinebox:music:eq';
+const STORAGE_NATIVE_ENGINE = 'cinebox:music:nativeEngine';
 const STORAGE_SESSION = 'cinebox:music:session:v1';
 
 interface StoredMusicSession {
@@ -131,8 +186,12 @@ function readStoredSession(): StoredMusicSession | null {
       queue: parsed.queue,
       queueIndex: idx,
       queueContext: typeof parsed.queueContext === 'string' ? parsed.queueContext : '播放列表',
-      positionSec: Number.isFinite(Number(parsed.positionSec)) ? Math.max(0, Number(parsed.positionSec)) : 0,
-      durationSec: Number.isFinite(Number(parsed.durationSec)) ? Math.max(0, Number(parsed.durationSec)) : 0,
+      positionSec: Number.isFinite(Number(parsed.positionSec))
+        ? Math.max(0, Number(parsed.positionSec))
+        : 0,
+      durationSec: Number.isFinite(Number(parsed.durationSec))
+        ? Math.max(0, Number(parsed.durationSec))
+        : 0,
       resolved: parsed.resolved && typeof parsed.resolved === 'object' ? parsed.resolved : null,
       savedAt: Number(parsed.savedAt) || Date.now(),
     };
@@ -151,7 +210,10 @@ function writeStoredSession(session: StoredMusicSession | null): void {
     let queue = session.queue;
     let queueIndex = session.queueIndex;
     if (queue.length > maxLen) {
-      const start = Math.max(0, Math.min(queueIndex - Math.floor(maxLen / 2), queue.length - maxLen));
+      const start = Math.max(
+        0,
+        Math.min(queueIndex - Math.floor(maxLen / 2), queue.length - maxLen),
+      );
       queue = queue.slice(start, start + maxLen);
       queueIndex = queueIndex - start;
     }
@@ -180,6 +242,84 @@ function readStoredNumber(key: string, fallback: number): number {
   }
 }
 
+/**
+ * 为当前目标引擎和 DSP 状态构造安全、无 CORS 静音隐患的播放地址：
+ * - 原生引擎：直传原始上游 URL + 必要 Referer，0 VPS 流量；
+ * - 网页纯净直出：原样使用 `playUrl`，0 额外流量；
+ * - 网页 DSP 模式：依次优先走（1）原生壳本地 127.0.0.1 零流量 CORS 代理 →（2）自带 CORS 的上游直链 →（3）同源 `/api/music/stream`。
+ */
+async function resolveStreamTarget(
+  audio: MusicResolvedAudio,
+  opts: { useNative: boolean; useWebDsp: boolean },
+): Promise<{
+  url: string;
+  headers?: Record<string, string>;
+  crossOriginAnonymous: boolean;
+  path: MusicAudioPathKind;
+}> {
+  const rawUrl = audio.url || audio.playUrl;
+  const isBili =
+    audio.resolvedPlatform === 'bili' || /bilivideo|bilibili|akamaized/i.test(rawUrl);
+  const upstreamHeaders = isBili ? { Referer: 'https://www.bilibili.com/' } : undefined;
+
+  if (opts.useNative) {
+    return {
+      url: rawUrl,
+      headers: upstreamHeaders,
+      crossOriginAnonymous: false,
+      path: 'native_engine',
+    };
+  }
+
+  if (!opts.useWebDsp) {
+    return {
+      url: audio.playUrl,
+      crossOriginAnonymous: audio.needsProxy,
+      path: 'bypass',
+    };
+  }
+
+  // Web Audio DSP 激活，必须保证同源或 ACAO: *，绝不让 MediaElementSource 静音
+  if (isNativeShell() && /^https?:\/\//i.test(rawUrl)) {
+    try {
+      const localUrl = await rewriteUrlForNativeShell(rawUrl, upstreamHeaders);
+      if (isLocalShellProxyUrl(localUrl)) {
+        return {
+          url: localUrl,
+          crossOriginAnonymous: true,
+          path: 'web_dsp_local_proxy',
+        };
+      }
+    } catch {
+      // 本地代理不可用时优雅回落
+    }
+  }
+
+  if (audio.needsProxy) {
+    return {
+      url: audio.playUrl,
+      crossOriginAnonymous: true,
+      path: 'web_dsp_server_proxy',
+    };
+  }
+
+  if (audio.corsOk && rawUrl.startsWith('https://')) {
+    return {
+      url: rawUrl,
+      crossOriginAnonymous: true,
+      path: 'web_dsp_direct',
+    };
+  }
+
+  const params = new URLSearchParams({ url: rawUrl });
+  if (upstreamHeaders?.Referer) params.set('ref', upstreamHeaders.Referer);
+  return {
+    url: `/api/music/stream?${params.toString()}`,
+    crossOriginAnonymous: true,
+    path: 'web_dsp_server_proxy',
+  };
+}
+
 export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const { pathname } = useLocation();
@@ -192,14 +332,18 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   const [queue, setQueue] = useState<MusicTrack[]>(() => initSession?.queue ?? []);
   const [queueIndex, setQueueIndex] = useState(() => initSession?.queueIndex ?? -1);
   const [queueContext, setQueueContext] = useState(() => initSession?.queueContext ?? '播放列表');
-  const [resolved, setResolved] = useState<MusicResolvedAudio | null>(() => initSession?.resolved ?? null);
+  const [resolved, setResolved] = useState<MusicResolvedAudio | null>(
+    () => initSession?.resolved ?? null,
+  );
   const [status, setStatus] = useState<MusicPlayStatus>(() => (initSession ? 'paused' : 'idle'));
   const [error, setError] = useState<string | null>(null);
   const [positionSec, setPositionSec] = useState(() => initSession?.positionSec ?? 0);
   const [durationSec, setDurationSec] = useState(
     () => initSession?.durationSec || initSession?.queue[initSession.queueIndex]?.durationSec || 0,
   );
-  const [volume, setVolumeState] = useState(() => Math.max(0, Math.min(1, readStoredNumber(STORAGE_VOL, 0.85))));
+  const [volume, setVolumeState] = useState(() =>
+    Math.max(0, Math.min(1, readStoredNumber(STORAGE_VOL, 0.85))),
+  );
   const [muted, setMutedState] = useState(() => {
     try {
       return localStorage.getItem(STORAGE_MUTED) === '1';
@@ -215,14 +359,32 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       return 'all';
     }
   });
-  const [eqPreset, setEqPreset] = useState<MusicEqPresetId>(() => {
+  const [dspConfig, setDspConfigState] = useState<MusicDspConfig>(() => readStoredDspConfig());
+  const [customHeadphones, setCustomHeadphones] = useState<MusicHeadphoneProfile[]>(() =>
+    readStoredCustomHeadphones(),
+  );
+  const [deviceBindings, setDeviceBindings] = useState<Record<string, MusicDeviceBinding>>(() =>
+    readStoredDeviceBindings(),
+  );
+  const [autoSwitchNotice, setAutoSwitchNotice] = useState<string | null>(null);
+  const [audioPath, setAudioPath] = useState<MusicAudioPathKind>('bypass');
+  const [outputDeviceInfo, setOutputDeviceInfo] = useState<MusicOutputDeviceInfo | null>(null);
+  const [soundPanelOpen, setSoundPanelOpen] = useState(false);
+
+  const [nativeEngineAvailable, setNativeEngineAvailable] = useState(() =>
+    Boolean(getNativeMusicEngine()),
+  );
+  const [useNativeEngineState, setUseNativeEngineState] = useState(() => {
     try {
-      const v = localStorage.getItem(STORAGE_EQ);
-      return v === 'vinyl' || v === 'bass' || v === 'night' ? v : 'original';
+      const saved = localStorage.getItem(STORAGE_NATIVE_ENGINE);
+      if (saved === '0') return false;
+      if (saved === '1') return true;
     } catch {
-      return 'original';
+      // ignore
     }
+    return true;
   });
+
   const [sleepAt, setSleepAt] = useState<number | null>(null);
   const [sleepAfterTrack, setSleepAfterTrack] = useState(false);
   const [preferredQuality, setPreferredQualityState] = useState<MusicQuality>('flac');
@@ -232,11 +394,20 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   const [roamingMode, setRoamingMode] = useState<MusicRoamingMode>('off');
   const [roamingLoading, setRoamingLoading] = useState(false);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
-  const eqNodesRef = useRef<AudioNode[]>([]);
+  const dspActive = useMemo(
+    () => isDspProcessingActive(dspConfig, customHeadphones),
+    [customHeadphones, dspConfig],
+  );
+  const dspBadgeLabel = useMemo(
+    () => getDspBadgeLabel(dspConfig, customHeadphones),
+    [customHeadphones, dspConfig],
+  );
+  const effectiveNativeEngine = nativeEngineAvailable && useNativeEngineState;
+
+  const engineRef = useRef<MusicAudioEngine | null>(null);
+  const nativeActiveRef = useRef(false);
   const playTokenRef = useRef(0);
+  const hotSwitchTokenRef = useRef(0);
   const resolveAbortRef = useRef<AbortController | null>(null);
   const prefetchRef = useRef<{ trackId: string; audio: MusicResolvedAudio } | null>(null);
   const nextShuffleIdxRef = useRef<number | null>(null);
@@ -244,10 +415,12 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   const roamingModeRef = useRef<MusicRoamingMode>('off');
   const roamingSeedRef = useRef<MusicTrack | null>(null);
   const roamingFetchingRef = useRef(false);
+
   const queueRef = useRef(queue);
   const queueIndexRef = useRef(queueIndex);
   const queueContextRef = useRef(queueContext);
   const resolvedRef = useRef(resolved);
+  const statusRef = useRef(status);
   const positionSecRef = useRef(positionSec);
   const durationSecRef = useRef(durationSec);
   const lastSessionSaveRef = useRef(0);
@@ -256,11 +429,20 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   const preferredQualityRef = useRef(preferredQuality);
   const volumeRef = useRef(volume);
   const mutedRef = useRef(muted);
+  const dspConfigRef = useRef(dspConfig);
+  const customHeadphonesRef = useRef(customHeadphones);
+  const deviceBindingsRef = useRef(deviceBindings);
+  const outputDeviceInfoRef = useRef(outputDeviceInfo);
+  const lastHandledDeviceKeyRef = useRef<string>('');
+  const suppressBindingSaveRef = useRef(false);
+  const dspActiveRef = useRef(dspActive);
+  const effectiveNativeRef = useRef(effectiveNativeEngine);
 
   queueRef.current = queue;
   queueIndexRef.current = queueIndex;
   queueContextRef.current = queueContext;
   resolvedRef.current = resolved;
+  statusRef.current = status;
   positionSecRef.current = positionSec;
   durationSecRef.current = durationSec;
   repeatModeRef.current = repeatMode;
@@ -269,6 +451,12 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   preferredQualityRef.current = preferredQuality;
   volumeRef.current = volume;
   mutedRef.current = muted;
+  dspConfigRef.current = dspConfig;
+  customHeadphonesRef.current = customHeadphones;
+  deviceBindingsRef.current = deviceBindings;
+  outputDeviceInfoRef.current = outputDeviceInfo;
+  dspActiveRef.current = dspActive;
+  effectiveNativeRef.current = effectiveNativeEngine;
 
   const persistCurrentSession = useCallback((force = false) => {
     const now = Date.now();
@@ -294,6 +482,20 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     [queue, queueIndex],
   );
 
+  // 检测延迟注入的原生音乐桥接（部分 WebView 会在首帧后完成桥接挂载）
+  useEffect(() => {
+    if (nativeEngineAvailable) return;
+    const check = () => {
+      if (getNativeMusicEngine()) setNativeEngineAvailable(true);
+    };
+    const t1 = window.setTimeout(check, 250);
+    const t2 = window.setTimeout(check, 1200);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [nativeEngineAvailable]);
+
   // 初始化同步喜欢 ID 列表与偏好音质
   useEffect(() => {
     let active = true;
@@ -312,93 +514,20 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const ensureAudioElement = useCallback((): HTMLAudioElement => {
-    if (audioRef.current) return audioRef.current;
-    const el = document.createElement('audio');
-    el.preload = 'auto';
-    el.volume = volumeRef.current;
-    el.muted = mutedRef.current;
-    audioRef.current = el;
-    return el;
+  const getOrCreateEngine = useCallback((): MusicAudioEngine => {
+    if (engineRef.current) return engineRef.current;
+    const eng = new MusicAudioEngine({
+      onTimeUpdate: () => {},
+      onPlaying: () => {},
+      onPause: () => {},
+      onEnded: () => {},
+      onError: () => {},
+    });
+    eng.setVolume(volumeRef.current, mutedRef.current);
+    eng.applyDspConfig(dspConfigRef.current, customHeadphonesRef.current);
+    engineRef.current = eng;
+    return eng;
   }, []);
-
-  // 应用 Web Audio EQ（仅当选择非“原声”且同源或允许 CORS 时激活，避免跨站音频被静音）
-  const applyEqGraph = useCallback(
-    (presetId: MusicEqPresetId, allowWebAudio: boolean) => {
-      const preset = MUSIC_EQ_PRESETS.find(p => p.id === presetId) ?? MUSIC_EQ_PRESETS[0];
-      if (!allowWebAudio || preset.id === 'original') {
-        if (audioCtxRef.current && mediaSourceRef.current) {
-          try {
-            mediaSourceRef.current.disconnect();
-            for (const n of eqNodesRef.current) n.disconnect();
-            eqNodesRef.current = [];
-            mediaSourceRef.current.connect(audioCtxRef.current.destination);
-          } catch {
-            // ignore
-          }
-        }
-        return;
-      }
-      const el = audioRef.current;
-      if (!el) return;
-      try {
-        if (!audioCtxRef.current) {
-          audioCtxRef.current = new AudioContext();
-          mediaSourceRef.current = audioCtxRef.current.createMediaElementSource(el);
-        }
-        const ctx = audioCtxRef.current;
-        const src = mediaSourceRef.current!;
-        src.disconnect();
-        for (const n of eqNodesRef.current) n.disconnect();
-        eqNodesRef.current = [];
-
-        let last: AudioNode = src;
-        const chain = (node: AudioNode) => {
-          last.connect(node);
-          eqNodesRef.current.push(node);
-          last = node;
-        };
-
-        if (preset.bassDb !== 0) {
-          chain(new BiquadFilterNode(ctx, { type: 'lowshelf', frequency: 110, gain: preset.bassDb }));
-        }
-        if (preset.voiceDb !== 0) {
-          chain(
-            new BiquadFilterNode(ctx, {
-              type: 'peaking',
-              frequency: 2400,
-              Q: 0.9,
-              gain: preset.voiceDb,
-            }),
-          );
-        }
-        if (preset.trebleDb !== 0) {
-          chain(
-            new BiquadFilterNode(ctx, {
-              type: 'highshelf',
-              frequency: 8500,
-              gain: preset.trebleDb,
-            }),
-          );
-        }
-        if (preset.leveler) {
-          chain(
-            new DynamicsCompressorNode(ctx, {
-              threshold: -26,
-              ratio: 3,
-              attack: 0.01,
-              release: 0.35,
-            }),
-          );
-        }
-        last.connect(ctx.destination);
-        if (ctx.state === 'suspended') void ctx.resume();
-      } catch {
-        // 某些浏览器对跨域音频不允许 Web Audio 挂载，静默回退直出
-      }
-    },
-    [],
-  );
 
   const scheduleNextPrefetch = useCallback((idx: number, list: MusicTrack[]) => {
     if (prefetchTimerRef.current) {
@@ -443,12 +572,16 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
         directAudio?: MusicResolvedAudio;
         bypassCache?: boolean;
         listOverride?: MusicTrack[];
+        autoplay?: boolean;
+        crossfadeSec?: number;
+        forceWebEngine?: boolean;
       },
     ) => {
       const list = opts?.listOverride ?? queueRef.current;
       if (idx < 0 || idx >= list.length) return;
       const track = list[idx];
       const token = ++playTokenRef.current;
+      const shouldAutoplay = opts?.autoplay !== false;
 
       resolveAbortRef.current?.abort();
       const abortCtrl = new AbortController();
@@ -460,8 +593,22 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       setPositionSec(opts?.seekSec ?? 0);
       setDurationSec(track.durationSec || 0);
 
-      const audioEl = ensureAudioElement();
-      audioEl.pause();
+      const engine = getOrCreateEngine();
+      const nativeMusic = !opts?.forceWebEngine && effectiveNativeRef.current
+        ? getNativeMusicEngine()
+        : null;
+
+      // 无交叉淡化时先暂停旧轨
+      if (!opts?.crossfadeSec) {
+        if (nativeActiveRef.current) {
+          try {
+            void getNativeMusicEngine()?.pause();
+          } catch {
+            // ignore
+          }
+        }
+        engine.pause();
+      }
 
       try {
         let resolvedAudio: MusicResolvedAudio;
@@ -485,37 +632,92 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
         if (token !== playTokenRef.current) return;
 
         setResolved(resolvedAudio);
-        // 仅同源代理流设 crossOrigin=anonymous，外链 CDN 不强设以免因缺 CORS 头播放失败
-        if (resolvedAudio.needsProxy) {
-          audioEl.crossOrigin = 'anonymous';
-        } else {
-          audioEl.removeAttribute('crossorigin');
-        }
-        audioEl.src = resolvedAudio.playUrl;
-        audioEl.load();
-        const targetSeek = opts?.seekSec && opts.seekSec > 0 ? opts.seekSec : 0;
-        if (targetSeek > 0) {
-          const applySeek = () => {
-            if (token !== playTokenRef.current) return;
-            const maxDur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration - 0.5 : targetSeek;
-            audioEl.currentTime = Math.min(targetSeek, Math.max(0, maxDur));
-          };
-          if (audioEl.readyState >= 1) {
-            applySeek();
-          } else {
-            audioEl.addEventListener('loadedmetadata', applySeek, { once: true });
-          }
-        }
-        audioEl.volume = volumeRef.current;
-        audioEl.muted = mutedRef.current;
+        resolvedRef.current = resolvedAudio;
 
-        applyEqGraph(eqPreset, resolvedAudio.needsProxy);
-
-        await audioEl.play();
+        const wantWebDsp = dspActiveRef.current;
+        const target = await resolveStreamTarget(resolvedAudio, {
+          useNative: Boolean(nativeMusic),
+          useWebDsp: wantWebDsp,
+        });
         if (token !== playTokenRef.current) return;
 
-        setStatus('playing');
+        if (nativeMusic) {
+          engine.stopAndClear();
+          nativeActiveRef.current = true;
+          setAudioPath('native_engine');
+          const curDsp = dspConfigRef.current;
+          const effBands = computeEffectiveBands(curDsp);
+          const peqFilters = computeEffectivePeqFilters(curDsp, customHeadphonesRef.current);
+          const effPreamp = computeEffectivePreampDb(curDsp, effBands, peqFilters);
+          await Promise.resolve(
+            nativeMusic.load({
+              url: target.url,
+              headers: target.headers,
+              title: track.title,
+              artist: track.artist,
+              album: track.album || queueContextRef.current,
+              cover: track.cover,
+              durationSec: track.durationSec || 0,
+              seekSec: opts?.seekSec && opts.seekSec > 0 ? opts.seekSec : 0,
+              autoplay: shouldAutoplay,
+              volume: volumeToPerceptualGain(volumeRef.current),
+              muted: mutedRef.current,
+              dsp: curDsp,
+              effectiveBands: effBands,
+              peqFilters,
+              effectivePreampDb: effPreamp,
+            }),
+          );
+          if (token !== playTokenRef.current) return;
+          setStatus(shouldAutoplay ? 'playing' : 'paused');
+        } else {
+          if (nativeActiveRef.current) {
+            nativeActiveRef.current = false;
+            try {
+              void getNativeMusicEngine()?.stop();
+            } catch {
+              // ignore
+            }
+          }
+          engine.applyDspConfig(dspConfigRef.current, customHeadphonesRef.current);
+          engine.setVolume(volumeRef.current, mutedRef.current);
+
+          try {
+            await engine.loadAndPlay({
+              url: target.url,
+              useDsp: wantWebDsp,
+              crossOriginAnonymous: target.crossOriginAnonymous,
+              seekSec: opts?.seekSec,
+              autoplay: shouldAutoplay,
+              crossfadeSec: opts?.crossfadeSec,
+            });
+            setAudioPath(target.path);
+          } catch (playErr) {
+            if (token !== playTokenRef.current) return;
+            // 若 Web DSP 直连/代理播放异常，自动降级一次纯净直出，确保音乐不中断
+            if (wantWebDsp && target.url !== resolvedAudio.playUrl) {
+              await engine.loadAndPlay({
+                url: resolvedAudio.playUrl,
+                useDsp: false,
+                crossOriginAnonymous: resolvedAudio.needsProxy,
+                seekSec: opts?.seekSec,
+                autoplay: shouldAutoplay,
+                crossfadeSec: 0,
+              });
+              setAudioPath('bypass');
+            } else {
+              throw playErr;
+            }
+          }
+
+          if (token !== playTokenRef.current) return;
+          const sr = engine.getContextSampleRate();
+          setOutputDeviceInfo(sr ? { sampleRate: sr } : null);
+          setStatus(shouldAutoplay ? 'playing' : 'paused');
+        }
+
         scheduleNextPrefetch(idx, list);
+
         // 私人漫游模式下，当队列剩余 <= 2 首时自动静默续播下一批推荐曲目
         if (
           roamingModeRef.current !== 'off' &&
@@ -550,6 +752,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
               roamingFetchingRef.current = false;
             });
         }
+
         void musicApi
           .recordRecent(track)
           .then(() => {
@@ -563,11 +766,39 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
         setError(msg);
       }
     },
-    [applyEqGraph, ensureAudioElement, eqPreset, queryClient, scheduleNextPrefetch],
+    [getOrCreateEngine, queryClient, scheduleNextPrefetch],
+  );
+
+  const computeNextIndex = useCallback(
+    (delta: 1 | -1): number => {
+      const list = queueRef.current;
+      if (list.length === 0) return -1;
+      const mode = repeatModeRef.current;
+      if (mode === 'shuffle' && list.length > 1) {
+        const planned = nextShuffleIdxRef.current;
+        if (
+          delta === 1 &&
+          planned !== null &&
+          planned >= 0 &&
+          planned < list.length &&
+          planned !== queueIndexRef.current
+        ) {
+          nextShuffleIdxRef.current = null;
+          return planned;
+        }
+        let nextIdx = queueIndexRef.current;
+        while (nextIdx === queueIndexRef.current) {
+          nextIdx = Math.floor(Math.random() * list.length);
+        }
+        return nextIdx;
+      }
+      return (queueIndexRef.current + delta + list.length) % list.length;
+    },
+    [],
   );
 
   const stepTrack = useCallback(
-    (delta: 1 | -1, isAutoEnd = false) => {
+    (delta: 1 | -1, isAutoEnd = false, crossfadeSec = 0) => {
       const list = queueRef.current;
       if (list.length === 0) return;
       if (isAutoEnd && sleepAfterRef.current) {
@@ -580,69 +811,307 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
         void startIndex(queueIndexRef.current, { seekSec: 0 });
         return;
       }
-      let nextIdx = queueIndexRef.current;
-      if (mode === 'shuffle' && list.length > 1) {
-        const planned = nextShuffleIdxRef.current;
-        if (delta === 1 && planned !== null && planned >= 0 && planned < list.length && planned !== queueIndexRef.current) {
-          nextIdx = planned;
-          nextShuffleIdxRef.current = null;
-        } else {
-          while (nextIdx === queueIndexRef.current) {
-            nextIdx = Math.floor(Math.random() * list.length);
-          }
-        }
-      } else {
-        nextIdx = (queueIndexRef.current + delta + list.length) % list.length;
+      const nextIdx = computeNextIndex(delta);
+      if (nextIdx >= 0) {
+        void startIndex(nextIdx, crossfadeSec > 0 ? { crossfadeSec } : undefined);
       }
-      void startIndex(nextIdx);
     },
-    [startIndex],
+    [computeNextIndex, startIndex],
   );
 
-  // 绑定底层 <audio> 生命周期事件
+  // 绑定 Web Audio 引擎生命周期事件
   useEffect(() => {
-    const el = ensureAudioElement();
-    const onTime = () => {
-      const cur = el.currentTime || 0;
-      setPositionSec(cur);
-      positionSecRef.current = cur;
-      if (Number.isFinite(el.duration) && el.duration > 0) {
-        setDurationSec(el.duration);
-        durationSecRef.current = el.duration;
-      }
-      persistCurrentSession(false);
-    };
-    const onPlay = () => setStatus('playing');
-    const onPause = () => {
-      persistCurrentSession(true);
-      setStatus(prev => (prev === 'idle' || prev === 'error' || prev === 'loading' ? prev : 'paused'));
-    };
-    const onEnded = () => {
-      stepTrack(1, true);
-    };
-    const onError = () => {
-      // 如果直连播放报错（例如 CDN 临时断连或混合内容），自动重试一次走服务端换源
-      const track = queueRef.current[queueIndexRef.current];
-      if (!track) return;
-      setStatus('error');
-      setError('音频流播放中断，可点击右侧切换其他音源');
-    };
+    const engine = getOrCreateEngine();
+    engine.updateCallbacks({
+      onTimeUpdate: (cur, dur) => {
+        if (nativeActiveRef.current) return;
+        setPositionSec(cur);
+        positionSecRef.current = cur;
+        if (dur > 0) {
+          setDurationSec(dur);
+          durationSecRef.current = dur;
+        }
+        persistCurrentSession(false);
+      },
+      onPlaying: () => {
+        if (nativeActiveRef.current) return;
+        setStatus('playing');
+      },
+      onPause: () => {
+        if (nativeActiveRef.current) return;
+        persistCurrentSession(true);
+        setStatus(prev =>
+          prev === 'idle' || prev === 'error' || prev === 'loading' ? prev : 'paused',
+        );
+      },
+      onEnded: () => {
+        if (nativeActiveRef.current) return;
+        stepTrack(1, true);
+      },
+      onError: () => {
+        if (nativeActiveRef.current) return;
+        const track = queueRef.current[queueIndexRef.current];
+        if (!track) return;
+        setStatus('error');
+        setError('音频流播放中断，可点击右侧切换其他音源');
+      },
+      onCrossfadeTrigger: remainingSec => {
+        if (nativeActiveRef.current) return;
+        const list = queueRef.current;
+        if (list.length <= 1 || repeatModeRef.current === 'one' || sleepAfterRef.current) return;
+        const cfSec = Math.min(remainingSec, dspConfigRef.current.crossfadeSec);
+        if (cfSec > 0.2) {
+          stepTrack(1, false, cfSec);
+        }
+      },
+    });
+  }, [getOrCreateEngine, persistCurrentSession, stepTrack]);
 
-    el.addEventListener('timeupdate', onTime);
-    el.addEventListener('durationchange', onTime);
-    el.addEventListener('playing', onPlay);
-    el.addEventListener('pause', onPause);
-    el.addEventListener('ended', onEnded);
-    el.addEventListener('error', onError);
-    return () => {
-      el.removeEventListener('timeupdate', onTime);
-      el.removeEventListener('durationchange', onTime);
-      el.removeEventListener('playing', onPlay);
-      el.removeEventListener('pause', onPause);
-      el.removeEventListener('ended', onEnded);
-      el.removeEventListener('error', onError);
-    };
-  }, [ensureAudioElement, stepTrack]);
+  const applyAutoSwitchForOutputDevice = useCallback((deviceName?: string) => {
+    const key = normalizeOutputDeviceKey(deviceName);
+    if (!key || key === lastHandledDeviceKeyRef.current) return;
+    lastHandledDeviceKeyRef.current = key;
+
+    const cur = dspConfigRef.current;
+    if (!cur.autoSwitchByOutputDevice) return;
+
+    const saved = deviceBindingsRef.current[key];
+    if (saved) {
+      suppressBindingSaveRef.current = true;
+      setDspConfigState(prev =>
+        sanitizeDspConfig({
+          ...prev,
+          headphoneProfileId: saved.headphoneProfileId,
+          headphoneIntensity: saved.headphoneIntensity,
+          crossfeed: saved.crossfeed,
+          deviceProfileId: saved.deviceProfileId,
+          enabled: saved.enabled,
+        }),
+      );
+      const hp = findHeadphoneProfile(saved.headphoneProfileId, customHeadphonesRef.current);
+      setAutoSwitchNotice(
+        hp
+          ? `检测到「${deviceName}」，已自动切回 ${formatHeadphoneLabel(hp)}`
+          : `检测到「${deviceName}」，已自动切回专属配置`,
+      );
+      return;
+    }
+
+    if (isSpeakerOutputDevice(deviceName)) {
+      if (cur.headphoneProfileId !== 'none' || cur.crossfeed > 0) {
+        suppressBindingSaveRef.current = true;
+        setDspConfigState(prev => {
+          const next = sanitizeDspConfig({
+            ...prev,
+            headphoneProfileId: 'none',
+            crossfeed: 0,
+          });
+          // 若没有任何其它效果，自动恢复纯净直出
+          if (!isDspProcessingActive({ ...next, enabled: true }, customHeadphonesRef.current)) {
+            return { ...next, enabled: false };
+          }
+          return next;
+        });
+        setAutoSwitchNotice(`切回外放「${deviceName}」，已自动关闭耳机校准`);
+      }
+      return;
+    }
+
+    const autoMatched = matchBuiltinHeadphoneForDevice(deviceName);
+    if (autoMatched) {
+      suppressBindingSaveRef.current = true;
+      setDspConfigState(prev =>
+        sanitizeDspConfig({
+          ...prev,
+          enabled: true,
+          headphoneProfileId: autoMatched.id,
+          headphoneIntensity: 1,
+          deviceProfileId: 'none',
+          crossfeed:
+            prev.crossfeed > 0 ? prev.crossfeed : (autoMatched.recommendedCrossfeed ?? 0.15),
+        }),
+      );
+      setAutoSwitchNotice(`识别到「${deviceName}」，已自动匹配 ${formatHeadphoneLabel(autoMatched)}`);
+    }
+  }, []);
+
+  // 绑定原生音乐引擎事件（方案 D：iOS / Android 壳）
+  useEffect(() => {
+    const nativeMusic = getNativeMusicEngine();
+    if (!nativeMusic) return;
+    return nativeMusic.onEvent(ev => {
+      if (!nativeActiveRef.current && ev.type !== 'route') return;
+      if (ev.type === 'time') {
+        if (typeof ev.positionSec === 'number' && Number.isFinite(ev.positionSec)) {
+          setPositionSec(ev.positionSec);
+          positionSecRef.current = ev.positionSec;
+        }
+        if (typeof ev.durationSec === 'number' && Number.isFinite(ev.durationSec) && ev.durationSec > 0) {
+          setDurationSec(ev.durationSec);
+          durationSecRef.current = ev.durationSec;
+        }
+        persistCurrentSession(false);
+      } else if (ev.type === 'state') {
+        if (ev.status === 'playing') setStatus('playing');
+        else if (ev.status === 'paused') {
+          persistCurrentSession(true);
+          setStatus(prev => (prev === 'idle' || prev === 'error' ? prev : 'paused'));
+        } else if (ev.status === 'loading') {
+          setStatus('loading');
+        }
+        if (ev.outputDevice || ev.sampleRate || ev.bitDepth) {
+          setOutputDeviceInfo(prev => ({
+            outputDevice: ev.outputDevice ?? prev?.outputDevice,
+            sampleRate: ev.sampleRate ?? prev?.sampleRate,
+            bitDepth: ev.bitDepth ?? prev?.bitDepth,
+          }));
+          if (ev.outputDevice) applyAutoSwitchForOutputDevice(ev.outputDevice);
+        }
+      } else if (ev.type === 'route') {
+        setOutputDeviceInfo(prev => ({
+          outputDevice: ev.outputDevice ?? prev?.outputDevice,
+          sampleRate: ev.sampleRate ?? prev?.sampleRate,
+          bitDepth: ev.bitDepth ?? prev?.bitDepth,
+        }));
+        if (ev.outputDevice) applyAutoSwitchForOutputDevice(ev.outputDevice);
+      } else if (ev.type === 'ended') {
+        stepTrack(1, true);
+      } else if (ev.type === 'error') {
+        // 原生解码报错时自动降级到 Web 引擎重试一次
+        if (queueIndexRef.current >= 0) {
+          nativeActiveRef.current = false;
+          void startIndex(queueIndexRef.current, {
+            seekSec: positionSecRef.current,
+            directAudio: resolvedRef.current ?? undefined,
+            forceWebEngine: true,
+          });
+        } else {
+          setStatus('error');
+          setError(ev.message || '原生音频播放失败');
+        }
+      } else if (ev.type === 'remote') {
+        if (ev.action === 'next') stepTrack(1);
+        else if (ev.action === 'prev') stepTrack(-1);
+        else if (ev.action === 'play') void nativeMusic.play();
+        else if (ev.action === 'pause') void nativeMusic.pause();
+        else if (ev.action === 'seek' && typeof ev.seekSec === 'number') {
+          void nativeMusic.seek(ev.seekSec);
+          setPositionSec(ev.seekSec);
+          positionSecRef.current = ev.seekSec;
+        }
+      }
+    });
+  }, [applyAutoSwitchForOutputDevice, nativeEngineAvailable, persistCurrentSession, startIndex, stepTrack]);
+
+  // 实时同步 DSP 参数到 Web Audio / 原生引擎，并在手动调整时记住当前输出设备绑定
+  useEffect(() => {
+    writeStoredDspConfig(dspConfig);
+
+    // 若当前已知输出设备且并非自动切回触发，则记住该设备的耳机校准与音效偏好
+    if (suppressBindingSaveRef.current) {
+      suppressBindingSaveRef.current = false;
+    } else if (dspConfig.autoSwitchByOutputDevice && outputDeviceInfoRef.current?.outputDevice) {
+      const label = outputDeviceInfoRef.current.outputDevice;
+      const key = normalizeOutputDeviceKey(label);
+      if (key) {
+        setDeviceBindings(prev => {
+          const curBind = prev[key];
+          if (
+            curBind &&
+            curBind.headphoneProfileId === dspConfig.headphoneProfileId &&
+            curBind.headphoneIntensity === dspConfig.headphoneIntensity &&
+            curBind.crossfeed === dspConfig.crossfeed &&
+            curBind.deviceProfileId === dspConfig.deviceProfileId &&
+            curBind.enabled === dspConfig.enabled
+          ) {
+            return prev;
+          }
+          const next = {
+            ...prev,
+            [key]: {
+              deviceKey: key,
+              deviceLabel: label,
+              headphoneProfileId: dspConfig.headphoneProfileId,
+              headphoneIntensity: dspConfig.headphoneIntensity,
+              crossfeed: dspConfig.crossfeed,
+              deviceProfileId: dspConfig.deviceProfileId,
+              enabled: dspConfig.enabled,
+              updatedAt: Date.now(),
+            },
+          };
+          writeStoredDeviceBindings(next);
+          return next;
+        });
+      }
+    }
+
+    const effBands = computeEffectiveBands(dspConfig);
+    const peqFilters = computeEffectivePeqFilters(dspConfig, customHeadphones);
+    const effPreamp = computeEffectivePreampDb(dspConfig, effBands, peqFilters);
+
+    if (nativeActiveRef.current) {
+      const nativeMusic = getNativeMusicEngine();
+      if (nativeMusic) {
+        void nativeMusic.setDsp({
+          dsp: dspConfig,
+          effectiveBands: effBands,
+          peqFilters,
+          effectivePreampDb: effPreamp,
+        });
+      }
+      return;
+    }
+
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.applyDspConfig(dspConfig, customHeadphones);
+
+    const currentlyDsp = engine.getActiveMode() === 'dsp';
+    if (currentlyDsp === dspActive) return;
+
+    const curResolved = resolvedRef.current;
+    if (!curResolved || !engine.hasSource()) return;
+
+    const swToken = ++hotSwitchTokenRef.current;
+    const curPos = engine.getCurrentTime();
+    const wasPlaying = !engine.isPaused();
+
+    void (async () => {
+      const target = await resolveStreamTarget(curResolved, {
+        useNative: false,
+        useWebDsp: dspActive,
+      });
+      if (swToken !== hotSwitchTokenRef.current) return;
+      try {
+        await engine.loadAndPlay({
+          url: target.url,
+          useDsp: dspActive,
+          crossOriginAnonymous: target.crossOriginAnonymous,
+          seekSec: curPos,
+          autoplay: wasPlaying,
+          crossfadeSec: 0,
+        });
+        if (swToken !== hotSwitchTokenRef.current) return;
+        setAudioPath(target.path);
+        const sr = engine.getContextSampleRate();
+        setOutputDeviceInfo(sr ? { sampleRate: sr } : null);
+      } catch {
+        // 若热切 DSP 通道失败，自动恢复直出避免中断播放
+        if (swToken !== hotSwitchTokenRef.current) return;
+        await engine
+          .loadAndPlay({
+            url: curResolved.playUrl,
+            useDsp: false,
+            crossOriginAnonymous: curResolved.needsProxy,
+            seekSec: curPos,
+            autoplay: wasPlaying,
+            crossfadeSec: 0,
+          })
+          .catch(() => {});
+        setAudioPath('bypass');
+      }
+    })();
+  }, [customHeadphones, dspActive, dspConfig]);
 
   // 切歌、换队列、切音源或页面刷新/关闭时持久化当前播放状态
   useEffect(() => {
@@ -664,26 +1133,33 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     };
   }, [persistCurrentSession]);
 
+  const pauseCurrentPlayback = useCallback(() => {
+    if (nativeActiveRef.current) {
+      void getNativeMusicEngine()?.pause();
+    }
+    engineRef.current?.pause();
+  }, []);
+
   // 进入影视/直播播放路由或页面任意 <video> 播放时，自动暂停音乐避免串音
   useEffect(() => {
     const isVideoRoute =
       pathname.startsWith('/play/') ||
       pathname.startsWith('/live/watch/') ||
       pathname.startsWith('/live/studio');
-    if (isVideoRoute && audioRef.current && !audioRef.current.paused) {
-      audioRef.current.pause();
+    if (isVideoRoute && statusRef.current === 'playing') {
+      pauseCurrentPlayback();
     }
-  }, [pathname]);
+  }, [pathname, pauseCurrentPlayback]);
 
   useEffect(() => {
     const onGlobalMediaPlay = (e: Event) => {
-      if (e.target instanceof HTMLVideoElement && audioRef.current && !audioRef.current.paused) {
-        audioRef.current.pause();
+      if (e.target instanceof HTMLVideoElement && statusRef.current === 'playing') {
+        pauseCurrentPlayback();
       }
     };
     document.addEventListener('play', onGlobalMediaPlay, true);
     return () => document.removeEventListener('play', onGlobalMediaPlay, true);
-  }, []);
+  }, [pauseCurrentPlayback]);
 
   // 定时关闭轮询
   useEffect(() => {
@@ -691,14 +1167,15 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     const t = window.setInterval(() => {
       if (Date.now() >= sleepAt) {
         setSleepAt(null);
-        audioRef.current?.pause();
+        pauseCurrentPlayback();
       }
     }, 1000);
     return () => window.clearInterval(t);
-  }, [sleepAt]);
+  }, [pauseCurrentPlayback, sleepAt]);
 
-  // MediaSession 锁屏/耳机/系统媒体键集成
+  // MediaSession 锁屏/耳机/系统媒体键集成（Web 引擎模式下生效；原生引擎由系统原生产生锁屏卡片）
   useEffect(() => {
+    if (nativeActiveRef.current) return;
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
     if (!currentTrack) {
@@ -713,7 +1190,8 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
         album: currentTrack.album || queueContext,
         artwork: currentTrack.cover ? [{ src: currentTrack.cover }] : [],
       });
-      ms.playbackState = status === 'playing' ? 'playing' : status === 'paused' ? 'paused' : 'none';
+      ms.playbackState =
+        status === 'playing' ? 'playing' : status === 'paused' ? 'paused' : 'none';
     } catch {
       // ignore
     }
@@ -729,16 +1207,14 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
         // unsupported action
       }
     };
-    bind('play', () => void audioRef.current?.play());
-    bind('pause', () => audioRef.current?.pause());
+    bind('play', () => {
+      if (nativeActiveRef.current) void getNativeMusicEngine()?.play();
+      else void engineRef.current?.play().catch(() => {});
+    });
+    bind('pause', () => pauseCurrentPlayback());
     bind('nexttrack', () => stepTrack(1));
     bind('previoustrack', () => stepTrack(-1));
-  }, [stepTrack]);
-
-  // 切换 EQ 预设时动态更新
-  useEffect(() => {
-    applyEqGraph(eqPreset, Boolean(resolved?.needsProxy));
-  }, [applyEqGraph, eqPreset, resolved?.needsProxy]);
+  }, [pauseCurrentPlayback, stepTrack]);
 
   const playQueue = useCallback(
     (
@@ -788,8 +1264,8 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
         repeatModeRef.current = 'all';
 
         const cur = queueRef.current[queueIndexRef.current];
-        const keepPlayingCurrent =
-          Boolean(opts?.seedTrack && cur?.id === opts.seedTrack.id && audioRef.current?.src);
+        const hasLoaded = nativeActiveRef.current || Boolean(engineRef.current?.hasSource());
+        const keepPlayingCurrent = Boolean(opts?.seedTrack && cur?.id === opts.seedTrack.id && hasLoaded);
 
         setQueue(nextTracks);
         queueRef.current = nextTracks;
@@ -824,8 +1300,10 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     (track: MusicTrack, contextLabel = '单曲播放') => {
       const existing = queueRef.current.findIndex(t => t.id === track.id);
       if (existing >= 0) {
-        if (existing === queueIndexRef.current && audioRef.current?.src && status === 'paused') {
-          void audioRef.current.play();
+        const hasLoaded = nativeActiveRef.current || Boolean(engineRef.current?.hasSource());
+        if (existing === queueIndexRef.current && hasLoaded && status === 'paused') {
+          if (nativeActiveRef.current) void getNativeMusicEngine()?.play();
+          else void engineRef.current?.play().catch(() => {});
           return;
         }
         void startIndex(existing);
@@ -841,53 +1319,64 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   );
 
   const togglePlay = useCallback(() => {
-    const el = audioRef.current;
     if (!currentTrack) return;
-    if (status === 'error' || !el?.src) {
+    const hasLoaded = nativeActiveRef.current || Boolean(engineRef.current?.hasSource());
+    if (status === 'error' || !hasLoaded) {
       void startIndex(queueIndexRef.current, {
         seekSec: positionSecRef.current,
         bypassCache: status === 'error',
       });
       return;
     }
-    if (el.paused) {
-      if (audioCtxRef.current?.state === 'suspended') void audioCtxRef.current.resume();
-      void el.play().catch(() => {});
+    if (nativeActiveRef.current) {
+      const nm = getNativeMusicEngine();
+      if (statusRef.current === 'playing') void nm?.pause();
+      else void nm?.play();
+      return;
+    }
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (engine.isPaused()) {
+      void engine.play().catch(() => {});
     } else {
-      el.pause();
+      engine.pause();
     }
   }, [currentTrack, startIndex, status]);
 
   const pause = useCallback(() => {
-    audioRef.current?.pause();
-  }, []);
+    pauseCurrentPlayback();
+  }, [pauseCurrentPlayback]);
 
   const seek = useCallback(
     (sec: number) => {
-      const el = audioRef.current;
-      const max =
-        el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
-      const clamped = Math.max(0, Math.min(sec, max || sec));
-      if (el?.src) {
-        el.currentTime = clamped;
+      const dur = nativeActiveRef.current
+        ? durationSecRef.current
+        : engineRef.current?.getDuration() || durationSecRef.current;
+      const clamped = Math.max(0, Math.min(sec, dur || sec));
+      if (nativeActiveRef.current) {
+        void getNativeMusicEngine()?.seek(clamped);
+      } else {
+        engineRef.current?.seek(clamped);
       }
       setPositionSec(clamped);
       positionSecRef.current = clamped;
       persistCurrentSession(true);
     },
-    [durationSec, persistCurrentSession],
+    [persistCurrentSession],
   );
 
   const setVolume = useCallback((v: number) => {
     const clamped = Math.max(0, Math.min(1, v));
     setVolumeState(clamped);
     volumeRef.current = clamped;
-    if (audioRef.current) {
-      audioRef.current.volume = clamped;
-      if (clamped > 0 && audioRef.current.muted) {
-        audioRef.current.muted = false;
-        setMutedState(false);
-      }
+    const nextMuted = clamped > 0 ? false : mutedRef.current;
+    if (clamped > 0 && mutedRef.current) {
+      setMutedState(false);
+      mutedRef.current = false;
+    }
+    engineRef.current?.setVolume(clamped, nextMuted);
+    if (nativeActiveRef.current) {
+      void getNativeMusicEngine()?.setVolume(volumeToPerceptualGain(clamped), nextMuted);
     }
     try {
       localStorage.setItem(STORAGE_VOL, String(clamped));
@@ -901,7 +1390,10 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     setMutedState(prev => {
       const next = !prev;
       mutedRef.current = next;
-      if (audioRef.current) audioRef.current.muted = next;
+      engineRef.current?.setVolume(volumeRef.current, next);
+      if (nativeActiveRef.current) {
+        void getNativeMusicEngine()?.setVolume(volumeToPerceptualGain(volumeRef.current), next);
+      }
       try {
         localStorage.setItem(STORAGE_MUTED, next ? '1' : '0');
       } catch {
@@ -923,17 +1415,146 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const setDspConfig = useCallback((next: MusicDspConfig) => {
+    setDspConfigState(sanitizeDspConfig(next));
+  }, []);
+
+  const updateDspConfig = useCallback((patch: Partial<MusicDspConfig>) => {
+    setDspConfigState(prev => sanitizeDspConfig({ ...prev, ...patch }));
+  }, []);
+
+  const selectDspPreset = useCallback((presetId: Exclude<MusicEqPresetId, 'custom'>) => {
+    setDspConfigState(prev => applyDspPreset(prev, presetId));
+  }, []);
+
+  const selectHeadphoneProfile = useCallback((profileId: string) => {
+    setAutoSwitchNotice(null);
+    if (!profileId || profileId === 'none') {
+      setDspConfigState(prev => {
+        const next = sanitizeDspConfig({ ...prev, headphoneProfileId: 'none' });
+        if (!isDspProcessingActive({ ...next, enabled: true }, customHeadphonesRef.current)) {
+          return { ...next, enabled: false };
+        }
+        return next;
+      });
+      return;
+    }
+    const profile = findHeadphoneProfile(profileId, customHeadphonesRef.current);
+    setDspConfigState(prev =>
+      sanitizeDspConfig({
+        ...prev,
+        enabled: true,
+        headphoneProfileId: profileId,
+        // 选定具体耳机型号 PEQ 时，自动清除粗粒度泛设备补偿，避免双重叠加
+        deviceProfileId: 'none',
+        crossfeed:
+          prev.crossfeed > 0
+            ? prev.crossfeed
+            : (profile?.recommendedCrossfeed ?? prev.crossfeed),
+      }),
+    );
+  }, []);
+
+  const importAutoEqProfile = useCallback(
+    (rawText: string, nameHint?: string) => {
+      const parsed = parseAutoEqParametricText(rawText, nameHint);
+      if (!parsed) {
+        return {
+          ok: false,
+          error: '未识别到有效的 AutoEQ ParametricEQ 滤波器行（如 Filter 1: ON PK Fc 5850 Hz Gain -4.2 dB Q 4.2）',
+        };
+      }
+      setCustomHeadphones(prev => {
+        const next = [parsed.profile, ...prev].slice(0, 32);
+        customHeadphonesRef.current = next;
+        writeStoredCustomHeadphones(next);
+        return next;
+      });
+      setDspConfigState(prev =>
+        sanitizeDspConfig({
+          ...prev,
+          enabled: true,
+          headphoneProfileId: parsed.profile.id,
+          headphoneIntensity: 1,
+          deviceProfileId: 'none',
+        }),
+      );
+      setAutoSwitchNotice(null);
+      return { ok: true, profile: parsed.profile };
+    },
+    [],
+  );
+
+  const deleteCustomHeadphone = useCallback((profileId: string) => {
+    setCustomHeadphones(prev => {
+      const next = prev.filter(p => p.id !== profileId);
+      customHeadphonesRef.current = next;
+      writeStoredCustomHeadphones(next);
+      return next;
+    });
+    setDspConfigState(prev =>
+      prev.headphoneProfileId === profileId
+        ? sanitizeDspConfig({ ...prev, headphoneProfileId: 'none' })
+        : prev,
+    );
+  }, []);
+
+  const toggleDspEnabled = useCallback(() => {
+    setDspConfigState(prev => {
+      if (prev.enabled) return { ...prev, enabled: false };
+      // 若当前全平无任何效果，打开总开关时默认帮用户切到温和细腻的 Hi-Fi 监听预设
+      const candidate = { ...prev, enabled: true };
+      if (!isDspProcessingActive(candidate, customHeadphonesRef.current)) {
+        return applyDspPreset(candidate, 'hifi');
+      }
+      return candidate;
+    });
+  }, []);
+
+  const resetDspEq = useCallback(() => {
+    setDspConfigState(prev => ({
+      ...prev,
+      presetId: 'original',
+      bands: [...DEFAULT_DSP_CONFIG.bands],
+    }));
+  }, []);
+
   const cycleEqPreset = useCallback(() => {
-    setEqPreset(prev => {
-      const idx = MUSIC_EQ_PRESETS.findIndex(p => p.id === prev);
-      const next = MUSIC_EQ_PRESETS[(idx + 1) % MUSIC_EQ_PRESETS.length].id;
+    setDspConfigState(prev => {
+      const idx = MUSIC_DSP_PRESETS.findIndex(p => p.id === prev.presetId);
+      const next = MUSIC_DSP_PRESETS[(idx + 1) % MUSIC_DSP_PRESETS.length].id;
+      return applyDspPreset(prev, next);
+    });
+  }, []);
+
+  const setUseNativeEngine = useCallback(
+    (enabled: boolean) => {
+      setUseNativeEngineState(enabled);
+      effectiveNativeRef.current = nativeEngineAvailable && enabled;
       try {
-        localStorage.setItem(STORAGE_EQ, next);
+        localStorage.setItem(STORAGE_NATIVE_ENGINE, enabled ? '1' : '0');
       } catch {
         // ignore
       }
-      return next;
-    });
+      // 播放中切换原生/网页引擎时，无缝按当前进度接力
+      if (
+        queueIndexRef.current >= 0 &&
+        resolvedRef.current &&
+        (statusRef.current === 'playing' || statusRef.current === 'paused')
+      ) {
+        void startIndex(queueIndexRef.current, {
+          seekSec: positionSecRef.current,
+          directAudio: resolvedRef.current,
+          autoplay: statusRef.current === 'playing',
+        });
+      }
+    },
+    [nativeEngineAvailable, startIndex],
+  );
+
+  const getSpectrumBins = useCallback((target: Uint8Array<ArrayBuffer>): boolean => {
+    if (nativeActiveRef.current || !engineRef.current) return false;
+    return engineRef.current.getSpectrumBins(target);
   }, []);
 
   const setSleepMinutes = useCallback((minutes: number) => {
@@ -968,21 +1589,38 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       await startIndex(queueIndexRef.current, {
         sourceId,
         directAudio,
-        seekSec: positionSec,
+        seekSec: positionSecRef.current,
         bypassCache: true,
       });
     },
-    [positionSec, startIndex],
+    [startIndex],
   );
 
   const setPreferredQuality = useCallback(
     async (q: MusicQuality) => {
+      const changed = preferredQualityRef.current !== q;
       setPreferredQualityState(q);
       preferredQualityRef.current = q;
+      prefetchRef.current = null;
       await musicApi.setPreferredQuality(q);
       void queryClient.invalidateQueries({ queryKey: ['music', 'sources'] });
+      // 若当前正加载着曲目且音质档位已变更，无缝按当前进度热切到新目标音质
+      if (
+        changed &&
+        queueIndexRef.current >= 0 &&
+        (statusRef.current === 'playing' || statusRef.current === 'paused')
+      ) {
+        const hasLoaded = nativeActiveRef.current || Boolean(engineRef.current?.hasSource());
+        if (hasLoaded) {
+          void startIndex(queueIndexRef.current, {
+            seekSec: positionSecRef.current,
+            bypassCache: true,
+            autoplay: statusRef.current === 'playing',
+          });
+        }
+      }
     },
-    [queryClient],
+    [queryClient, startIndex],
   );
 
   const toggleFavorite = useCallback(
@@ -1003,15 +1641,25 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     setNowPlayingOpen(true);
   }, []);
 
-  const closeNowPlaying = useCallback(() => setNowPlayingOpen(false), []);
+  const closeNowPlaying = useCallback(() => {
+    setSoundPanelOpen(false);
+    setNowPlayingOpen(false);
+  }, []);
+
+  const openSoundPanel = useCallback(() => setSoundPanelOpen(true), []);
+  const closeSoundPanel = useCallback(() => setSoundPanelOpen(false), []);
 
   const stopAndClear = useCallback(() => {
     playTokenRef.current++;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.removeAttribute('src');
-      audioRef.current.load();
+    if (nativeActiveRef.current) {
+      nativeActiveRef.current = false;
+      try {
+        void getNativeMusicEngine()?.stop();
+      } catch {
+        // ignore
+      }
     }
+    engineRef.current?.stopAndClear();
     setQueue([]);
     setQueueIndex(-1);
     setResolved(null);
@@ -1019,6 +1667,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     setError(null);
     setPositionSec(0);
     setDurationSec(0);
+    setSoundPanelOpen(false);
     setNowPlayingOpen(false);
     setRoamingMode('off');
     roamingModeRef.current = 'off';
@@ -1040,7 +1689,18 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       volume,
       muted,
       repeatMode,
-      eqPreset,
+      eqPreset: dspConfig.presetId,
+      dspConfig,
+      dspActive,
+      dspBadgeLabel,
+      customHeadphones,
+      deviceBindings,
+      autoSwitchNotice,
+      audioPath,
+      outputDeviceInfo,
+      soundPanelOpen,
+      nativeEngineAvailable,
+      useNativeEngine: useNativeEngineState,
       sleepAt,
       sleepAfterTrack,
       preferredQuality,
@@ -1062,6 +1722,18 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       toggleMute,
       cycleRepeatMode,
       cycleEqPreset,
+      setDspConfig,
+      updateDspConfig,
+      selectDspPreset,
+      selectHeadphoneProfile,
+      importAutoEqProfile,
+      deleteCustomHeadphone,
+      toggleDspEnabled,
+      resetDspEq,
+      openSoundPanel,
+      closeSoundPanel,
+      setUseNativeEngine,
+      getSpectrumBins,
       setSleepMinutes,
       cycleSleepOption,
       switchSource,
@@ -1074,20 +1746,33 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       stopAndClear,
     }),
     [
+      audioPath,
+      autoSwitchNotice,
       closeNowPlaying,
+      closeSoundPanel,
       currentTrack,
+      customHeadphones,
       cycleEqPreset,
       cycleRepeatMode,
       cycleSleepOption,
+      deleteCustomHeadphone,
+      deviceBindings,
+      dspActive,
+      dspBadgeLabel,
+      dspConfig,
       durationSec,
-      eqPreset,
       error,
       favoriteIds,
+      getSpectrumBins,
+      importAutoEqProfile,
       isFavorite,
       muted,
+      nativeEngineAvailable,
       nowPlayingOpen,
       nowPlayingTab,
       openNowPlaying,
+      openSoundPanel,
+      outputDeviceInfo,
       pause,
       playQueue,
       playTrack,
@@ -1097,24 +1782,33 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       queueContext,
       queueIndex,
       repeatMode,
+      resetDspEq,
       resolved,
       roamingLoading,
       roamingMode,
       seek,
+      selectDspPreset,
+      selectHeadphoneProfile,
+      setDspConfig,
       setPreferredQuality,
       setSleepMinutes,
+      setUseNativeEngine,
       setVolume,
       sleepAfterTrack,
       sleepAt,
+      soundPanelOpen,
       startRoaming,
       status,
       stepTrack,
       stopAndClear,
       stopRoaming,
       switchSource,
+      toggleDspEnabled,
       toggleFavorite,
       toggleMute,
       togglePlay,
+      updateDspConfig,
+      useNativeEngineState,
       volume,
     ],
   );

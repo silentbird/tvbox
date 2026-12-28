@@ -14,6 +14,7 @@ final class WebShellViewController: UIViewController {
     private let localStreamProxy: LocalStreamProxy
     private let dlnaCastManager: DlnaCastManager
     private var embeddedPlayer: EmbeddedShellPlayerController!
+    private var nativeMusicEngine: NativeMusicAudioEngine!
 
     private var webView: WKWebView!
     private var currentLoadedUrl: String?
@@ -75,6 +76,7 @@ final class WebShellViewController: UIViewController {
 
         setupWebView()
         setupEmbeddedPlayer()
+        setupNativeMusicEngine()
         setupOverlays()
         setupFloatingButton()
         hiddenVolumeView.alpha = 0.01
@@ -169,6 +171,22 @@ final class WebShellViewController: UIViewController {
         view.insertSubview(controller.hostView, belowSubview: webView)
     }
 
+    private func setupNativeMusicEngine() {
+        nativeMusicEngine = NativeMusicAudioEngine(localProxy: localStreamProxy) { [weak self] payload in
+            self?.dispatchNativeMusicEvent(payload)
+        }
+    }
+
+    private func dispatchNativeMusicEvent(_ payload: [String: Any]) {
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let js = "if (window.__CINEBOX_IOS_MUSIC_DISPATCH__) { window.__CINEBOX_IOS_MUSIC_DISPATCH__(\(json)); }"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     private func dispatchEmbeddedPlayerEvent(type: String, payload: Any) {
         let envelope: [String: Any] = ["type": type, "payload": payload]
         guard JSONSerialization.isValidJSONObject(envelope),
@@ -189,14 +207,23 @@ final class WebShellViewController: UIViewController {
         let proxyBase = localStreamProxy.getBaseUrl()
         return """
         (function() {
-          if (window.__CINEBOX_IOS__ && window.__CINEBOX_IOS__.dlna && window.__CINEBOX_IOS__.player && typeof window.__CINEBOX_IOS__.openExternalUrl === 'function') {
+          if (window.__CINEBOX_IOS__ && window.__CINEBOX_IOS__.dlna && window.__CINEBOX_IOS__.player && window.__CINEBOX_IOS__.music && typeof window.__CINEBOX_IOS__.openExternalUrl === 'function') {
             window.__CINEBOX_IOS__.localProxyBaseUrl = '\(proxyBase)';
             return;
           }
           var playerListeners = new Set();
+          var musicListeners = new Set();
           window.__CINEBOX_IOS_PLAYER_DISPATCH__ = function(ev) {
             if (!ev || typeof ev !== 'object') return;
             playerListeners.forEach(function(cb) {
+              try {
+                cb(ev);
+              } catch (_) {}
+            });
+          };
+          window.__CINEBOX_IOS_MUSIC_DISPATCH__ = function(ev) {
+            if (!ev || typeof ev !== 'object') return;
+            musicListeners.forEach(function(cb) {
               try {
                 cb(ev);
               } catch (_) {}
@@ -348,6 +375,40 @@ final class WebShellViewController: UIViewController {
               },
               getState: function(deviceId) {
                 return callNative('dlnaGetState', { deviceId: String(deviceId || '') });
+              }
+            },
+            music: {
+              load: function(payload) {
+                var obj = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
+                return callNative('musicLoad', obj);
+              },
+              play: function() {
+                return callNative('musicPlay', {});
+              },
+              pause: function() {
+                return callNative('musicPause', {});
+              },
+              stop: function() {
+                return callNative('musicStop', {});
+              },
+              seek: function(sec) {
+                return callNative('musicSeek', { sec: Number(sec) || 0 });
+              },
+              setVolume: function(vol01, muted) {
+                var clamped = Math.max(0, Math.min(1, Number(vol01)));
+                return callNative('musicSetVolume', {
+                  vol01: isFinite(clamped) ? clamped : 0.85,
+                  muted: Boolean(muted)
+                });
+              },
+              setDsp: function(payload) {
+                var obj = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
+                return callNative('musicSetDsp', obj);
+              },
+              onEvent: function(cb) {
+                if (typeof cb !== 'function') return function() {};
+                musicListeners.add(cb);
+                return function() { musicListeners.delete(cb); };
               }
             }
           };
@@ -695,6 +756,7 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
                 replyHandler(false, "Invalid playNative payload")
                 return
             }
+            nativeMusicEngine?.pause()
             launchNativePlayer(payload: playPayload)
             replyHandler(true, nil)
 
@@ -782,6 +844,7 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
                     if !key.isEmpty && !val.isEmpty { headers[key] = val }
                 }
             }
+            nativeMusicEngine?.pause()
             embeddedPlayer.load(url: url, headers: headers, startSec: startSec, title: title)
             replyHandler(true, nil)
 
@@ -944,6 +1007,38 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
                     replyHandler(NSNull(), nil)
                 }
             }
+
+        case "musicLoad":
+            embeddedPlayer?.stop()
+            nativeMusicEngine.load(payload: payload)
+            replyHandler(true, nil)
+
+        case "musicPlay":
+            nativeMusicEngine.play()
+            replyHandler(true, nil)
+
+        case "musicPause":
+            nativeMusicEngine.pause()
+            replyHandler(true, nil)
+
+        case "musicStop":
+            nativeMusicEngine.stop()
+            replyHandler(true, nil)
+
+        case "musicSeek":
+            let sec = (payload["sec"] as? NSNumber)?.doubleValue ?? 0
+            nativeMusicEngine.seek(to: sec)
+            replyHandler(true, nil)
+
+        case "musicSetVolume":
+            let vol = (payload["vol01"] as? NSNumber)?.floatValue ?? 0.85
+            let muted = (payload["muted"] as? Bool) ?? false
+            nativeMusicEngine.setVolume(vol, muted: muted)
+            replyHandler(true, nil)
+
+        case "musicSetDsp":
+            nativeMusicEngine.setDsp(payload: payload)
+            replyHandler(true, nil)
 
         default:
             replyHandler(nil, "Unknown bridge action: \(action)")

@@ -69,7 +69,7 @@ function normalizePlatform(raw?: string): MusicPlatform | 'all' {
 }
 
 function normalizeQuality(raw?: string): MusicQuality | undefined {
-  if (raw === 'flac' || raw === '320k' || raw === '128k') return raw;
+  if (raw === 'hires' || raw === 'flac' || raw === '320k' || raw === '128k') return raw;
   return undefined;
 }
 
@@ -280,11 +280,22 @@ export async function registerMusicRoutes(app: FastifyInstance): Promise<void> {
     return getTrackLyrics(body.track);
   });
 
-  // 音频流代理（仅用于 B 站 DASH Referer 防盗链或 http:// 混合内容升级，支持 Range 206）
+  // 音频流代理（用于防盗链、http:// 混合内容升级以及纯浏览器开启 Web Audio DSP 时的同源 CORS 供给，支持 Range 206）
   app.route<{ Querystring: { url?: string; ref?: string } }>({
-    method: ['GET', 'HEAD'],
+    method: ['GET', 'HEAD', 'OPTIONS'],
     url: '/api/music/stream',
     handler: async (req, reply) => {
+      reply.header('Access-Control-Allow-Origin', '*');
+      reply.header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      reply.header('Access-Control-Allow-Headers', 'Range, Origin, Accept, Content-Type');
+      reply.header(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag',
+      );
+      if (req.method === 'OPTIONS') {
+        reply.code(204).send();
+        return;
+      }
       const rawUrl = String(req.query.url || '').trim();
       if (!isSafeExternalAudioUrl(rawUrl)) {
         reply.code(400).send({ error: '非法的音频流地址' });

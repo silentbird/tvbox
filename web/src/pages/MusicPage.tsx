@@ -83,6 +83,7 @@ const VALID_VIEWS = new Set<MusicView>([
 ]);
 
 const QUALITY_OPTIONS: Array<{ id: MusicQuality; label: string }> = [
+  { id: 'hires', label: 'Hi-Res 母带' },
   { id: 'flac', label: '无损 FLAC' },
   { id: '320k', label: '高品 320k' },
   { id: '128k', label: '标准 128k' },
@@ -1357,7 +1358,9 @@ export function MusicPage() {
                 <div className="min-w-0 flex-1">
                   <div className="mb-2 flex items-center gap-2 font-mono text-xs text-[#6c707a]">
                     <span className="h-1.5 w-1.5 rounded-full bg-[#4cc38a]" />
-                    <span>{preferredQuality.toUpperCase()} 优先 · 自动跨源兜底</span>
+                    <span>
+                      {preferredQuality === 'hires' ? 'Hi-Res' : preferredQuality.toUpperCase()} 优先 · 自动跨源兜底
+                    </span>
                   </div>
                   <h2 className="truncate text-xl font-medium tracking-[-0.015em] text-[#ededf0]">
                     {featuredTrack ? (

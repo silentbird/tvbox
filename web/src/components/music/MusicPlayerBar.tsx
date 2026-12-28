@@ -13,11 +13,13 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  Sliders,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import { isPreview } from '../../lib/preview';
+import { formatMusicAudioSpec } from '../../lib/musicDspConfig';
 import { MusicSeekBar } from './MusicSeekBar';
 import { useMusicPlayer } from '../../lib/musicPlayerContext';
 import { formatMusicTime, MusicCover } from './MusicCover';
@@ -40,6 +42,9 @@ export function MusicPlayerBar() {
     volume,
     muted,
     repeatMode,
+    dspActive,
+    dspBadgeLabel,
+    openSoundPanel,
     nowPlayingOpen,
     roamingMode,
     togglePlay,
@@ -66,7 +71,9 @@ export function MusicPlayerBar() {
   const pct = durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0;
   const liked = isFavorite(currentTrack.id);
   const isPlayingOrLoading = status === 'playing' || status === 'loading';
-  const isFlac = resolved?.actualQuality === 'FLAC' || resolved?.format === 'FLAC';
+  const isHiRes = Boolean(resolved?.spec?.isHiRes || resolved?.actualQuality === 'Hi-Res');
+  const isFlac = isHiRes || resolved?.actualQuality === 'FLAC' || resolved?.format === 'FLAC';
+  const specCompact = formatMusicAudioSpec(resolved?.spec, { compact: true });
 
   const handleScrub = (e: MouseEvent<HTMLDivElement>) => {
     if (!durationSec) return;
@@ -279,20 +286,39 @@ export function MusicPlayerBar() {
             <button
               type="button"
               onClick={() => openNowPlaying('sources')}
-              title={`${resolved.actualQuality} · ${resolved.sourceName}（点击切换当前曲目音源）`}
+              title={`${resolved.actualQuality}${specCompact ? ` · ${specCompact}` : ''} · ${resolved.sourceName}（点击切换当前曲目音源）`}
               className="inline-flex h-6 min-w-0 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/8 bg-[#13151c] px-2 font-mono text-[11px] leading-none tabular-nums text-[#9b9fa8] transition-colors hover:border-white/16 hover:text-[#ededf0]"
             >
               <span
                 className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                  isFlac ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'
+                  isHiRes ? 'bg-[#d9a441]' : isFlac ? 'bg-[#4cc38a]' : 'bg-[#d9a441]'
                 }`}
               />
-              <span className="shrink-0 whitespace-nowrap font-medium text-[#ededf0]">
+              <span
+                className={`shrink-0 whitespace-nowrap font-medium ${
+                  isHiRes ? 'text-[#d9a441]' : 'text-[#ededf0]'
+                }`}
+              >
                 {resolved.actualQuality}
               </span>
+              {specCompact && (
+                <span className="hidden shrink-0 text-[10px] text-[#9b9fa8] xl:inline">
+                  {specCompact}
+                </span>
+              )}
               <span className="max-w-[96px] truncate">{resolved.sourceName}</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={openSoundPanel}
+            title={`音质与音效工作台（${dspBadgeLabel}）`}
+            className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-white/6 ${
+              dspActive ? 'text-[#d9a441]' : 'text-[#9b9fa8] hover:text-[#ededf0]'
+            }`}
+          >
+            <Sliders className="h-4 w-4" strokeWidth={1.5} />
+          </button>
           <div className="hidden items-center gap-1 md:inline-flex" onWheel={handleVolWheel}>
             <button
               type="button"
