@@ -5,12 +5,13 @@ import { sourceRequest } from './readingTransport.js';
 import type { ReadingSource } from '../shared/reading.js';
 
 export interface Source extends ReadingSource { rule: string }
-export interface Candidate { title: string; author: string; id: string; source: string }
+export interface Candidate { title: string; author: string; id: string; source: string; cover?: string; artist?: string }
 export interface Entry { title: string; id: string }
 export interface Contents { chapters: Entry[]; url?: string; description?: string }
 export interface ComicImage { url: string; referer?: string; deferred?: boolean }
 interface Result {
   search: Candidate[];
+  chart: { id: string; title: string; author: string; cover: string; genre: string }[];
   toc: Contents;
   content: { text?: string; pages?: ComicImage[] };
   image: ComicImage;

@@ -2,6 +2,7 @@ import { useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Loader2,
@@ -224,7 +225,13 @@ function SearchResults({ q }: { q: string }) {
   return (
     <div className={isPreview ? 'pv-results' : 'mx-auto max-w-[1440px] px-4 pb-10 pt-3 sm:px-6 sm:pb-16 sm:pt-6'}>
       {isPreview && (
-        <h1>{q ? <>搜索结果 <span>“{q}”</span></> : '搜索影片、剧集或影人'}</h1>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1>{q ? <>搜索结果 <span>“{q}”</span></> : '搜索影片、剧集或影人'}</h1>
+          {q && <Link to={'/reading?q=' + encodeURIComponent(q)}
+            className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-2 text-sm hover:bg-white/15">
+            <BookOpen size={16} />搜小说和漫画
+          </Link>}
+        </div>
       )}
       <div className={isPreview ? 'pv-result-tools' : 'safe-sticky-live sticky z-20 -mx-4 mb-4 border-b border-white/6 bg-[#0b0c10]/94 px-4 py-2.5 backdrop-blur-md sm:static sm:mx-0 sm:mb-5 sm:border-b-0 sm:bg-transparent sm:p-0 sm:backdrop-blur-none'}>
         {!isPreview && (

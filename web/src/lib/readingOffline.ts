@@ -129,14 +129,30 @@ export async function downloadRange(
     episodes: book.format === 'pepper' ? library.episodes : undefined,
     progress: library.progress[book.id], sizes: { ...previous?.sizes },
   };
+  // TXT, EPUB and built-in classics already have all text in memory. Avoid rewriting
+  // a potentially thousands-of-entries directory for every individual paragraph group.
+  if (book.kind === 'novel' && book.format !== 'online') {
+    if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+    return write((books, contents) => {
+      for (let i = start; i <= end; i++) {
+        const key = meta.chapters[i].key;
+        if (meta.sizes[key]) continue;
+        const text = chapters[i].text!;
+        meta.sizes[key] = new Blob([text]).size;
+        contents.put({ text }, [owner, book.id, key]);
+      }
+      books.put(meta, [owner, book.id]);
+    });
+  }
+
   for (let i = start; i <= end; i++) {
     const key = meta.chapters[i].key;
     if (meta.sizes[key]) continue;
-    if (signal.aborted) throw new DOMException("已取消", "AbortError");
+    if (signal.aborted) throw new DOMException('已取消', 'AbortError');
     const label = '正在缓存 ' + (i - start + 1) + ' / ' + (end - start + 1);
     status(label);
     const chapter = chapters[i];
-    const data: LocalChapter = { text: chapter.text };
+    const data: LocalChapter = {};
     let urls: string[] | undefined;
     if (book.format === 'online') {
       const params = new URLSearchParams({ download: '1', key });
@@ -170,7 +186,7 @@ export async function downloadRange(
     }
     const bytes = data.pages?.reduce((total, page) => total + page.size, 0) ?? new Blob([data.text || '']).size;
     if (!bytes) throw Error('章节内容为空');
-    if (signal.aborted) throw new DOMException("已取消", "AbortError");
+    if (signal.aborted) throw new DOMException('已取消', 'AbortError');
     meta.sizes[key] = bytes;
     // A chapter becomes readable only after every page and its directory entry commit together.
     await write((books, contents) => {

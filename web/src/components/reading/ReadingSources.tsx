@@ -18,7 +18,12 @@ export function ReadingSources() {
   const file = useRef<HTMLInputElement>(null);
   const canEdit = currentAccount()?.role !== 'member';
   const list = useQuery<ReadingSource[]>({
+    refetchInterval: query => query.state.data?.some(s => s.probing) ? 2500 : 60000,
     queryKey: ['reading-sources'], queryFn: async () => (await readingRequest('sources')).json(),
+  });
+  const probe = useMutation({
+    mutationFn: (id: string) => readingRequest('health', json('POST', { id })),
+    onSuccess: () => list.refetch(),
   });
   const change = useMutation({
     mutationFn: async ({ path, init }: { path: string; init: RequestInit }) => {
@@ -35,16 +40,31 @@ export function ReadingSources() {
         setNotice(['已导入 ' + data.added.length + ' 个源', ...new Set(data.skipped)].join('；'));
         if (data.added.length) setText('');
       }
-      await Promise.all([list.refetch(), client.invalidateQueries({ queryKey: ['reading-search'] })]);
+      await Promise.all([list.refetch(), client.invalidateQueries({ queryKey: ['reading-chart'] }), client.invalidateQueries({ queryKey: ['reading-search'] })]);
     },
   });
   return <div className="rd-sources">
-    <h2>在线书源与漫画源</h2>
+    <h2>在线书源与漫画源
+      {canEdit && <button className="rd-action" disabled={probe.isPending || list.data?.some(s => s.probing)}
+        onClick={() => probe.mutate('')}>{list.data?.some(s => s.probing) ? '检测中…' : '检测已启用源'}</button>}
+    </h2>
     <p>提交搜索时，关键词会发送到已启用的源。阅读失败时，系统会尝试同作品的其他来源，只切换到能匹配的章节。</p>
+    <p>每 12 小时抽检搜索、目录和正文或首图。失败后每小时复测，连续失败两次的源会排到后面，恢复后重新参与正常排序。</p>
+    {probe.error && <p role="alert">{probe.error.message}</p>}
     {list.isLoading && <p>正在读取源…</p>}
     {(list.error || change.error) && <p role="alert">{(list.error || change.error)?.message}</p>}
     {list.data?.map(s => <div key={s.id} className="rd-source">
-      <div><b>{s.name}</b><span>{s.type === 'venera' ? 'Venera 漫画' : 'Legado 小说'} · {s.builtin ? '内置' : '导入'}</span></div>
+      <div><b>{s.name}</b><span>{s.type === 'venera' ? 'Venera 漫画' : 'Legado 小说'} · {s.builtin ? '内置' : '导入'}</span>
+        {s.enabled && <span className="rd-probe" data-level={s.health?.degraded ? 'low' : s.health?.stage}>
+          {s.probing ? '检测中…' : !s.health ? '尚未检测' : <>
+            {s.health.degraded && '已降级 · '}
+            {{ ok: '正常', empty: '未命中样本', search: '搜索失败', toc: '目录失败', text: '正文失败', image: '图片失败' }[s.health.stage]}
+            {' · '}{(s.health.elapsed / 1000).toFixed(1)} 秒 · {new Date(s.health.checked).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+          </>}
+        </span>}
+      </div>
+      {canEdit && s.enabled && <button className="rd-action" disabled={s.probing || probe.isPending} aria-label={'检测' + s.name}
+        onClick={() => probe.mutate(s.id)}>{probe.isPending && probe.variables === s.id ? '检测中' : '检测'}</button>}
       {canEdit && !s.builtin && <button title={'删除' + s.name} className="rd-action" disabled={change.isPending}
         onClick={() => { if (confirm('删除“' + s.name + '”后，来自该源的作品可能无法继续阅读。')) change.mutate({ path: '/' + s.id, init: { method: 'DELETE' } }); }}><Trash2 size={16} /></button>}
       <button role="switch" aria-checked={s.enabled} aria-label={s.name} disabled={!canEdit || change.isPending}
@@ -79,14 +99,10 @@ export function ReadingSources() {
   </div>;
 }
 
-export function OnlineResults({ query }: { query: string }) {
+export function useOpenReadingBook() {
   const client = useQueryClient();
   const navigate = useNavigate();
-  const search = useQuery<ReadingSearch>({
-    queryKey: ['reading-search', query], retry: false, staleTime: 90000,
-    queryFn: async ({ signal }) => (await readingRequest('search?q=' + encodeURIComponent(query), { signal })).json(),
-  });
-  const open = useMutation({
+  return useMutation({
     mutationFn: async (key: string) => (await readingRequest('open/' + key, { method: 'POST' })).json() as Promise<{ id: string }>,
     onSuccess: async ({ id }) => {
       client.removeQueries({ queryKey: ['reading-content', id] });
@@ -94,16 +110,50 @@ export function OnlineResults({ query }: { query: string }) {
       navigate('/reading/book/' + id);
     },
   });
-  const data = search.data;
+}
+
+export function OnlineResults({ query }: { query: string }) {
+  const open = useOpenReadingBook();
+  const [partial, setPartial] = useState<ReadingSearch>();
+  const search = useQuery<ReadingSearch>({
+    queryKey: ['reading-search', query], retry: false, staleTime: 90000,
+    queryFn: async ({ signal }) => {
+      const response = await readingRequest('search?stream=1&q=' + encodeURIComponent(query), { signal });
+      if (!response.headers.get('content-type')?.includes('text/event-stream')) return response.json();
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let latest: ReadingSearch | undefined;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop()!;
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          latest = JSON.parse(line.slice(6)) as ReadingSearch;
+          if (!signal.aborted) setPartial(latest);
+        }
+      }
+      if (!latest || latest.status.length !== latest.total) throw Error('搜索中断，已保留返回的结果');
+      return latest;
+    },
+  });
+  const data = search.isFetching || search.error ? partial || search.data : search.data;
+
   return <section className="rd-online">
     <h2>在线搜索 <Link to="/reading?tab=sources">管理源 <ChevronRight size={15} /></Link></h2>
     <div className="rd-status">
-      {search.isFetching && <span role="status"><Loader2 size={14} className="animate-spin" /> 正在搜索各源…</span>}
-      {data?.status.map((s, i) => <span key={i} data-failed={s.failed}>{s.name} · {s.failed ? '未响应' : s.count}</span>)}
-      <button disabled={search.isFetching} onClick={() => void search.refetch()}>重新搜索</button>
+      {search.isFetching && <span role="status"><Loader2 size={14} className="animate-spin" /> 正在搜索{data ? ' ' + data.status.length + '/' + data.total : '…'}</span>}
+      {data && <details className="rd-search-progress">
+        <summary>{data.results.length} 部作品 · {data.status.filter(s => s.count).length} 个源命中</summary>
+        <div>{data.status.map((s, i) => <span key={i} data-failed={s.failed}>{s.name} · {s.failed ? '未响应' : s.count}</span>)}</div>
+      </details>}
+      <button disabled={search.isFetching} onClick={() => { setPartial(undefined); void search.refetch(); }}>重新搜索</button>
     </div>
     {(search.error || open.error) && <p role="alert">{(search.error || open.error)?.message}</p>}
-    {data && !data.results.length && <p>{data.status.length ? '在线源没有返回匹配的作品。' : '尚未开启在线源。'}</p>}
+    {data && !search.isFetching && !data.results.length && <p>{data.status.length ? '在线源没有返回匹配的作品。' : '尚未开启在线源。'}</p>}
     <div className="rd-hits">
       {data?.results.map(hit => <button key={hit.key} className="rd-source" disabled={open.isPending}
         onClick={() => open.mutate(hit.key)}>

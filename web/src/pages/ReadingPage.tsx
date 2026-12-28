@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, ArrowRight, BookOpen, Check, Plus, SlidersHorizontal, Trash2, Upload } from 'lucide-react';
@@ -8,6 +8,7 @@ import { DownloadPanel, FollowControls, OfflineList } from '../components/readin
 import { getChapters, getLibrary, importBook, readingRequest, saveReading } from '../lib/readingApi';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import type { ReadingBook as Book, ReadingLibrary as Library, ReadingProgress } from '../../server/shared/reading';
+import { ReadingChart } from '../components/reading/ReadingChart';
 import { OnlineResults, ReadingSources } from '../components/reading/ReadingSources';
 import { Reader } from '../components/reading/Reader';
 import '../preview/reading.css';
@@ -18,6 +19,9 @@ const edition = (book: Book) => book.format === 'online' ? (book.kind === 'novel
 const unit = (book: Book) => book.kind === 'novel' ? '章' : book.format === 'pepper' ? '集' : book.format === 'online' ? '话' : '页';
 
 function Cover({ book }: { book: Book }) {
+  const [failed, setFailed] = useState('');
+  if (book.hasCover && failed !== book.id && navigator.onLine) return <img className="rd-cover" alt="" loading="lazy"
+    src={'/api/reading/covers/' + book.id} onError={() => setFailed(book.id)} />;
   if (book.format === 'pepper') return <img className="rd-cover" alt="" src="/reading/cover1.jpg" />;
   return <div aria-hidden className="rd-cover" data-book={book.id}>
     <strong>{book.title.length > 6 ? book.title.slice(0, 5) + '…' : book.title}</strong>
@@ -54,12 +58,16 @@ function Discovery({ library, refresh, items }: { library: Library; refresh: () 
   });
   const { books, shelf, progress, episodes } = library;
   const results = books.filter(book =>
+    (tab !== 'discover' || q || book.format === 'classic') &&
     (!q || [book.title, book.author, edition(book)].some(s => s.toLowerCase().includes(q))) &&
     (tab === 'shelf' ? shelf.includes(book.id) : tab === 'discover' || tab === book.kind));
   if (tab === 'shelf') results.sort((a,b) =>
     (library.follows[b.id]?.unread.length ?? 0) - (library.follows[a.id]?.unread.length ?? 0));
   const recent = books.filter(b => progress[b.id]).sort((a, b) => progress[b.id].updated - progress[a.id].updated);
-  const featured = recent[0] || books.find(b => b.id === 'journey')!;
+  const updated = books.filter(b => library.follows[b.id]?.unread.length)
+    .sort((a, b) => library.follows[b.id].checked - library.follows[a.id].checked);
+  const picks = books.filter(b => b.format === 'classic' || b.format === 'pepper');
+  const featured = recent[0] || picks[Math.floor(Date.now() / 86400000) % picks.length];
   const resume = progress[featured.id];
   const home = !q && tab === 'discover';
   const comics = !q && (home || tab === 'comic');
@@ -104,9 +112,23 @@ function Discovery({ library, refresh, items }: { library: Library; refresh: () 
         </Link>)}
       </div>}
     </>}
+    {home && updated.length > 0 && <>
+      <h2>书架更新 <Link to="/reading?tab=shelf">查看书架 <ArrowRight size={15} /></Link></h2>
+      <div className="rd-updates">
+        {updated.slice(0, 6).map(b => <Link key={b.id} to={readPath(b.id, library.follows[b.id].unread[0])}>
+          <b>{b.title}</b><span>{library.follows[b.id].unread.length} {unit(b)}更新</span>
+        </Link>)}
+      </div>
+    </>}
+    {home && <div className="rd-boards">
+      <ReadingChart kind="novel" preview />
+      <ReadingChart kind="comic" preview />
+    </div>}
+    {!q && (tab === 'novel' || tab === 'comic') && <ReadingChart kind={tab} key={tab} />}
     {q && visible.length > 0 && <h2>书库中的“{keyword}”</h2>}
     {tab === 'shelf' && <><h2>我的书架</h2><FollowControls library={library} refresh={refresh} /><p>导入 TXT、EPUB 小说或 CBZ、ZIP 图片漫画，文件将保存在当前账号下。单本限 50 MB，共 256 MB。</p></>}
-    {home && <h2>小说 <Link to="/reading?tab=novel">全部小说 <ArrowRight size={15} /></Link></h2>}
+    {!q && visible.length > 0 && tab !== 'shelf' && <h2>{home ? '经典小说' : tab === 'novel' ? '书库 · 小说' : '书库 · 漫画'}
+      {home && <Link to="/reading?tab=novel">全部小说 <ArrowRight size={15} /></Link>}</h2>}
     {visible.length > 0 && <BookGrid books={home ? visible.slice(0, 6) : visible} library={library} />}
     {comics && <>
       <h2>小辣椒与萝卜头 <Link to={bookPath('pepper')}>全部 {episodes.length} 集 <ArrowRight size={15} /></Link></h2>
@@ -136,7 +158,9 @@ export function ReadingPage({ cold = false }: { cold?: boolean }) {
     queryKey, queryFn: async () => syncPositions(owner, await getLibrary()), enabled: !cold && connected,
     refetchOnWindowFocus: chapter === undefined, refetchInterval: chapter === undefined ? 60000 : false,
   });
-  const local = useQuery({ queryKey: ['downloads', owner], queryFn: () => downloads(owner), networkMode: 'always', retry: false });
+  const local = useQuery({
+    queryKey: ['downloads', owner], queryFn: () => downloads(owner), networkMode: 'always', retry: false,
+  });
   const items = local.data ?? [];
   const item = items.find(d => d.book.id === id);
   const disconnected = cold || !connected || !!library.error && !library.data;
@@ -184,6 +208,9 @@ export function ReadingPage({ cold = false }: { cold?: boolean }) {
     <button onClick={() => void content.refetch()}>重新加载</button>
     <Link to="/reading">返回阅读</Link>
   </div>;
+  if (local.error && (offline || params.get('tab') === 'offline')) return <div className="rd-empty" role="alert">
+    无法打开离线书库，请检查浏览器是否允许网站存储。<button onClick={() => void local.refetch()}>重试</button>
+  </div>;
   if (offline && local.isPending) return <div className="rd-empty">正在打开离线书库…</div>;
   if (disconnected && !id) return <div className="rd-home pv-width">
     <OfflineList items={items} disconnected />
@@ -200,7 +227,7 @@ export function ReadingPage({ cold = false }: { cold?: boolean }) {
   const current = Number(chapter);
   const path = (n: number) => readPath(id, n) + (offline ? '?offline=1' : '');
   const follow = data?.follows[id];
-  if (chapter !== undefined && chapters?.[current]) return <Reader key={id + '/' + current}
+  if (chapter !== undefined && chapters?.[current]) return <Reader key={id}
     book={book} chapters={chapters} episode={book.format === 'pepper' ? (offline ? item?.episodes : data?.episodes)?.[current] : undefined}
     offline={offline} download={item} disconnected={disconnected}
     current={current} initial={progress?.chapter === current ? progress.offset : 0} remember={remember}

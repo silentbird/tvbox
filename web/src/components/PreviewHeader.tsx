@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowUpRight, Bookmark, Clock3, Ellipsis, Film, Loader2, LogOut, Search,
+  ArrowUpRight, Bookmark, BookOpen, Clock3, Ellipsis, Film, Loader2, LogOut, Search,
   Settings, SlidersHorizontal, User, X,
 } from 'lucide-react';
 import { api, tmdbImageUrl } from '../lib/api';
@@ -207,6 +207,11 @@ function QuickSearch() {
               ? <Loader2 size={15} className="ml-auto animate-spin" aria-label="正在查找建议" />
               : <ArrowUpRight size={15} className="ml-auto" />}
           </Link>
+          {term && <Link to={'/reading?q=' + encodeURIComponent(term)} onClick={close}>
+            <BookOpen size={16} />
+            <span className="truncate">在小说和漫画中搜索「{term}」</span>
+            <ArrowUpRight size={15} className="ml-auto" />
+          </Link>}
         </div>
       )}
     </form>

@@ -39,6 +39,7 @@ async function invoke(source, action, { keyword, id, chapter, url }) {
       throw Error('缺少搜索、详情或章节方法')
     return { name: source.name, key: source.key }
   }
+  if (action === 'chart') return source.chart(url)
   if (action === 'search') {
     const options = (source.search.optionList || []).map(o => o.default ?? o.options?.[0]?.split('-')[0] ?? '')
     const page = source.search.load ? await source.search.load(keyword, options, 1) : await source.search.loadNext(keyword, options, null)

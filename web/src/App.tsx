@@ -231,7 +231,7 @@ export function App() {
     );
   }
 
-  if (isError && !auth) {
+  if ((isError || !connected) && !auth) {
     return (
       <div className="safe-top safe-bottom flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-[#0b0c10] px-6 text-center">
         <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-400/25 bg-amber-400/10 text-amber-300">

@@ -208,3 +208,40 @@ test('超过 32 个内置源仍可导入，全部启用时不挤满全局执行�
   assert.ok(hits.status.every(s => !s.failed));
   assert.equal(peak, 4);
 });
+
+test('新笔趣阁唯一命中时直达详情页，保留最终目录地址，非作品页不误报', async () => {
+  const source = builtins.find(s => s.name === '新笔趣阁')!;
+  const id = 'https://www.biqusan.com/65_65203/';
+  const html = `<meta property="og:novel:book_name" content="神通者">
+    <meta property="og:novel:author" content="天蚕土豆">
+    <div id="list"><dl><dd><a href="1.html">第1章 雷火馆</a></dd></dl></div>`;
+  const hits = await runSource(source, 'search', { keyword: '神通者' }, async () => mock(id, html));
+  assert.deepEqual(hits.map(({title, author, id}) => ({title, author, id})), [{ title: '神通者', author: '天蚕土豆', id }]);
+  const toc = await runSource(source, 'toc', { id }, async () => mock(id, html));
+  assert.equal(toc.chapters[0].id, id + '1.html');
+  const empty = await runSource(source, 'search', { keyword: '其他' }, async () => mock(id, html));
+  assert.deepEqual(empty, []);
+  assert.equal(source.enabled, true);
+});
+
+test('同名书按作者区分，原书名优先于近似书名，可指定作者检索', async t => {
+  const app = Fastify();
+  const db = new DatabaseSync(':memory:');
+  t.after(async () => { await app.close(); db.close(); });
+  app.addHook('preHandler', (_req, _reply, done) => accountScope.run({id:'reader', username:'reader', role:'member'},done));
+  registerOnline(app,db,(async (s: Source, _action: string, {keyword}: {keyword:string}) => {
+    if (keyword !== '神通者' || s.type !== 'legado') return [];
+    if (s.id === builtins[0].id) return [
+      {id:'1',title:'神通者！！',author:'吃鱼的小乌贼'},
+      {id:'2',title:'神通者',author:'小名叫云云'},
+    ];
+    if (s.id === builtins[1].id || s.name === '新笔趣阁') return [{id:'3',title:'神通者',author:'天蚕土豆'}];
+    return [];
+  }) as typeof runSource);
+  const search = async (term: string) => (await app.inject('/api/reading/search?q=' + encodeURIComponent(term))).json().results;
+  const hits = await search('神通者');
+  assert.deepEqual(hits.map(h => h.author), ['天蚕土豆','小名叫云云','吃鱼的小乌贼']);
+  assert.equal(hits[0].sources.length, 2);
+  assert.equal((await search('《神通者》'))[0].author,'天蚕土豆');
+  assert.equal((await search('神通者 小名叫云云'))[0].author,'小名叫云云');
+});

@@ -99,6 +99,14 @@ export async function legado(source, action, args, request) {
       results.push({ title, author, id, cover: absolute(field(item, search.coverUrl), url) });
       if (results.length >= 40) break;
     }
+    // A unique hit can redirect straight to a book instead of returning a list.
+    if (!results.length && info?.name && info.author) {
+      const title = field(root, info.name);
+      const author = field(root, info.author);
+      if (title && author && (title.includes(args.keyword) || author.includes(args.keyword))) {
+        results.push({ title, author, id: url });
+      }
+    }
     return results;
   }
   let page = await read(action === 'toc' ? args.id : args.chapter);

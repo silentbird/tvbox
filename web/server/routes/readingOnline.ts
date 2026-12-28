@@ -1,11 +1,14 @@
+import { PassThrough } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance } from 'fastify';
 import { accountScope } from '../services/accounts.js';
 import { builtins, matchChapter, normalize, runSource, sourceId, type Source, type Contents, type Candidate, type ComicImage } from '../services/readingSources.js';
 import { createReadingUpdates, chapterKey } from '../services/readingUpdates.js';
+import { createDiscovery, discoveryTarget } from '../services/readingDiscovery.js';
+import { createSourceHealth } from '../services/readingHealth.js';
 import { sourceRequest } from '../services/readingTransport.js';
-import type { OnlineChapter, ReadingBook, ReadingSearch } from '../shared/reading.js';
+import type { OnlineChapter, ReadingBook, ReadingChart, ReadingSearch } from '../shared/reading.js';
 
 type ById = { Params: { id: string } };
 type OnlineBook = { book: ReadingBook; refs: Candidate[]; primary: string; toc: Contents };
@@ -16,8 +19,7 @@ function webUrl(s: unknown) {
   return typeof s === 'string' && /^https?:\/\//i.test(s) && URL.canParse(s) && s.length <= 8192 ? s : '';
 }
 
-export function groupBooks(hits: Candidate[], sources: Source[]) {
-  const groups: Candidate[][] = [];
+export function groupBooks(hits: Candidate[], sources: Source[], groups: Candidate[][] = []) {
   for (const hit of hits) {
     const type = sources.find(s => s.id === hit.source)?.type;
     const sameTitle = groups.filter(g => normalize(g[0].title) === normalize(hit.title) &&
@@ -70,7 +72,52 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     return key;
   }
 
-  app.get('/api/reading/sources', async () => sources().map(({ rule: _, ...source }) => source));
+  const health = createSourceHealth(db, sources, execute);
+  function priority(a: Source, b: Source) {
+    return Number(health.degraded(a.id)) - Number(health.degraded(b.id));
+  }
+  const check = (manual: boolean) => health.schedule(manual).catch(err => app.log.warn({ err }, '书源检测失败'));
+  const timer = setInterval(() => void check(false), 60_000);
+  timer.unref();
+  app.addHook('onClose', async () => { clearInterval(timer); health.stop(); });
+
+  app.get('/api/reading/sources', async () => sources().map(({ rule: _, ...source }) => ({
+    ...source, health: health.info(source.id), probing: health.pending(source.id),
+  })));
+
+  app.post<{ Body: { id?: string } }>('/api/reading/health', async (req, reply) => {
+    if (!admin()) return reply.code(403).send({ error: '仅管理员可检测源' });
+    if (req.body?.id) {
+      const source = sources().find(s => s.enabled && s.id === req.body.id);
+      if (!source) return reply.code(400).send({ error: '请先开启该源' });
+      if (!health.pending(source.id)) await health.probe(source);
+    } else void check(true);
+    return { ok: true };
+  });
+
+  const discovery = createDiscovery(execute);
+  app.get<{ Querystring: { kind: string; filter: string } }>('/api/reading/chart', async (req, reply) => {
+    const target = discoveryTarget(req.query.kind, req.query.filter);
+    if (!target) return reply.code(400).send({ error: '未知榜单或分类' });
+    const source = sources().find(s => s.id === target.source && s.enabled && s.builtin);
+    if (!source) return reply.code(409).send({ error: '该榜单的内置源已停用或被替换' });
+    try {
+      const { items, stale, updated } = await discovery(target, source);
+      const expires = Date.now() + 900000;
+      // Keep the same identity as normal search. Kuaikan search omits author names.
+      const refs = items.map(item => [{ id: item.id, title: item.title, cover: webUrl(item.cover),
+        author: target.kind === 'comic' ? '' : item.author, artist: item.author, source: source.id }]);
+      const token = cache(searches, { owner: owner(), refs, expires });
+      const pages = items.map(item => ({ url: webUrl(item.cover), referer: target.url }));
+      const covers = cache(images, { owner: owner(), pages, source: source.id, id: '', chapter: '', expires });
+      const chart: ReadingChart = {
+        label: target.label, url: target.url, stale, updated,
+        items: items.map((item, i) => ({ key: token + '.' + i, title: item.title, genre: item.genre,
+          author: item.author, cover: pages[i].url ? '/api/reading/images/' + covers + '/' + i : '' })),
+      };
+      return chart;
+    } catch { return reply.code(502).send({ error: '暂时无法读取' + target.label }); }
+  });
 
   app.post<{ Body: { text: string } }>('/api/reading/sources', { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
     if (!admin()) return reply.code(403).send({ error: '仅管理员可导入源' });
@@ -118,6 +165,7 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
         if (all.some(s => s.builtin && s.id === id)) throw Error('同名内置源已存在');
         if (all.filter(s => !s.builtin).length >= 32 && !all.some(s => s.id === id)) throw Error('已达到 32 个自定义源的上限');
         db.prepare('INSERT OR REPLACE INTO sources VALUES(?,?,?,?,?)').run(id, name, type, rule, 1);
+        health.forget(id);
         added.push(name);
       } catch (err) {
         const name = type === 'legado' ? clean(JSON.parse(rule)?.bookSourceName) : '';
@@ -141,54 +189,90 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     if (!db.prepare('DELETE FROM sources WHERE id=? AND rule IS NOT NULL').run(req.params.id).changes) {
       return reply.code(400).send({ error: '只能删除导入的源' });
     }
+    health.forget(req.params.id);
     return { ok: true };
   });
 
-  app.get<{ Querystring: { q: string } }>('/api/reading/search', async (req, reply) => {
-    const keyword = clean(req.query.q, 80);
+  app.get<{ Querystring: { q: string; stream?: string } }>('/api/reading/search', async (req, reply) => {
+    const input = clean(req.query.q, 80).replace(/^《([^》]+)》(?=\s|$)/, '$1').trim();
+    const pair = /^(\p{Script=Han}{2,})\s+(\p{Script=Han}{2,})$/u.exec(input);
+    const keyword = pair?.[1] || input;
     if (!keyword) return reply.code(400).send({ error: '请填写关键词' });
-    const list = sources().filter(s => s.enabled);
+    const list = sources().filter(s => s.enabled).sort(priority);
+    // Let both formats participate in the first four requests.
+    const comic = list.findIndex(s => s.type === 'venera' && !health.degraded(s.id));
+    if (comic >= 4) list.splice(3, 0, ...list.splice(comic, 1));
     async function search(s: Source) {
       try {
-        const hits = await execute(s, 'search', { keyword });
+        const hits = await execute(s, 'search', { keyword: s.type === 'legado' ? keyword : input });
         const seen = new Set<string>();
         return hits.flatMap(h => {
           const title = clean(h.title), id = clean(h.id, 4096);
           if (!title || !id || seen.has(id)) return [];
           seen.add(id);
-          return [{ title, id, author: clean(h.author), source: s.id }];
+          return [{ title, id, author: clean(h.author), source: s.id, cover: webUrl(h.cover) }];
         });
       } catch { return null; }
     }
-    // Feed sources to the four workers as slots open, preserving source priority.
-    const batches: (Candidate[] | null)[] = [];
-    let cursor = 0;
-    await Promise.all(Array.from({ length: 4 }, async () => {
-      while (cursor < list.length) {
-        const index = cursor++;
-        batches[index] = await search(list[index]);
-      }
-    }));
-    const groups = groupBooks(batches.flatMap(b => b || []), list);
+    const groups: Candidate[][] = [];
+    const batches: (Candidate[] | null | undefined)[] = [];
+    const token = cache(searches, { refs: groups, owner: owner(), expires: Date.now() + 900000 });
     const term = normalize(keyword);
-    // Several sites include unrelated recommendations in their results.
+    const literal = (s: string) => s.normalize('NFKC').toLowerCase().replace(/\s/g, '');
+    const order = new Map(list.map((s,i) => [s.id, i]));
     function relevance(refs: Candidate[]) {
       const title = normalize(refs[0].title);
+      if (pair && title === term && refs.some(r => normalize(r.author) === normalize(pair[2]))) return 5;
+      if (literal(refs[0].title) === literal(keyword)) return 4;
       if (title === term) return 3;
       if (title.includes(term)) return 2;
       return Number(refs.some(ref => normalize(ref.author).includes(term)));
     }
-    groups.sort((a, b) => relevance(b) - relevance(a) || b.length - a.length);
-    const token = cache(searches, { refs: groups, owner: owner(), expires: Date.now() + 900000 });
-    const data: ReadingSearch = {
-      results: groups.map((refs, i) => ({
-        key: token + '.' + i, title: refs[0].title, author: refs.find(h => h.author)?.author || '',
-        kind: list.find(s => s.id === refs[0].source)?.type === 'legado' ? 'novel' : 'comic',
-        sources: refs.map(r => list.find(s => s.id === r.source)!.name),
-      })),
-      status: list.map((s, i) => ({ name: s.name, count: batches[i]?.length || 0, failed: !batches[i] })),
-    };
-    return data;
+    function snapshot(): ReadingSearch {
+      // Sort the display list only. Tokens already shown must still open the original work.
+      const ranked = groups.map((refs, i) => ({ refs, key: token + '.' + i, score: relevance(refs) }));
+      ranked.sort((a,b) => b.score - a.score || b.refs.length - a.refs.length);
+      return {
+        total: list.length,
+        results: ranked.map(({refs, key}) => ({
+          key, title: refs[0].title, author: refs.find(h => h.author)?.author || '',
+          kind: list[order.get(refs[0].source)!].type === 'legado' ? 'novel' : 'comic',
+          sources: refs.map(r => list[order.get(r.source)!].name),
+        })),
+        status: list.flatMap((s,i) => batches[i] === undefined ? [] :
+          [{ name: s.name, count: batches[i]?.length || 0, failed: batches[i] === null }]),
+      };
+    }
+    let closed = false;
+    let cursor = 0;
+    const stream = req.query.stream === '1' ? new PassThrough() : null;
+    function emit() {
+      if (stream && !closed) stream.write('data: ' + JSON.stringify(snapshot()) + '\n\n');
+    }
+    async function worker() {
+      while (!closed && cursor < list.length) {
+        const i = cursor++;
+        const hits = await search(list[i]);
+        if (closed) return;
+        batches[i] = hits;
+        if (hits?.length) {
+          groupBooks(hits, list, groups);
+          for (const refs of groups) refs.sort((a,b) => order.get(a.source)! - order.get(b.source)!);
+        }
+        emit();
+      }
+    }
+    const run = () => Promise.all(Array.from({ length: 4 }, worker));
+    if (!stream) {
+      await run();
+      return snapshot();
+    }
+    reply.raw.once('close', () => { closed = true; stream.destroy(); });
+    reply.header('Cache-Control', 'no-store, no-transform').header('X-Accel-Buffering', 'no')
+      .type('text/event-stream; charset=utf-8');
+    emit();
+    void run().then(() => stream.end(), err => stream.destroy(err));
+    return reply.send(stream);
   });
 
   async function getToc(source: Source, ref: Candidate) {
@@ -213,24 +297,32 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
       return reply.code(410).send({ error: '搜索结果已过期，请重新搜索' });
     }
     const all = sources();
-    const list = all.filter(s => s.enabled && refs.some(r => r.source === s.id));
+    const list = all.filter(s => s.enabled && refs.some(r => r.source === s.id)).sort(priority);
     if (!list.length) return reply.code(400).send({ error: '对应源已停用，请重新搜索' });
     const author = refs.find(h => h.author)?.author || '';
     const kind = list[0]?.type === 'legado' ? 'novel' : 'comic';
     const id = 'net-' + sourceId(kind, normalize(refs[0].title) + ':' + normalize(author));
     const existing = online(id);
-    const candidates = [...refs, ...(existing?.refs.filter(r => !refs.some(h => h.source === r.source)) || [])];
+    const candidates = refs.map(ref => {
+      const previous = existing?.refs.find(r => r.source === ref.source && r.id === ref.id);
+      return { ...ref, cover: ref.cover || previous?.cover };
+    });
+    for (const ref of existing?.refs || []) {
+      if (!candidates.some(c => c.source === ref.source)) candidates.push({ ...ref, cover: ref.cover });
+    }
+    const hasCover = candidates.some(c => !!c.cover);
+    const displayAuthor = author || refs[0].artist || existing?.book.author || '';
     const available = all.filter(s => candidates.some(r => r.source === s.id)).map(({ id, name }) => ({ id, name }));
     if (existing && updates.list(owner())[id]?.enabled) {
       db.prepare('UPDATE online SET refs=?,book=? WHERE owner=? AND id=?')
-        .run(JSON.stringify(candidates), JSON.stringify({ ...existing.book, sources: available }), owner(), id);
+        .run(JSON.stringify(candidates), JSON.stringify({ ...existing.book, author: displayAuthor, hasCover, sources: available }), owner(), id);
       await updates.check(owner(), id);
       return { id };
     }
     for (const source of list) {
       try {
         const toc = await getToc(source, refs.find(r => r.source === source.id)!);
-        const book: ReadingBook = { id, title: refs[0].title, author, kind, format: 'online', sources: available,
+        const book: ReadingBook = { id, title: refs[0].title, author: displayAuthor, hasCover, kind, format: 'online', sources: available,
           description: toc.description, count: toc.chapters.length };
         if (existing) {
           const old = db.prepare('SELECT chapter FROM reading WHERE owner=? AND id=?').get(owner(), id);
@@ -262,7 +354,9 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
       const preferred = clean(req.query.prefer) || db.prepare('SELECT preferred FROM online WHERE owner=? AND id=?').get(owner(), id)?.preferred || work.primary;
       const skipped = clean(req.query.skip, 900).split(',').filter(Boolean);
       const list = sources().filter(s => s.enabled && !skipped.includes(s.id));
-      const refs = [...work.refs].sort((a, b) => Number(b.source === preferred) - Number(a.source === preferred));
+      const refs = [...work.refs].sort((a, b) =>
+        (req.query.prefer ? 0 : Number(health.degraded(a.source)) - Number(health.degraded(b.source))) ||
+        Number(b.source === preferred) - Number(a.source === preferred));
       for (const ref of refs) {
         const source = list.find(s => s.id === ref.source);
         if (!source) continue;
@@ -290,6 +384,19 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
       }
       return reply.code(502).send({ error: '没有可用的同章内容，可能需要登录、付费或源站暂时不可用' });
     });
+
+  app.get<ById>('/api/reading/covers/:id', async (req, reply) => {
+    const row = db.prepare('SELECT refs FROM online WHERE owner=? AND id=?').get(owner(), req.params.id);
+    if (!row) return reply.code(404).send();
+    const refs: Candidate[] = JSON.parse(String(row.refs));
+    const allowed = new Set(sources().filter(s => s.enabled).map(s => s.id));
+    const cover = refs.find(r => r.cover && allowed.has(r.source))?.cover;
+    if (!cover) return reply.code(404).send();
+    try {
+      const file = await sourceRequest(cover, {}, true);
+      return reply.type(file.type).header('X-Content-Type-Options', 'nosniff').send(file.bytes);
+    } catch { return reply.code(502).send(); }
+  });
 
   app.get<{ Params: { token: string; page: string } }>('/api/reading/images/:token/:page', async (req, reply) => {
     const item = images.get(req.params.token);

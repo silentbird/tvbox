@@ -123,6 +123,16 @@ class KuaikanSource extends ComicSource {
     minAppVersion = "1.6.3";
     url = this.config.updateUrl;
 
+    // CineBox adaptation: use the public charts and category pages in addition to search.
+    async chart(url) {
+        const data = KuaikanPayload.read(await this.get(url));
+        const rows = data?.topicData?.data?.topics || data?.dataList || [];
+        return rows.slice(0, 40).map(row => ({
+            id: this.id(row.id), title: row.title, author: row.author_name || row.user?.nickname || "",
+            genre: row.category?.[0] || "", cover: this.image(row.vertical_image_url || row.cover_image_url),
+        }));
+    }
+
     async get(url) {
         const response = await Network.get(url, { Referer: this.config.baseUrl + "/", "cache-time": "no" });
         if (!response || response.error) throw new Error("快看漫画连接失败。");

@@ -1,0 +1,64 @@
+import { useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import { ArrowRight, Loader2 } from 'lucide-react';
+import { readingGenres, type ReadingChart as Chart, type ReadingBook } from '../../../server/shared/reading';
+import { readingRequest } from '../../lib/readingApi';
+import { useOpenReadingBook } from './ReadingSources';
+
+function ChartCover({ src, name }: { src: string; name: string }) {
+  const [failed, setFailed] = useState(false);
+  return failed || !src ? <div className="rd-cover"><strong>{name.slice(0, 6)}</strong></div>
+    : <img className="rd-cover" src={src} loading="lazy" alt="" onError={() => setFailed(true)} />;
+}
+
+export function ReadingChart({ kind, preview = false }: { kind: ReadingBook['kind']; preview?: boolean }) {
+  const [params] = useSearchParams();
+  const [chosen, setChosen] = useState('hot');
+  const open = useOpenReadingBook();
+  const novel = kind === 'novel';
+  const label = novel ? '小说' : '漫画';
+  const ranks = [['hot', '热门'], ['new', novel ? '新书' : '新作'], ['finished', '完结'], ['recent', novel ? '最近更新' : '新上架']];
+  const genres = Object.keys(readingGenres[kind]);
+  const request = preview ? chosen : params.get('filter') || 'hot';
+  const filter = ranks.some(([id]) => id === request) || genres.includes(request) ? request : 'hot';
+  const target = (id: string) => '/reading?tab=' + kind + '&filter=' + encodeURIComponent(id);
+  const query = useQuery<Chart>({
+    queryKey: ['reading-chart', kind, filter],
+    queryFn: async ({ signal }) => (await readingRequest('chart?kind=' + kind + '&filter=' + encodeURIComponent(filter), { signal })).json(),
+    staleTime: 5 * 60_000, refetchInterval: 10 * 60_000, refetchOnWindowFocus: true, retry: false,
+  });
+  const chart = query.data;
+  return <section className={'rd-chart' + (preview ? ' rd-mini-chart' : '')}>
+    <h2>{label}榜{preview && <Link to={target(filter)}>全部 <ArrowRight size={15} /></Link>}</h2>
+    <div className="rd-chart-switch" aria-label={label + '排行榜'}>
+      {ranks.map(([id, title]) => preview
+        ? <button key={id} aria-pressed={id === filter} onClick={() => setChosen(id)}>{title}</button>
+        : <Link key={id} aria-current={id === filter ? 'page' : undefined} to={target(id)}>{title}</Link>)}
+    </div>
+    {!preview && <nav className="rd-genres" aria-label={label + '题材'}>
+      {genres.map(genre => <Link key={genre} to={target(genre)} aria-current={genre === filter ? 'page' : undefined}>{genre}</Link>)}
+    </nav>}
+    {query.isLoading && <div className="rd-wait" role="status"><Loader2 size={18} className="animate-spin" />读取{label}榜…</div>}
+    {query.error && <p>{query.error.message}　<button onClick={() => void query.refetch()}>重试</button></p>}
+    {open.error && <p role="alert">{open.error.message}　<button onClick={() => void query.refetch()}>刷新榜单</button></p>}
+    {chart && <>
+      <div className="rd-chart-credit">
+        <a href={chart.url} rel="noreferrer" target="_blank">{chart.label} ↗</a>
+        <span>{chart.stale ? '上次成功获取 ' : '获取于 '}{new Date(chart.updated).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+      </div>
+      <div className={preview ? 'rd-top-books' : 'rd-grid'}>
+        {chart.items.slice(0, preview ? 6 : undefined).map((item, i) =>
+          <button key={item.key} disabled={open.isPending} className="rd-ranked" onClick={() => open.mutate(item.key)}>
+            <ChartCover src={item.cover} name={item.title} />
+            <em>{open.isPending && open.variables === item.key ? <Loader2 size={16} className="animate-spin" /> : i + 1}</em>
+            <div><b>{item.title}</b><span>{item.author || label}</span>
+            {preview && item.genre && <span>{item.genre}</span>}</div>
+          </button>)}
+      </div>
+    </>}
+    {preview && <nav className="rd-genres" aria-label={label + '分类推荐'}>
+      {genres.slice(0, 5).map(genre => <Link key={genre} to={target(genre)}>{genre}</Link>)}
+    </nav>}
+  </section>;
+}
