@@ -18,6 +18,10 @@ import {
 } from '../services/sports/index.js';
 import type { SportCategory } from '../services/sports/types.js';
 import {
+  fetchWikisportStreams,
+  resolveWikisportPlayUrl,
+} from '../services/sports/wikisport.js';
+import {
   checkFavoritesStatus,
   getLiveRecommend,
   getLiveRoomStatus,
@@ -722,7 +726,7 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     }
     const sport = toSportCategory(body.sport);
     const via = body.via === 'relay' ? 'relay' : 'extension';
-    return ingestClientZhibo90Html(sport, html, via);
+    return ingestClientZhibo90Html(sport, html, via, !memberId());
   });
 
   app.get<{ Params: { id: string }; Querystring: { sport?: string; refresh?: string } }>(
@@ -764,6 +768,34 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
       reply.redirect(res.url || res.fallbackUrl);
     },
   );
+
+  app.post('/api/sports/wikisport/streams', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      apiUrl?: string;
+      token?: string;
+      cc?: string;
+      sf?: boolean;
+    };
+    if (typeof body.apiUrl !== 'string' || typeof body.token !== 'string' || !body.token.trim()) {
+      reply.code(400).send({ ok: false, streams: [], error: '缺少 wikisport 解析参数' });
+      return;
+    }
+    return fetchWikisportStreams({
+      apiUrl: body.apiUrl,
+      token: body.token,
+      cc: typeof body.cc === 'string' ? body.cc : '',
+      sf: body.sf !== false,
+    });
+  });
+
+  app.post('/api/sports/wikisport/resolve', async (req, reply) => {
+    const body = (req.body ?? {}) as { playUrl?: string };
+    if (typeof body.playUrl !== 'string' || !body.playUrl.trim()) {
+      reply.code(400).send({ ok: false, urls: [], error: '缺少 wikisport 播放地址' });
+      return;
+    }
+    return resolveWikisportPlayUrl(body.playUrl);
+  });
 
   app.get<{ Querystring: { q?: string } }>('/api/sports/rooms', async req => {
     const q = String(req.query.q || '').trim();

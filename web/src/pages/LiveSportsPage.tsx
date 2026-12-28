@@ -474,7 +474,22 @@ export function LiveSportsPage() {
       </div>
 
       {/* 赛程主体 */}
-      {scheduleQuery.isLoading && mergedMatches.length === 0 ? (
+      {scheduleQuery.isError && mergedMatches.length === 0 ? (
+        <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.06] px-6 py-14 text-center">
+          <p className="text-sm font-medium text-rose-200">
+            赛程加载失败：
+            {scheduleQuery.error instanceof Error ? scheduleQuery.error.message : '未知错误'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void scheduleQuery.refetch()}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.08] px-3.5 py-1.5 text-xs text-zinc-100 hover:bg-white/[0.14]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            重试加载
+          </button>
+        </div>
+      ) : scheduleQuery.isLoading && mergedMatches.length === 0 ? (
         <div className="flex flex-col items-center justify-center gap-2 py-20 text-zinc-400">
           <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
           <span className="text-xs">正在拉取最新体育赛程与实时比分…</span>

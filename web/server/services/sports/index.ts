@@ -304,9 +304,10 @@ export async function ingestClientZhibo90Html(
   sport: SportCategory,
   html: string,
   via: 'extension' | 'relay' = 'extension',
+  writeSharedCache = true,
 ): Promise<SportsScheduleResponse> {
   const config = getSportsConfig();
-  const zhiboMatches = seedZhibo90ScheduleFromClientHtml(sport, html, config);
+  const zhiboMatches = seedZhibo90ScheduleFromClientHtml(sport, html, config, writeSharedCache);
   const [scoresRes, iptvRes] = await Promise.all([
     config.enable365Scores
       ? get365ScoresMatches(sport, false)

@@ -382,10 +382,11 @@ export function seedZhibo90ScheduleFromClientHtml(
   sport: SportCategory,
   html: string,
   config: SportsConfig,
+  writeSharedCache = true,
 ): SportsMatch[] {
   const cleanBase = (config.zhibo90BaseUrl || 'https://www.90zhibo.com').replace(/\/+$/, '');
   const matches = parseZhibo90ScheduleHtml(html, sport, cleanBase);
-  if (matches.length > 0) {
+  if (writeSharedCache && matches.length > 0) {
     const cacheKey = `${config.zhibo90BaseUrl}|${config.relayUrl}|${sport}`;
     scheduleCache.set(cacheKey, { at: Date.now(), matches, via: 'relay' });
   }
