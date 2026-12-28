@@ -35,6 +35,27 @@ const scheduleInflight = new Map<
 >();
 const resolveCache = new Map<string, ResolveCacheEntry>();
 
+// 熔断器：若服务端当前出口（如国内 VPS 直连 90zhibo 403 或 *.workers.dev 超时）不可达，
+// 5 分钟内直接 0ms 短路返回，不再每次切换分类傻等超时，同时让前端秒级接管本地兜底。
+interface CircuitState {
+  until: number;
+  blocked: boolean;
+  via: 'relay' | 'direct';
+  error: string;
+}
+const circuitBreaker = new Map<string, CircuitState>();
+const CIRCUIT_TTL_MS = 5 * 60_000;
+const SCHEDULE_FRESH_TTL_MS = 90_000;
+const SCHEDULE_STALE_TTL_MS = 15 * 60_000;
+
+export function resetZhibo90CircuitBreaker(): void {
+  circuitBreaker.clear();
+}
+
+function circuitKeyFor(config: SportsConfig): string {
+  return `${(config.relayUrl || '').trim()}|${(config.zhibo90BaseUrl || '').trim()}`;
+}
+
 function decodeHtmlEntities(s: string): string {
   return s
     .replace(/&amp;/g, '&')
@@ -281,7 +302,7 @@ async function fetchHtmlViaRelayOrDirect(
     try {
       const res = await fetch(relayUrl.href, {
         headers: relayHeaders,
-        signal: AbortSignal.timeout(8_000),
+        signal: AbortSignal.timeout(3_500),
       });
       const text = await res.text();
       const blocked =
@@ -300,7 +321,7 @@ async function fetchHtmlViaRelayOrDirect(
 
   const res = await fetch(targetUrl, {
     headers,
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(3_500),
   });
   const text = await res.text();
   const blocked =
@@ -322,7 +343,31 @@ export async function getZhibo90Schedule(
 }> {
   const cacheKey = `${config.zhibo90BaseUrl}|${config.relayUrl}|${sport}`;
   const cached = scheduleCache.get(cacheKey);
-  if (!forceRefresh && cached && Date.now() - cached.at < 90_000) {
+  const age = cached ? Date.now() - cached.at : Infinity;
+  if (!forceRefresh && cached && age < SCHEDULE_FRESH_TTL_MS) {
+    return { matches: cached.matches, via: cached.via, blocked: false };
+  }
+
+  // 熔断命中：0ms 直接返回已有旧缓存或失败状态，不再等待超时
+  const cKey = circuitKeyFor(config);
+  const tripped = circuitBreaker.get(cKey);
+  if (!forceRefresh && tripped && Date.now() < tripped.until) {
+    if (cached && age < SCHEDULE_STALE_TTL_MS) {
+      return { matches: cached.matches, via: cached.via, blocked: false };
+    }
+    return {
+      matches: [],
+      via: tripped.via,
+      blocked: tripped.blocked,
+      error: tripped.error,
+    };
+  }
+
+  // SWR：旧缓存仍在 15 分钟内，立即秒返旧数据，同时后台静默刷新
+  if (!forceRefresh && cached && age < SCHEDULE_STALE_TTL_MS) {
+    if (!scheduleInflight.has(cacheKey)) {
+      void getZhibo90Schedule(sport, config, true).catch(() => {});
+    }
     return { matches: cached.matches, via: cached.via, blocked: false };
   }
 
@@ -337,38 +382,38 @@ export async function getZhibo90Schedule(
     try {
       const { html, via, blocked, status } = await fetchHtmlViaRelayOrDirect(targetUrl, config);
       if (blocked || status >= 400) {
-        if (cached) {
-          return {
-            matches: cached.matches,
-            via,
-            blocked,
-            error: blocked ? `90zhibo 返回 Cloudflare 拦截 (${status})` : `上游 HTTP ${status}`,
-          };
-        }
-        return {
-          matches: [],
-          via,
+        const error = blocked
+          ? `服务端拉取 90zhibo 被 Cloudflare 拦截 (${status})，请配置 CF Worker 中继或使用直连扩展兜底`
+          : `上游 HTTP ${status}`;
+        circuitBreaker.set(cKey, {
+          until: Date.now() + CIRCUIT_TTL_MS,
           blocked,
-          error: blocked
-            ? `服务端拉取 90zhibo 被 Cloudflare 拦截 (${status})，请配置 CF Worker 中继或使用直连扩展兜底`
-            : `上游 HTTP ${status}`,
-        };
+          via,
+          error,
+        });
+        if (cached) {
+          return { matches: cached.matches, via, blocked, error };
+        }
+        return { matches: [], via, blocked, error };
       }
 
+      circuitBreaker.delete(cKey);
       const matches = parseZhibo90ScheduleHtml(html, sport, cleanBase);
       scheduleCache.set(cacheKey, { at: Date.now(), matches, via });
       return { matches, via, blocked: false };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const via = config.relayUrl ? ('relay' as const) : ('direct' as const);
+      circuitBreaker.set(cKey, {
+        until: Date.now() + CIRCUIT_TTL_MS,
+        blocked: false,
+        via,
+        error: msg,
+      });
       if (cached) {
         return { matches: cached.matches, via: cached.via, blocked: false, error: msg };
       }
-      return {
-        matches: [],
-        via: config.relayUrl ? ('relay' as const) : ('direct' as const),
-        blocked: false,
-        error: msg,
-      };
+      return { matches: [], via, blocked: false, error: msg };
     }
   })().finally(() => {
     scheduleInflight.delete(cacheKey);
@@ -408,13 +453,27 @@ export async function resolveZhibo90Signal(
   const fallbackUrl = `${cleanBase}/zhibo.html?id=${encodeURIComponent(rawId)}`;
   const cacheKey = `${cleanBase}|${rawId}`;
   const cached = resolveCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < 30_000) {
+  if (cached && Date.now() - cached.at < 120_000) {
     return {
       ok: true,
       url: cached.url,
       fallbackUrl,
       blocked: false,
       via: config.relayUrl ? 'relay' : 'direct',
+    };
+  }
+
+  // 熔断命中：0ms 短路返回，避免每次进直播间或切信号都傻等 3.5s 超时
+  const cKey = circuitKeyFor(config);
+  const tripped = circuitBreaker.get(cKey);
+  if (tripped && Date.now() < tripped.until) {
+    return {
+      ok: false,
+      url: fallbackUrl,
+      fallbackUrl,
+      blocked: tripped.blocked,
+      via: tripped.via,
+      error: tripped.error,
     };
   }
 
@@ -425,13 +484,22 @@ export async function resolveZhibo90Signal(
       `${cleanBase}/`,
     );
     if (blocked || status >= 400) {
+      const error = blocked ? `服务端解析被 Cloudflare 拦截 (${status})` : `上游 HTTP ${status}`;
+      if (blocked) {
+        circuitBreaker.set(cKey, {
+          until: Date.now() + CIRCUIT_TTL_MS,
+          blocked: true,
+          via,
+          error,
+        });
+      }
       return {
         ok: false,
         url: fallbackUrl,
         fallbackUrl,
         blocked,
         via,
-        error: blocked ? `服务端解析被 Cloudflare 拦截 (${status})` : `上游 HTTP ${status}`,
+        error,
       };
     }
     const decoded = parseZhibo90RedirectHtml(html);
@@ -445,16 +513,25 @@ export async function resolveZhibo90Signal(
         error: '未在中转页中找到跳转地址，已回退到原中转页',
       };
     }
+    circuitBreaker.delete(cKey);
     resolveCache.set(cacheKey, { at: Date.now(), url: decoded });
     return { ok: true, url: decoded, fallbackUrl, blocked: false, via };
   } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    const via = config.relayUrl ? ('relay' as const) : ('direct' as const);
+    circuitBreaker.set(cKey, {
+      until: Date.now() + CIRCUIT_TTL_MS,
+      blocked: false,
+      via,
+      error,
+    });
     return {
       ok: false,
       url: fallbackUrl,
       fallbackUrl,
       blocked: false,
-      via: config.relayUrl ? 'relay' : 'direct',
-      error: err instanceof Error ? err.message : String(err),
+      via,
+      error,
     };
   }
 }

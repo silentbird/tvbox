@@ -5,7 +5,6 @@ import {
   Check,
   Copy,
   Download,
-  ExternalLink,
   Loader2,
   Play,
   Radio,
@@ -14,7 +13,6 @@ import {
   Settings2,
   ShieldAlert,
   Sparkles,
-  Tv,
   X,
 } from 'lucide-react';
 import { LiveShell } from '../components/live/LiveShell';
@@ -24,13 +22,21 @@ import {
   useDirectPlayExtension,
 } from '../lib/directPlayExtension';
 import { copyTextToClipboard } from '../lib/mobile';
+import { loadHls } from '../lib/loadMediaEngines';
 import {
   cacheSportsMatchesInSession,
   CF_WORKER_RELAY_SNIPPET,
+  clearClientZhiboHtmlCache,
   fetchZhibo90HtmlClientFallback,
+  prefetchSportsWebSignal,
+  readClientZhiboHtmlCache,
+  readSportsRelayHint,
+  readSportsScheduleSwr,
   SPORT_LABEL_MAP,
   SPORTS_CATEGORY_META,
   sportsApi,
+  writeClientZhiboHtmlCache,
+  writeSportsScheduleSwr,
   type SportCategory,
   type SportsConfig,
   type SportsMatch,
@@ -77,9 +83,8 @@ export function LiveSportsPage() {
   const [clientFallbackState, setClientFallbackState] = useState<{
     loading: boolean;
     usedVia?: 'relay' | 'extension';
-    attempted: boolean;
     error?: string;
-  }>({ loading: false, attempted: false });
+  }>({ loading: false });
 
   const {
     installed: extInstalled,
@@ -91,12 +96,111 @@ export function LiveSportsPage() {
 
   const todayIso = useMemo(() => getShanghaiDateOffset(0), []);
   const tomorrowIso = useMemo(() => getShanghaiDateOffset(1), []);
+  const canUseExt = extInstalled && !extNeedsUpdate;
+
+  // 统一极速赛程拉取：
+  // 1) 若已知服务端拉取 90zhibo 不通，则「服务端 365Scores/IPTV」与「浏览器侧 90zhibo 兜底」完全并行起跑，不串行傻等；
+  // 2) 浏览器抓回的 HTML 写入 3 分钟 session 缓存，定时刷新/切 Tab 秒级复用，不再把 90zhibo 链接冲掉；
+  // 3) 结果写入 localStorage SWR 缓存，下次打开与切分类 0ms 首帧直出。
+  const fetchScheduleForSport = useCallback(
+    async (sport: SportCategory, forceRefresh: boolean) => {
+      const hint = readSportsRelayHint();
+      const cachedHtml = !forceRefresh ? readClientZhiboHtmlCache(sport) : null;
+
+      // 若已有本地 HTML 缓存且已知服务端不通，直接并行拉服务端 + 用缓存 HTML 融合（<150ms）
+      if (cachedHtml && hint?.serverUnreachable) {
+        try {
+          const merged = await sportsApi.ingestClientHtml(sport, cachedHtml.html, cachedHtml.via);
+          writeSportsScheduleSwr(sport, merged);
+          if (sport === activeSport) {
+            setClientFallbackState({ loading: false, usedVia: cachedHtml.via });
+          }
+          return merged;
+        } catch {
+          // fall through
+        }
+      }
+
+      // 若已知服务端不通且需要新鲜拉取，与服务端请求并行发起浏览器侧抓取
+      const parallelClientPromise =
+        hint?.serverUnreachable && (hint.relayUrl || canUseExt)
+          ? fetchZhibo90HtmlClientFallback(sport, hint.baseUrl, hint.relayUrl, canUseExt)
+          : null;
+
+      const data = await sportsApi.getSchedule(sport, forceRefresh);
+      const st = data.status.zhibo90;
+      if (!st.enabled || (st.ok && st.count > 0)) {
+        writeSportsScheduleSwr(sport, data);
+        if (sport === activeSport) setClientFallbackState({ loading: false });
+        return data;
+      }
+
+      const relayUrl = data.configSummary.relayUrl || '';
+      const baseUrl = data.configSummary.zhibo90BaseUrl || 'https://www.90zhibo.com';
+      if (!relayUrl && !canUseExt) {
+        writeSportsScheduleSwr(sport, data);
+        if (sport === activeSport) setClientFallbackState({ loading: false });
+        return data;
+      }
+
+      // 若刚才没走快速路径但有未过期本地 HTML，直接复用
+      if (cachedHtml) {
+        try {
+          const merged = await sportsApi.ingestClientHtml(sport, cachedHtml.html, cachedHtml.via);
+          writeSportsScheduleSwr(sport, merged);
+          if (sport === activeSport) {
+            setClientFallbackState({ loading: false, usedVia: cachedHtml.via });
+          }
+          return merged;
+        } catch {
+          // fall through
+        }
+      }
+
+      if (sport === activeSport) setClientFallbackState({ loading: true });
+      const fetched = parallelClientPromise
+        ? await parallelClientPromise
+        : await fetchZhibo90HtmlClientFallback(sport, baseUrl, relayUrl, canUseExt);
+
+      if (fetched.ok && fetched.html && fetched.via) {
+        writeClientZhiboHtmlCache(sport, fetched.html, fetched.via);
+        try {
+          const merged = await sportsApi.ingestClientHtml(sport, fetched.html, fetched.via);
+          writeSportsScheduleSwr(sport, merged);
+          if (sport === activeSport) {
+            setClientFallbackState({ loading: false, usedVia: fetched.via });
+          }
+          return merged;
+        } catch (err) {
+          if (sport === activeSport) {
+            setClientFallbackState({
+              loading: false,
+              error: err instanceof Error ? err.message : '回传赛程融合失败',
+            });
+          }
+          writeSportsScheduleSwr(sport, data);
+          return data;
+        }
+      }
+
+      if (sport === activeSport) {
+        setClientFallbackState({ loading: false, error: fetched.error });
+      }
+      writeSportsScheduleSwr(sport, data);
+      return data;
+    },
+    [activeSport, canUseExt],
+  );
+
+  const swrSeed = useMemo(() => readSportsScheduleSwr(activeSport) ?? undefined, [activeSport]);
 
   const scheduleQuery = useQuery({
-    queryKey: ['sports', 'schedule', activeSport],
-    queryFn: () => sportsApi.getSchedule(activeSport, false),
-    staleTime: 25_000,
-    refetchInterval: 45_000,
+    queryKey: ['sports', 'schedule', activeSport, canUseExt],
+    queryFn: () => fetchScheduleForSport(activeSport, false),
+    placeholderData: swrSeed,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const configQuery = useQuery({
@@ -125,86 +229,39 @@ export function LiveSportsPage() {
   const saveConfigMut = useMutation({
     mutationFn: (patch: Partial<SportsConfig>) => sportsApi.updateConfig(patch),
     onSuccess: () => {
+      clearClientZhiboHtmlCache();
       void queryClient.invalidateQueries({ queryKey: ['sports'] });
       setSettingsOpen(false);
     },
   });
 
   const refreshMut = useMutation({
-    mutationFn: () => sportsApi.getSchedule(activeSport, true),
+    mutationFn: () => {
+      clearClientZhiboHtmlCache(activeSport);
+      return fetchScheduleForSport(activeSport, true);
+    },
     onSuccess: data => {
-      queryClient.setQueryData(['sports', 'schedule', activeSport], data);
-      setClientFallbackState({ loading: false, attempted: false });
+      queryClient.setQueryData(['sports', 'schedule', activeSport, canUseExt], data);
     },
   });
 
-  // 当服务端 90zhibo 拉取失败（Cloudflare 403 或 *.workers.dev 超时）时，自动走浏览器侧兜底（浏览器 CORS 中继 → 直连扩展 v1.0.3），并交由服务端统一中英文融合与 IPTV 匹配
   const runClientFallback = useCallback(async () => {
-    const cfg = scheduleQuery.data?.configSummary;
-    const baseUrl = cfg?.zhibo90BaseUrl || 'https://www.90zhibo.com';
-    const relayUrl = cfg?.relayUrl || '';
-    const canUseExt = extInstalled && !extNeedsUpdate;
-    if (!relayUrl && !canUseExt) return;
+    clearClientZhiboHtmlCache(activeSport);
+    const data = await fetchScheduleForSport(activeSport, true);
+    queryClient.setQueryData(['sports', 'schedule', activeSport, canUseExt], data);
+  }, [activeSport, canUseExt, fetchScheduleForSport, queryClient]);
 
-    setClientFallbackState({ loading: true, attempted: true });
-    const fetched = await fetchZhibo90HtmlClientFallback(
-      activeSport,
-      baseUrl,
-      relayUrl,
-      canUseExt,
-    );
-    if (fetched.ok && fetched.html && fetched.via) {
-      try {
-        const mergedResp = await sportsApi.ingestClientHtml(
-          activeSport,
-          fetched.html,
-          fetched.via,
-        );
-        queryClient.setQueryData(['sports', 'schedule', activeSport], mergedResp);
-        setClientFallbackState({
-          loading: false,
-          attempted: true,
-          usedVia: fetched.via,
-        });
-        return;
-      } catch (err) {
-        setClientFallbackState({
-          loading: false,
-          attempted: true,
-          error: err instanceof Error ? err.message : '回传赛程融合失败',
-        });
-        return;
-      }
-    }
-    setClientFallbackState({
-      loading: false,
-      attempted: true,
-      error: fetched.error,
-    });
-  }, [
-    activeSport,
-    extInstalled,
-    extNeedsUpdate,
-    queryClient,
-    scheduleQuery.data?.configSummary,
-  ]);
-
-  useEffect(() => {
-    setClientFallbackState({ loading: false, attempted: false });
-  }, [activeSport]);
-
-  useEffect(() => {
-    const st = scheduleQuery.data?.status.zhibo90;
-    if (!st || !st.enabled) return;
-    if (!st.ok && st.count === 0 && !clientFallbackState.attempted && !clientFallbackState.loading) {
-      void runClientFallback();
-    }
-  }, [
-    scheduleQuery.data?.status.zhibo90,
-    clientFallbackState.attempted,
-    clientFallbackState.loading,
-    runClientFallback,
-  ]);
+  const prefetchSportTab = useCallback(
+    (sp: SportCategory) => {
+      if (sp === activeSport) return;
+      void queryClient.prefetchQuery({
+        queryKey: ['sports', 'schedule', sp, canUseExt],
+        queryFn: () => fetchScheduleForSport(sp, false),
+        staleTime: 30_000,
+      });
+    },
+    [activeSport, canUseExt, fetchScheduleForSport, queryClient],
+  );
 
   const mergedMatches = useMemo<SportsMatch[]>(
     () => scheduleQuery.data?.matches || [],
@@ -216,6 +273,43 @@ export function LiveSportsPage() {
       cacheSportsMatchesInSession(mergedMatches);
     }
   }, [mergedMatches]);
+
+  // 后台静默预热 HLS 引擎与前 2 场「直播中」热门赛事的主信号，点开直播间实现 0ms 解析秒开
+  const scheduleCfg = scheduleQuery.data?.configSummary;
+  useEffect(() => {
+    const liveWithWeb = mergedMatches.filter(
+      m => m.status === 'live' && m.externalSignals.length > 0,
+    );
+    if (liveWithWeb.length === 0) return;
+    const timer = window.setTimeout(() => {
+      void loadHls().catch(() => {});
+      const relayUrl = scheduleCfg?.relayUrl ?? readSportsRelayHint()?.relayUrl ?? '';
+      const baseUrl = scheduleCfg?.zhibo90BaseUrl ?? readSportsRelayHint()?.baseUrl;
+      if (!relayUrl && !canUseExt) return;
+      for (const m of liveWithWeb.slice(0, 2)) {
+        prefetchSportsWebSignal(m.externalSignals[0].rawId, {
+          baseUrl,
+          relayUrl,
+          canUseExtension: canUseExt,
+        });
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [mergedMatches, scheduleCfg?.relayUrl, scheduleCfg?.zhibo90BaseUrl, canUseExt]);
+
+  const prewarmMatchCard = useCallback(
+    (match: SportsMatch) => {
+      const first = match.externalSignals[0];
+      if (!first) return;
+      void loadHls().catch(() => {});
+      prefetchSportsWebSignal(first.rawId, {
+        baseUrl: scheduleCfg?.zhibo90BaseUrl,
+        relayUrl: scheduleCfg?.relayUrl,
+        canUseExtension: canUseExt,
+      });
+    },
+    [canUseExt, scheduleCfg?.relayUrl, scheduleCfg?.zhibo90BaseUrl],
+  );
 
   const filteredMatches = useMemo(() => {
     const q = searchInput.trim().toLowerCase();
@@ -349,7 +443,7 @@ export function LiveSportsPage() {
       {/* 通道状态条 */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#12151e] px-3.5 py-2.5 text-xs">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          {clientFallbackState.usedVia ? (
+          {clientFallbackState.usedVia && zhiboStatus?.ok ? (
             <span className="inline-flex items-center gap-1.5 font-medium text-emerald-300">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
               90zhibo 赛程源 ·{' '}
@@ -436,6 +530,7 @@ export function LiveSportsPage() {
                 key={cat.id}
                 type="button"
                 onClick={() => handleSelectSport(cat.id)}
+                onPointerEnter={() => prefetchSportTab(cat.id)}
                 className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
                   active
                     ? 'border-amber-400/45 bg-amber-400/15 text-amber-200'
@@ -516,14 +611,18 @@ export function LiveSportsPage() {
               <div className="grid grid-cols-1 gap-2">
                 {group.items.map(match => {
                   const sp = SPORT_LABEL_MAP[match.sport] || SPORT_LABEL_MAP.other;
-                  const signalCount = match.externalSignals.length + match.iptvSignals.length;
                   const isLive = match.status === 'live';
+                  const isEnded = match.status === 'ended';
+                  const hasExclusiveSignal = match.externalSignals.length > 0;
 
                   return (
                     <div
                       key={match.id}
                       role="button"
                       tabIndex={0}
+                      onPointerEnter={() => prewarmMatchCard(match)}
+                      onTouchStart={() => prewarmMatchCard(match)}
+                      onFocus={() => prewarmMatchCard(match)}
                       onClick={() => openMatchRoom(match)}
                       onKeyDown={e => {
                         if (e.key === 'Enter' || e.key === ' ') {
@@ -596,34 +695,19 @@ export function LiveSportsPage() {
                         </div>
                       </div>
 
-                      {/* 右侧信号摘要 + 进入直播间 */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 md:justify-end">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {match.externalSignals.length > 0 && (
-                            <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/25 bg-amber-400/10 px-2 py-1 text-[11px] text-amber-200">
-                              <ExternalLink className="h-3 w-3" />
-                              {match.externalSignals[0].label}
-                              {match.externalSignals.length > 1
-                                ? ` +${match.externalSignals.length - 1}`
-                                : ''}
-                            </span>
-                          )}
-                          {match.iptvSignals.length > 0 && (
-                            <span className="inline-flex items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-400/10 px-2 py-1 text-[11px] text-emerald-300">
-                              <Tv className="h-3 w-3" />
-                              {match.iptvSignals[0].name}
-                            </span>
-                          )}
-                        </div>
-
-                        <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-400/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition-colors group-hover:bg-amber-400/25 group-hover:text-white">
-                          <Play className="h-3.5 w-3.5 fill-current" />
-                          <span>进入直播间</span>
-                          {signalCount > 0 && (
-                            <span className="font-mono text-[11px] opacity-80">
-                              ({signalCount})
-                            </span>
-                          )}
+                      {/* 右侧操作入口 */}
+                      <div className="flex items-center justify-end">
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                            isEnded
+                              ? 'border-white/[0.08] bg-white/[0.03] text-zinc-400 group-hover:border-white/15 group-hover:text-zinc-200'
+                              : isLive || hasExclusiveSignal
+                                ? 'border-amber-400/35 bg-amber-400/15 text-amber-200 group-hover:bg-amber-400/25 group-hover:text-white'
+                                : 'border-white/[0.1] bg-white/[0.05] text-zinc-200 group-hover:border-amber-400/35 group-hover:text-white'
+                          }`}
+                        >
+                          {!isEnded && <Play className="h-3.5 w-3.5 fill-current" />}
+                          <span>{isEnded ? '查看赛况' : '进入直播间'}</span>
                         </span>
                       </div>
                     </div>

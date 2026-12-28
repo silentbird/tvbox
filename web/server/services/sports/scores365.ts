@@ -23,6 +23,7 @@ interface CacheBucket {
 
 const cache = new Map<string, CacheBucket>();
 const inflight = new Map<string, Promise<SportsMatch[]>>();
+const STALE_SERVE_MAX_MS = 10 * 60_000; // 10 分钟内旧数据秒返 + 后台静默刷新
 
 function formatShanghaiDateParts(d: Date): {
   iso: string;
@@ -159,7 +160,15 @@ async function fetch365SportGames(
 
   const cached = cache.get(sport);
   const ttl = cached?.hasLive ? 20_000 : 120_000;
-  if (!forceRefresh && cached && Date.now() - cached.at < ttl) {
+  const age = cached ? Date.now() - cached.at : Infinity;
+  if (!forceRefresh && cached && age < ttl) {
+    return cached.matches;
+  }
+  // SWR：缓存略过期但在 10 分钟内，先 0ms 返回旧数据，后台异步刷新最新比分
+  if (!forceRefresh && cached && age < STALE_SERVE_MAX_MS) {
+    if (!inflight.has(sport)) {
+      void fetch365SportGames(sport, true).catch(() => {});
+    }
     return cached.matches;
   }
 

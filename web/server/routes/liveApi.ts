@@ -13,13 +13,17 @@ import {
   getSportsMatchById,
   getSportsSchedule,
   ingestClientZhibo90Html,
+  prewarmSportsCache,
   resolveSportsExternalLink,
   updateSportsConfig,
 } from '../services/sports/index.js';
 import type { SportCategory } from '../services/sports/types.js';
 import {
   fetchWikisportStreams,
+  getCachedWikisportSignal,
+  invalidateCachedWikisportSignal,
   resolveWikisportPlayUrl,
+  setCachedWikisportSignal,
 } from '../services/sports/wikisport.js';
 import {
   checkFavoritesStatus,
@@ -665,6 +669,7 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ==================== Sports Schedule & Live Match Routes ====================
+  prewarmSportsCache();
   const VALID_SPORTS = new Set<SportCategory>([
     'all',
     'tennis',
@@ -788,13 +793,63 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     });
   });
 
+  app.get<{ Querystring: { id?: string } }>('/api/sports/wikisport/cached', async req => {
+    const rawId = String(req.query.id || '').trim();
+    if (!rawId) return { hit: false };
+    const hit = getCachedWikisportSignal(rawId);
+    if (!hit) return { hit: false };
+    return {
+      hit: true,
+      urls: hit.urls,
+      expires: hit.expires,
+      browseUrl: hit.browseUrl,
+      title: hit.title,
+      channel: hit.channel,
+    };
+  });
+
+  app.post('/api/sports/wikisport/cache', async req => {
+    const body = (req.body ?? {}) as {
+      rawId?: string;
+      urls?: string[];
+      expires?: number;
+      browseUrl?: string;
+      title?: string;
+      invalidate?: boolean;
+    };
+    const rawId = typeof body.rawId === 'string' ? body.rawId.trim() : '';
+    if (!rawId) return { ok: false };
+    if (body.invalidate) {
+      invalidateCachedWikisportSignal(rawId);
+      return { ok: true };
+    }
+    if (Array.isArray(body.urls) && body.urls.length > 0) {
+      setCachedWikisportSignal(rawId, {
+        urls: body.urls,
+        expires: typeof body.expires === 'number' ? body.expires : undefined,
+        browseUrl: typeof body.browseUrl === 'string' ? body.browseUrl : undefined,
+        title: typeof body.title === 'string' ? body.title : undefined,
+      });
+    }
+    return { ok: true };
+  });
+
   app.post('/api/sports/wikisport/resolve', async (req, reply) => {
-    const body = (req.body ?? {}) as { playUrl?: string };
+    const body = (req.body ?? {}) as {
+      playUrl?: string;
+      rawId?: string;
+      browseUrl?: string;
+      title?: string;
+    };
     if (typeof body.playUrl !== 'string' || !body.playUrl.trim()) {
       reply.code(400).send({ ok: false, urls: [], error: '缺少 wikisport 播放地址' });
       return;
     }
-    return resolveWikisportPlayUrl(body.playUrl);
+    return resolveWikisportPlayUrl(body.playUrl, {
+      rawId: typeof body.rawId === 'string' ? body.rawId : undefined,
+      browseUrl: typeof body.browseUrl === 'string' ? body.browseUrl : undefined,
+      title: typeof body.title === 'string' ? body.title : undefined,
+    });
   });
 
   app.get<{ Querystring: { q?: string } }>('/api/sports/rooms', async req => {

@@ -25,6 +25,7 @@ function memberRoute(path: string, readOnly: boolean) {
   if (/^\/api\/tmdb\/(search|detail|person|match|override|discover|scan|sources|episodes|ai\/match)(\/|$)/.test(path)) return true;
   if (/^\/api\/live\/(favorites|presets|categories|recommend|search|parse|resolve|status|danmaku|emoji)(\/|$)/.test(path)) return true;
   if (/^\/api\/sports\/(schedule|match|resolve-link|go|rooms)(\/|$)/.test(path)) return readOnly;
+  if (/^\/api\/sports\/wikisport\/(streams|resolve|cached|cache)(\/|$)/.test(path)) return true;
   if (path === '/api/sports/ingest-html') return true;
   if (/^\/api\/music\/(?!sources)/.test(path)) return true;
   if (/^\/api\/danmaku\/(?!test)/.test(path)) return true;

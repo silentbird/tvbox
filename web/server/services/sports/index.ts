@@ -6,6 +6,7 @@ import { computeMatchSimilarity, extractCanonicalTokens, SPORT_KEYWORDS } from '
 import { get365ScoresMatches } from './scores365.js';
 import {
   getZhibo90Schedule,
+  resetZhibo90CircuitBreaker,
   resolveZhibo90Signal,
   seedZhibo90ScheduleFromClientHtml,
 } from './zhibo90.js';
@@ -32,6 +33,18 @@ function getConfigFilePath(): string {
 
 let cachedConfig: SportsConfig | null = null;
 const matchSnapshotById = new Map<string, SportsMatch>();
+const responseCache = new Map<SportCategory, { at: number; resp: SportsScheduleResponse }>();
+const RESPONSE_FAST_TTL_MS = 15_000;
+let prewarmStarted = false;
+
+export function prewarmSportsCache(): void {
+  if (prewarmStarted) return;
+  prewarmStarted = true;
+  setTimeout(() => {
+    // 后台预热 365Scores（网球/篮球/足球）与 90zhibo 探测，让首次打开页面 0 等待直出缓存
+    void getSportsSchedule('all', false).catch(() => {});
+  }, 1_500);
+}
 
 export function getSportsConfig(): SportsConfig {
   if (cachedConfig) return { ...cachedConfig };
@@ -87,6 +100,8 @@ export function updateSportsConfig(patch: Partial<SportsConfig>): SportsConfig {
       typeof patch.enable365Scores === 'boolean' ? patch.enable365Scores : cur.enable365Scores,
   };
   cachedConfig = next;
+  resetZhibo90CircuitBreaker();
+  responseCache.clear();
   const file = getConfigFilePath();
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -244,6 +259,11 @@ export async function getSportsSchedule(
   sport: SportCategory = 'all',
   forceRefresh = false,
 ): Promise<SportsScheduleResponse> {
+  const fastHit = responseCache.get(sport);
+  if (!forceRefresh && fastHit && Date.now() - fastHit.at < RESPONSE_FAST_TTL_MS) {
+    return fastHit.resp;
+  }
+
   const config = getSportsConfig();
 
   const [zhiboRes, scoresRes, iptvRes] = await Promise.all([
@@ -269,7 +289,7 @@ export async function getSportsSchedule(
 
   const matches = mergeSchedules(zhiboRes.matches, scoresRes.matches, iptvRes);
 
-  return {
+  const resp: SportsScheduleResponse = {
     sport,
     matches,
     status: {
@@ -297,6 +317,8 @@ export async function getSportsSchedule(
       enable365Scores: config.enable365Scores,
     },
   };
+  responseCache.set(sport, { at: Date.now(), resp });
+  return resp;
 }
 
 /** 接收浏览器侧（直连扩展或浏览器 CORS Worker）拉取的 90zhibo HTML，走服务端统一中英文融合与 IPTV 匹配 */
@@ -321,7 +343,7 @@ export async function ingestClientZhibo90Html(
       .catch(() => [] as IptvChannel[]),
   ]);
   const matches = mergeSchedules(zhiboMatches, scoresRes.matches, iptvRes);
-  return {
+  const resp: SportsScheduleResponse = {
     sport,
     matches,
     status: {
@@ -348,6 +370,10 @@ export async function ingestClientZhibo90Html(
       enable365Scores: config.enable365Scores,
     },
   };
+  if (writeSharedCache && zhiboMatches.length > 0) {
+    responseCache.set(sport, { at: Date.now(), resp });
+  }
+  return resp;
 }
 
 export async function getSportsMatchById(

@@ -341,29 +341,24 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
 
     const startEngine = async () => {
       let effectiveUrl = playUrl;
-      if (isNativeShell()) {
-        const shouldRewrite =
-          needsCustomHeaders ||
-          src.type !== 'hls' ||
-          (typeof window !== 'undefined' &&
-            window.location.protocol === 'https:' &&
-            /^http:\/\//i.test(playUrl));
-        if (shouldRewrite) {
-          effectiveUrl = await rewriteUrlForNativeShell(
-            playUrl,
-            src.headers ?? {},
-            extSlotRef.current,
-          );
-          if (disposed) return;
-        }
-      } else if (getInstalledExtensionVersionSync()) {
-        await applyDirectPlayRule(playUrl, src.headers ?? {}, extSlotRef.current).catch(() => {});
-        if (disposed) return;
-      }
+      const needsExtRule = !isNativeShell() && Boolean(getInstalledExtensionVersionSync());
 
       try {
         if (src.type === 'flv') {
-          const mpegts = await loadMpegts();
+          const [mpegts] = await Promise.all([
+            loadMpegts(),
+            isNativeShell()
+              ? (async () => {
+                  effectiveUrl = await rewriteUrlForNativeShell(
+                    playUrl,
+                    src.headers ?? {},
+                    extSlotRef.current,
+                  );
+                })()
+              : needsExtRule
+                ? applyDirectPlayRule(playUrl, src.headers ?? {}, extSlotRef.current).catch(() => {})
+                : Promise.resolve(),
+          ]);
           if (disposed) return;
           if (mpegts.isSupported()) {
             const player = mpegts.createPlayer(
@@ -402,13 +397,33 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
             scheduleFallback('当前浏览器不支持 FLV，正在切换 HLS 线路');
           }
         } else if (src.type === 'hls') {
-          const Hls = await loadHls();
+          const shouldNativeRewrite =
+            isNativeShell() &&
+            (needsCustomHeaders ||
+              (typeof window !== 'undefined' &&
+                window.location.protocol === 'https:' &&
+                /^http:\/\//i.test(playUrl)));
+          const [Hls] = await Promise.all([
+            loadHls(),
+            shouldNativeRewrite
+              ? (async () => {
+                  effectiveUrl = await rewriteUrlForNativeShell(
+                    playUrl,
+                    src.headers ?? {},
+                    extSlotRef.current,
+                  );
+                })()
+              : needsExtRule
+                ? applyDirectPlayRule(playUrl, src.headers ?? {}, extSlotRef.current).catch(() => {})
+                : Promise.resolve(),
+          ]);
           if (disposed) return;
           if (Hls.isSupported()) {
             const mobile = isMobileDevice();
             const hls = new Hls({
               enableWorker: true,
               lowLatencyMode: !syncManaged,
+              startFragPrefetch: true,
               backBufferLength: syncManaged ? 150 : mobile ? 15 : 30,
               maxBufferLength: syncManaged ? 120 : mobile ? 20 : 30,
               maxMaxBufferLength: syncManaged ? 150 : mobile ? 30 : 60,
@@ -435,6 +450,17 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
             }
           }
         } else {
+          if (isNativeShell()) {
+            effectiveUrl = await rewriteUrlForNativeShell(
+              playUrl,
+              src.headers ?? {},
+              extSlotRef.current,
+            );
+            if (disposed) return;
+          } else if (needsExtRule) {
+            await applyDirectPlayRule(playUrl, src.headers ?? {}, extSlotRef.current).catch(() => {});
+            if (disposed) return;
+          }
           video.src = effectiveUrl;
           if (!paused && !syncManaged) {
             tryPlayMedia(() => video.play());
