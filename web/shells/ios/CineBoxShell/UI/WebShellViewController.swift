@@ -35,6 +35,9 @@ final class WebShellViewController: UIViewController {
 
     private let floatingSettingsButton = UIButton(type: .system)
     private var isWebFullscreen = false
+    private var isWebAppReady = false
+    private var showFallbackFloatingButton = false
+    private var floatingFallbackTask: Task<Void, Never>?
     /// Hidden system volume slider so WebView right-side vertical swipe controls real iOS volume
     private let hiddenVolumeView = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
 
@@ -64,10 +67,49 @@ final class WebShellViewController: UIViewController {
 
     private func applyWebFullscreen(_ enabled: Bool) {
         isWebFullscreen = enabled
-        floatingSettingsButton.isHidden = enabled || !loadingOverlay.isHidden || !errorOverlay.isHidden
+        updateFloatingButtonVisibility()
         setNeedsStatusBarAppearanceUpdate()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
         OrientationController.shared.setWebLandscape(enabled, in: view.window?.windowScene)
+    }
+
+    private func updateFloatingButtonVisibility() {
+        let shouldShow = showFallbackFloatingButton
+            && !isWebFullscreen
+            && loadingOverlay.isHidden
+            && errorOverlay.isHidden
+        floatingSettingsButton.isHidden = !shouldShow
+    }
+
+    private func resetWebReadyState() {
+        isWebAppReady = false
+        showFallbackFloatingButton = false
+        floatingFallbackTask?.cancel()
+        floatingFallbackTask = nil
+        updateFloatingButtonVisibility()
+    }
+
+    private func markWebAppReady() {
+        isWebAppReady = true
+        showFallbackFloatingButton = false
+        floatingFallbackTask?.cancel()
+        floatingFallbackTask = nil
+        updateFloatingButtonVisibility()
+    }
+
+    private func scheduleFloatingFallbackIfNeeded() {
+        floatingFallbackTask?.cancel()
+        guard !isWebAppReady else {
+            showFallbackFloatingButton = false
+            updateFloatingButtonVisibility()
+            return
+        }
+        floatingFallbackTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, let self, !self.isWebAppReady else { return }
+            self.showFallbackFloatingButton = true
+            self.updateFloatingButtonVisibility()
+        }
     }
 
     override func viewDidLoad() {
@@ -88,8 +130,21 @@ final class WebShellViewController: UIViewController {
             name: UIApplication.willEnterForegroundNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleShortcutOpenSettings),
+            name: ShellShortcutCoordinator.openServerSettingsNotification,
+            object: nil
+        )
 
         connectBestEndpoint()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if ShellShortcutCoordinator.shared.consumePendingOpenServerSettings() {
+            openServerSettings()
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -99,7 +154,15 @@ final class WebShellViewController: UIViewController {
 
     deinit {
         startupTask?.cancel()
+        floatingFallbackTask?.cancel()
         NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func handleShortcutOpenSettings() {
+        guard view.window != nil else { return }
+        if ShellShortcutCoordinator.shared.consumePendingOpenServerSettings() {
+            openServerSettings()
+        }
     }
 
     @objc private func handleWillEnterForeground() {
@@ -268,6 +331,9 @@ final class WebShellViewController: UIViewController {
             openServerSettings: function() {
               return callNative('openServerSettings', {});
             },
+            notifyWebReady: function() {
+              return callNative('notifyWebReady', {});
+            },
             setWebFullscreen: function(enabled) {
               return callNative('setWebFullscreen', { enabled: Boolean(enabled) });
             },
@@ -421,6 +487,9 @@ final class WebShellViewController: UIViewController {
             });
           } catch (e) {
             window.__CINEBOX_IOS__ = bridge;
+          }
+          if (window.__CINEBOX_WEB_READY__ && typeof bridge.notifyWebReady === 'function') {
+            bridge.notifyWebReady().catch(function() {});
           }
         })();
         """
@@ -636,6 +705,7 @@ final class WebShellViewController: UIViewController {
 
     private func loadServerUrl(_ rawUrl: String) {
         embeddedPlayer?.stop()
+        resetWebReadyState()
         let normalized = ServerConfigStore.normalizeUrl(rawUrl)
         guard let url = URL(string: normalized) else {
             showErrorOverlay(title: "无效的服务器地址", detail: "请检查地址格式：\(rawUrl)")
@@ -657,7 +727,10 @@ final class WebShellViewController: UIViewController {
         errorDetailLabel.text = detail
         errorFastestButton.isHidden = !showSwitchButton
         errorOverlay.isHidden = false
-        floatingSettingsButton.isHidden = true
+        floatingFallbackTask?.cancel()
+        floatingFallbackTask = nil
+        showFallbackFloatingButton = false
+        updateFloatingButtonVisibility()
     }
 
     // MARK: - Actions
@@ -679,6 +752,7 @@ final class WebShellViewController: UIViewController {
     }
 
     func openServerSettings() {
+        guard presentedViewController == nil else { return }
         embeddedPlayer?.setTemporarilySuppressed(true)
         let settingsView = ServerSettingsView(
             configStore: configStore,
@@ -804,6 +878,10 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
 
         case "openServerSettings":
             openServerSettings()
+            replyHandler(true, nil)
+
+        case "notifyWebReady":
+            markWebAppReady()
             replyHandler(true, nil)
 
         case "setWebFullscreen":
@@ -1056,6 +1134,7 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
 extension WebShellViewController: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         embeddedPlayer?.stop()
+        resetWebReadyState()
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -1067,7 +1146,8 @@ extension WebShellViewController: WKNavigationDelegate, WKUIDelegate {
         loadingOverlay.isHidden = true
         loadingSpinner.stopAnimating()
         errorOverlay.isHidden = true
-        floatingSettingsButton.isHidden = isWebFullscreen
+        updateFloatingButtonVisibility()
+        scheduleFloatingFallbackIfNeeded()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

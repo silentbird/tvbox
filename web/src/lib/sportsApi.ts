@@ -1,4 +1,6 @@
+import { parseWikisportHlsUrl, WIKISPORT_HLS_SOURCE } from '../../server/shared/wikisport';
 import { accountFetch } from './accountSession';
+import { isExternalProbeUrl, readMediaBytes } from './clientHlsProbe';
 import { fetchHtmlViaExtension } from './directPlayExtension';
 import type { LiveRoomCard, LiveStreamSource } from './liveTypes';
 import { loadHls } from './loadMediaEngines';
@@ -17,29 +19,22 @@ export type SportCategory =
 
 export interface SportsConfig {
   zhibo90BaseUrl: string;
+  jrskanBaseUrl: string;
   relayUrl: string;
   relayToken: string;
   enableZhibo90: boolean;
+  enableJrskan: boolean;
   enable365Scores: boolean;
 }
 
 export interface SportsExternalSignal {
   id: string;
-  provider: '90zhibo';
+  provider: '90zhibo' | 'jrskan';
   label: string;
   rawId: string;
   fallbackUrl: string;
+  pageUrl?: string;
   resolvedUrl?: string;
-}
-
-export interface SportsIptvMatch {
-  channelId: string;
-  name: string;
-  group: string;
-  logo?: string;
-  program?: string;
-  confidence: number;
-  lineCount: number;
 }
 
 export interface SportsScorePeriod {
@@ -54,7 +49,7 @@ export interface SportsScoreDetail {
   summary: string;
   periods: SportsScorePeriod[];
   statusText: string;
-  source: '365scores';
+  source: '365scores' | 'jrskan';
   externalId?: string;
 }
 
@@ -69,12 +64,18 @@ export interface SportsMatch {
   title: string;
   home: string;
   away: string;
+  homeLogo?: string;
+  awayLogo?: string;
+  homeCode?: string;
+  awayCode?: string;
+  homeColor?: string;
+  awayColor?: string;
+  isHot?: boolean;
   status: 'live' | 'upcoming' | 'ended';
   stage?: string;
   score?: SportsScoreDetail;
   externalSignals: SportsExternalSignal[];
-  iptvSignals: SportsIptvMatch[];
-  sources: Array<'90zhibo' | '365scores'>;
+  sources: Array<'90zhibo' | 'jrskan' | '365scores'>;
 }
 
 export interface SportsScheduleStatus {
@@ -85,6 +86,14 @@ export interface SportsScheduleStatus {
     via: 'relay' | 'direct' | 'extension' | 'none';
     count: number;
     error?: string;
+  };
+  jrskan: {
+    enabled: boolean;
+    ok: boolean;
+    count: number;
+    error?: string;
+    stale?: boolean;
+    baseUrl?: string;
   };
   scores365: {
     enabled: boolean;
@@ -101,11 +110,51 @@ export interface SportsScheduleResponse {
   status: SportsScheduleStatus;
   configSummary: {
     zhibo90BaseUrl: string;
+    jrskanBaseUrl: string;
     relayUrl: string;
     hasRelay: boolean;
     enableZhibo90: boolean;
+    enableJrskan: boolean;
     enable365Scores: boolean;
   };
+}
+
+export type JrskanChannelKind = 'kbs' | 'mgxl' | 'sm' | 'pao' | 'oo' | 'wen' | 'txf' | 'other';
+
+export interface JrskanChannel {
+  id: string;
+  steamId: string;
+  label: string;
+  playPath: string;
+  kind: JrskanChannelKind;
+  priority: number;
+  directPlayable: boolean;
+  pageUrl: string;
+}
+
+export interface JrskanChannelsResponse {
+  ok: boolean;
+  steamId: string;
+  playHost?: string;
+  pageUrl?: string;
+  channels: JrskanChannel[];
+  cached?: boolean;
+  error?: string;
+}
+
+export interface JrskanResolveResponse {
+  ok: boolean;
+  steamId: string;
+  playPath: string;
+  kind?: JrskanChannelKind;
+  url?: string;
+  type?: 'hls';
+  headers?: Record<string, string>;
+  expiresAt?: number;
+  pageUrl?: string;
+  offline?: boolean;
+  cached?: boolean;
+  error?: string;
 }
 
 export interface SportsResolveLinkResult {
@@ -167,6 +216,14 @@ async function sportsRequest<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const sportsApi = {
+  getScore: (gameId: string, provider: SportsScoreDetail['source']) =>
+    sportsRequest<{ score: SportsScoreDetail | null }>(
+      `/api/sports/score/${encodeURIComponent(gameId)}?provider=${provider}`,
+    ),
+
+  getUpcoming: (sport: SportCategory) =>
+    sportsRequest<{ matches: SportsMatch[]; partial: boolean }>(`/api/sports/upcoming?sport=${sport}`),
+
   getSchedule: (sport: SportCategory = 'all', refresh = false) => {
     const qs = new URLSearchParams({ sport });
     if (refresh) qs.set('refresh', '1');
@@ -181,13 +238,24 @@ export const sportsApi = {
     );
   },
 
-  resolveExternalLink: (rawId: string) => {
-    const qs = new URLSearchParams({ provider: '90zhibo', id: rawId });
+  resolveExternalLink: (rawId: string, provider: '90zhibo' | 'jrskan' = '90zhibo') => {
+    const qs = new URLSearchParams({ provider, id: rawId });
     return sportsRequest<SportsResolveLinkResult>(`/api/sports/resolve-link?${qs.toString()}`);
   },
 
-  getGoUrl: (rawId: string) =>
-    `/api/sports/go?provider=90zhibo&id=${encodeURIComponent(rawId)}`,
+  getGoUrl: (rawId: string, provider: '90zhibo' | 'jrskan' = '90zhibo') =>
+    `/api/sports/go?provider=${encodeURIComponent(provider)}&id=${encodeURIComponent(rawId)}`,
+
+  getJrskanChannels: (
+    steamId: string,
+    opts?: { force?: boolean },
+  ): Promise<JrskanChannelsResponse> => fetchJrskanChannelsWithCache(steamId, opts),
+
+  resolveJrskanStream: (
+    steamId: string,
+    playPath: string,
+    opts?: { force?: boolean },
+  ): Promise<JrskanResolveResponse> => resolveJrskanStreamWithCache(steamId, playPath, opts),
 
   getConfig: () => sportsRequest<SportsConfig>('/api/sports/config'),
 
@@ -211,9 +279,185 @@ export const sportsApi = {
     }),
 };
 
+// ==================== Jrskan In-Memory Cache & Prefetch ====================
+const JRSKAN_CHANNELS_TTL_MS = 55_000;
+const JRSKAN_STREAM_MAX_TTL_MS = 90_000;
+const JRSKAN_EXPIRY_MARGIN_MS = 20_000;
+const MAX_CONCURRENT_JRSKAN_PREFETCH = 2;
+
+const jrskanChannelsCache = new Map<string, { data: JrskanChannelsResponse; validUntil: number }>();
+const jrskanChannelsInflight = new Map<string, Promise<JrskanChannelsResponse>>();
+const jrskanStreamCache = new Map<string, { data: JrskanResolveResponse; validUntil: number }>();
+const jrskanStreamInflight = new Map<string, Promise<JrskanResolveResponse>>();
+let activeJrskanPrefetchCount = 0;
+
+function jrskanStreamKey(steamId: string, playPath: string): string {
+  return `${steamId.trim()}|${playPath.trim()}`;
+}
+
+function computeJrskanStreamValidUntil(now: number, expiresAt?: number): number {
+  const defaultUntil = now + JRSKAN_STREAM_MAX_TTL_MS;
+  if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || expiresAt <= 0) {
+    return defaultUntil;
+  }
+  const expiresMs = expiresAt < 1e12 ? expiresAt * 1000 : expiresAt;
+  const safeUntil = expiresMs - JRSKAN_EXPIRY_MARGIN_MS;
+  if (safeUntil <= now + 10_000) return now + 15_000;
+  return Math.min(defaultUntil, safeUntil);
+}
+
+export function readCachedJrskanChannels(steamId: string): JrskanChannelsResponse | null {
+  const key = steamId.trim();
+  if (!key) return null;
+  const hit = jrskanChannelsCache.get(key);
+  if (!hit) return null;
+  if (Date.now() < hit.validUntil && hit.data.ok && hit.data.channels.length > 0) {
+    return hit.data;
+  }
+  jrskanChannelsCache.delete(key);
+  return null;
+}
+
+export function readCachedJrskanStream(
+  steamId: string,
+  playPath: string,
+): JrskanResolveResponse | null {
+  const key = jrskanStreamKey(steamId, playPath);
+  const hit = jrskanStreamCache.get(key);
+  if (!hit) return null;
+  if (Date.now() < hit.validUntil && hit.data.ok && hit.data.url && !hit.data.offline) {
+    return hit.data;
+  }
+  jrskanStreamCache.delete(key);
+  return null;
+}
+
+export function invalidateJrskanStreamCache(steamId: string, playPath?: string): void {
+  const sid = steamId.trim();
+  if (!sid) return;
+  if (playPath) {
+    jrskanStreamCache.delete(jrskanStreamKey(sid, playPath));
+    return;
+  }
+  const prefix = `${sid}|`;
+  for (const k of jrskanStreamCache.keys()) {
+    if (k.startsWith(prefix)) jrskanStreamCache.delete(k);
+  }
+  jrskanChannelsCache.delete(sid);
+}
+
+async function fetchJrskanChannelsWithCache(
+  steamId: string,
+  opts?: { force?: boolean },
+): Promise<JrskanChannelsResponse> {
+  const key = steamId.trim();
+  const force = Boolean(opts?.force);
+  if (!force) {
+    const hit = readCachedJrskanChannels(key);
+    if (hit) return hit;
+    const running = jrskanChannelsInflight.get(key);
+    if (running) return running;
+  } else {
+    jrskanChannelsCache.delete(key);
+  }
+
+  const qs = new URLSearchParams({ id: key });
+  if (force) qs.set('force', '1');
+
+  const task = sportsRequest<JrskanChannelsResponse>(
+    `/api/sports/jrskan/channels?${qs.toString()}`,
+  )
+    .then(res => {
+      if (res.ok && res.channels.length > 0) {
+        jrskanChannelsCache.set(key, {
+          data: res,
+          validUntil: Date.now() + JRSKAN_CHANNELS_TTL_MS,
+        });
+        if (jrskanChannelsCache.size > 120) {
+          const oldest = jrskanChannelsCache.keys().next().value;
+          if (oldest) jrskanChannelsCache.delete(oldest);
+        }
+      }
+      return res;
+    })
+    .finally(() => {
+      if (jrskanChannelsInflight.get(key) === task) {
+        jrskanChannelsInflight.delete(key);
+      }
+    });
+
+  if (!force) {
+    jrskanChannelsInflight.set(key, task);
+  }
+  return task;
+}
+
+async function resolveJrskanStreamWithCache(
+  steamId: string,
+  playPath: string,
+  opts?: { force?: boolean },
+): Promise<JrskanResolveResponse> {
+  const sid = steamId.trim();
+  const path = playPath.trim();
+  const key = jrskanStreamKey(sid, path);
+  const force = Boolean(opts?.force);
+
+  if (!force) {
+    const hit = readCachedJrskanStream(sid, path);
+    if (hit) return { ...hit, cached: true };
+    const running = jrskanStreamInflight.get(key);
+    if (running) return running;
+  } else {
+    jrskanStreamCache.delete(key);
+  }
+
+  const task = sportsRequest<JrskanResolveResponse>('/api/sports/jrskan/resolve', {
+    method: 'POST',
+    body: JSON.stringify({ steamId: sid, playPath: path, force }),
+  })
+    .then(res => {
+      if (res.ok && res.url && !res.offline) {
+        const now = Date.now();
+        jrskanStreamCache.set(key, {
+          data: res,
+          validUntil: computeJrskanStreamValidUntil(now, res.expiresAt),
+        });
+        if (jrskanStreamCache.size > 120) {
+          const oldest = jrskanStreamCache.keys().next().value;
+          if (oldest) jrskanStreamCache.delete(oldest);
+        }
+      }
+      return res;
+    })
+    .finally(() => {
+      if (jrskanStreamInflight.get(key) === task) {
+        jrskanStreamInflight.delete(key);
+      }
+    });
+
+  if (!force) {
+    jrskanStreamInflight.set(key, task);
+  }
+  return task;
+}
+
+export function prefetchJrskanChannels(steamId: string): void {
+  const key = steamId.trim();
+  if (!key) return;
+  if (readCachedJrskanChannels(key) || jrskanChannelsInflight.has(key)) return;
+  if (activeJrskanPrefetchCount >= MAX_CONCURRENT_JRSKAN_PREFETCH) return;
+
+  activeJrskanPrefetchCount += 1;
+  void fetchJrskanChannelsWithCache(key)
+    .catch(() => {})
+    .finally(() => {
+      activeJrskanPrefetchCount = Math.max(0, activeJrskanPrefetchCount - 1);
+    });
+}
+
 // ==================== Session & Local SWR Cache (0ms 首屏与切 Tab 秒开) ====================
-const MATCH_CACHE_KEY = 'cinebox:sports:match-cache:v1';
-const SCHEDULE_SWR_PREFIX = 'cinebox:sports:schedule-swr:v1:';
+const MATCH_CACHE_KEY = 'cinebox:sports:match-cache:v2';
+const SCHEDULE_SWR_PREFIX = 'cinebox:sports:schedule-swr:v2:';
 const CLIENT_HTML_CACHE_PREFIX = 'cinebox:sports:client-html:v1:';
 const RELAY_HINT_KEY = 'cinebox:sports:relay-hint:v1';
 const SCHEDULE_SWR_MAX_AGE_MS = 30 * 60_000;
@@ -474,7 +718,6 @@ export function parseZhibo90HtmlClient(
       away,
       status,
       externalSignals,
-      iptvSignals: [],
       sources: ['90zhibo'],
     });
   }
@@ -691,7 +934,12 @@ interface CachedWebSignalRecord {
 }
 
 const signalMemCache = new Map<string, CachedWebSignalRecord>();
-const inflightSignalResolves = new Map<string, Promise<ResolvedSportsWebSignal>>();
+const inflightSignalResolves = new Map<string, {
+  baseUrl: string;
+  relayUrl: string;
+  canUseExtension: boolean;
+  task: Promise<ResolvedSportsWebSignal>;
+}>();
 let preferredClientChannel: 'relay' | 'extension' | null = null;
 let workerFastModeSupported: boolean | null = null;
 let geoWarmupRunning = false;
@@ -985,6 +1233,42 @@ async function fetchWikisportHtmlClient(
   });
 }
 
+function shareWikisportSignal(
+  rawId: string,
+  { urls, expires, browseUrl, title }: Pick<ResolvedSportsWebSignal, 'urls' | 'expires' | 'browseUrl' | 'title'>,
+): void {
+  void sportsRequest('/api/sports/wikisport/cache', {
+    method: 'POST',
+    body: JSON.stringify({ rawId, urls, expires, browseUrl, title }),
+  }).catch(() => {});
+}
+
+async function resolveWikisportHlsPlayer(input: string): Promise<WikispotResolvedPlayResponse> {
+  const url = parseWikisportHlsUrl(input);
+  if (!url || !isExternalProbeUrl(url)) {
+    return { ok: false, urls: [], error: '不支持的 wikisport 直播地址' };
+  }
+
+  // 上游在信号失效后仍会发放播放器地址，确认清单有效再写入缓存。
+  try {
+    const res = await fetch(url, {
+      credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!res.ok) {
+      void res.body?.cancel();
+      return { ok: false, urls: [], error: `直播源暂不可用（HTTP ${res.status}），请切换信号` };
+    }
+    const header = new TextDecoder().decode(await readMediaBytes(res, 64)).trimStart();
+    if (!/^#EXTM3U(?:\s|$)/.test(header)) {
+      return { ok: false, urls: [], error: '直播源未返回有效的 HLS 清单，请切换信号' };
+    }
+    return { ok: true, urls: [url] };
+  } catch {
+    return { ok: false, urls: [], error: '无法读取直播清单，请重试或切换信号' };
+  }
+}
+
 async function tryWorkerFastResolve(
   rawId: string,
   baseUrl: string,
@@ -1013,6 +1297,7 @@ async function tryWorkerFastResolve(
     const data = (await res.json()) as {
       ok?: boolean;
       browseUrl?: string;
+      playUrl?: string;
       urls?: string[];
       expires?: number;
       title?: string;
@@ -1020,6 +1305,17 @@ async function tryWorkerFastResolve(
       error?: string;
     };
     workerFastModeSupported = true;
+    const playUrl = data.playUrl || data.browseUrl;
+    if (data.ok && typeof playUrl === 'string' && WIKISPORT_HLS_SOURCE.test(playUrl)) {
+      const resolved = await resolveWikisportHlsPlayer(playUrl);
+      return {
+        ...resolved,
+        browseUrl: data.browseUrl || fallbackUrl,
+        fallbackUrl,
+        title: data.title,
+        via: 'edge',
+      };
+    }
     if (data.ok && Array.isArray(data.urls) && data.urls.length > 0) {
       return {
         ok: true,
@@ -1115,7 +1411,7 @@ function decodeWikisportPlayHtml(html: string): { url: string; type?: string } |
   }
   try {
     const option = JSON.parse(decodeBase64Loose(decoded)) as { url?: unknown; type?: unknown };
-    if (typeof option.url === 'string' && /^https?:\/\//i.test(option.url)) {
+    if (typeof option.url === 'string' && (/^https?:\/\//i.test(option.url) || WIKISPORT_HLS_SOURCE.test(option.url))) {
       return { url: option.url, type: typeof option.type === 'string' ? option.type : undefined };
     }
   } catch {
@@ -1137,7 +1433,7 @@ export function buildWikisportSources(urls: string[]): LiveStreamSource[] {
 
 /**
  * 在浏览器侧通过中继/直连扩展拉取 wikisport.cc 页面（该站对机房 IP 有 Cloudflare 拦截），
- * 再由服务端完成带 Origin 校验的取流接口调用与最终 HLS 地址解析。
+ * 服务端调用取流接口，浏览器验证 ah.html 中的直链，其他播放器交给服务端解析。
  */
 export async function resolveWikisportInApp(
   browseUrl: string,
@@ -1145,6 +1441,13 @@ export async function resolveWikisportInApp(
 ): Promise<WikispotInAppStreamResult> {
   const { relayUrl, canUseExtension, rawId } = options;
   let via: 'relay' | 'extension' | undefined;
+
+  const resolveDirect = async (input: string, title?: string) => {
+    const resolved = await resolveWikisportHlsPlayer(input);
+    if (resolved.ok && rawId) shareWikisportSignal(rawId, { ...resolved, browseUrl, title });
+    return { ...resolved, title, via };
+  };
+  if (WIKISPORT_HLS_SOURCE.test(browseUrl)) return resolveDirect(browseUrl);
 
   const browse = await fetchWikisportHtmlClient(
     browseUrl,
@@ -1207,6 +1510,8 @@ export async function resolveWikisportInApp(
   const option = decodeWikisportPlayHtml(play.html);
   if (!option) return { ok: false, urls: [], error: '未能解析 wikisport 播放器地址' };
 
+  if (WIKISPORT_HLS_SOURCE.test(option.url)) return resolveDirect(option.url, streamsRes.title);
+
   const resolved = await sportsRequest<WikispotResolvedPlayResponse>(
     '/api/sports/wikisport/resolve',
     {
@@ -1264,8 +1569,13 @@ export async function resolveSportsWebSignal(
   } else {
     const cached = readCachedSportsWebSignal(key);
     if (cached) return cached;
+    // 直达比赛页时，中继配置或扩展状态可能晚于比赛信息到达。
     const inflight = inflightSignalResolves.get(key);
-    if (inflight) return inflight;
+    if (
+      inflight?.baseUrl === baseUrl &&
+      inflight.relayUrl === relayUrl &&
+      inflight.canUseExtension === options.canUseExtension
+    ) return inflight.task;
   }
 
   const runColdPipeline = async (): Promise<ResolvedSportsWebSignal> => {
@@ -1277,16 +1587,7 @@ export async function resolveSportsWebSignal(
       if (edgeRes) {
         if (edgeRes.ok && edgeRes.urls.length > 0) {
           writeCachedSportsWebSignal(key, edgeRes);
-          void sportsRequest('/api/sports/wikisport/cache', {
-            method: 'POST',
-            body: JSON.stringify({
-              rawId: key,
-              urls: edgeRes.urls,
-              expires: edgeRes.expires,
-              browseUrl: edgeRes.browseUrl,
-              title: edgeRes.title,
-            }),
-          }).catch(() => {});
+          shareWikisportSignal(key, edgeRes);
         }
         return edgeRes;
       }
@@ -1342,7 +1643,7 @@ export async function resolveSportsWebSignal(
       };
     }
 
-    if (!isWikisportBrowseUrl(browseUrl)) {
+    if (!isWikisportBrowseUrl(browseUrl) && !WIKISPORT_HLS_SOURCE.test(browseUrl)) {
       return {
         ok: false,
         browseUrl,
@@ -1408,12 +1709,12 @@ export async function resolveSportsWebSignal(
 
     return runColdPipeline();
   })().finally(() => {
-    if (inflightSignalResolves.get(key) === task) {
+    if (inflightSignalResolves.get(key)?.task === task) {
       inflightSignalResolves.delete(key);
     }
   });
 
-  inflightSignalResolves.set(key, task);
+  inflightSignalResolves.set(key, { baseUrl, relayUrl, canUseExtension: options.canUseExtension, task });
   return task;
 }
 
@@ -1448,6 +1749,7 @@ async function fastWiki(reqUrl,cfCc){
   const z=await getText(base+'/zhibo.html?id='+encodeURIComponent(rawId),base+'/');
   let browseUrl='';for(const m of z.text.matchAll(/atob\\(\\s*['"]([A-Za-z0-9+/=_-]+)['"]\\s*\\)/g)){try{const d=b64(m[1]).trim();if(/^https?:\\/\\//i.test(d)){browseUrl=d;break;}}catch{}}
   if(!browseUrl)return{ok:false,error:'decode 90zhibo failed'};
+  if(${WIKISPORT_HLS_SOURCE}.test(browseUrl))return{ok:true,browseUrl,playUrl:browseUrl};
   const host=new URL(browseUrl).hostname.toLowerCase();
   if(host!=='wikisport.cc'&&!host.endsWith('.wikisport.cc'))return{ok:true,browseUrl,urls:[],nonWikisport:true};
   const b=await getText(browseUrl,base+'/');
@@ -1464,6 +1766,7 @@ async function fastWiki(reqUrl,cfCc){
   const arr=/const\\s+data\\s*=\\s*(\\[[\\s\\S]*?\\]);/.exec(pl.text);if(!arr)return{ok:false,browseUrl,error:'play data failed'};
   const dm={l:'a',s:'b',k:'c',v:'d',z:'e',o:'f'};let hexStr='';for(const it of JSON.parse(arr[1]).map(x=>x.replace(/[lskvzo]/g,c=>dm[c]||c)).reverse().map(x=>x.replace(/^_0x/,''))){for(let i=0;i<it.length;i+=2)hexStr+=String.fromCharCode(parseInt(it.slice(i,i+2),16));}
   let cur=JSON.parse(b64(hexStr)).url,ref='https://wikisport.cc/';
+  if(${WIKISPORT_HLS_SOURCE}.test(cur))return{ok:true,browseUrl,playUrl:cur,title:sd.title};
   for(let i=0;i<3;i++){const h=await getText(cur,ref);const cm=/const\\s+CONFIG\\s*=\\s*(\\{[\\s\\S]*?\\})\\s*;\\s*<\\/script>/i.exec(h.text);if(cm){const cfg=JSON.parse(cm[1]);if(cfg.urls?.length)return{ok:true,browseUrl,urls:cfg.urls.slice(0,4),expires:cfg.expires,title:sd.title};}const im=/<iframe[^>]+src\\s*=\\s*["']([^"']+)["']/i.exec(h.text);if(!im)break;ref=h.url;cur=new URL(im[1].replace(/&amp;/g,'&'),h.url).toString();}
   return{ok:false,browseUrl,error:'no m3u8'};
 }

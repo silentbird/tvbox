@@ -69,6 +69,7 @@ import {
   addRoomToMultiSlots,
   assignDualSlot,
   formatOnlineCount,
+  getNextDouyuLine,
   PLATFORM_META,
   type LiveDanmakuEvent,
   type LiveFavoriteItem,
@@ -78,6 +79,7 @@ import {
 } from '../lib/liveTypes';
 import { useDanmakuPip } from '../lib/useDanmakuPip';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { useIosLiveFallback } from '../lib/useIosLiveFallback';
 import { useMobileLandscapeFullscreen } from '../lib/useMobileLandscapeFullscreen';
 import { LiveChatBuffer, type LiveChatRow } from '../lib/liveChatBuffer';
 import { isTvShell } from '../lib/tvRemote';
@@ -219,8 +221,11 @@ const ChatMessageRow = memo(function ChatMessageRow({
 export function LiveWatchPage() {
   const { platform: rawPlatform = 'bilibili', roomId: rawRoomId = '' } = useParams();
   const platform = rawPlatform as LivePlatform;
-  const roomId = decodeURIComponent(rawRoomId);
   const location = useLocation();
+  // 路由参数已将签名中的 %2F 转为 /，直链需要从原始路径只解码一次。
+  const roomId = decodeURIComponent(
+    platform === 'direct' ? location.pathname.split('/').filter(Boolean).at(-1) || '' : rawRoomId,
+  );
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const previewRoom = (location.state as { previewRoom?: LiveRoomCard } | null)?.previewRoom;
@@ -552,6 +557,16 @@ export function LiveWatchPage() {
   const isAnyFullscreen = isFullscreen || webFs.active;
   const showWebFsChat = isWebFullscreen && !webFs.isRotated && webFsChatOpen;
   const chatPanelMounted = (!theaterMode || showWebFsChat) && platform !== 'iptv';
+  const activeSource = resolved?.sources?.[sourceIdx] ?? resolved?.sources?.[0];
+  const iosFallback = useIosLiveFallback({
+    playbackKey: `${platform}:${roomId}`,
+    source: activeSource,
+    stageRef: stageContainerRef,
+    showToast,
+    isWebFullscreen,
+    rotationDeg: webFs.rotationDeg,
+  });
+  const iosPlayer = iosFallback?.iosPlayer;
 
   useEffect(() => {
     if (chatPanelMounted) flushChat();
@@ -698,8 +713,12 @@ export function LiveWatchPage() {
     if (!isPip && webFs.active) {
       webFs.exit();
     }
-    void rawTogglePip();
-  }, [isPip, rawTogglePip, webFs]);
+    if (iosPlayer) {
+      void iosPlayer.togglePiP?.().catch(() => {});
+    } else {
+      void rawTogglePip();
+    }
+  }, [iosPlayer, isPip, rawTogglePip, webFs]);
 
   const handleRefreshStream = useCallback(() => {
     setReloading(true);
@@ -773,7 +792,6 @@ export function LiveWatchPage() {
     title: resolved?.title || '',
   };
 
-  const activeSource = resolved?.sources?.[sourceIdx] ?? resolved?.sources?.[0];
   const currentQualityValue = quality ?? resolved?.requestedQuality;
   const currentQualityLabel = useMemo(() => {
     if (!resolved?.qualities?.length) return '';
@@ -915,6 +933,7 @@ export function LiveWatchPage() {
           {/* 直播画布舞台：手机竖屏锁定顶部 16:9，桌面端 flex-1 铺满视口剩余高度；全屏态丝滑旋转铺满 */}
           <div
             ref={stageContainerRef}
+            data-cinebox-player-stage={iosPlayer ? 'true' : undefined}
             tabIndex={isTvShell() ? 0 : undefined}
             data-tv-player={isTvShell() ? 'live' : undefined}
             data-tv-default={isTvShell() ? '' : undefined}
@@ -969,11 +988,16 @@ export function LiveWatchPage() {
                     muted={muted}
                     volume={volume / 100}
                     paused={paused}
-                    autoFallbackTimeoutMs={platform === 'iptv' ? 8000 : 0}
+                    autoFallbackTimeoutMs={platform === 'iptv' || iosFallback ? 8000 : 0}
+                    {...iosFallback}
                     label={resolved?.anchorName}
                     onStateChange={state => setPlayerState(state)}
                     onActiveSourceChange={idx => setSourceIdx(idx)}
-                    onRequestRefreshSources={() => void refetch()}
+                    onRequestRefreshSources={() => {
+                      const next = iosPlayer && getNextDouyuLine(resolved, line);
+                      if (next) setLine(next);
+                      else void refetch();
+                    }}
                   />
                 )}
 

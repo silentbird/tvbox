@@ -113,8 +113,10 @@
   contain-intrinsic-size: auto 240px;
 }
 .pv-room-grid [role=button] { border-radius: 14px; background: var(--pv-panel); }
-.pv-room-grid [role=button] > img { transition: transform .24s; }
-.pv-room-grid [role=button]:hover > img { transform: scale(1.04); }
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .pv-room-grid [role=button] > img { transition: transform .24s; }
+  .pv-room-grid [role=button]:hover > img { transform: scale(1.04); }
+}
 .pv-room-info { position: relative; flex-direction: row; align-items: center; min-width: 0; padding: 11px 0 0; gap: 6px; }
 .pv-room-info > button:first-child { min-width: 0; flex: 1; align-items: center; }
 .pv-room-info > button:first-child > div:first-child { width: 36px; height: 36px; border-radius: 50%; }

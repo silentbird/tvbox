@@ -1,3 +1,4 @@
+import { parseWikisportHlsUrl, WIKISPORT_HLS_SOURCE } from '../../shared/wikisport.js';
 import { proxyService } from '../proxy.js';
 import { store } from '../store.js';
 import {
@@ -118,6 +119,13 @@ const resolveCache = new Map<string, { data: LiveResolvedRoom; expiresAt: number
 const resolveInFlight = new Map<string, Promise<LiveResolvedRoom>>();
 const RESOLVE_TTL_MS = 10_000;
 
+function parseLiveUrl(input: string): URL {
+  if (!WIKISPORT_HLS_SOURCE.exec(input)?.[1]) return new URL(input);
+  const media = parseWikisportHlsUrl(input);
+  if (!media) throw new Error('无效的 Wikisport 直播地址');
+  return new URL(media);
+}
+
 export async function parseLiveInput(raw: string): Promise<{ platform: LivePlatform; roomId: string }> {
   const text = raw.trim();
   if (!text) {
@@ -132,12 +140,12 @@ export async function parseLiveInput(raw: string): Promise<{ platform: LivePlatf
     return { platform: 'iptv', roomId: channelId };
   }
   // 支持直接粘贴抖音/各平台 App 复制的整段分享文案（自动提取其中的 http/https 链接）
-  const embeddedUrl = text.match(/https?:\/\/[^\s"'<>]+/i)?.[0] || text;
+  const embeddedUrl = text.match(/(?:https?:\/\/|^\/p\/ah\.html\?url=)[^\s"'<>]+/i)?.[0] || text;
   let url: URL;
   try {
-    url = new URL(embeddedUrl);
+    url = parseLiveUrl(embeddedUrl);
   } catch {
-    throw new Error('请输入 B 站房间号，或抖音 / 虎牙 / 斗鱼 / B 站直播间完整链接');
+    throw new Error('请输入有效的直播链接或 B 站房间号');
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error('仅支持 http / https 直播链接');
@@ -160,7 +168,7 @@ export async function parseLiveInput(raw: string): Promise<{ platform: LivePlatf
   if (isDomain('douyin.com') || isDomain('amemv.com') || isDomain('iesdouyin.com')) {
     return { platform: 'douyin', roomId: await resolveDouyinInput(url.href) };
   }
-  throw new Error('暂仅支持哔哩哔哩、虎牙、斗鱼、抖音链接或 .flv/.m3u8 直链');
+  throw new Error('支持哔哩哔哩、虎牙、斗鱼、抖音、Wikisport 播放器链接或 .flv/.m3u8 直链');
 }
 
 function getBiliCookie(): string {
@@ -388,7 +396,7 @@ export async function resolveLiveRoom(
     } else if (platform === 'douyin') {
       resolved = await resolveDouyinRoom(roomId, quality ?? 0, getDouyinCookie());
     } else if (platform === 'direct') {
-      const parsed = new URL(roomId);
+      const parsed = parseLiveUrl(roomId);
       const kind: 'flv' | 'hls' = /\.m3u8$/i.test(parsed.pathname) ? 'hls' : 'flv';
       resolved = {
         platform: 'direct',

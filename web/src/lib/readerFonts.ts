@@ -15,30 +15,41 @@ export interface CustomFontMeta {
 export const BUILTIN_FONTS: BuiltinFontDef[] = [
   {
     id: 'song',
-    label: '宋体',
-    family: '"Noto Serif SC","Songti SC","Source Han Serif SC",STSong,SimSun,serif',
-    stylesheet: 'https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;700&display=swap',
+    label: '书宋',
+    family: '"Songti SC","Noto Serif SC","Source Han Serif SC",STSong,SimSun,serif',
+    stylesheet: 'https://fonts.loli.net/css2?family=Noto+Serif+SC:wght@400;600;700&display=swap',
   },
   {
     id: 'wenkai',
     label: '霞鹜文楷',
     family: '"LXGW WenKai Screen","LXGW WenKai","Kaiti SC",STKaiti,KaiTi,serif',
-    stylesheet: 'https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/style.min.css',
+    stylesheet: 'https://jsd.onmicrosoft.cn/npm/lxgw-wenkai-screen-webfont@1.7.0/style.min.css',
   },
   {
     id: 'sans',
     label: '黑体',
-    family: '"PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,sans-serif',
+    family: '"PingFang SC","Noto Sans SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif',
+    stylesheet: 'https://fonts.loli.net/css2?family=Noto+Sans+SC:wght@300;400;500;700&display=swap',
   },
   {
     id: 'kai',
     label: '楷体',
-    family: '"Kaiti SC",STKaiti,KaiTi,"LXGW WenKai Screen",serif',
+    family: '"Kaiti SC",STKaiti,KaiTi,"BiauKai","LXGW WenKai Screen",serif',
   },
   {
     id: 'fangsong',
     label: '仿宋',
-    family: '"FangSong","STFangsong","Noto Serif SC",STSong,serif',
+    family: '"STFangsong","FangSong","FangSong_GB2312","Noto Serif SC",STSong,serif',
+  },
+  {
+    id: 'yuan',
+    label: '圆体',
+    family: '"Yuanti SC","STYuanti","YouYuan","Hiragino Maru Gothic ProN","PingFang SC",sans-serif',
+  },
+  {
+    id: 'mono',
+    label: '等宽',
+    family: '"SF Mono","Sarasa Mono SC","PingFang SC","JetBrains Mono",ui-monospace,monospace',
   },
 ];
 

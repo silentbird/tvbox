@@ -11,29 +11,22 @@ export type SportCategory =
 
 export interface SportsConfig {
   zhibo90BaseUrl: string;
+  jrskanBaseUrl: string;
   relayUrl: string;
   relayToken: string;
   enableZhibo90: boolean;
+  enableJrskan: boolean;
   enable365Scores: boolean;
 }
 
 export interface SportsExternalSignal {
   id: string;
-  provider: '90zhibo';
+  provider: '90zhibo' | 'jrskan';
   label: string;
   rawId: string;
   fallbackUrl: string;
+  pageUrl?: string;
   resolvedUrl?: string;
-}
-
-export interface SportsIptvMatch {
-  channelId: string;
-  name: string;
-  group: string;
-  logo?: string;
-  program?: string;
-  confidence: number;
-  lineCount: number;
 }
 
 export interface SportsScorePeriod {
@@ -48,7 +41,7 @@ export interface SportsScoreDetail {
   summary: string;
   periods: SportsScorePeriod[];
   statusText: string;
-  source: '365scores';
+  source: '365scores' | 'jrskan';
   externalId?: string;
 }
 
@@ -63,12 +56,18 @@ export interface SportsMatch {
   title: string;
   home: string;
   away: string;
+  homeLogo?: string;
+  awayLogo?: string;
+  homeCode?: string;
+  awayCode?: string;
+  homeColor?: string;
+  awayColor?: string;
+  isHot?: boolean;
   status: 'live' | 'upcoming' | 'ended';
   stage?: string;
   score?: SportsScoreDetail;
   externalSignals: SportsExternalSignal[];
-  iptvSignals: SportsIptvMatch[];
-  sources: Array<'90zhibo' | '365scores'>;
+  sources: Array<'90zhibo' | 'jrskan' | '365scores'>;
 }
 
 export interface SportsScheduleStatus {
@@ -79,6 +78,14 @@ export interface SportsScheduleStatus {
     via: 'relay' | 'direct' | 'none';
     count: number;
     error?: string;
+  };
+  jrskan: {
+    enabled: boolean;
+    ok: boolean;
+    count: number;
+    error?: string;
+    stale?: boolean;
+    baseUrl?: string;
   };
   scores365: {
     enabled: boolean;
@@ -95,9 +102,49 @@ export interface SportsScheduleResponse {
   status: SportsScheduleStatus;
   configSummary: {
     zhibo90BaseUrl: string;
+    jrskanBaseUrl: string;
     relayUrl: string;
     hasRelay: boolean;
     enableZhibo90: boolean;
+    enableJrskan: boolean;
     enable365Scores: boolean;
   };
+}
+
+export type JrskanChannelKind = 'kbs' | 'mgxl' | 'sm' | 'pao' | 'oo' | 'wen' | 'txf' | 'other';
+
+export interface JrskanChannel {
+  id: string;
+  steamId: string;
+  label: string;
+  playPath: string;
+  kind: JrskanChannelKind;
+  priority: number;
+  directPlayable: boolean;
+  pageUrl: string;
+}
+
+export interface JrskanChannelsResponse {
+  ok: boolean;
+  steamId: string;
+  playHost?: string;
+  pageUrl?: string;
+  channels: JrskanChannel[];
+  cached?: boolean;
+  error?: string;
+}
+
+export interface JrskanResolveResponse {
+  ok: boolean;
+  steamId: string;
+  playPath: string;
+  kind?: JrskanChannelKind;
+  url?: string;
+  type?: 'hls';
+  headers?: Record<string, string>;
+  expiresAt?: number;
+  pageUrl?: string;
+  offline?: boolean;
+  cached?: boolean;
+  error?: string;
 }

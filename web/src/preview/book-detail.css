@@ -1,0 +1,168 @@
+.cm-detail {
+  display: grid;
+  max-width: 1140px;
+  margin: auto;
+  gap: 20px;
+  grid-template-columns: minmax(0, 1fr);
+  color: var(--pv-ink);
+  font: 15px/1.5 -apple-system, "SF Pro Text", "PingFang SC", sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.cm-detail p { margin: 0; line-height: 1.65; color: var(--pv-muted); }
+.cm-book-nav, .cm-chapter-tools, .cm-book-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cm-book-nav { justify-content: space-between; margin-bottom: 20px; }
+.cm-book-nav > *, .cm-detail .rd-action, .cm-read, .cm-chapter-tools button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 13px;
+  min-height: 40px;
+  border-radius: 999px;
+  background: var(--pv-glass);
+  color: var(--pv-ink);
+  box-shadow: var(--pv-edge);
+  font-size: 14px;
+  font-weight: 550;
+}
+.cm-book-nav > button { width: 40px; color: var(--pv-muted); padding: 0; }
+.cm-jacket {
+  display: grid;
+  grid-template-columns: clamp(102px, 33%, 154px) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(16px, 4vw, 28px);
+}
+.cm-jacket-cover { position: relative; isolation: isolate; }
+.cm-jacket-cover::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 98% -14% -6%;
+  background: radial-gradient(ellipse, #000b, transparent 70%);
+  filter: blur(3px);
+}
+.cm-jacket > div > small { font-size: 12px; color: var(--pv-muted); }
+.cm-jacket h1 {
+  font: 730 clamp(22px, 3vw, 34px)/1.25 -apple-system, "SF Pro Display", "PingFang SC", sans-serif;
+  letter-spacing: -.02em;
+  margin: 7px 0 4px;
+}
+.cm-jacket .cm-read, .cm-detail .rd-primary {
+  background: var(--pv-ink);
+  color: var(--pv-base);
+  box-shadow: none;
+}
+.cm-jacket .cm-read { margin-top: 16px; padding: 10px 16px; flex-wrap: wrap; min-height: 44px; font-weight: 600; }
+.cm-read small { font-size: 12px; color: inherit; padding-left: 6px; border-left: 1px solid #0003; }
+.cm-book-tools { margin-top: 23px; align-items: start; }
+.cm-book-tools :is(.rd-download, .rd-follow) { margin: 0; min-width: 0; }
+.cm-book-tools .rd-download:has(form), .cm-book-tools details[open] { width: 100%; }
+.cm-book-tools .rd-action { padding-inline: 11px; font-size: 13px; }
+.cm-book-tools .rd-actions { gap: 8px; }
+.cm-book-tools summary { cursor: pointer; list-style: none; }
+.cm-book-tools summary::-webkit-details-marker { display: none; }
+.cm-book-tools [open] summary svg:last-child { transform: rotate(180deg); }
+.cm-book-tools .rd-follow, .cm-book-tools .rd-download form {
+  background: #ffffff0a;
+  margin-top: 8px;
+  padding: 12px;
+}
+.cm-book-tools .rd-download input { background: var(--pv-base); }
+.cm-book-tools .rd-actions a, .cm-detail .cm-synopsis button { color: var(--pv-ink); }
+.cm-book-tools .rd-new, .cm-book-tools summary b { color: #ffe2aa; }
+.cm-book-tools .rd-action[aria-pressed=true] { background: #ffffff26; }
+.cm-book-tools :is(.rd-follow, .rd-download) p { margin-top: 8px; }
+.cm-detail .cm-synopsis { margin-top: 16px; }
+.cm-detail .cm-synopsis button { margin-left: 5px; font-weight: 600; }
+.cm-detail .cm-source-note { font-size: 12px; margin-top: 10px; }
+.cm-chapter-sheet {
+  background: #ffffff08;
+  border: 1px solid var(--pv-line);
+  border-radius: 23px;
+  box-shadow: 0 10px 32px #0002;
+  padding: 0 10px 10px;
+  scroll-margin-top: var(--pv-top);
+}
+.cm-chapter-sheet > p { padding: 12px; }
+.cm-chapter-tools {
+  position: sticky;
+  top: var(--pv-top);
+  z-index: 1;
+  margin: 0 -10px;
+  padding: 9px 14px;
+  border-radius: 22px;
+  background: #19191deb;
+  backdrop-filter: blur(20px);
+}
+.cm-chapter-tools h2 { margin: 0 auto 0 4px; font-size: 19px; font-weight: 700; }
+.cm-chapter-tools :is(button, select) {
+  font-size: 13px;
+  min-height: 36px;
+  border-radius: 18px;
+  padding: 0 8px;
+  background-color: var(--pv-panel);
+}
+.cm-chapters { display: grid; gap: 2px; }
+.cm-chapters a {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  min-height: 48px;
+  border-radius: 13px;
+}
+.cm-chapters strong { font-size: 14px; font-weight: 500; margin-right: auto; }
+.cm-chapters svg { flex: none; }
+.cm-chapters svg:last-child { color: var(--pv-muted); opacity: .6; }
+.cm-chapters small { flex: none; font-size: 12px; color: #ffe2aa; }
+.cm-chapters a[aria-current] { background: #ffffff1a; color: var(--pv-ink); }
+.cm-chapters [aria-current] strong { font-weight: 650; }
+.cm-chapters[data-pages] { grid-template-columns: repeat(auto-fit, minmax(85px, 1fr)); gap: 6px; }
+.cm-chapters[data-pages] a { flex-wrap: wrap; justify-content: center; padding: 7px; border: 1px solid var(--pv-line); }
+.cm-chapters[data-pages] strong { margin-right: 0; }
+.cm-more-chapters {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 44px;
+  color: var(--pv-ink);
+  font-size: 14px;
+}
+@media (hover: hover) {
+  .cm-detail :is(a, button, summary):hover { filter: brightness(.94); }
+  .cm-chapters a:not([aria-current]):hover { background-color: #ffffff0d; }
+}
+@media (min-width: 760px) {
+  .cm-detail { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(30px, 6vw, 84px); align-items: start; }
+  .cm-book-info:not(:has(form, details[open], .cm-synopsis [aria-expanded=true])) {
+    position: sticky;
+    top: calc(var(--pv-top) + 16px);
+  }
+  .cm-book-nav { margin-bottom: 28px; }
+  .cm-chapter-tools { padding: 12px 18px; }
+}
+@media (max-width: 639px) {
+  .cm-detail { --pv-top: var(--cb-safe-top, 0px); }
+}
+@media (max-width: 375px) {
+  .cm-jacket .cm-read { padding-inline: 8px; }
+  .cm-book-tools { gap: 5px; }
+  .cm-book-tools .rd-action { padding-inline: 8px; gap: 3px; }
+  .cm-chapter-tools { gap: 4px; padding-inline: 7px; }
+  .cm-chapter-tools :is(button, select) { padding-inline: 5px; }
+}
+@media (max-width: 759px) and (max-height: 700px) {
+  .cm-detail { gap: 14px; }
+  .cm-book-nav { margin-bottom: 12px; }
+  .cm-jacket { grid-template-columns: 102px minmax(0, 1fr); }
+  .cm-book-tools { margin-top: 15px; }
+  .cm-detail .cm-synopsis { margin-top: 10px; }
+}

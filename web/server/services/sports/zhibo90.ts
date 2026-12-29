@@ -249,7 +249,6 @@ export function parseZhibo90ScheduleHtml(
       away,
       status,
       externalSignals,
-      iptvSignals: [],
       sources: ['90zhibo'],
     });
   }

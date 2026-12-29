@@ -1,8 +1,9 @@
 import { useState, type CSSProperties, type FormEvent } from 'react';
-import { ArrowRight, Eye, EyeOff, Lock, Ticket, UserRound } from 'lucide-react';
+import { ArrowRight, Eye, EyeOff, Lock, Server, Ticket, UserRound } from 'lucide-react';
 import { api } from '../lib/api';
 import { sessionChanged } from '../lib/accountSession';
 import { isMobileDevice } from '../lib/mobile';
+import { isNativeShell, openNativeServerSettings } from '../lib/nativeShellBridge';
 import { useDocumentTitle, useSiteName } from '../lib/useDocumentTitle';
 import { BrandLogo } from './BrandLogo';
 
@@ -161,6 +162,19 @@ export function AuthGate() {
             {registering ? '返回登录' : '立即注册'}
           </button>
         </p>
+        {isNativeShell() && (
+          <div className="mt-2 flex justify-center">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void openNativeServerSettings()}
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-xs font-medium text-white/60 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <Server className="h-3.5 w-3.5" />
+              切换服务器线路
+            </button>
+          </div>
+        )}
       </form>
     </div>
   );

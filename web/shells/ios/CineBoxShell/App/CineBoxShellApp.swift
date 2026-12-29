@@ -2,6 +2,55 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
+@MainActor
+final class ShellShortcutCoordinator {
+    static let shared = ShellShortcutCoordinator()
+    static let serverSettingsShortcutType = "com.cinebox.shell.openServerSettings"
+    static let openServerSettingsNotification = Notification.Name("com.cinebox.shell.openServerSettings")
+
+    private var pendingOpenServerSettings = false
+
+    func requestOpenServerSettings() {
+        pendingOpenServerSettings = true
+        NotificationCenter.default.post(name: Self.openServerSettingsNotification, object: nil)
+    }
+
+    func consumePendingOpenServerSettings() -> Bool {
+        guard pendingOpenServerSettings else { return false }
+        pendingOpenServerSettings = false
+        return true
+    }
+}
+
+final class ShellSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        if connectionOptions.shortcutItem?.type == ShellShortcutCoordinator.serverSettingsShortcutType {
+            Task { @MainActor in
+                ShellShortcutCoordinator.shared.requestOpenServerSettings()
+            }
+        }
+    }
+
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        guard shortcutItem.type == ShellShortcutCoordinator.serverSettingsShortcutType else {
+            completionHandler(false)
+            return
+        }
+        Task { @MainActor in
+            ShellShortcutCoordinator.shared.requestOpenServerSettings()
+        }
+        completionHandler(true)
+    }
+}
+
 final class AppDelegate: NSObject, UIApplicationDelegate {
     let configStore = ServerConfigStore()
     let networkResilience = NetworkResilience()
@@ -25,6 +74,21 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         localStreamProxy.ensureRunning()
+    }
+
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        if options.shortcutItem?.type == ShellShortcutCoordinator.serverSettingsShortcutType {
+            Task { @MainActor in
+                ShellShortcutCoordinator.shared.requestOpenServerSettings()
+            }
+        }
+        let configuration = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = ShellSceneDelegate.self
+        return configuration
     }
 
     func application(

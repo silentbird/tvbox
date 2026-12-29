@@ -19,19 +19,20 @@ export async function readingRequest(path: string, init?: RequestInit) {
   return response;
 }
 
-export const getLibrary = async (): Promise<ReadingLibrary> => (await readingRequest('library')).json();
+export async function getLibrary(open?: string): Promise<ReadingLibrary & { directory?: Chapter[] }> {
+  return (await readingRequest(open ? 'library?open=' + encodeURIComponent(open) : 'library')).json();
+}
 
 export async function getBookBlob(bookId: string): Promise<Blob> {
   const response = await readingRequest('books/' + bookId);
   return response.blob();
 }
 
-export async function getChapters(book: ReadingBook, library: ReadingLibrary, txtRule?: string): Promise<Chapter[]> {
+export async function getChapters(book: ReadingBook, library: ReadingLibrary, txtRule?: string, file?: Promise<Blob>): Promise<Chapter[]> {
   if (book.format === 'pepper') return library.episodes;
-  const response = await readingRequest('books/' + book.id);
-  if (book.format === 'classic' || book.format === 'online') return response.json();
-  const { parseFile } = await import('./readingFile');
-  return (await parseFile(await response.blob(), book.format, txtRule)).chapters;
+  if (book.format === 'classic' || book.format === 'online') return (await readingRequest('books/' + book.id)).json();
+  const [{ parseFile }, blob] = await Promise.all([import('./readingFile'), file ?? getBookBlob(book.id)]);
+  return (await parseFile(blob, book.format, txtRule)).chapters;
 }
 
 export async function saveReading(

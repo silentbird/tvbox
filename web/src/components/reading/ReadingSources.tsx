@@ -1,10 +1,11 @@
 import { useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ChevronRight, Loader2, Trash2 } from 'lucide-react';
+import { Activity, BookOpen, ChevronDown, ChevronLeft, ChevronRight, FileUp, Loader2, PanelsTopLeft, Plus, Search, Trash2, X } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { currentAccount } from '../../lib/accountSession';
-import { readingRequest } from '../../lib/readingApi';
-import type { ReadingSearch, ReadingSource } from '../../../server/shared/reading';
+import { readingRequest, type Chapter } from '../../lib/readingApi';
+import { readerId } from '../../lib/readingOffline';
+import type { ReadingBook, ReadingLibrary, ReadingSearch, ReadingSource } from '../../../server/shared/reading';
 
 const json = (method: string, data: object) => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
@@ -12,6 +13,9 @@ const json = (method: string, data: object) => ({
 
 export function ReadingSources() {
   const client = useQueryClient();
+  const [panel, setPanel] = useState<'search' | 'import'>();
+  const [keyword, setKeyword] = useState('');
+  const [kind, setKind] = useState('all');
   const [text, setText] = useState('');
   const [notice, setNotice] = useState('');
   const [catalog, setCatalog] = useState<{ name: string; url: string }[]>([]);
@@ -37,44 +41,40 @@ export function ReadingSources() {
         return;
       }
       if (data.added) {
-        setNotice(['已导入 ' + data.added.length + ' 个源', ...new Set(data.skipped)].join('；'));
+        setNotice(['已导入 ' + data.added.length + ' 个源', ...new Set(data.skipped)].join('。'));
         if (data.added.length) setText('');
       }
       await Promise.all([list.refetch(), client.invalidateQueries({ queryKey: ['reading-chart'] }), client.invalidateQueries({ queryKey: ['reading-search'] })]);
     },
   });
-  return <div className="rd-sources">
-    <h2>在线书源与漫画源
-      {canEdit && <button className="rd-action" disabled={probe.isPending || list.data?.some(s => s.probing)}
-        onClick={() => probe.mutate('')}>{list.data?.some(s => s.probing) ? '检测中…' : '检测已启用源'}</button>}
-    </h2>
-    <p>提交搜索时，关键词会发送到已启用的源。阅读失败时，系统会尝试同作品的其他来源，只切换到能匹配的章节。</p>
-    <p>每 12 小时抽检搜索、目录和正文或首图。失败后每小时复测，连续失败两次的源会排到后面，恢复后重新参与正常排序。</p>
-    {probe.error && <p role="alert">{probe.error.message}</p>}
-    {list.isLoading && <p>正在读取源…</p>}
-    {(list.error || change.error) && <p role="alert">{(list.error || change.error)?.message}</p>}
-    {list.data?.map(s => <div key={s.id} className="rd-source">
-      <div><b>{s.name}</b><span>{s.type === 'venera' ? 'Venera 漫画' : 'Legado 小说'} · {s.builtin ? '内置' : '导入'}</span>
-        {s.enabled && <span className="rd-probe" data-level={s.health?.degraded ? 'low' : s.health?.stage}>
-          {s.probing ? '检测中…' : !s.health ? '尚未检测' : <>
-            {s.health.degraded && '已降级 · '}
-            {{ ok: '正常', empty: '未命中样本', search: '搜索失败', toc: '目录失败', text: '正文失败', image: '图片失败' }[s.health.stage]}
-            {' · '}{(s.health.elapsed / 1000).toFixed(1)} 秒 · {new Date(s.health.checked).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
-          </>}
-        </span>}
-      </div>
-      {canEdit && s.enabled && <button className="rd-action" disabled={s.probing || probe.isPending} aria-label={'检测' + s.name}
-        onClick={() => probe.mutate(s.id)}>{probe.isPending && probe.variables === s.id ? '检测中' : '检测'}</button>}
-      {canEdit && !s.builtin && <button title={'删除' + s.name} className="rd-action" disabled={change.isPending}
-        onClick={() => { if (confirm('删除“' + s.name + '”后，来自该源的作品可能无法继续阅读。')) change.mutate({ path: '/' + s.id, init: { method: 'DELETE' } }); }}><Trash2 size={16} /></button>}
-      <button role="switch" aria-checked={s.enabled} aria-label={s.name} disabled={!canEdit || change.isPending}
-        onClick={() => change.mutate({ path: '/' + s.id, init: json('PUT', { enabled: !s.enabled }) })}>
-        {s.enabled ? '已开启' : '已停用'}
-      </button>
-    </div>)}
-    {!canEdit ? <p>由管理员统一管理源。</p> : <>
+  const sources = list.data ?? [];
+  const probing = sources.some(s => s.probing) || probe.isPending;
+  const query = panel === 'search' ? keyword.trim().toLowerCase() : '';
+  const matches = sources.filter(s => s.name.toLowerCase().includes(query));
+  const visible = kind === 'all' ? matches : matches.filter(s => s.type === kind);
+  const enabled = visible.filter(s => s.enabled);
+  const degraded = enabled.filter(s => s.health?.degraded).length;
+  const groups = [['all', '全部'], ['legado', '小说'], ['venera', '漫画']];
+  const stages = { ok: '正常', empty: '未命中样本', search: '搜索失败', toc: '目录失败', text: '正文失败', image: '图片失败' };
+
+  return <div className="rd-home pv-width cm-room cm-library cm-sources">
+    <div className="cm-heading">
+      <Link className="cm-round" aria-label="返回阅读" to="/reading"><ChevronLeft /></Link>
+      <h1>书源管理</h1>
+      <button className="cm-round" aria-label="搜索书源" aria-expanded={panel === 'search'}
+        onClick={() => { setKeyword(''); setPanel(panel === 'search' ? undefined : 'search'); }}><Search /></button>
+      {canEdit && <button className="cm-round" aria-label="导入共享源" title="导入共享源" aria-expanded={panel === 'import'}
+        onClick={() => setPanel(panel === 'import' ? undefined : 'import')}>{panel === 'import' ? <X /> : <Plus />}</button>}
+    </div>
+    {panel === 'search' && <div className="cm-search" role="search">
+      <input type="search" autoFocus aria-label="搜索书源名称" value={keyword} placeholder="搜索书源名称"
+        onChange={e => setKeyword(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') setPanel(undefined); }} />
+      <button onClick={() => setPanel(undefined)}>取消</button>
+    </div>}
+    {canEdit && panel === 'import' && <section className="cm-source-import">
       <h2>导入共享源</h2>
-      <p>可粘贴 Legado JSON、单个 Venera JS、文件直链或 Venera 目录链接。仅导入可信规则，所有账号共用。暂不支持需登录、验证码或完整 App 环境的源。</p>
+      <p>所有账号共用，请只导入可信规则。支持 Legado JSON、单个 Venera JS、文件直链或 Venera 目录链接。暂不支持需要登录、验证码或完整 App 环境的源。</p>
+      {notice && <p role="status">{notice}</p>}
       {catalog.length > 0 && <select aria-label="选择漫画源" value={catalog.some(item => item.url === text) ? text : ''}
         onChange={e => setText(e.target.value)}>
         <option value="">选择漫画源（{catalog.length} 个）</option>
@@ -89,25 +89,96 @@ export function ReadingSources() {
           if (selection.size > 1800000) return setNotice('源文件请控制在 1.8 MB 以内');
           setText(await selection.text());
         }} />
-        <button className="rd-action" onClick={() => file.current?.click()}>选择文件</button>
+        <button className="rd-action" onClick={() => file.current?.click()}><FileUp size={16} />选择文件</button>
         <button className="rd-action rd-primary" disabled={change.isPending || !text.trim()} onClick={() => {
           setNotice(''); change.mutate({ path: '', init: json('POST', { text }) });
-        }}>{change.isPending ? '正在处理…' : '导入源'}</button>
+        }}>{change.isPending && !change.variables.path ? '正在处理…' : '导入源'}</button>
       </div>
-      {notice && <p role="status">{notice}</p>}
-    </>}
+      {change.error && change.variables.path === '' && <p role="alert">{change.error.message}</p>}
+    </section>}
+    <div className="cm-tools">
+      <nav aria-label="书源类型">
+        {groups.map(([key, title]) => <button key={key} aria-pressed={kind === key} onClick={() => setKind(key)}>
+          {title}<small>{key === 'all' ? matches.length : matches.filter(s => s.type === key).length}</small>
+        </button>)}
+      </nav>
+      {canEdit && <button className="rd-action" disabled={probing || !sources.some(s => s.enabled)}
+        aria-label="检测已启用源" title="检测已启用源" onClick={() => probe.mutate('')}>
+        {probing ? <><Loader2 size={16} className="animate-spin" />检测中</> : <><Activity size={16} />检测全部</>}
+      </button>}
+    </div>
+    <details className="cm-source-note">
+      <summary>
+        <span>{query || kind !== 'all' ? '当前' : ''}已启用 {enabled.length} 个{degraded > 0 && <em> · {degraded} 个已降级</em>}</span>
+        检测说明<ChevronDown size={15} />
+      </summary>
+      <p>搜索在线作品时，关键词会发送给已启用的源。阅读失败时，系统会尝试同一作品的其他来源，只切换到匹配的章节。</p>
+      {canEdit && <p>「检测全部」会检测所有已启用的源，不受当前筛选影响。</p>}
+      <p>每 12 小时抽检搜索、目录和正文或首图。失败后每小时复测，连续失败两次的源会排到后面，恢复后参与正常排序。</p>
+    </details>
+    {!canEdit && <p>书源由管理员统一管理。</p>}
+    {probe.error && <p role="alert">{probe.error.message}</p>}
+    {change.error && change.variables.path && <p role="alert">{change.error.message}</p>}
+    {list.error && <p role="alert">{list.error.message} <button onClick={() => void list.refetch()}>重试</button></p>}
+    {list.isLoading && <div className="cm-empty" role="status"><Loader2 className="animate-spin" />正在读取书源…</div>}
+    {list.data && !visible.length && <div className="cm-empty">
+      <BookOpen size={34} />
+      {sources.length ? <>没有符合条件的书源<button onClick={() => { setKeyword(''); setKind('all'); }}>查看全部</button></>
+        : canEdit ? '还没有书源，点击右上角加号导入。' : '还没有书源，请联系管理员添加。'}
+    </div>}
+    <ul className="cm-source-list">
+      {visible.map(s => {
+        const checking = s.probing || (probe.isPending && probe.variables === s.id);
+        const health = s.enabled && !checking ? s.health : undefined;
+        return <li key={s.id}>
+          <i aria-hidden>{s.type === 'venera' ? <PanelsTopLeft /> : <BookOpen />}</i>
+          <div className="cm-source-name">
+            <b>{s.name}</b>
+            <small>{s.type === 'venera' ? '漫画 · Venera' : '小说 · Legado'} · {s.builtin ? '内置' : '导入'}</small>
+          </div>
+          <div className="cm-source-health">
+            <span data-level={health?.degraded ? 'low' : health?.stage}>
+              {!s.enabled ? '已停用' : checking ? '检测中…' : !health ? '尚未检测' :
+                (health.degraded ? '已降级 · ' : '') + stages[health.stage]}
+            </span>
+            {health && <small>{(health.elapsed / 1000).toFixed(1)} 秒 · {new Date(health.checked).toLocaleString('zh-CN',
+              { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</small>}
+          </div>
+          <div className="cm-source-actions">
+            {canEdit && !s.builtin && <button className="cm-source-remove" title={'删除' + s.name} aria-label={'删除' + s.name} disabled={change.isPending}
+              onClick={() => { if (confirm('删除“' + s.name + '”后，来自该源的作品可能无法继续阅读。')) change.mutate({ path: '/' + s.id, init: { method: 'DELETE' } }); }}><Trash2 size={16} /></button>}
+            {canEdit && s.enabled && <button className="cm-source-check" disabled={checking || probe.isPending} aria-label={'检测' + s.name}
+              onClick={() => probe.mutate(s.id)}>{checking ? <Loader2 className="animate-spin" size={16} /> : '检测'}</button>}
+            <button role="switch" aria-checked={s.enabled} aria-label={s.name} disabled={!canEdit || change.isPending}
+              onClick={() => change.mutate({ path: '/' + s.id, init: json('PUT', { enabled: !s.enabled }) })} />
+          </div>
+        </li>;
+      })}
+    </ul>
   </div>;
 }
 
 export function useOpenReadingBook() {
   const client = useQueryClient();
   const navigate = useNavigate();
+  const owner = readerId();
   return useMutation({
-    mutationFn: async (key: string) => (await readingRequest('open/' + key, { method: 'POST' })).json() as Promise<{ id?: string; search?: string; kind?: 'novel' | 'comic' }>,
-    onSuccess: async ({ id, search, kind }) => {
+    mutationFn: async (key: string): Promise<{
+      id?: string; book?: ReadingBook; chapters?: Chapter[]; search?: string; kind?: 'novel' | 'comic';
+    }> => (await readingRequest('open/' + key + '?include=book', { method: 'POST' })).json(),
+    onSuccess: async ({ id, book, chapters, search, kind }) => {
+      if (owner !== readerId()) return;
       if (id) {
         client.removeQueries({ queryKey: ['reading-content', id] });
-        await client.invalidateQueries({ queryKey: ['reading-library'] });
+        const queryKey = ['reading-library', owner];
+        if (book?.id === id && chapters?.length) {
+          client.setQueryData(['reading-content', id, owner, book.revision, undefined], chapters);
+          client.setQueryData<ReadingLibrary>(queryKey, old => old && ({
+            ...old, books: [...old.books.filter(b => b.id !== id), book],
+          }));
+        } else {
+          await client.invalidateQueries({ queryKey });
+        }
         navigate('/reading/book/' + id);
       } else if (search) {
         navigate(`/reading?tab=${kind || 'novel'}&q=${encodeURIComponent(search)}`);

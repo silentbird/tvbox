@@ -37,6 +37,11 @@
   html[data-cinebox-embedded-native="true"],
   html[data-cinebox-embedded-native="true"] body,
   html[data-cinebox-embedded-native="true"] .cinebox-app-shell,
+  html[data-cinebox-embedded-native="true"] .pv-live,
+  html[data-cinebox-embedded-native="true"] .pv-room-view,
+  html[data-cinebox-embedded-native="true"] .pv-room-view > section,
+  html[data-cinebox-embedded-native="true"] .pv-iptv > div > section,
+  html[data-cinebox-embedded-native="true"] .pv-live [data-cinebox-player-stage="true"],
   html[data-cinebox-embedded-native="true"] .cinebox-player-sticky-wrap {
     background-color: transparent !important;
   }

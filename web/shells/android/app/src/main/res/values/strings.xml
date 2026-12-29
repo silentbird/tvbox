@@ -14,4 +14,6 @@
     <string name="error_no_endpoint_desc">请先添加一个服务器地址（如 Cloudflare 域名、IPv6 DDNS 或 Tailscale / 局域网地址）。</string>
     <string name="error_load_failed">无法连接到服务器</string>
     <string name="press_back_again">再按一次返回键退出 CineBox</string>
+    <string name="shortcut_server_routes_short">服务器线路</string>
+    <string name="shortcut_server_routes_long">切换服务器线路</string>
 </resources>

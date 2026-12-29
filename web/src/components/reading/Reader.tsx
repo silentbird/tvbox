@@ -1,23 +1,60 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
-  ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, List, Maximize2, Pause, Play, ScrollText, Search, Settings2,
+  Blend, BookOpen, BookOpenCheck, ChevronLeft, ChevronRight, Columns2, FlipHorizontal2, GalleryHorizontal, Layers,
+  List, Maximize2, Moon, MoveHorizontal, Pause, Play, ScanEye, ScrollText, Search, Settings2, Slash, SquareStack,
+  Sun, Type, X,
 } from 'lucide-react';
-import type { OnlineChapter, ReaderPrefsData, ReadingBook, ReadingLibrary, ReadingProgress } from '../../../server/shared/reading';
+import type {
+  ComicTurnMode, OnlineChapter, ReaderPrefsData, ReadingBook, ReadingLibrary, ReadingProgress,
+} from '../../../server/shared/reading';
 import type { Chapter } from '../../lib/readingApi';
 import { cacheKey, localChapter, readerId, type Download, type LocalChapter } from '../../lib/readingOffline';
 import {
-  firstPage, marginMetrics, pageOffset, pushJumpHistory, shouldUseTwoColumns, type JumpPoint,
+  buildComicSpreads,
+  detectDuoPosture,
+  findNearestRibbonSpreadIndex,
+  findSpreadIndexForPage,
+  getComicTurnMeta,
+  isHorizontalRibbon,
+  nextComicTurnMode,
+  orderRibbonSpreads,
+  preservePageAcrossPosture,
+  readBrowserSegments,
+  resolveEffectiveComicMode,
+  resolveSpreadTurnPage,
+  ribbonScrollRatio,
+  type ComicSpread,
+} from '../../lib/comicDuoLayout';
+import {
+  computePanelTransform,
+  detectPanelsFromSource,
+  type PanelRect,
+} from '../../lib/comicPanels';
+import {
+  computeNovelContainerWidth, firstPage, marginMetrics, pageOffset, pushJumpHistory, readerToolbar,
+  resolveColumnCount, type JumpPoint, type ToolbarAction, type ToolbarState,
 } from '../../lib/readerLayout';
 import {
   applyTextCleanup, convertChinese, decodeTextAnchor, encodeTextAnchor, estimateBookProgress, searchChapters,
 } from '../../lib/readerText';
-import { chapterQuery, pageQuery, useReaderPreload, warmNearEnd } from './readerPreload';
+import {
+  BookSpineOverlay,
+  ComicFilmstrip,
+  ComicFilterDefs,
+  getComicFilterCss,
+  type FilmstripThumbSource,
+} from './ComicEnhancements';
+import { chapterQuery, pageQuery, ReaderPreload } from './readerPreload';
 import { useReaderProgress } from './readerProgress';
 import { useReaderGestures } from './readerGestures';
-import { useClock, useReaderPrefs, useWakeLock, type ReaderPrefs } from './readerPrefs';
+import { beginPageTurn, resumePageTurn, type PageTurn, type PageTurnStyle, type TurnDirection } from './pageTurn';
+import {
+  readerMotionReduced, readerScrollBehavior, THEME_PALETTE, useClock, useReaderPrefs, useWakeLock, type ReaderPrefs,
+} from './readerPrefs';
 import { ReaderSettings } from './ReaderSettings';
+import { BookLink, BookOpening } from './BookOpening';
 import {
   EyeCareOverlay, ImmersiveStatusBar, JumpBackPill, SearchDialog, TocDialog, type SearchHitItem,
 } from './ReaderOverlays';
@@ -41,10 +78,18 @@ interface Props {
 }
 
 interface ChapterProps extends Props {
-  immersive: boolean;
-  setImmersive: (value: boolean) => void;
+  toolbar: ToolbarState;
+  updateToolbar: (action: ToolbarAction) => void;
+  dismissComicHint?: () => void;
   playing: boolean;
   setPlaying: (value: boolean) => void;
+  spreadOffset: 0 | 1;
+  setSpreadOffset: (value: 0 | 1) => void;
+  archivePageAspects: Record<number, number>;
+  setArchivePageAspects: React.Dispatch<React.SetStateAction<Record<number, number>>>;
+  archiveUserPageRef: React.RefObject<number>;
+  preserveUserPageNavRef: React.RefObject<boolean>;
+  startAtLastPanelRef: React.RefObject<boolean>;
   jumpStack: JumpPoint[];
   pushJump: (point: JumpPoint) => void;
   popJump: () => void;
@@ -54,42 +99,118 @@ interface ChapterProps extends Props {
   clearTargetAnchor: () => void;
 }
 
-function ComicPage({ image, blob, url, page, onFail, paged }: {
-  blob?: Blob; image?: Chapter['image']; url?: string; page: number; onFail?: () => void; paged: boolean;
+interface ComicPageReadyInfo {
+  width: number;
+  height: number;
+  img: HTMLImageElement;
+  blob?: Blob;
+  src: string;
+}
+
+const DEFAULT_PANEL: PanelRect = { index: 0, x: 0, y: 0, w: 1, h: 1 };
+
+function ComicPage({
+  image, blob, url, offlineBookId, offlineKey, page, pageIndex, onFail, onReady, filterCss, paged, horizontal = false,
+}: {
+  blob?: Blob;
+  image?: Chapter['image'];
+  url?: string;
+  offlineBookId?: string;
+  offlineKey?: string;
+  page: number;
+  pageIndex: number;
+  onFail?: () => void;
+  onReady?: (pageIndex: number, info: ComicPageReadyInfo) => void;
+  filterCss?: string;
+  paged: boolean;
+  horizontal?: boolean;
 }) {
   const element = useRef<HTMLImageElement>(null);
+  const blobRef = useRef<Blob | undefined>(undefined);
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
   const [near, setNear] = useState(false);
   const [src, setSrc] = useState('');
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const remote = useQuery({ ...pageQuery(readerId(), url || ''), enabled: !!url && (paged || near) });
+  const hasOfflineArchive = Boolean(offlineBookId && offlineKey);
+  const hasLoader = Boolean(url || image || hasOfflineArchive);
+  const shouldLoad = paged || near;
+  const remote = useQuery({ ...pageQuery(readerId(), url || ''), enabled: !!url && shouldLoad });
   const stored = remote.data || blob;
 
   useEffect(() => {
-    if (!url || paged || near || !element.current) return;
+    if (!hasLoader || paged || near || !element.current) return;
     const observer = new IntersectionObserver(([entry]) => {
       if (entry.isIntersecting) setNear(true);
-    }, { rootMargin: '250px 0px' });
+    }, { rootMargin: horizontal ? '250px 1200px' : '250px 0px' });
     observer.observe(element.current);
     return () => observer.disconnect();
-  }, [url, paged, near]);
-  useEffect(() => {
-    if (!stored && !image) return;
+  }, [hasLoader, paged, near, horizontal]);
+
+  useLayoutEffect(() => {
+    if (!stored && !image && !hasOfflineArchive) return;
+    if (!stored && !shouldLoad) return;
     let active = true;
     let objectUrl = '';
-    const file = stored ? Promise.resolve(stored) : image!();
-    file.then(value => {
-      if (active) setSrc(objectUrl = URL.createObjectURL(value));
-    }).catch(() => { if (active) setFailed(true); });
+    function show(value: Blob) {
+      if (active) {
+        blobRef.current = value;
+        setSrc(objectUrl = URL.createObjectURL(value));
+      }
+    }
+    if (stored) show(stored);
+    else if (image) image().then(show).catch(() => { if (active) setFailed(true); });
+    else if (offlineBookId && offlineKey) {
+      localChapter(readerId(), offlineBookId, offlineKey)
+        .then(lc => {
+          const pageBlob = lc?.pages?.[0];
+          if (pageBlob) show(pageBlob);
+          else if (active) setFailed(true);
+        })
+        .catch(() => { if (active) setFailed(true); });
+    }
     return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [image, stored, attempt]);
+  }, [image, offlineBookId, offlineKey, hasOfflineArchive, stored, shouldLoad, attempt]);
+
   useEffect(() => { if (url && remote.error) onFail?.(); }, [url, remote.error]);
+
+  const notifyReady = useCallback((img: HTMLImageElement) => {
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      onReadyRef.current?.(pageIndex, {
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        img,
+        blob: blobRef.current || stored,
+        src: img.currentSrc || src,
+      });
+    }
+  }, [pageIndex, stored, src]);
+
+  useEffect(() => {
+    const img = element.current;
+    if (src && img?.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      notifyReady(img);
+    }
+  }, [src, notifyReady]);
+
   if (failed || (url && remote.error)) return <button className="rd-retry" onClick={() => {
     if (url) void remote.refetch();
     setFailed(false); setAttempt(n => n + 1);
   }}>第 {page} 页加载失败，点击重试</button>;
-  return <img ref={element} draggable={false} loading="lazy" src={src || undefined} alt={'第 ' + page + ' 页'}
-    onError={() => { setFailed(true); onFail?.(); }} />;
+
+  return (
+    <img
+      ref={element}
+      draggable={false}
+      loading={paged ? 'eager' : 'lazy'}
+      src={src || undefined}
+      alt={'第 ' + page + ' 页'}
+      style={filterCss ? { filter: filterCss } : undefined}
+      onLoad={e => notifyReady(e.currentTarget)}
+      onError={() => { setFailed(true); onFail?.(); }}
+    />
+  );
 }
 
 function useProcessedText(raw: string | undefined, prefs: ReaderPrefs) {
@@ -149,6 +270,13 @@ function SeamlessChapterBlock({
   if (!processed) return null;
   const paragraphs = processed.split('\n');
   const metrics = marginMetrics(prefs.margin);
+  const widthLayout = computeNovelContainerWidth({
+    viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    colCount: 1,
+    margin: prefs.margin,
+    pageWidth: prefs.pageWidth ?? 0,
+    paged: false,
+  });
   return (
     <div className="rd-seamless-block" data-chapter-index={index}>
       <div className="rd-chapter-divider" aria-hidden><span>{chapter.title}</span></div>
@@ -158,12 +286,13 @@ function SeamlessChapterBlock({
         fontFamily,
         letterSpacing: prefs.letterSpacing + 'em',
         fontWeight: prefs.fontWeight,
-        maxWidth: metrics.scrollMaxEm + 'em',
+        maxWidth: widthLayout.cssMaxWidth,
+        paddingInline: `max(${metrics.padX}px, env(safe-area-inset-left), env(safe-area-inset-right))`,
         textAlign: prefs.justify ? 'justify' : 'start',
         ['--rd-para-gap' as string]: prefs.paragraphSpacing + 'em',
         ['--rd-indent' as string]: prefs.textIndent ? '2em' : '0',
       }}>
-        <h1>{chapter.title}</h1>
+        <h1 style={prefs.titleCenter ? { textAlign: 'center' } : undefined}>{chapter.title}</h1>
         {paragraphs.map((p, i) => <p key={i} data-p={i}>{p}</p>)}
       </article>
     </div>
@@ -171,14 +300,34 @@ function SeamlessChapterBlock({
 }
 
 export function Reader(props: Props) {
-  const [immersive, setImmersive] = useState(false);
+  const [toolbar, updateToolbar] = useReducer(readerToolbar, props.book.kind === 'novel' ? 'hidden' : 'visible');
+  const [showComicHint, setShowComicHint] = useState(true);
+  const dismissComicHint = useCallback(() => setShowComicHint(false), []);
   const [playing, setPlaying] = useState(false);
+  const [spreadOffset, setSpreadOffset] = useState<0 | 1>(0);
+  const [archivePageAspects, setArchivePageAspects] = useState<Record<number, number>>({});
   const [jumpStack, setJumpStack] = useState<JumpPoint[]>([]);
   const [showBackPill, setShowBackPill] = useState(false);
   const [targetAnchor, setTargetAnchor] = useState<string | undefined>(props.initialAnchor);
   const endAt = useRef(-1);
+  const archiveUserPageRef = useRef<number>(props.current);
+  const preserveUserPageNavRef = useRef(false);
+  const startAtLastPanelRef = useRef(false);
 
   useEffect(() => {
+    setSpreadOffset(0);
+    setArchivePageAspects({});
+    startAtLastPanelRef.current = false;
+    preserveUserPageNavRef.current = false;
+    archiveUserPageRef.current = props.current;
+  }, [props.book.id]);
+
+  useEffect(() => {
+    if (preserveUserPageNavRef.current) {
+      preserveUserPageNavRef.current = false;
+    } else {
+      archiveUserPageRef.current = props.current;
+    }
     setTargetAnchor(props.initialAnchor);
   }, [props.current, props.initialAnchor]);
 
@@ -205,17 +354,23 @@ export function Reader(props: Props) {
     });
   }, [props.go]);
 
-  return <ReaderContent
+  return <div className="rd-book-session"><ReaderContent
     key={props.current}
     {...props}
     initial={props.current === endAt.current ? 1 : props.initial}
-    immersive={immersive} setImmersive={setImmersive}
+    toolbar={toolbar} updateToolbar={updateToolbar}
+    dismissComicHint={showComicHint ? dismissComicHint : undefined}
     playing={playing} setPlaying={setPlaying}
+    spreadOffset={spreadOffset} setSpreadOffset={setSpreadOffset}
+    archivePageAspects={archivePageAspects} setArchivePageAspects={setArchivePageAspects}
+    archiveUserPageRef={archiveUserPageRef}
+    preserveUserPageNavRef={preserveUserPageNavRef}
+    startAtLastPanelRef={startAtLastPanelRef}
     jumpStack={jumpStack} pushJump={pushJump} popJump={popJump}
     showBackPill={showBackPill} clearBackPill={() => setShowBackPill(false)}
     targetAnchor={targetAnchor} clearTargetAnchor={() => setTargetAnchor(undefined)}
     go={navigateWithTarget}
-  />;
+  /></div>;
 }
 
 function ReaderContent(props: ChapterProps) {
@@ -236,20 +391,18 @@ function ReaderContent(props: ChapterProps) {
     enabled: !props.offline && book.format === 'online',
   });
   if (props.offline) {
-    if (!local.data) return <div className="rd-empty">
-      {local.isPending ? '正在读取缓存…' : '本机未缓存这一章'}
-      <Link to={'/reading/book/' + book.id + '?offline=1'}>返回离线目录</Link>
-    </div>;
+    if (!local.data) return <BookOpening book={book} chapter={chapter.title} offline status="正在读取本机缓存"
+      error={local.isPending ? undefined : '本机未缓存这一章'} />;
     return <ChapterView {...props} cached={local.data} />;
   }
-  if (book.format === 'online' && !online.data) return <div className="rd-empty">
-    {online.error ? online.error.message : skip.length ? '正在切换同章来源…' : '正在读取章节…'}
-    {online.error && <button onClick={() => { setSkip([]); setPrefer(''); if (!skip.length && !prefer) void online.refetch(); }}>重新尝试所有源</button>}
-    <Link replace to={'/reading/book/' + book.id}>返回目录</Link>
-  </div>;
+  if (book.format === 'online' && !online.data) return <BookOpening
+    book={book} chapter={chapter.title} status={skip.length || prefer ? '正在切换同章来源' : '正在读取章节'}
+    error={online.error?.message} retryLabel="重新尝试所有源"
+    retry={() => { setSkip([]); setPrefer(''); if (!skip.length && !prefer) void online.refetch(); }} />;
   const data = online.data;
   function resetWarmSource() {
-    client.removeQueries({ queryKey: ['online-chapter', owner, book.id], type: 'inactive' });
+    client.removeQueries({ queryKey: ['online-chapter', owner, book.id],
+      predicate: query => !query.isActive() || query.meta?.preload === true });
   }
   function fail() {
     if (!data || !book.sources?.some(s => s.id !== data.source && !skip.includes(s.id))) return;
@@ -262,9 +415,11 @@ function ReaderContent(props: ChapterProps) {
 
 function ChapterView({
   book, chapters, episode, current, initial, remember, go, replaceChapterUrl, online, choose, onFail,
-  cached, download, offline, disconnected, immersive, setImmersive, playing, setPlaying,
+  cached, download, offline, disconnected, toolbar, updateToolbar, playing, setPlaying,
+  spreadOffset, setSpreadOffset, archivePageAspects, setArchivePageAspects,
+  archiveUserPageRef, preserveUserPageNavRef, startAtLastPanelRef,
   serverPrefs, onPrefsSynced, onApplyTxtRule, jumpStack, pushJump, popJump, showBackPill, clearBackPill,
-  targetAnchor, clearTargetAnchor,
+  targetAnchor, clearTargetAnchor, dismissComicHint,
 }: ChapterProps & {
   online?: OnlineChapter;
   cached?: LocalChapter;
@@ -275,26 +430,81 @@ function ChapterView({
   const toc = useRef<HTMLDialogElement>(null);
   const searchDialog = useRef<HTMLDialogElement>(null);
   const paper = useRef<HTMLDivElement>(null);
+  const panelStageRef = useRef<HTMLDivElement>(null);
   const lastWheel = useRef(0);
   const client = useQueryClient();
 
   const comic = book.kind === 'comic';
+  const archive = book.format === 'cbz' || book.format === 'zip';
   const owner = readerId();
   const [settings, setSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'layout' | 'visual' | 'tools'>('layout');
+  const openTypography = useCallback(() => {
+    setPlaying(false);
+    setSettingsTab('layout');
+    setSettings(true);
+  }, [setPlaying]);
   const {
     prefs, change: rawChange, effectiveTheme, fontFamily, customFonts, fontError, uploadFont, removeFont,
   } = useReaderPrefs(owner, serverPrefs, offline || disconnected, onPrefsSynced);
 
   useWakeLock(prefs.keepAwake);
+  const immersive = toolbar === 'immersive';
+  const toolsHidden = toolbar === 'hidden' || toolbar === 'turning';
   const clock = useClock(immersive && prefs.statusBar);
 
   const [zoom, setZoom] = useState(100);
-  const [spreadOffset, setSpreadOffset] = useState<0 | 1>(0);
   const [viewport, setViewport] = useState(() => ({ w: innerWidth, h: innerHeight }));
+  const [postureEnv, setPostureEnv] = useState(() => ({
+    segments: readBrowserSegments(),
+    postureType: (typeof navigator !== 'undefined'
+      ? (navigator as unknown as { devicePosture?: { type?: string } }).devicePosture?.type ?? null
+      : null),
+  }));
   const [columns, setColumns] = useState(1);
   const [short, setShort] = useState(false);
   const [dragX, setDragX] = useState(0);
   const [flashParagraph, setFlashParagraph] = useState<number | null>(null);
+
+  const [chapterPageAspects, setChapterPageAspects] = useState<Record<number, number>>({});
+  const pageAspects = archive ? archivePageAspects : chapterPageAspects;
+  const setPageAspects = archive ? setArchivePageAspects : setChapterPageAspects;
+  const pageMediaRef = useRef<Map<number, ComicPageReadyInfo>>(new Map());
+  const [mediaRev, setMediaRev] = useState(0);
+  const [panels, setPanels] = useState<PanelRect[]>([DEFAULT_PANEL]);
+  const [panelIndex, setPanelIndex] = useState(0);
+  const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
+
+  useEffect(() => {
+    const syncPosture = () => {
+      setViewport({ w: window.innerWidth, h: window.innerHeight });
+      setPostureEnv({
+        segments: readBrowserSegments(),
+        postureType: (navigator as unknown as { devicePosture?: { type?: string } }).devicePosture?.type ?? null,
+      });
+    };
+    const vv = window.visualViewport;
+    const dp = (navigator as unknown as {
+      devicePosture?: {
+        type?: string;
+        addEventListener?: (type: string, listener: () => void) => void;
+        removeEventListener?: (type: string, listener: () => void) => void;
+      };
+    }).devicePosture;
+    window.addEventListener('resize', syncPosture);
+    vv?.addEventListener('resize', syncPosture);
+    dp?.addEventListener?.('change', syncPosture);
+    return () => {
+      window.removeEventListener('resize', syncPosture);
+      vv?.removeEventListener('resize', syncPosture);
+      dp?.removeEventListener?.('change', syncPosture);
+    };
+  }, []);
+
+  const posture = useMemo(
+    () => detectDuoPosture(viewport.w, viewport.h, postureEnv.segments, postureEnv.postureType),
+    [viewport.w, viewport.h, postureEnv.segments, postureEnv.postureType],
+  );
 
   // Seamless continuous scroll state for novels.
   const [activeChapter, setActiveChapter] = useState(current);
@@ -308,34 +518,271 @@ function ChapterView({
   const { offset, anchorRef, percent, failed, record } = useReaderProgress(
     owner, book.id, activeChapter, chapter.key, initial, !!download, disconnected, remember, targetAnchor,
   );
-  const [page, setPage] = useState(0);
 
-  const landscape = viewport.w >= 760 && viewport.w > viewport.h;
-  const paged = (comic ? prefs.comicMode : prefs.novelMode) !== 'scroll';
-  const rtl = comic && paged && prefs.rtl;
-  const twoCols = !comic && paged && shouldUseTwoColumns(viewport.w, viewport.h, prefs.columns);
-  const colGap = twoCols ? 56 : 40;
+  const effectiveComicMode = comic ? resolveEffectiveComicMode(prefs.comicMode, posture, prefs.outerAutoPanel) : 'page';
+  const ribbon = isHorizontalRibbon(comic, effectiveComicMode, prefs.comicTurn);
+  const paged = comic ? !ribbon : prefs.novelMode !== 'scroll';
+  const panelMode = comic && effectiveComicMode === 'panel';
+  const rtl = comic && prefs.rtl;
+  const colCount = !comic && paged ? resolveColumnCount(viewport.w, viewport.h, prefs.columns) : 1;
+  const twoCols = colCount === 2;
+  const colGap = colCount >= 2 ? 52 : 40;
   const metrics = marginMetrics(prefs.margin);
-  const step = comic && landscape && prefs.comicMode === 'spread' ? 2 : 1;
-  const archive = book.format === 'cbz' || book.format === 'zip';
+  const widthLayout = useMemo(
+    () => computeNovelContainerWidth({
+      viewportWidth: viewport.w,
+      colCount,
+      margin: prefs.margin,
+      pageWidth: prefs.pageWidth ?? 0,
+      paged,
+    }),
+    [viewport.w, colCount, prefs.margin, prefs.pageWidth, paged],
+  );
+  const step: 1 | 2 = comic && effectiveComicMode === 'spread' && posture.canSpread ? 2 : 1;
   const count = archive ? chapters.length : comic ? cached?.pages?.length ?? online?.pages?.length ?? episode?.pages ?? 1 : columns;
   const available = useCallback((i: number) => !!chapters[i] && (!cached || !!download?.sizes[cacheKey(chapters[i], i)]), [chapters, cached, download]);
-  const singleCover = comic && !archive && step === 2 && spreadOffset === 1 && page === 0;
-  const start = archive ? current - (step === 2 && current % 2 && available(current - 1) ? 1 : 0) : page;
-  const pageEnd = singleCover ? 0 : step === 2 && start + 1 < count && (!archive || available(start + 1)) ? start + 1 : start;
-  const nextIndex = archive && paged ? pageEnd + 1 : activeChapter + 1;
-  const previousIndex = archive && paged ? (available(start - step) ? start - step : start - 1) : activeChapter - 1;
-  const canNext = (paged && !archive && pageEnd + 1 < count) || available(nextIndex);
-  const canPrevious = (paged && !archive && start > 0) || available(previousIndex);
+
+  const spreads = useMemo(
+    () => (comic ? buildComicSpreads(count, step, spreadOffset, pageAspects, archive ? available : undefined) : []),
+    [comic, count, step, spreadOffset, pageAspects, archive, available],
+  );
+  const spreadsRef = useRef(spreads);
+  spreadsRef.current = spreads;
+  const ribbonSpreads = useMemo(
+    () => (ribbon ? orderRibbonSpreads(spreads, rtl) : []),
+    [ribbon, spreads, rtl],
+  );
+  const archiveBlobsRef = useRef<Map<number, Blob>>(new Map());
+  const ribbonPinnedRef = useRef<{ spreadIndex: number; unitOffsetLeft: number } | null>(null);
+  const ribbonInitializedRef = useRef(false);
+
+  const userPageRef = useRef<number | null>(null);
+  if (comic && !archive && userPageRef.current === null && count > 0) {
+    const anchorMatch = targetAnchor?.match(/^page:(\d+)$/);
+    userPageRef.current = anchorMatch
+      ? Math.max(0, Math.min(count - 1, Number(anchorMatch[1])))
+      : firstPage(offset.current, count, 1);
+  }
+  const getUserPage = useCallback(
+    () => (archive ? archiveUserPageRef.current : (userPageRef.current ?? 0)),
+    [archive, archiveUserPageRef],
+  );
+  const setUserPage = useCallback(
+    (val: number) => {
+      if (archive) archiveUserPageRef.current = val;
+      else userPageRef.current = val;
+    },
+    [archive, archiveUserPageRef],
+  );
+
+  const [page, setPage] = useState(() => {
+    if (comic) {
+      return preservePageAcrossPosture(spreads, archive ? current : (userPageRef.current ?? 0));
+    }
+    return 0;
+  });
+
+  const activeComicPage = archive ? (ribbon ? page : current) : page;
+  const spreadIdx = comic ? findSpreadIndexForPage(spreads, activeComicPage) : -1;
+  const currentSpread = spreadIdx >= 0 ? spreads[spreadIdx] : undefined;
+  const start = comic ? (currentSpread?.start ?? 0) : page;
+  const pageEnd = comic ? (currentSpread?.end ?? start) : start;
+  const isWideSpread = Boolean(currentSpread?.isWide);
+
+  const archiveNextPage = archive && paged ? resolveSpreadTurnPage(spreads, activeComicPage, 1) : null;
+  const archivePrevPage = archive && paged ? resolveSpreadTurnPage(spreads, activeComicPage, -1) : null;
+  const nextIndex = archive && paged ? (archiveNextPage ?? count) : activeChapter + 1;
+  const previousIndex = archive && paged ? (archivePrevPage ?? -1) : activeChapter - 1;
+  const hasNextPageOrChapter = (comic && (!archive || ribbon) && pageEnd + 1 < count)
+    || (!comic && paged && pageEnd + 1 < count)
+    || available(nextIndex);
+  const hasPrevPageOrChapter = (comic && (!archive || ribbon) && start > 0)
+    || (!comic && paged && start > 0)
+    || available(previousIndex);
+  const canNext = hasNextPageOrChapter || (panelMode && panelIndex + 1 < panels.length);
+  const canPrevious = hasPrevPageOrChapter || (panelMode && panelIndex > 0);
+
+  const scrollRibbonToPage = useCallback((targetPage: number, behavior: ScrollBehavior = 'instant') => {
+    const el = scroll.current;
+    if (!el) return;
+    const targetSpreadIdx = findSpreadIndexForPage(spreadsRef.current, targetPage);
+    const unit = targetSpreadIdx >= 0
+      ? el.querySelector<HTMLElement>(`.rd-ribbon-unit[data-spread-index="${targetSpreadIdx}"]`)
+      : null;
+    if (!unit) return;
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    const targetLeft = Math.max(0, Math.min(maxScroll, unit.offsetLeft + unit.offsetWidth / 2 - el.clientWidth / 2));
+    el.scrollTo({ left: targetLeft, behavior });
+    ribbonPinnedRef.current = { spreadIndex: targetSpreadIdx, unitOffsetLeft: unit.offsetLeft };
+  }, []);
+
+  // Preload adjacent spread blobs for local CBZ/ZIP so horizontal page-turn animations have full-res targets.
+  useEffect(() => {
+    if (!comic || !archive || !paged || spreadIdx < 0) return;
+    let active = true;
+    const neighbors = [spreads[spreadIdx + 1], spreads[spreadIdx - 1]].filter(Boolean) as ComicSpread[];
+    const keep = new Set<number>(spreads[spreadIdx]?.pages || []);
+    for (const sp of neighbors) {
+      for (const idx of sp.pages) keep.add(idx);
+    }
+    for (const cachedIdx of [...archiveBlobsRef.current.keys()]) {
+      if (!keep.has(cachedIdx)) archiveBlobsRef.current.delete(cachedIdx);
+    }
+    for (const sp of neighbors) {
+      for (const idx of sp.pages) {
+        if (archiveBlobsRef.current.has(idx) || pageMediaRef.current.has(idx) || !available(idx)) continue;
+        const loader = !offline
+          ? chapters[idx]?.image?.()
+          : localChapter(owner, book.id, cacheKey(chapters[idx], idx)).then(lc => lc?.pages?.[0]);
+        if (!loader) continue;
+        void loader.then(blob => {
+          if (active && blob) archiveBlobsRef.current.set(idx, blob);
+        }).catch(() => {});
+      }
+    }
+    return () => { active = false; };
+  }, [comic, archive, paged, spreadIdx, spreads, available, offline, chapters, owner, book.id]);
+
   const pageText = (start + 1) + (pageEnd > start ? '–' + (pageEnd + 1) : '') + ' / ' + count;
   const label = !comic ? '章' : episode ? '集' : book.format === 'online' ? '话' : '页';
-  const urls = online?.pages || (episode && !cached
-    ? Array.from({ length: episode.pages }, (_, i) => '/api/reading/pepper/' + current + '/' + i) : []);
+  const urls = useMemo(
+    () => online?.pages || (episode && !cached
+      ? Array.from({ length: episode.pages }, (_, i) => '/api/reading/pepper/' + current + '/' + i)
+      : []),
+    [online?.pages, episode, cached, current],
+  );
+  const comicFilterCss = comic ? getComicFilterCss(prefs.comicFilter) : undefined;
 
-  const nearEnd = warmNearEnd(percent / 100, paged ? count - pageEnd - 1 : short ? 0 : Infinity,
-    chapters[activeChapter + 1], offline || disconnected);
-  useReaderPreload(owner, book, chapters, activeChapter, offline || disconnected, nearEnd,
-    paged && comic ? urls.slice(pageEnd + 1, pageEnd + 1 + step) : []);
+  // Lock comic page onto its containing spread whenever posture/step/spreadOffset/pageAspects change (0 page jump).
+  useLayoutEffect(() => {
+    if (!comic || !paged || archive) return;
+    const locked = preservePageAcrossPosture(spreads, getUserPage());
+    setPage(prev => (prev === locked ? prev : locked));
+  }, [comic, paged, archive, spreads, getUserPage]);
+
+  // Handle comic page jump-back anchors (`page:<idx>`) from JumpBackPill.
+  useEffect(() => {
+    if (!comic || !targetAnchor) return;
+    const m = targetAnchor.match(/^page:(\d+)$/);
+    if (m) {
+      const targetIdx = Math.max(0, Math.min(count - 1, Number(m[1])));
+      setUserPage(targetIdx);
+      startAtLastPanelRef.current = false;
+      setPanelIndex(0);
+      const aligned = preservePageAcrossPosture(spreads, targetIdx);
+      if (ribbon) {
+        setPage(aligned);
+        scrollRibbonToPage(aligned, 'instant');
+        if (archive) {
+          replaceChapterUrl?.(aligned);
+          record(0, { chapter: aligned, key: chapters[aligned]?.key });
+        } else {
+          record(pageOffset(aligned, count));
+        }
+      } else if (!archive) {
+        setPage(aligned);
+        record(pageOffset(aligned, count));
+      }
+    }
+    clearTargetAnchor();
+  }, [comic, targetAnchor, count, archive, ribbon, spreads, setUserPage, startAtLastPanelRef, scrollRibbonToPage, replaceChapterUrl, chapters, record, clearTargetAnchor]);
+
+  const startRef = useRef(start);
+  startRef.current = start;
+
+  const handlePageReady = useCallback((idx: number, info: ComicPageReadyInfo) => {
+    const firstLoaded = pageMediaRef.current.size === 0;
+    pageMediaRef.current.set(idx, info);
+    if (info.width > 0 && info.height > 0) {
+      const aspect = info.width / info.height;
+      setPageAspects(prev => {
+        if (prev[idx] !== undefined && Math.abs(prev[idx] - aspect) < 0.005) return prev;
+        return { ...prev, [idx]: aspect };
+      });
+    }
+    if (firstLoaded || idx === startRef.current) {
+      setMediaRev(n => n + 1);
+    }
+  }, [setPageAspects]);
+
+  const lastDetectedKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!panelMode) {
+      lastDetectedKeyRef.current = '';
+      setPanels([DEFAULT_PANEL]);
+      setPanelIndex(0);
+      return;
+    }
+    const pageKey = `${start}:${prefs.rtl ? 1 : 0}`;
+    if (lastDetectedKeyRef.current !== pageKey) {
+      setPanels([DEFAULT_PANEL]);
+      setPanelIndex(0);
+    }
+    const info = pageMediaRef.current.get(start);
+    if (!info) return;
+    let cancelled = false;
+    void detectPanelsFromSource(info.blob || info.img, { rtl: prefs.rtl }).then(detected => {
+      if (cancelled) return;
+      const safe = detected.length > 0 ? detected : [DEFAULT_PANEL];
+      lastDetectedKeyRef.current = pageKey;
+      setPanels(safe);
+      if (startAtLastPanelRef.current) {
+        startAtLastPanelRef.current = false;
+        setPanelIndex(Math.max(0, safe.length - 1));
+      } else {
+        setPanelIndex(prev => (prev < safe.length ? prev : 0));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [panelMode, start, prefs.rtl, mediaRev, startAtLastPanelRef]);
+
+  useLayoutEffect(() => {
+    if (!panelMode) return;
+    const el = panelStageRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      setStageSize(prev => (
+        Math.abs(prev.w - rect.width) < 0.5 && Math.abs(prev.h - rect.height) < 0.5
+          ? prev
+          : { w: rect.width, h: rect.height }
+      ));
+    };
+    update();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', update);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [panelMode, immersive, prefs.showFilmstrip]);
+
+  const activeMedia = pageMediaRef.current.get(start);
+  const rawText = cached?.text || online?.text || chapters[current]?.text;
+  const text = useProcessedText(rawText, prefs);
+  const paragraphs = useMemo(() => (text ? text.split('\n') : []), [text]);
+
+  // Start once the first image or chapter text has loaded. The first interaction leaves all further toggles to the reader.
+  const hintReady = (comic ? !!activeMedia : !!text) && !!dismissComicHint;
+  useEffect(() => {
+    if (!hintReady || !dismissComicHint) return;
+    const timer = window.setTimeout(() => {
+      dismissComicHint();
+      if (comic) updateToolbar('immerse');
+    }, comic ? 3200 : 2800);
+    return () => window.clearTimeout(timer);
+  }, [hintReady, dismissComicHint, comic, updateToolbar]);
+
+  const activePanel = panels[Math.min(panelIndex, Math.max(0, panels.length - 1))] || DEFAULT_PANEL;
+  const panelTf = useMemo(() => {
+    if (!panelMode || !activeMedia) return { scale: 1, tx: 0, ty: 0 };
+    const sw = stageSize.w || scroll.current?.clientWidth || viewport.w;
+    const sh = stageSize.h || scroll.current?.clientHeight || viewport.h;
+    return computePanelTransform(activePanel, activeMedia.width, activeMedia.height, sw, sh);
+  }, [panelMode, activeMedia, activePanel, stageSize.w, stageSize.h, viewport.w, viewport.h, mediaRev]);
 
   const extraIndex = current === start ? pageEnd : start;
   const extra = useQuery({
@@ -344,13 +791,14 @@ function ChapterView({
     enabled: archive && offline && paged && extraIndex !== current, networkMode: 'always', gcTime: 0, retry: false,
   });
 
-  const rawText = cached?.text || online?.text || chapters[current]?.text;
-  const text = useProcessedText(rawText, prefs);
-  const paragraphs = useMemo(() => (text ? text.split('\n') : []), [text]);
-
   function change(patch: Partial<ReaderPrefs>) {
     rawChange(patch);
-    if (patch.comicMode || patch.rtl !== undefined) setZoom(100);
+    if (patch.comicMode || patch.comicTurn || patch.rtl !== undefined) setZoom(100);
+    if (comic && archive && ribbon && ((patch.comicTurn && patch.comicTurn !== 'ribbon') || patch.comicMode === 'panel') && page !== current) {
+      preserveUserPageNavRef.current = true;
+      setUserPage(page);
+      go(page, false);
+    }
     if (patch.novelMode && patch.novelMode !== 'scroll') {
       setTrailChapters([]);
       if (activeChapter !== current) {
@@ -399,6 +847,12 @@ function ChapterView({
     return undefined;
   }, [comic, paged, activeChapter]);
 
+  // Reset ribbon anchor whenever entering ribbon mode or changing direction/spread layout.
+  useLayoutEffect(() => {
+    ribbonInitializedRef.current = false;
+    ribbonPinnedRef.current = null;
+  }, [ribbon, rtl, step, spreadOffset, effectiveComicMode]);
+
   // Keep reading position through orientation, font, column and toolbar changes using exact paragraph anchor.
   useLayoutEffect(() => {
     const el = scroll.current;
@@ -410,26 +864,51 @@ function ChapterView({
       if (anchor) {
         el!.scrollLeft = el!.scrollWidth * anchor.fx - anchor.x;
         el!.scrollTop = el!.scrollHeight * anchor.fy - anchor.y;
-      } else if (paged) {
-        const article = paper.current?.querySelector('article');
-        const total = article
-          ? Math.max(1, Math.ceil((article.scrollWidth + colGap - 4) / (article.clientWidth + colGap)))
-          : count;
-        if (article) setColumns(total);
-        if (!archive) {
-          const decoded = decodeTextAnchor(targetAnchor || anchorRef.current);
-          let resolvedPage: number | null = null;
-          if (article && decoded !== null) {
-            const pEl = article.querySelector<HTMLElement>(`p[data-p="${decoded.paragraph}"]`);
-            if (pEl) {
-              const stride = article.clientWidth + colGap;
-              const relLeft = pEl.getBoundingClientRect().left - article.getBoundingClientRect().left;
-              if (stride > 0 && Number.isFinite(relLeft)) {
-                resolvedPage = Math.max(0, Math.min(total - 1, Math.floor((relLeft + 4) / stride)));
-              }
+      } else if (ribbon) {
+        const locked = preservePageAcrossPosture(spreadsRef.current, getUserPage());
+        setPage(prev => (prev === locked ? prev : locked));
+        const pin = ribbonPinnedRef.current;
+        if (!ribbonInitializedRef.current || !pin) {
+          ribbonInitializedRef.current = true;
+          scrollRibbonToPage(locked, 'instant');
+        } else {
+          const unit = el!.querySelector<HTMLElement>(`.rd-ribbon-unit[data-spread-index="${pin.spreadIndex}"]`);
+          if (unit) {
+            const shift = unit.offsetLeft - pin.unitOffsetLeft;
+            if (Math.abs(shift) > 1) {
+              const maxScroll = Math.max(0, el!.scrollWidth - el!.clientWidth);
+              el!.scrollLeft = Math.max(0, Math.min(maxScroll, el!.scrollLeft + shift));
+              pin.unitOffsetLeft = unit.offsetLeft;
             }
           }
-          setPage(resolvedPage !== null ? resolvedPage : firstPage(offset.current, total, step));
+        }
+      } else if (paged) {
+        if (comic) {
+          if (!archive) {
+            const locked = preservePageAcrossPosture(spreadsRef.current, getUserPage());
+            setPage(prev => (prev === locked ? prev : locked));
+          }
+        } else {
+          const article = paper.current?.querySelector('article');
+          const total = article
+            ? Math.max(1, Math.ceil((article.scrollWidth + colGap - 4) / (article.clientWidth + colGap)))
+            : count;
+          if (article) setColumns(total);
+          if (!archive) {
+            const decoded = decodeTextAnchor(targetAnchor || anchorRef.current);
+            let resolvedPage: number | null = null;
+            if (article && decoded !== null) {
+              const pEl = article.querySelector<HTMLElement>(`p[data-p="${decoded.paragraph}"]`);
+              if (pEl) {
+                const stride = article.clientWidth + colGap;
+                const relLeft = pEl.getBoundingClientRect().left - article.getBoundingClientRect().left;
+                if (stride > 0 && Number.isFinite(relLeft)) {
+                  resolvedPage = Math.max(0, Math.min(total - 1, Math.floor((relLeft + 4) / stride)));
+                }
+              }
+            }
+            setPage(resolvedPage !== null ? resolvedPage : firstPage(offset.current, total, step));
+          }
         }
       } else {
         const decoded = decodeTextAnchor(targetAnchor || anchorRef.current);
@@ -448,7 +927,7 @@ function ChapterView({
         }
         setShort(distance <= el!.clientHeight && (!comic || !!el!.querySelector('img')?.naturalWidth));
       }
-      if (targetAnchor) {
+      if (targetAnchor && !comic) {
         const decoded = decodeTextAnchor(targetAnchor);
         if (decoded !== null) {
           setFlashParagraph(decoded.paragraph);
@@ -472,28 +951,212 @@ function ChapterView({
     window.addEventListener('resize', layout);
     return () => { observer.disconnect(); window.removeEventListener('resize', layout); };
   }, [
-    paged, step, archive, prefs.size, prefs.font, prefs.spacing, prefs.paragraphSpacing,
-    prefs.letterSpacing, prefs.fontWeight, prefs.margin, prefs.textIndent, prefs.justify,
-    prefs.columns, twoCols, colGap, immersive, comic, zoom, count, text,
+    paged, ribbon, rtl, step, spreadOffset, archive, prefs.size, prefs.font, prefs.spacing, prefs.paragraphSpacing,
+    prefs.letterSpacing, prefs.fontWeight, prefs.margin, prefs.pageWidth, prefs.textIndent, prefs.justify, prefs.titleCenter,
+    prefs.columns, colCount, twoCols, colGap, widthLayout.cssMaxWidth, immersive, comic, zoom, count, text, scrollRibbonToPage,
   ]);
 
-  const turn = useCallback((delta: number) => {
+  const curl = useRef<{ delta: number; sheet: PageTurn; held: boolean } | null>(null);
+  useLayoutEffect(() => {
+    if (scroll.current) resumePageTurn(scroll.current);
+  }, []);
+  const activeTurnStyle: PageTurnStyle = comic
+    ? (prefs.comicTurn !== 'ribbon' && prefs.comicTurn !== 'none' ? prefs.comicTurn : 'curl')
+    : 'curl';
+  const flip = paged && !panelMode && zoom === 100 && (
+    comic ? (prefs.comicTurn !== 'none' && prefs.comicTurn !== 'ribbon') : prefs.novelMode === 'flip'
+  );
+  useLayoutEffect(() => {
+    const clear = () => {
+      curl.current?.sheet.cancel();
+      curl.current = null;
+    };
+    clear();
+    return () => { if (curl.current?.held) clear(); };
+  }, [flip, activeTurnStyle, rtl, immersive, settings, effectiveTheme, viewport.w, viewport.h]);
+
+  const startTurn = useCallback((delta: number, y?: number) => {
+    const stage = scroll.current;
+    if (!stage || !flip || readerMotionReduced(effectiveTheme)) return;
     if (delta > 0 ? !canNext : !canPrevious) return;
-    setPlaying(false);
-    setDragX(0);
-    if (!paged || archive || (delta > 0 ? pageEnd + 1 >= count : page === 0)) {
-      go(delta > 0 ? nextIndex : previousIndex, paged && !archive && delta < 0);
+    if (curl.current?.held && curl.current.delta === delta) return curl.current.sheet;
+    curl.current?.sheet.cancel();
+    const direction: TurnDirection = (delta > 0) !== rtl ? 1 : -1;
+    let sheet: PageTurn;
+    const objects: string[] = [];
+    const dispose = () => {
+      objects.forEach(src => URL.revokeObjectURL(src));
+      if (curl.current?.sheet === sheet) curl.current = null;
+    };
+    if (comic) {
+      const visible = stage.querySelector<HTMLElement>('.rd-spread');
+      if (!visible || !pageMediaRef.current.has(start)) return;
+      const target = spreads[spreadIdx + delta];
+      const snapshot = (spreadObj: ComicSpread) => {
+        const row = visible.cloneNode(false) as HTMLElement;
+        if (spreadObj.isWide) row.setAttribute('data-wide', 'true');
+        else row.removeAttribute('data-wide');
+        for (const idx of spreadObj.pages) {
+          const media = pageMediaRef.current.get(idx);
+          const url = urls[idx];
+          const blob = media?.blob
+            || archiveBlobsRef.current.get(idx)
+            || (!archive && cached?.pages?.[idx])
+            || (url && client.getQueryData(pageQuery(owner, url).queryKey));
+          const img = new Image();
+          if (blob) {
+            img.src = URL.createObjectURL(blob);
+            objects.push(img.src);
+          } else {
+            const thumb = stage.parentElement?.querySelector<HTMLImageElement>(`.rd-filmstrip-item[data-index="${idx}"] img`);
+            if (!thumb?.src) return undefined;
+            img.src = thumb.src;
+          }
+          if (comicFilterCss) img.style.filter = comicFilterCss;
+          row.append(img);
+        }
+        if (spreadObj.pages.length === 2 && !spreadObj.isWide && prefs.comicSpine !== 'seamless') {
+          const spine = document.createElement('div');
+          if (prefs.comicSpine === 'crease') {
+            spine.className = 'rd-crease-gutter';
+            spine.style.width = `${Math.max(10, posture.creaseWidth)}px`;
+          } else {
+            spine.className = 'rd-book-spine';
+          }
+          spine.setAttribute('aria-hidden', 'true');
+          row.append(spine);
+        }
+        return row;
+      };
+      const front = snapshot(spreads[spreadIdx]);
+      if (!front) { dispose(); return; }
+      const next = target && snapshot(target);
+      sheet = beginPageTurn(stage, direction, {
+        front,
+        next,
+        style: activeTurnStyle,
+        forward: delta > 0,
+        rtl,
+        spread: pageEnd !== start && target?.pages.length === 2 && !!next,
+        acrossChapters: archive || !target,
+        startY: y,
+        dispose,
+      });
+    } else {
+      const frame = paper.current;
+      if (!frame) return;
+      const rect = frame.getBoundingClientRect();
+      const bounds = stage.getBoundingClientRect();
+      const snapshot = (n: number) => {
+        const surface = document.createElement('div');
+        surface.className = 'rd-scroll';
+        const copy = frame.cloneNode(true) as HTMLElement;
+        copy.style.cssText = `position:absolute;max-width:none;left:${rect.left - bounds.left}px;top:${rect.top - bounds.top}px;width:${rect.width}px;height:${rect.height}px`;
+        const article = copy.querySelector('article')!;
+        article.style.transform = `translateX(calc(${-n * 100}% - ${n * colGap}px))`;
+        article.style.transition = 'none';
+        surface.append(copy);
+        return surface;
+      };
+      const target = page + delta;
+      const next = target >= 0 && target < count ? snapshot(target) : undefined;
+      sheet = beginPageTurn(stage, direction, {
+        front: snapshot(page), next, style: 'curl', forward: delta > 0, rtl: false,
+        spread: twoCols && !!next, acrossChapters: !next, startY: y, dispose,
+      });
+    }
+    curl.current = { delta, sheet, held: true };
+    return sheet;
+  }, [flip, activeTurnStyle, effectiveTheme, canNext, canPrevious, rtl, comic, spreads, spreadIdx, start, pageEnd,
+    urls, cached, archive, client, owner, comicFilterCss, prefs.comicSpine, posture.creaseWidth, page, count, colGap, twoCols]);
+
+  const turn = useCallback((delta: number) => {
+    if (delta === 0 || (delta > 0 ? !canNext : !canPrevious)) {
+      updateToolbar('cancel');
       return;
     }
-    const next = delta > 0
-      ? Math.min(count - 1, pageEnd + 1)
-      : singleCover
-        ? 0
-        : comic && !archive && step === 2 && spreadOffset === 1 && start <= 1
-          ? 0
-          : Math.max(0, start - step);
-    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches || effectiveTheme === 'eink';
-    if (paper.current && !reduced && (prefs.novelMode === 'flip' || prefs.novelMode === 'cover')) {
+    updateToolbar('turn');
+    setPlaying(false);
+    setDragX(0);
+
+    if (ribbon) {
+      const el = scroll.current;
+      if (!el) return;
+      const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+      const ratio = ribbonScrollRatio(el.scrollLeft, maxScroll, rtl);
+      const atReadingEnd = maxScroll <= 4 || ratio >= 0.992;
+      const atReadingStart = maxScroll <= 4 || ratio <= 0.008;
+      if (delta > 0 && atReadingEnd) {
+        if (!archive && available(nextIndex)) go(nextIndex, false);
+        return;
+      }
+      if (delta < 0 && atReadingStart) {
+        if (!archive && available(previousIndex)) go(previousIndex, true);
+        return;
+      }
+      const visualDir = (delta > 0) !== rtl ? 1 : -1;
+      const stepPx = Math.max(200, Math.round(el.clientWidth * 0.86));
+      el.scrollBy({ left: visualDir * stepPx, behavior: readerScrollBehavior(effectiveTheme) });
+      return;
+    }
+
+    const sheet = startTurn(delta);
+    if (sheet && curl.current) {
+      curl.current.held = false;
+      sheet.finish(true);
+    }
+
+    if (panelMode && zoom <= 100) {
+      if (delta > 0 && panelIndex + 1 < panels.length) {
+        setPanelIndex(i => Math.min(panels.length - 1, i + 1));
+        return;
+      }
+      if (delta < 0 && panelIndex > 0) {
+        setPanelIndex(i => Math.max(0, i - 1));
+        return;
+      }
+      if (delta > 0 ? !hasNextPageOrChapter : !hasPrevPageOrChapter) return;
+      startAtLastPanelRef.current = delta < 0;
+      setPanelIndex(0);
+    } else {
+      startAtLastPanelRef.current = false;
+    }
+
+    if (!paged) {
+      go(delta > 0 ? nextIndex : previousIndex, false);
+      return;
+    }
+
+    if (comic) {
+      const nextPage = resolveSpreadTurnPage(spreads, activeComicPage, delta > 0 ? 1 : -1);
+      if (archive) {
+        if (nextPage !== null && available(nextPage)) {
+          setUserPage(nextPage);
+          setZoom(100);
+          scroll.current?.scrollTo(0, 0);
+          go(nextPage, false);
+        }
+        return;
+      }
+      if (nextPage === null) {
+        go(delta > 0 ? nextIndex : previousIndex, delta < 0);
+        return;
+      }
+      setUserPage(nextPage);
+      setPage(nextPage);
+      record(pageOffset(nextPage, count));
+      setZoom(100);
+      scroll.current?.scrollTo(0, 0);
+      return;
+    }
+
+    if (delta > 0 ? pageEnd + 1 >= count : page === 0) {
+      go(delta > 0 ? nextIndex : previousIndex, delta < 0);
+      return;
+    }
+    const next = delta > 0 ? Math.min(count - 1, pageEnd + 1) : Math.max(0, start - step);
+    const reduced = readerMotionReduced(effectiveTheme);
+    if (paper.current && !reduced && prefs.novelMode === 'cover') {
       const frame = paper.current;
       frame.querySelector('.rd-leaf')?.remove();
       const leaf = frame.querySelector('article')!.cloneNode(true) as HTMLElement;
@@ -502,16 +1165,10 @@ function ChapterView({
       wrapper.setAttribute('aria-hidden', 'true');
       wrapper.append(leaf);
       frame.append(wrapper);
-      const animation = prefs.novelMode === 'flip'
-        ? wrapper.animate([
-            { transform: 'rotateY(0deg)', filter: 'brightness(1)' },
-            { transform: 'rotateY(' + (-delta * 105) + 'deg)', filter: 'brightness(.68)' },
-          ], { duration: 360, easing: 'cubic-bezier(.32,.02,.2,1)' })
-        : wrapper.animate([
-            { transform: 'translateX(0%)', boxShadow: '0 0 28px #0008' },
-            { transform: 'translateX(' + (-delta * 102) + '%)', boxShadow: '0 0 28px #0000' },
-          ], { duration: 240, easing: 'cubic-bezier(.22,.61,.36,1)' });
-      if (prefs.novelMode === 'flip') wrapper.style.transformOrigin = delta > 0 ? 'left' : 'right';
+      const animation = wrapper.animate([
+        { transform: 'translateX(0%)', boxShadow: '0 0 28px #0008' },
+        { transform: 'translateX(' + (-delta * 102) + '%)', boxShadow: '0 0 28px #0000' },
+      ], { duration: 240, easing: 'cubic-bezier(.22,.61,.36,1)' });
       animation.onfinish = () => wrapper.remove();
     }
     setPage(next);
@@ -521,19 +1178,41 @@ function ChapterView({
     });
     setZoom(100);
     scroll.current?.scrollTo(0, 0);
-  }, [canNext, canPrevious, paged, archive, pageEnd, count, page, go, nextIndex, previousIndex, step, singleCover, comic, spreadOffset, start, effectiveTheme, prefs.novelMode, detectCurrentAnchor, record, setPlaying]);
+  }, [
+    canNext, canPrevious, ribbon, rtl, panelMode, zoom, panelIndex, panels.length,
+    hasNextPageOrChapter, hasPrevPageOrChapter, startAtLastPanelRef,
+    paged, comic, spreads, activeComicPage, archive, available, setUserPage,
+    pageEnd, count, page, go, nextIndex, previousIndex, step, start,
+    effectiveTheme, prefs.novelMode, detectCurrentAnchor, record, setPlaying, startTurn, updateToolbar,
+  ]);
 
   useReaderGestures(scroll, {
-    comic, rtl, zoom, paged, tapZone: prefs.tapZone, turn, magnify,
+    comic, rtl, zoom, paged, ribbon, flip, tapZone: prefs.tapZone, turn, magnify,
     stop: () => setPlaying(false),
-    tap: () => { if (settings) setSettings(false); else setImmersive(!immersive); },
-    onDrag: dx => {
-      if (prefs.novelMode === 'none' || effectiveTheme === 'eink') return;
-      setDragX(dx);
+    tap: () => { if (settings) setSettings(false); else updateToolbar('toggle'); },
+    onDrag: (dx, startY, y) => {
+      const delta = (dx < 0) !== rtl ? 1 : -1;
+      if (toolbar === 'visible' && (delta > 0 ? canNext : canPrevious)) updateToolbar('drag');
+      if (flip) {
+        if (curl.current?.held && curl.current.delta !== delta) {
+          curl.current.sheet.cancel();
+          curl.current = null;
+        }
+        startTurn(delta, startY)?.drag(Math.abs(dx) / scroll.current!.clientWidth, y);
+      } else if (!comic && prefs.novelMode !== 'none' && !readerMotionReduced(effectiveTheme)) {
+        setDragX(dx);
+      }
     },
     onDragEnd: direction => {
       setDragX(0);
       if (direction !== 0) turn(direction);
+      else {
+        updateToolbar('cancel');
+        if (curl.current?.held) {
+          curl.current.held = false;
+          curl.current.sheet.finish(false);
+        }
+      }
     },
   });
 
@@ -555,6 +1234,38 @@ function ChapterView({
 
   const handleScroll = useCallback((el: HTMLDivElement) => {
     if (paged) return;
+    if (ribbon) {
+      const units = el.querySelectorAll<HTMLElement>('.rd-ribbon-unit');
+      if (units.length > 0) {
+        const viewportCenter = el.scrollLeft + el.clientWidth / 2;
+        const centers: { spreadIndex: number; centerX: number; el: HTMLElement }[] = [];
+        for (const u of units) {
+          centers.push({
+            spreadIndex: Number(u.dataset.spreadIndex || 0),
+            centerX: u.offsetLeft + u.offsetWidth / 2,
+            el: u,
+          });
+        }
+        const nearestIdx = findNearestRibbonSpreadIndex(centers, viewportCenter);
+        const matched = centers.find(c => c.spreadIndex === nearestIdx);
+        if (matched) {
+          ribbonPinnedRef.current = { spreadIndex: nearestIdx, unitOffsetLeft: matched.el.offsetLeft };
+        }
+        const sp = spreadsRef.current[nearestIdx];
+        if (sp) {
+          const targetPage = sp.start;
+          setUserPage(targetPage);
+          setPage(prev => (prev === targetPage ? prev : targetPage));
+          if (archive) {
+            replaceChapterUrl?.(targetPage);
+            record(0, { chapter: targetPage, key: chapters[targetPage]?.key });
+          } else {
+            record(pageOffset(targetPage, count));
+          }
+        }
+      }
+      return;
+    }
     const blocks = el.querySelectorAll<HTMLElement>('[data-chapter-index]');
     if (!comic && blocks.length > 0) {
       const containerTop = el.getBoundingClientRect().top;
@@ -582,8 +1293,11 @@ function ChapterView({
       return;
     }
     const distance = el.scrollHeight - el.clientHeight;
-    if (distance > 0) record(el.scrollTop / distance, { anchor: detectCurrentAnchor() });
-  }, [paged, comic, activeChapter, chapters, replaceChapterUrl, detectCurrentAnchor, record, maybeAppendSeamless]);
+    if (distance > 0) {
+      const ratio = el.scrollTop / distance;
+      record(ratio, { anchor: detectCurrentAnchor() });
+    }
+  }, [paged, ribbon, comic, archive, count, setUserPage, activeChapter, chapters, replaceChapterUrl, detectCurrentAnchor, record, maybeAppendSeamless]);
 
   // Keyboard shortcuts & paginated mouse wheel turning.
   const openSearch = useCallback(() => {
@@ -594,66 +1308,79 @@ function ChapterView({
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
+      dismissComicHint?.();
       if (toc.current?.open || searchDialog.current?.open || (event.target as HTMLElement)?.closest?.('input,select,textarea')) return;
       if (!comic && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
         event.preventDefault();
         openSearch();
         return;
       }
-      if (event.key === 'Escape') { setSettings(false); setImmersive(false); setPlaying(false); return; }
+      if (event.key === 'Escape') { setSettings(false); updateToolbar('show'); setPlaying(false); return; }
       if (settings || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey) return;
       if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
         event.preventDefault();
         if (event.shiftKey) {
           const chDir = (event.key === 'ArrowRight') !== rtl ? 1 : -1;
           const target = activeChapter + chDir;
-          if (available(target)) go(target);
+          if (available(target)) {
+            updateToolbar('turn');
+            go(target);
+          }
           return;
         }
-        if (paged) {
+        if (paged || ribbon) {
           turn((event.key === 'ArrowRight') !== rtl ? 1 : -1);
         } else {
           const dir = event.key === 'ArrowRight' ? 1 : -1;
-          scroll.current?.scrollBy({ top: dir * scroll.current.clientHeight * 0.88, behavior: 'smooth' });
+          scroll.current?.scrollBy({ top: dir * scroll.current.clientHeight * 0.88, behavior: readerScrollBehavior(effectiveTheme) });
         }
       } else if (event.key === 'PageDown' || (event.key === ' ' && !event.shiftKey) || event.key === 'j' || event.key === 'J') {
-        if (paged) {
+        if (paged || ribbon) {
           event.preventDefault();
           turn(1);
         } else if (event.key !== ' ') {
           event.preventDefault();
-          scroll.current?.scrollBy({ top: scroll.current.clientHeight * 0.88, behavior: 'smooth' });
+          scroll.current?.scrollBy({ top: scroll.current.clientHeight * 0.88, behavior: readerScrollBehavior(effectiveTheme) });
         }
       } else if (event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) || event.key === 'k' || event.key === 'K') {
-        if (paged) {
+        if (paged || ribbon) {
           event.preventDefault();
           turn(-1);
         } else if (event.key !== ' ') {
           event.preventDefault();
-          scroll.current?.scrollBy({ top: -scroll.current.clientHeight * 0.88, behavior: 'smooth' });
+          scroll.current?.scrollBy({ top: -scroll.current.clientHeight * 0.88, behavior: readerScrollBehavior(effectiveTheme) });
         }
-      } else if (paged && event.key === 'ArrowDown') {
+      } else if ((paged || ribbon) && event.key === 'ArrowDown') {
         event.preventDefault();
         turn(1);
-      } else if (paged && event.key === 'ArrowUp') {
+      } else if ((paged || ribbon) && event.key === 'ArrowUp') {
         event.preventDefault();
         turn(-1);
       }
     }
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [comic, settings, paged, rtl, turn, openSearch, setImmersive, setPlaying, activeChapter, available, go]);
+  }, [comic, settings, paged, ribbon, rtl, turn, openSearch, dismissComicHint, updateToolbar, setPlaying, activeChapter, available, go, effectiveTheme]);
 
   const onWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
     setPlaying(false);
-    if (!paged || zoom > 100 || settings) return;
+    if (zoom > 100 || settings) return;
+    if (ribbon) {
+      const el = scroll.current;
+      if (!el) return;
+      if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        el.scrollLeft += (rtl ? -1 : 1) * event.deltaY;
+      }
+      return;
+    }
+    if (!paged) return;
     const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
     if (Math.abs(delta) < 12) return;
     const now = Date.now();
     if (now - lastWheel.current < 240) return;
     lastWheel.current = now;
     turn(delta > 0 ? 1 : -1);
-  }, [paged, zoom, settings, turn, setPlaying]);
+  }, [paged, ribbon, rtl, zoom, settings, turn, setPlaying]);
 
   // Auto-scroll loop (seamless across appended chapters too!).
   useEffect(() => {
@@ -722,7 +1449,7 @@ function ChapterView({
             anchor: detectCurrentAnchor(), label: chapters[activeChapter]?.title,
           });
           const pEl = scroll.current?.querySelector<HTMLElement>(`[data-chapter-index="${current}"] p[data-p="${m.paragraphIndex}"]`);
-          pEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          pEl?.scrollIntoView({ behavior: readerScrollBehavior(effectiveTheme), block: 'center' });
           setFlashParagraph(m.paragraphIndex);
           window.setTimeout(() => setFlashParagraph(null), 1600);
         } else {
@@ -730,14 +1457,80 @@ function ChapterView({
         }
       },
     })));
-  }, [chapters, current, text, book.format, book.id, client, owner, paged, pushJump, activeChapter, offset, detectCurrentAnchor, jumpTo]);
+  }, [chapters, current, text, book.format, book.id, client, owner, paged, pushJump, activeChapter, offset, detectCurrentAnchor, jumpTo, effectiveTheme]);
 
-  function draw(i: number) {
-    const data = archive && i !== current ? extra.data : cached;
-    return <ComicPage key={(urls[i] || '') + i} page={i + 1} paged={paged}
-      blob={data?.pages?.[archive ? 0 : i]} url={urls[i]} image={archive && !offline ? chapters[i]?.image : undefined}
-      onFail={onFail} />;
+  function draw(i: number, horizontal = false) {
+    const data = archive && i !== current ? (horizontal ? undefined : extra.data) : cached;
+    const needsOfflineArchive = Boolean(archive && offline && horizontal && i !== current && available(i));
+    return (
+      <ComicPage
+        key={(urls[i] || '') + i}
+        page={i + 1}
+        pageIndex={i}
+        paged={paged}
+        horizontal={horizontal}
+        blob={data?.pages?.[archive ? 0 : i]}
+        url={urls[i]}
+        image={archive && !offline ? chapters[i]?.image : undefined}
+        offlineBookId={needsOfflineArchive ? book.id : undefined}
+        offlineKey={needsOfflineArchive ? cacheKey(chapters[i], i) : undefined}
+        filterCss={comicFilterCss}
+        onReady={handlePageReady}
+        onFail={onFail}
+      />
+    );
   }
+
+  const filmstripItems = useMemo<FilmstripThumbSource[]>(() => {
+    if (!comic || count <= 1) return [];
+    return Array.from({ length: count }, (_, i) => ({
+      index: i,
+      url: urls[i],
+      blob: !archive ? cached?.pages?.[i] : undefined,
+      loadImage: archive && !offline
+        ? chapters[i]?.image
+        : archive && offline && available(i)
+          ? async () => {
+              const lc = await localChapter(owner, book.id, cacheKey(chapters[i], i));
+              if (!lc?.pages?.[0]) throw new Error('missing');
+              return lc.pages[0];
+            }
+          : undefined,
+    }));
+  }, [comic, count, urls, archive, cached, offline, chapters, available, owner, book.id]);
+
+  const handleFilmstripSelect = useCallback((targetIdx: number) => {
+    if (targetIdx < 0 || targetIdx >= count || targetIdx === activeComicPage) return;
+    if (Math.abs(targetIdx - activeComicPage) >= 2) {
+      pushJump({
+        chapter: archive ? activeComicPage : activeChapter,
+        offset: archive ? 0 : pageOffset(activeComicPage, count),
+        anchor: archive ? undefined : `page:${activeComicPage}`,
+        label: `第 ${activeComicPage + 1} 页`,
+      });
+    }
+    setUserPage(targetIdx);
+    startAtLastPanelRef.current = false;
+    setPanelIndex(0);
+    const aligned = preservePageAcrossPosture(spreads, targetIdx);
+    if (ribbon) {
+      setPage(aligned);
+      scrollRibbonToPage(aligned, readerScrollBehavior(effectiveTheme));
+      if (archive) {
+        replaceChapterUrl?.(aligned);
+        record(0, { chapter: aligned, key: chapters[aligned]?.key });
+      } else {
+        record(pageOffset(aligned, count));
+      }
+      return;
+    }
+    if (archive) {
+      if (aligned !== current && available(aligned)) go(aligned);
+    } else {
+      setPage(aligned);
+      record(pageOffset(aligned, count));
+    }
+  }, [count, activeComicPage, pushJump, archive, activeChapter, setUserPage, startAtLastPanelRef, spreads, ribbon, scrollRibbonToPage, effectiveTheme, replaceChapterUrl, chapters, current, available, go, record]);
 
   const stats = useMemo(
     () => comic ? null : estimateBookProgress(chapters, activeChapter, percent / 100, text),
@@ -751,8 +1544,9 @@ function ChapterView({
     letterSpacing: prefs.letterSpacing + 'em',
     fontWeight: prefs.fontWeight,
     textAlign: prefs.justify ? 'justify' : 'start',
-    maxWidth: paged ? undefined : metrics.scrollMaxEm + 'em',
-    columnCount: paged ? (twoCols ? 2 : 1) : undefined,
+    maxWidth: paged ? undefined : widthLayout.cssMaxWidth,
+    paddingInline: paged ? undefined : `max(${metrics.padX}px, env(safe-area-inset-left), env(safe-area-inset-right))`,
+    columnCount: paged ? colCount : undefined,
     columnGap: paged ? colGap + 'px' : undefined,
     transform: paged
       ? `translateX(calc(${-page * 100}% - ${page * colGap}px${dragX ? ` + ${dragX}px` : ''}))`
@@ -764,7 +1558,7 @@ function ChapterView({
 
   const article = (
     <article style={articleStyle}>
-      <h1>{chapters[current]?.title}</h1>
+      <h1 style={prefs.titleCenter ? { textAlign: 'center' } : undefined}>{chapters[current]?.title}</h1>
       {paragraphs.map((p, i) => (
         <p key={i} data-p={i} className={flashParagraph === i ? 'rd-flash' : undefined}>{p}</p>
       ))}
@@ -779,7 +1573,11 @@ function ChapterView({
 
   const lastMountedIndex = trailChapters.length ? trailChapters[trailChapters.length - 1] : current;
   const microLeft = comic
-    ? (paged ? pageText + ' 页' : `${current + 1} / ${chapters.length} · ${percent}%`)
+    ? (panelMode
+        ? `${pageText} 页 · 分镜 ${panelIndex + 1}/${panels.length}`
+        : ribbon
+          ? `${pageText} 页 · 横向连滚`
+          : pageText + ' 页')
     : paged
       ? `${pageText} 页 · 全书 ${stats?.bookPercent.toFixed(1)}%`
       : `本章 ${percent}% · 全书 ${stats?.bookPercent.toFixed(1)}%`;
@@ -787,84 +1585,261 @@ function ChapterView({
 
   const cycleLayout = () => {
     if (comic) {
-      const next = prefs.comicMode === 'spread' ? 'page' : prefs.comicMode === 'page' ? 'scroll' : 'spread';
-      change({ comicMode: next });
+      if (effectiveComicMode === 'spread') {
+        change({ comicMode: 'page' });
+      } else {
+        change({ comicMode: 'auto', outerAutoPanel: false });
+      }
       return;
     }
     if (!paged) {
-      change({ novelMode: 'slide', columns: 'auto' });
-    } else if (twoCols) {
-      change({ novelMode: 'slide', columns: '1' });
-    } else if (viewport.w >= 720 && prefs.columns === '1') {
-      change({ novelMode: 'scroll' });
+      change({ novelMode: 'flip', columns: 'auto' });
+    } else if (colCount >= 2) {
+      change({ columns: '1' });
     } else {
       change({ novelMode: 'scroll' });
     }
   };
+  const comicTurnMeta = getComicTurnMeta(prefs.comicTurn);
+  const comicTurnIcon = (() => {
+    switch (prefs.comicTurn as ComicTurnMode) {
+      case 'ribbon': return <MoveHorizontal size={16} />;
+      case 'slide': return <GalleryHorizontal size={16} />;
+      case 'cover': return <Layers size={16} />;
+      case 'depth': return <SquareStack size={16} />;
+      case 'book3d': return <FlipHorizontal2 size={16} />;
+      case 'fade': return <Blend size={16} />;
+      case 'none': return <Slash size={16} />;
+      default: return <BookOpen size={16} />;
+    }
+  })();
+  const comicBaseLabel =
+    effectiveComicMode === 'spread'
+      ? '双页'
+      : effectiveComicMode === 'panel'
+        ? '分镜'
+        : '单页';
   const layoutLabel = comic
-    ? (prefs.comicMode === 'spread' ? '双页' : prefs.comicMode === 'page' ? '单页' : '滚动')
-    : (!paged ? '滚动' : twoCols ? '双页' : '单页');
-  const layoutIcon = layoutLabel === '双页' ? <Columns2 size={16} /> : layoutLabel === '单页' ? <BookOpen size={16} /> : <ScrollText size={16} />;
+    ? (prefs.comicMode === 'auto'
+        ? (posture.isOuterCompact ? `${comicBaseLabel}·自` : `自动·${comicBaseLabel}`)
+        : comicBaseLabel)
+    : (!paged ? '滚动' : colCount === 3 ? '三栏' : twoCols ? '双页' : '单页');
+  const layoutIcon = comic
+    ? (effectiveComicMode === 'spread'
+        ? <Columns2 size={16} />
+        : effectiveComicMode === 'panel'
+          ? <ScanEye size={16} />
+          : <BookOpen size={16} />)
+    : (colCount >= 2 ? <Columns2 size={16} /> : layoutLabel === '单页' ? <BookOpen size={16} /> : <ScrollText size={16} />);
+  const readerTheme = comic && effectiveTheme !== 'eink'
+    ? (prefs.comicBg === 'paper' ? 'paper' : prefs.comicBg === 'black' ? 'black' : 'night')
+    : effectiveTheme;
 
-  return <section className="rd-reader" data-theme={comic ? 'night' : effectiveTheme}
-    data-immersive={immersive || undefined} data-statusbar={(immersive && prefs.statusBar) || undefined}>
-    <header className="safe-top">
-      <Link aria-label="返回作品" to={'/reading/book/' + book.id + (cached ? '?offline=1' : '')} replace><ArrowLeft /></Link>
-      <div><b>{book.title}</b><span>{cached ? '离线 · ' : ''}{chapter.title}</span></div>
-      <button type="button" className="rd-mode-btn" title="点击切换 双页 / 单页 / 滚动 阅读模式"
-        aria-label={'阅读布局：' + layoutLabel + '，点击切换'} onClick={cycleLayout}>
-        {layoutIcon}<span>{layoutLabel}</span>
+  const isDarkTheme = (THEME_PALETTE[effectiveTheme] || THEME_PALETTE.night).dark;
+  const toggleDayNight = () => change({ theme: isDarkTheme ? 'paper' : 'night', followSystem: false });
+
+  const controls = <>
+    {!comic && (
+      <button type="button" aria-label="字体与排版设置" aria-expanded={settings} onClick={openTypography}>
+        <Type size={17} /><span>排版</span>
       </button>
-      {comic && !archive && step === 2 && (
-        <button type="button" className="rd-mode-btn rd-offset-btn" aria-pressed={spreadOffset === 1}
-          title="调整跨页配对（单页封面/错页对齐）"
-          onClick={() => {
-            const nextOffset: 0 | 1 = spreadOffset === 0 ? 1 : 0;
-            setSpreadOffset(nextOffset);
-            setPage(p => nextOffset === 1 ? (p === 0 ? 0 : p % 2 === 0 ? Math.max(1, p - 1) : p) : p - (p % 2));
-          }}>
-          <span>{spreadOffset === 1 ? '封面单页' : '双页对齐'}</span>
+    )}
+    {(!comic || (!panelMode && posture.canSpread)) && (
+      <button type="button"
+        title={comic && prefs.comicMode === 'auto'
+          ? `折叠自适应（当前生效：${comicBaseLabel}），点击切换双页/单页`
+          : '点击切换阅读版式'}
+        aria-label={'阅读布局：' + layoutLabel + '，点击切换'} onClick={cycleLayout}>
+        {layoutIcon}<span>{comic ? comicBaseLabel : layoutLabel}</span>
+      </button>
+    )}
+    {comic && !panelMode && (
+      <button type="button"
+        title={`当前滚动与翻页模式：${comicTurnMeta.label}，点击快速切换`}
+        aria-label={`滚动与翻页模式：${comicTurnMeta.label}，点击切换`}
+        onClick={() => change({ comicTurn: nextComicTurnMode(prefs.comicTurn) })}>
+        {comicTurnIcon}<span>{comicTurnMeta.shortLabel}</span>
+      </button>
+    )}
+    {comic && (
+      <button type="button" aria-pressed={panelMode}
+        title={panelMode ? '退出分镜导读' : '开启逐格分镜导读'}
+        aria-label={panelMode ? '退出分镜导读' : '开启逐格分镜导读'}
+        onClick={() => {
+          if (panelMode) {
+            change({ comicMode: prefs.comicMode === 'auto' ? 'page' : 'auto', outerAutoPanel: false });
+          } else {
+            change({ comicMode: 'panel' });
+          }
+        }}>
+        <ScanEye size={18} /><span>{panelMode ? '整页' : '分镜'}</span>
+      </button>
+    )}
+    {comic && step === 2 && (
+      <button type="button" aria-pressed={spreadOffset === 1}
+        title="调整跨页配对（单页封面/错页对齐）"
+        onClick={() => {
+          const nextOffset: 0 | 1 = spreadOffset === 0 ? 1 : 0;
+          setSpreadOffset(nextOffset);
+          const nextSpreads = buildComicSpreads(count, step, nextOffset, pageAspects, archive ? available : undefined);
+          const target = preservePageAcrossPosture(nextSpreads, activeComicPage);
+          if (archive && !ribbon) {
+            if (target !== current && available(target)) {
+              preserveUserPageNavRef.current = true;
+              go(target);
+            }
+          } else {
+            setPage(target);
+          }
+        }}>
+        <BookOpenCheck size={18} /><span>{spreadOffset === 1 ? '封面单页' : '双页对齐'}</span>
+      </button>
+    )}
+    {!comic && <button type="button" aria-label="书内搜索" onClick={openSearch}><Search size={18} />搜索</button>}
+    {!comic && !paged && <button type="button" aria-label={playing ? '暂停滚屏' : '自动滚屏'} onClick={() => setPlaying(!playing)}>
+      {playing ? <><Pause size={18} />暂停</> : <><Play size={18} />自动</>}</button>}
+    <button type="button" aria-label="沉浸阅读" onClick={() => { setSettings(false); updateToolbar('immerse'); }}><Maximize2 size={18} />沉浸</button>
+    <button type="button" onClick={() => {
+      setPlaying(false);
+      setSettings(false);
+      toc.current?.showModal();
+      toc.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'center' });
+    }}><List size={19} />目录</button>
+  </>;
+  const sourceSelector = online && <div className="rd-current">
+    <span>{online.switched ? '已自动换源' : '当前来源'}</span>
+    <select aria-label="切换来源" value={online.source} onChange={e => choose?.(e.target.value)}>
+      {book.sources?.map(s => <option value={s.id} key={s.id}>{s.name}</option>)}
+    </select>
+    {online.url && <a href={online.url} target="_blank" rel="noreferrer">原站 ↗</a>}
+  </div>;
+  const turnUnit = panelMode && zoom <= 100 ? '格' : (paged || ribbon) ? '页' : label;
+  const ribbonEndCard = (
+    <div className="rd-ribbon-end">
+      {archive ? (
+        <Link to="/reading">已读完，返回书库</Link>
+      ) : cached && !available(current + 1) ? (
+        <Link to={'/reading/book/' + book.id + '?offline=1'}>返回离线目录</Link>
+      ) : current + 1 >= chapters.length ? (
+        <Link to="/reading">已读完，返回书库</Link>
+      ) : (
+        <button type="button" onClick={() => go(current + 1)}>
+          <span>下一{label}</span>
+          <b>{chapters[current + 1].title}</b>
+          {rtl ? <ChevronLeft size={18} /> : <ChevronRight size={18} />}
         </button>
       )}
-      {!comic && <button type="button" aria-label="书内搜索" onClick={openSearch}><Search size={18} /></button>}
-      {!comic && !paged && <button type="button" aria-label={playing ? '暂停滚屏' : '自动滚屏'} onClick={() => setPlaying(!playing)}>
-        {playing ? <Pause size={18} /> : <Play size={18} />}</button>}
-      <button type="button" aria-label="沉浸阅读" onClick={() => { setSettings(false); setImmersive(true); }}><Maximize2 size={18} /></button>
-      <button type="button" onClick={() => {
-        setPlaying(false);
-        setSettings(false);
-        toc.current?.showModal();
-        toc.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'center' });
-      }}><List size={19} />目录</button>
-      <button type="button" aria-label="阅读设置" aria-expanded={settings} onClick={() => { setPlaying(false); setSettings(!settings); }}><Settings2 /></button>
+      {credits}
+    </div>
+  );
+
+  return <section className="rd-reader" data-theme={readerTheme}
+    data-comic-bg={comic ? prefs.comicBg : undefined}
+    onPointerDownCapture={dismissComicHint} onWheelCapture={dismissComicHint} onClickCapture={dismissComicHint}
+    data-settings={(comic && settings) || undefined}
+    data-posture={posture.kind}
+    data-immersive={immersive || undefined} data-statusbar={(immersive && prefs.statusBar) || undefined}>
+    {comic && <ComicFilterDefs />}
+    {!offline && !disconnected && (book.format === 'online' || episode) && (!comic || pageMediaRef.current.size > 0) &&
+      <ReaderPreload book={book} chapter={chapters[activeChapter + 1]} index={activeChapter + 1}
+        pages={comic ? urls.slice(pageEnd + 1, pageEnd + 3) : undefined} />}
+    <header inert={toolsHidden} className={comic ? 'rd-comic-head' : 'rd-novel-head'}>
+      <BookLink aria-label="返回作品" to={'/reading/book/' + book.id + (cached ? '?offline=1' : '')} replace><X size={21} /></BookLink>
+      <div><b>{book.title}</b><span>{cached ? '离线 · ' : ''}{chapter.title}</span></div>
+      {comic ? (
+        <button type="button" aria-label="阅读设置" aria-expanded={settings} onClick={() => { setPlaying(false); setSettings(!settings); }}><Settings2 /></button>
+      ) : (
+        <span className="rd-head-actions">
+          <button type="button" aria-label={isDarkTheme ? '切换日间纸张' : '切换夜间模式'}
+            title={isDarkTheme ? '切换日间纸张' : '切换夜间模式'} onClick={toggleDayNight}>
+            {isDarkTheme ? <Sun size={19} /> : <Moon size={19} />}
+          </button>
+          <button type="button" aria-label="阅读设置" aria-expanded={settings}
+            onClick={() => { setPlaying(false); setSettingsTab('layout'); setSettings(!settings); }}><Settings2 /></button>
+        </span>
+      )}
     </header>
-    {online && <div className="rd-current">
-      <span>{online.switched ? '已自动换源' : '当前来源'}</span>
-      <select aria-label="切换来源" value={online.source} onChange={e => choose?.(e.target.value)}>
-        {book.sources?.map(s => <option value={s.id} key={s.id}>{s.name}</option>)}
-      </select>
-      {online.url && <a href={online.url} target="_blank" rel="noreferrer">原站 ↗</a>}
-    </div>}
-    {settings && <ReaderSettings
-      prefs={prefs} change={change} comic={comic} isTxt={book.format === 'txt'}
+    <ReaderSettings open={settings}
+      prefs={prefs} change={change} comic={comic} effectiveTheme={effectiveTheme} fontFamily={fontFamily}
+      initialTab={settingsTab} canSpread={posture.canSpread} isTxt={book.format === 'txt'}
       zoom={zoom} magnify={magnify} close={() => setSettings(false)}
       customFonts={customFonts} fontError={fontError} onUploadFont={uploadFont} onDeleteFont={removeFont}
       onApplyTxtRule={onApplyTxtRule}
-    />}
+      sourceSelector={sourceSelector} credits={comic && <div className="rd-credit">{credits}</div>}
+    />
     <div className="rd-scroll" ref={scroll} tabIndex={0}
-      data-paged={paged || undefined} data-comic={comic || undefined} data-zoomed={zoom > 100 || undefined}
+      data-paged={paged || undefined} data-ribbon={ribbon || undefined}
+      data-comic={comic || undefined} data-zoomed={zoom > 100 || undefined}
       style={!comic && paged ? { paddingInline: `max(${metrics.padX}px, env(safe-area-inset-left), env(safe-area-inset-right))` } : undefined}
       onWheel={onWheel}
       onScroll={e => handleScroll(e.currentTarget)}>
-      {comic ? <div className={'rd-pages' + (paged ? ' rd-spread' : '')}
-          data-rtl={rtl || undefined} style={{ width: zoom + '%', maxWidth: paged ? undefined : 9 * zoom,
-            height: paged ? zoom + '%' : undefined }}>
-          {paged ? <>{draw(start)}{pageEnd > start && draw(pageEnd)}</>
-            : archive ? draw(current) : Array.from({ length: count }, (_, i) => draw(i))}
-          {!paged && credits}
-        </div> : paged ? (
+      {comic ? (
+        panelMode ? (
+          <div
+            className="rd-pages rd-panel-mode"
+            data-rtl={rtl || undefined}
+            style={zoom > 100 ? { width: zoom + '%', height: zoom + '%' } : undefined}
+          >
+            <div className="rd-panel-stage" ref={panelStageRef}>
+              <div
+                className="rd-panel-canvas"
+                style={{ transform: `translate3d(${panelTf.tx}px, ${panelTf.ty}px, 0) scale(${panelTf.scale})` }}
+              >
+                {draw(start)}
+              </div>
+            </div>
+          </div>
+        ) : ribbon ? (
+          <div
+            className="rd-pages rd-ribbon"
+            data-rtl={rtl || undefined}
+            data-step={step}
+            style={{ ['--ribbon-zoom' as string]: zoom / 100 }}
+          >
+            {rtl && ribbonEndCard}
+            {ribbonSpreads.map(sp => {
+              const paired = sp.pages.length === 2;
+              return (
+                <div
+                  key={sp.index}
+                  className="rd-ribbon-unit"
+                  data-spread-index={sp.index}
+                  data-start-page={sp.start}
+                  data-wide={sp.isWide ? 'true' : undefined}
+                  data-paired={paired ? 'true' : undefined}
+                  data-rtl={rtl || undefined}
+                >
+                  {draw(sp.pages[0], true)}
+                  {sp.pages.length === 2 && draw(sp.pages[1], true)}
+                  <BookSpineOverlay
+                    spine={prefs.comicSpine}
+                    creaseWidth={posture.creaseWidth}
+                    visible={step === 2 && paired && !sp.isWide}
+                  />
+                </div>
+              );
+            })}
+            {!rtl && ribbonEndCard}
+          </div>
+        ) : (
+          <div
+            className="rd-pages rd-spread"
+            data-rtl={rtl || undefined}
+            data-wide={isWideSpread ? 'true' : undefined}
+            style={{ width: zoom + '%', height: zoom + '%' }}
+          >
+            {draw(start)}
+            {pageEnd > start && draw(pageEnd)}
+            <BookSpineOverlay
+              spine={prefs.comicSpine}
+              creaseWidth={posture.creaseWidth}
+              visible={step === 2 && pageEnd > start && !isWideSpread}
+            />
+          </div>
+        )
+      ) : paged ? (
           <div className="rd-paper" data-mode={prefs.novelMode} data-spread={twoCols || undefined}
-            style={{ maxWidth: twoCols ? `min(${metrics.spreadMaxPx}px, 94vw)` : metrics.paperMaxPx + 'px' }} ref={paper}>
+            style={{ maxWidth: widthLayout.cssMaxWidth }} ref={paper}>
             {article}
             {twoCols && <div className="rd-spine-shadow" aria-hidden />}
           </div>
@@ -902,12 +1877,36 @@ function ChapterView({
           </button>
         </>
       )}
-      {!paged && <div className="rd-end">{cached && !available(lastMountedIndex + 1) ?
+      {!paged && !comic && <div className="rd-end">{cached && !available(lastMountedIndex + 1) ?
         <Link to={'/reading/book/' + book.id + '?offline=1'}>返回离线目录</Link> : lastMountedIndex + 1 >= chapters.length ?
         <Link to="/reading">已读完，返回书库</Link> :
         <button type="button" onClick={() => go(lastMountedIndex + 1)}>下一{label}　{chapters[lastMountedIndex + 1].title}<ChevronRight size={17} /></button>}</div>}
     </div>
+    {ribbon && zoom <= 100 && (
+      <>
+        <button
+          type="button"
+          className="rd-side-turn rd-side-left rd-side-ribbon"
+          disabled={rtl ? !canNext : !canPrevious}
+          aria-label={rtl ? '下一页' : '上一页'}
+          onClick={e => { e.stopPropagation(); turn(rtl ? 1 : -1); }}
+        >
+          <ChevronLeft size={24} />
+        </button>
+        <button
+          type="button"
+          className="rd-side-turn rd-side-right rd-side-ribbon"
+          disabled={rtl ? !canPrevious : !canNext}
+          aria-label={rtl ? '上一页' : '下一页'}
+          onClick={e => { e.stopPropagation(); turn(rtl ? -1 : 1); }}
+        >
+          <ChevronRight size={24} />
+        </button>
+      </>
+    )}
 
+    {comic && !archive && count > 0 && pageMediaRef.current.size === 0 &&
+      <BookOpening book={book} chapter={chapter.title} offline={offline} status="正在载入画页" />}
     {immersive && prefs.statusBar && (
       <ImmersiveStatusBar title={chapter.title} leftText={microLeft} rightText={microRight} clock={clock} />
     )}
@@ -920,33 +1919,67 @@ function ChapterView({
       />
     )}
 
-    {comic && paged && <div className="rd-credit">{credits}</div>}
-    <footer dir={rtl ? 'rtl' : 'ltr'}>
-      <button type="button" disabled={!canPrevious} onClick={() => turn(-1)}>
-        {rtl ? <ChevronRight size={17} /> : <ChevronLeft size={17} />}上{paged ? '一页' : '一' + label}</button>
-      <div className="rd-scrubber" dir="ltr">
-        {paged && !archive && count > 1 ? (
-          <input type="range" aria-label="章内页码" min={0} max={count - 1} step={1} value={page}
+    {hintReady && <div className="rd-comic-hint">
+      {comic ? '轻点中央显示或隐藏工具栏' : '轻点中央唤出菜单与排版设置'}
+    </div>}
+    <footer inert={toolsHidden} dir={rtl ? 'rtl' : 'ltr'}>
+      {comic && prefs.showFilmstrip && !immersive && count > 1 && (
+        <ComicFilmstrip items={filmstripItems} startPage={start} endPage={pageEnd} rtl={rtl}
+          loadVisible={!!activeMedia && !toolsHidden && !settings} onSelect={handleFilmstripSelect} />
+      )}
+      <button type="button" aria-label={'上一' + turnUnit} disabled={!canPrevious} onClick={() => turn(-1)}>
+        {rtl ? <ChevronRight size={17} /> : <ChevronLeft size={17} />}</button>
+      <div className="rd-scrubber" dir={comic && rtl ? 'rtl' : 'ltr'}>
+        {(paged || ribbon) && (!archive || ribbon) && count > 1 ? (
+          <input type="range" aria-label="章内页码" min={0} max={count - 1} step={1} value={comic ? activeComicPage : page}
             onChange={e => {
               const target = Number(e.target.value);
-              setPage(target);
-              record(pageOffset(target, count));
+              if (comic) {
+                setUserPage(target);
+                startAtLastPanelRef.current = false;
+                setPanelIndex(0);
+                const aligned = preservePageAcrossPosture(spreads, target);
+                setPage(aligned);
+                if (ribbon) {
+                  scrollRibbonToPage(aligned, 'instant');
+                  if (archive) {
+                    replaceChapterUrl?.(aligned);
+                    record(0, { chapter: aligned, key: chapters[aligned]?.key });
+                  } else {
+                    record(pageOffset(aligned, count));
+                  }
+                } else {
+                  record(pageOffset(aligned, count));
+                }
+              } else {
+                setPage(target);
+                record(pageOffset(target, count));
+              }
             }} />
         ) : chapters.length > 1 ? (
           <input type="range" aria-label="章节进度" min={0} max={chapters.length - 1} step={1} value={activeChapter}
             onChange={e => {
               const target = Number(e.target.value);
-              if (available(target) && target !== activeChapter) jumpTo(target);
+              if (comic && archive && paged) {
+                setUserPage(target);
+                startAtLastPanelRef.current = false;
+                setPanelIndex(0);
+                const aligned = preservePageAcrossPosture(spreads, target);
+                if (available(aligned) && aligned !== activeChapter) jumpTo(aligned);
+              } else if (available(target) && target !== activeChapter) {
+                jumpTo(target);
+              }
             }} />
         ) : null}
-        <span>
-          {failed ? '进度未同步' : paged
+        <span dir="ltr">
+          {failed ? '进度未同步' : panelMode ? microLeft : (paged || ribbon)
             ? `${pageText} 页${stats ? ` · 全书 ${stats.bookPercent.toFixed(1)}%` : ''}`
             : `${activeChapter + 1} / ${chapters.length} · ${percent}%${stats ? ` · 全书 ${stats.bookPercent.toFixed(1)}%` : ''}`}
         </span>
       </div>
-      <button type="button" disabled={!canNext} onClick={() => turn(1)}>下{paged ? '一页' : '一' + label}
+      <button type="button" aria-label={'下一' + turnUnit} disabled={!canNext} onClick={() => turn(1)}>
         {rtl ? <ChevronLeft size={17} /> : <ChevronRight size={17} />}</button>
+      <nav className={comic ? 'rd-comic-actions' : 'rd-novel-actions'} dir="ltr" aria-label={comic ? '漫画工具' : '阅读工具'}>{controls}</nav>
     </footer>
 
     <EyeCareOverlay brightness={prefs.brightness} warmth={prefs.warmth} />

@@ -307,6 +307,17 @@ export const PLATFORM_META: Record<
   direct: { name: '直播直链', short: '直链', dotColor: '#9ca3b4' },
 };
 
+// 斗鱼每次只返回当前 CDN 的流，换线需要用下一条线路的 ID 重新解析房间。
+export function getNextDouyuLine(
+  room: Pick<LiveResolvedRoom, 'platform' | 'lines' | 'line'> | null | undefined,
+  selectedLine: string,
+) {
+  if (room?.platform !== 'douyu') return undefined;
+  const current = selectedLine || room.line || room.lines[0]?.value;
+  const index = room.lines.findIndex(line => line.value === current);
+  return index >= 0 ? room.lines[index + 1]?.value : undefined;
+}
+
 export function formatOnlineCount(n?: number): string {
   if (!n || !Number.isFinite(n) || n <= 0) return '—';
   if (n >= 10000) {

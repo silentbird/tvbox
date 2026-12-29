@@ -5,6 +5,7 @@ import { ArrowRight, Loader2 } from 'lucide-react';
 import { readingGenres, type ReadingChart as Chart, type ReadingBook } from '../../../server/shared/reading';
 import { readingRequest } from '../../lib/readingApi';
 import { useOpenReadingBook } from './ReadingSources';
+import { BookCover } from './BookCover';
 
 function ChartCover({ src, name }: { src: string; name: string }) {
   const [failed, setFailed] = useState(false);
@@ -12,7 +13,7 @@ function ChartCover({ src, name }: { src: string; name: string }) {
     : <img className="rd-cover" src={src} loading="lazy" alt="" onError={() => setFailed(true)} />;
 }
 
-export function ReadingChart({ kind, preview = false }: { kind: ReadingBook['kind']; preview?: boolean }) {
+export function ReadingChart({ kind, preview = false, summary = false }: { kind: ReadingBook['kind']; preview?: boolean; summary?: boolean }) {
   const [params] = useSearchParams();
   const [chosen, setChosen] = useState('hot');
   const open = useOpenReadingBook();
@@ -53,13 +54,13 @@ export function ReadingChart({ kind, preview = false }: { kind: ReadingBook['kin
   });
   const chart = query.data;
   return <section className={'rd-chart' + (preview ? ' rd-mini-chart' : '')}>
-    <h2>{label}榜{preview && <Link to={target(filter)}>全部 <ArrowRight size={15} /></Link>}</h2>
-    <div className="rd-chart-switch" aria-label={label + '排行榜'}>
+    <h2>{summary ? '人气' + label : label + '榜'}{(preview || summary) && <Link to={target(filter)}>全部 <ArrowRight size={15} /></Link>}</h2>
+    {!summary && <div className="rd-chart-switch" aria-label={label + '排行榜'}>
       {ranks.map(([id, title]) => preview
         ? <button key={id} aria-pressed={id === filter} onClick={() => setChosen(id)}>{title}</button>
         : <Link key={id} aria-current={id === filter ? 'page' : undefined} to={target(id)}>{title}</Link>)}
-    </div>
-    {!preview && <nav className="rd-genres" aria-label={label + '题材'}>
+    </div>}
+    {!preview && !summary && <nav className="rd-genres" aria-label={label + '题材'}>
       {genres.map(genre => <Link key={genre} to={target(genre)} aria-current={genre === filter ? 'page' : undefined}>{genre}</Link>)}
     </nav>}
     {query.isLoading && <div className="rd-wait" role="status"><Loader2 size={18} className="animate-spin" />读取{label}榜…</div>}
@@ -70,15 +71,22 @@ export function ReadingChart({ kind, preview = false }: { kind: ReadingBook['kin
         <a href={chart.url} rel="noreferrer" target="_blank">{chart.label} ↗</a>
         <span>{chart.stale ? '上次成功获取 ' : '获取于 '}{new Date(chart.updated).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
       </div>
-      <div className={preview ? 'rd-top-books' : 'rd-grid'}>
-        {chart.items.slice(0, preview ? 6 : undefined).map((item, i) =>
+      {!preview ? <div className="cm-rack"><div className="cm-shelves">
+        {chart.items.slice(0, summary ? 6 : undefined).map((item, i) =>
+          <button key={item.key} disabled={open.isPending} className="cm-slot" onClick={() => open.mutate(item.key)}>
+            <BookCover kind={kind} src={item.cover} title={item.title} author={item.author} />
+            <em>{open.isPending && open.variables === item.key ? <Loader2 size={14} className="animate-spin" /> : i + 1}</em>
+            <b>{item.title}</b><small>{item.author || item.genre}</small>
+          </button>)}
+      </div></div> : <div className="rd-top-books">
+        {chart.items.slice(0, 6).map((item, i) =>
           <button key={item.key} disabled={open.isPending} className="rd-ranked" onClick={() => open.mutate(item.key)}>
             <ChartCover src={item.cover} name={item.title} />
             <em>{open.isPending && open.variables === item.key ? <Loader2 size={16} className="animate-spin" /> : i + 1}</em>
             <div><b>{item.title}</b><span>{item.author || label}</span>
-            {preview && item.genre && <span>{item.genre}</span>}</div>
+            {item.genre && <span>{item.genre}</span>}</div>
           </button>)}
-      </div>
+      </div>}
     </>}
     {preview && <nav className="rd-genres" aria-label={label + '分类推荐'}>
       {genres.slice(0, 5).map(genre => <Link key={genre} to={target(genre)}>{genre}</Link>)}

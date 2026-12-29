@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   Calendar,
@@ -559,6 +560,8 @@ export function PlayPage() {
     null,
   );
   const [selectedParseName, setSelectedParseName] = useState<string>('');
+  const [mobileSheet, setMobileSheet] = useState<null | 'source' | 'tools'>(null);
+  const [mobileScheduleExpanded, setMobileScheduleExpanded] = useState(false);
   const autoDanmakuRef = useRef<AbortController | null>(null);
   const danmakuReqSeqRef = useRef(0);
 
@@ -2538,8 +2541,11 @@ export function PlayPage() {
   const isPortraitTheater =
     portraitOverride === 'portrait' || (portraitOverride === 'auto' && isPortraitShow);
 
-  useBodyScrollLock(showSiteSwitcher || isPortraitTheater);
-  useEscapeKey(showSiteSwitcher, () => setShowSiteSwitcher(false));
+  useBodyScrollLock(showSiteSwitcher || isPortraitTheater || mobileSheet !== null);
+  useEscapeKey(showSiteSwitcher || mobileSheet !== null, () => {
+    setShowSiteSwitcher(false);
+    setMobileSheet(null);
+  });
 
   const handleBack = () => {
     const historyIdx =
@@ -2891,8 +2897,21 @@ export function PlayPage() {
               )}
             </h1>
             <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400 tabular-nums">
-              <span className="truncate">
-                {siteName} · {activeRouteItem?.flag || currentSource?.flag}
+              <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                {activeUrl && !fatalError && !tvNative && (
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full sm:hidden ${
+                      telemetry?.tone === 'bad'
+                        ? 'animate-pulse bg-rose-400'
+                        : telemetry?.tone === 'warn' || activeEngine === 'wasm'
+                          ? 'animate-pulse bg-amber-400'
+                          : 'bg-emerald-400'
+                    }`}
+                  />
+                )}
+                <span className="truncate">
+                  {siteName} · {activeRouteItem?.flag || currentSource?.flag}
+                </span>
               </span>
               {usingCachedDetail && (
                 <button
@@ -2971,37 +2990,14 @@ export function PlayPage() {
               )}
             </p>
           </div>
-          {activeUrl && !fatalError && !tvNative && (
-            <button
-              type="button"
-              onClick={() => setStatsPanelOpen(v => !v)}
-              aria-label="查看实时播放状态"
-              className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 font-mono text-[11px] sm:hidden ${
-                telemetry?.tone === 'bad'
-                  ? 'border-rose-400/35 bg-rose-400/12 text-rose-200'
-                  : telemetry?.tone === 'warn' || activeEngine === 'wasm'
-                    ? 'border-amber-400/35 bg-amber-400/12 text-amber-200'
-                    : 'border-emerald-400/28 bg-emerald-400/10 text-emerald-200'
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  telemetry?.tone === 'bad'
-                    ? 'animate-pulse bg-rose-400'
-                    : telemetry?.tone === 'warn' || activeEngine === 'wasm'
-                      ? 'animate-pulse bg-amber-400'
-                      : 'bg-emerald-400'
-                }`}
-              />
-              <span>
-                {telemetry?.bufferIdleFull
-                  ? '满缓'
-                  : telemetry?.speedBps != null
-                    ? formatSpeedBps(telemetry.speedBps)
-                    : '状态'}
-              </span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setMobileSheet('tools')}
+            aria-label="更多播放工具与诊断"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-[#12141a] text-zinc-300 transition-colors hover:bg-white/10 hover:text-white sm:hidden"
+          >
+            <Ellipsis className="h-4 w-4" strokeWidth={1.75} />
+          </button>
         </div>
 
         <div className="pv-player-nav hidden flex-wrap items-center gap-2 sm:flex">
@@ -3101,7 +3097,7 @@ export function PlayPage() {
               ? `relative flex h-full min-w-0 flex-1 flex-col ${
                   isEmbeddedNative ? 'bg-transparent' : 'bg-black'
                 }`
-              : 'pv-player-left space-y-3 sm:space-y-4'
+              : 'pv-player-left space-y-2.5 sm:space-y-4'
           }
         >
           {/* 手机端满宽贴边 + 吸顶播放器；竖屏剧场下直接吃满 100% 高度（保留 cinebox-player-sticky-wrap 以兼容内嵌壳透明规则） */}
@@ -3734,54 +3730,63 @@ export function PlayPage() {
           {/* 标准模式底部快捷栏/工具栏/快捷键提示（竖屏剧场时收纳至右侧工具 Tab，释放整屏高度） */}
           {!isPortraitTheater && (
           <>
-          {/* 手机端视频下方快捷操作条（换站/换线/上下集 + 格式信息） */}
-          <div className="pv-player-quick space-y-2 sm:hidden">
-            {toolsOpen && detailedFormatText && (
-              <p className="truncate text-[11px] text-zinc-500 tabular-nums">{detailedFormatText}</p>
+          {/* 手机端方案 A：精简 1 行片源聚合条 + 快捷换线 + 下一集 */}
+          <div className="pv-mobile-quick flex items-center gap-1.5 sm:hidden">
+            <button
+              type="button"
+              onClick={() => setMobileSheet('source')}
+              className="flex h-9 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-full border border-white/12 bg-[#161820] px-3 text-left text-xs font-medium text-zinc-100 transition-colors active:bg-white/10"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    activeRouteItem?.isDead
+                      ? 'bg-rose-400'
+                      : activeRouteItem?.hasCurrentEpisode !== false
+                        ? 'bg-emerald-400'
+                        : 'bg-zinc-500'
+                  }`}
+                />
+                <span className="truncate">
+                  {siteName}
+                  {routeItems.length > 1 ? ` · ${routeItems.length}线` : ''}
+                </span>
+              </span>
+              <span className="flex shrink-0 items-center gap-0.5 text-[11px] text-zinc-400 tabular-nums">
+                <span>{crossSiteCount > 1 ? `${crossSiteCount}站` : '线路'}</span>
+                <ChevronDown className="h-3.5 w-3.5 text-zinc-400" strokeWidth={1.75} />
+              </span>
+            </button>
+            {routeItems.length > 1 && (
+              <button
+                type="button"
+                onClick={switchToNextSource}
+                className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full border border-white/12 bg-[#161820] px-3 text-xs font-medium text-zinc-200 transition-colors active:bg-white/10"
+              >
+                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>换线</span>
+              </button>
             )}
-            <div className="scroll-fade-r no-scrollbar flex flex-nowrap items-center gap-2 overflow-x-auto pr-4">
-              {crossSiteCount > 1 && (
-                <button
-                  type="button"
-                  onClick={() => setShowSiteSwitcher(true)}
-                  className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/12 px-3 text-xs font-medium text-amber-200"
-                >
-                  <Layers className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
-                  <span className="tabular-nums">换站 ({crossSiteCount})</span>
-                </button>
-              )}
-              {routeItems.length > 1 && (
-                <button
-                  type="button"
-                  onClick={switchToNextSource}
-                  className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-200"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  换线路
-                </button>
-              )}
-              {prevTargetIdx !== null && (
-                <button
-                  type="button"
-                  onClick={() => goToEpisode(sourceIdx, prevTargetIdx)}
-                  className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-200"
-                >
-                  <SkipBack className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  上一集
-                </button>
-              )}
-              {nextTargetIdx !== null && (
-                <button
-                  type="button"
-                  onClick={() => goToEpisode(sourceIdx, nextTargetIdx)}
-                  data-next-episode=""
-                  className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#12141a] px-3 text-xs font-medium text-zinc-100"
-                >
-                  <SkipForward className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  下一集
-                </button>
-              )}
-            </div>
+            {nextTargetIdx !== null ? (
+              <button
+                type="button"
+                onClick={() => goToEpisode(sourceIdx, nextTargetIdx)}
+                data-next-episode=""
+                className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full px-3.5 text-xs font-semibold transition-colors active:opacity-90"
+              >
+                <span>下一集</span>
+                <SkipForward className="h-3.5 w-3.5" strokeWidth={1.8} />
+              </button>
+            ) : prevTargetIdx !== null ? (
+              <button
+                type="button"
+                onClick={() => goToEpisode(sourceIdx, prevTargetIdx)}
+                className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full border border-white/12 bg-[#161820] px-3 text-xs font-medium text-zinc-200 transition-colors active:bg-white/10"
+              >
+                <SkipBack className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>上一集</span>
+              </button>
+            ) : null}
           </div>
 
           {qualityControl}
@@ -3825,9 +3830,99 @@ export function PlayPage() {
             />
           )}
 
-          {/* 精简单行控制条（Unslop：移除所有服务端代理/转码/引擎切换按钮，仅在未安装或需更新时展示插件按钮） */}
+          {/* 手机端方案 A：4 等分轻工具条（高/低频分层，低频项收入「更多」底部抽屉） */}
           {resolved && (
-            <div className="pv-player-tools flex flex-col gap-3 rounded-xl border border-white/8 bg-[#14161b] px-3 py-2.5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="space-y-2 sm:hidden">
+              {separateMobileNative && (
+                <button
+                  type="button"
+                  onClick={launchMobileNative}
+                  className="flex h-9 w-full items-center justify-center gap-1.5 rounded-full bg-amber-400 px-3 text-xs font-semibold text-zinc-950 transition-colors active:bg-amber-300"
+                >
+                  <Tv className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>调用原生播放器硬解播放</span>
+                </button>
+              )}
+              <div className="grid grid-cols-4 gap-1 border-t border-white/[0.07] pt-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowDanmakuModal(true)}
+                  className={`flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-medium transition-colors active:bg-white/[0.06] ${
+                    danmakuItems.length > 0 && danmakuSettings.enabled
+                      ? 'text-amber-200'
+                      : 'text-zinc-300'
+                  }`}
+                >
+                  {danmakuLoading ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-amber-400" strokeWidth={1.6} />
+                  ) : (
+                    <MessageSquareText className="h-4 w-4" strokeWidth={1.6} />
+                  )}
+                  <span className="truncate tabular-nums">
+                    弹幕
+                    {danmakuLoading
+                      ? '…'
+                      : danmakuItems.length >= 10000
+                        ? ` ${(danmakuItems.length / 10000).toFixed(1).replace(/\.0$/, '')}w`
+                        : danmakuItems.length > 0
+                          ? ` ${danmakuItems.length}`
+                          : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSubtitleModal(true)}
+                  className={`flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-medium transition-colors active:bg-white/[0.06] ${
+                    selectedSubTrackId >= 0 || mountedSubs.length > 0
+                      ? 'text-amber-200'
+                      : 'text-zinc-300'
+                  }`}
+                >
+                  <Subtitles className="h-4 w-4" strokeWidth={1.6} />
+                  <span className="truncate tabular-nums">
+                    字幕{playerSubTracks.length > 0 ? ` ${playerSubTracks.length}` : ''}
+                  </span>
+                </button>
+                {canShowDlnaCast ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowDlnaModal(true)}
+                    className={`flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-medium transition-colors active:bg-white/[0.06] ${
+                      activeCastDevice ? 'text-amber-200' : 'text-zinc-300'
+                    }`}
+                  >
+                    <Cast className="h-4 w-4" strokeWidth={1.6} />
+                    <span className="truncate">{activeCastDevice ? '投屏中' : '投屏'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setShowSkipModal(true)}
+                    className={`flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-medium transition-colors active:bg-white/[0.06] ${
+                      skipConfig.introSec > 0 || skipConfig.outroSec > 0
+                        ? 'text-amber-200'
+                        : 'text-zinc-300'
+                    }`}
+                  >
+                    <FastForward className="h-4 w-4" strokeWidth={1.6} />
+                    <span className="truncate">片头尾</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setMobileSheet('tools')}
+                  className="flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-medium text-zinc-300 transition-colors active:bg-white/[0.06]"
+                >
+                  <SlidersHorizontal className="h-4 w-4" strokeWidth={1.6} />
+                  <span className="truncate">更多</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 桌面端精简单行控制条（手机端由上方方案 A 轻工具条与抽屉接管） */}
+          {resolved && (
+            <div className="pv-player-tools hidden flex-col gap-3 rounded-xl border border-white/8 bg-[#14161b] px-3 py-2.5 sm:flex lg:flex-row lg:items-center lg:justify-between">
               <div className="scroll-fade-r no-scrollbar flex flex-nowrap items-center gap-2 overflow-x-auto pr-4 sm:flex-wrap sm:pr-0">
                 {canShowDlnaCast && (
                   <button
@@ -4412,20 +4507,46 @@ export function PlayPage() {
           ) : (
           <>
           <div className="pv-queue-title mb-2.5 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-medium text-white">选集与线路</h2>
+            <div className="flex min-w-0 items-center gap-2">
+              <h2 className="shrink-0 text-sm font-medium text-white">
+                <span className="sm:hidden">选集</span>
+                <span className="hidden sm:inline">选集与线路</span>
+              </h2>
+              <span className="truncate text-xs text-zinc-500 tabular-nums sm:hidden">
+                {tmdbGrouping.isTmdbCanonical
+                  ? `${tmdbGrouping.playableItems.length}/${Math.max(tmdbGrouping.playableItems.length, tmdbGrouping.items.length - unairedCount)}集`
+                  : `共${currentSource?.episodes.length ?? 0}集`}
+              </span>
               {currentSiteRank && (
-                <RouteProbeButton siteKey={decodedSiteKey} rank={currentSiteRank} onMeasured={refreshProbes} />
+                <span className="hidden sm:inline-flex">
+                  <RouteProbeButton siteKey={decodedSiteKey} rank={currentSiteRank} onMeasured={refreshProbes} />
+                </span>
               )}
             </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-zinc-500 tabular-nums">
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+              <span className="hidden text-xs text-zinc-500 tabular-nums sm:inline">
                 {tmdbGrouping.isTmdbCanonical
                   ? unairedCount > 0
                     ? `可播 ${tmdbGrouping.playableItems.length}/${Math.max(tmdbGrouping.playableItems.length, tmdbGrouping.items.length - unairedCount)} 集 · ${unairedCount}集待播`
                     : `可播 ${tmdbGrouping.playableItems.length}/${tmdbGrouping.items.length} 集`
                   : `共 ${currentSource?.episodes.length ?? 0} 集`}
               </span>
+              {tmdbGrouping.isTmdbCanonical && tvSchedule?.nextEpisode && (
+                <button
+                  type="button"
+                  aria-expanded={mobileScheduleExpanded}
+                  onClick={() => setMobileScheduleExpanded(v => !v)}
+                  className={`rounded-full border px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors sm:hidden ${
+                    tvSchedule.nextEpisode.isToday && !tvSchedule.nextEpisode.isNextSeasonPremiere
+                      ? 'border-amber-400/40 bg-amber-400/15 text-amber-200'
+                      : 'border-sky-400/30 bg-sky-400/12 text-sky-200'
+                  }`}
+                >
+                  {tvSchedule.nextEpisode.isToday && !tvSchedule.nextEpisode.isNextSeasonPremiere
+                    ? '今日更新'
+                    : tvSchedule.nextEpisode.countdownShort}
+                </button>
+              )}
               {tmdbGrouping.isTmdbCanonical &&
                 tmdbGrouping.playableItems.length > 0 &&
                 tmdbGrouping.playableItems.length < tmdbGrouping.items.length && (
@@ -4445,9 +4566,9 @@ export function PlayPage() {
             </div>
           </div>
 
-          {/* A1：全宽单行线路下拉选择器 + 快捷换线（零横向滚动） */}
+          {/* A1：全宽单行线路下拉选择器 + 快捷换线（桌面端保留；手机端已归口至视频下方片源条与抽屉） */}
           {routeItems.length > 0 && activeRouteItem && (
-            <div ref={routeDropdownRef} className="relative mb-3 shrink-0">
+            <div ref={routeDropdownRef} className="relative mb-3 hidden shrink-0 sm:block">
               <div className="flex items-stretch gap-1.5">
                 {routeItems.length > 1 ? (
                   <button
@@ -4636,7 +4757,9 @@ export function PlayPage() {
 
           {tmdbGrouping.isTmdbCanonical && tvSchedule?.nextEpisode && (
             <div
-              className={`mb-2.5 flex shrink-0 items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+              className={`mb-2.5 shrink-0 items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                mobileScheduleExpanded ? 'flex' : 'hidden sm:flex'
+              } ${
                 tvSchedule.nextEpisode.isToday && !tvSchedule.nextEpisode.isNextSeasonPremiere
                   ? 'border-amber-400/35 bg-gradient-to-r from-amber-400/[0.13] to-white/[0.02] text-amber-100'
                   : 'border-sky-400/25 bg-gradient-to-r from-sky-400/[0.10] to-white/[0.02] text-zinc-200'
@@ -5037,6 +5160,368 @@ export function PlayPage() {
           )}
         </aside>
       </div>
+
+      {/* 手机端方案 A 底部抽屉：片源与线路 / 更多工具 */}
+      {!isPortraitTheater && (
+        <SwipeableSheet
+          open={mobileSheet !== null}
+          onClose={() => setMobileSheet(null)}
+          ariaLabel={mobileSheet === 'source' ? '片源与线路' : '更多播放工具'}
+          maxWidthClass="max-w-lg"
+        >
+          <div className="flex shrink-0 items-center justify-between border-b border-white/8 px-4 py-3">
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-white">
+                {mobileSheet === 'source' ? '片源与线路' : '更多工具'}
+              </h3>
+              {mobileSheet === 'tools' && detailedFormatText && (
+                <p className="mt-0.5 truncate text-[11px] text-zinc-400 tabular-nums">
+                  {detailedFormatText}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileSheet(null)}
+              aria-label="关闭抽屉"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {mobileSheet === 'source' ? (
+            <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+              {/* 当前站源与换站/本机测速 */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-[11px] text-zinc-400">当前站点</div>
+                  <div className="truncate text-xs font-semibold text-white">{siteName}</div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {currentSiteRank && (
+                    <RouteProbeButton siteKey={decodedSiteKey} rank={currentSiteRank} onMeasured={refreshProbes} />
+                  )}
+                  {crossSiteCount > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileSheet(null);
+                        setShowSiteSwitcher(true);
+                      }}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-400/15 px-2.5 text-xs font-medium text-amber-200 active:bg-amber-400/25"
+                    >
+                      <Layers className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span className="tabular-nums">换站 ({crossSiteCount})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* 当前站线路列表 */}
+              {routeItems.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between px-0.5 text-[11px] text-zinc-400">
+                    <span>播放线路（{routeItems.length} 条）</span>
+                    {routeItems.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileSheet(null);
+                          switchToNextSource();
+                        }}
+                        className="inline-flex items-center gap-1 text-amber-300"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>快速切下一条</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    {routeItems.map(route => (
+                      <button
+                        key={`ms_${route.sourceIdx}_${route.flag}`}
+                        type="button"
+                        {...prepareOnIntent(route.sourceIdx, route.targetEpIdx)}
+                        onClick={() => {
+                          setMobileSheet(null);
+                          goToEpisode(route.sourceIdx, route.targetEpIdx);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left text-xs transition-colors ${
+                          route.isActive
+                            ? 'border-amber-400/40 bg-amber-400/15 text-amber-100'
+                            : route.hasCurrentEpisode
+                              ? 'border-white/8 bg-white/[0.03] text-zinc-200 active:bg-white/10'
+                              : 'border-white/6 bg-white/[0.02] text-zinc-500 active:bg-white/[0.06]'
+                        }`}
+                      >
+                        <span className="flex min-w-0 flex-1 items-center gap-2">
+                          <span
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              route.isDead
+                                ? 'bg-rose-400'
+                                : route.hasCurrentEpisode
+                                  ? 'bg-emerald-400'
+                                  : 'bg-zinc-600'
+                            }`}
+                          />
+                          <span className={`truncate font-medium ${route.isDead ? 'text-rose-300/75 line-through' : ''}`}>
+                            {route.flag}
+                            {route.isActive && pairedUrl && resolved?.rawUrl === pairedUrl ? ' · 同源直连' : ''}
+                          </span>
+                          {route.isDead ? (
+                            <span className="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
+                              失效
+                            </span>
+                          ) : route.rankedFlag?.quality.label ? (
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                                route.rankedFlag.quality.source === 'probe'
+                                  ? 'bg-emerald-500/18 text-emerald-200'
+                                  : route.rankedFlag.quality.source === 'size'
+                                    ? 'bg-sky-500/18 text-sky-200'
+                                    : 'bg-white/[0.08] text-zinc-300'
+                              }`}
+                            >
+                              {route.rankedFlag.quality.source === 'probe'
+                                ? `实测${route.rankedFlag.quality.label}`
+                                : route.rankedFlag.quality.source === 'size'
+                                  ? `推算${route.rankedFlag.quality.label}`
+                                  : route.rankedFlag.quality.label}
+                            </span>
+                          ) : null}
+                          {!route.isDead && route.rankedFlag?.probeMs != null && (
+                            <span className="shrink-0 text-[10px] text-zinc-400 tabular-nums">
+                              {route.rankedFlag.probeMs}ms
+                            </span>
+                          )}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5 text-[11px] tabular-nums">
+                          <span className="text-zinc-400">{route.playableCount}集</span>
+                          {route.isActive && <Check className="h-3.5 w-3.5 text-amber-400" />}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* JSON 解析接口 */}
+              {(resolved?.availableParses?.length ?? 0) > 0 && (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.03] px-3 py-2.5">
+                  <span className="text-xs text-zinc-300">解析接口</span>
+                  <select
+                    value={selectedParseName}
+                    onChange={e => setSelectedParseName(e.target.value)}
+                    className="max-w-[60%] rounded-lg border border-white/10 bg-[#181a22] px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none"
+                  >
+                    <option value="" className="bg-zinc-900">
+                      {resolved?.usedParseName ? `自动 (${resolved.usedParseName})` : '自动解析'}
+                    </option>
+                    {resolved!.availableParses!.map(pName => (
+                      <option key={pName} value={pName} className="bg-zinc-900">
+                        {pName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex-1 space-y-2 overflow-y-auto px-4 py-3 pb-[calc(1rem+env(safe-area-inset-bottom))] text-xs">
+              {prevTargetIdx !== null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileSheet(null);
+                    goToEpisode(sourceIdx, prevTargetIdx);
+                  }}
+                  className="flex w-full items-center justify-between rounded-xl border border-white/8 bg-white/[0.03] px-3.5 py-3 text-zinc-200 active:bg-white/10"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <SkipBack className="h-4 w-4 text-zinc-400" />
+                    <span>播放上一集</span>
+                  </span>
+                  <ChevronRight className="h-4 w-4 text-zinc-500" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileSheet(null);
+                  setShowSkipModal(true);
+                }}
+                className="flex w-full items-center justify-between rounded-xl border border-white/8 bg-white/[0.03] px-3.5 py-3 text-zinc-200 active:bg-white/10"
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <FastForward className="h-4 w-4 text-zinc-400" />
+                  <span>跳过片头片尾 / 自动连播</span>
+                </span>
+                <span className="inline-flex items-center gap-1 text-zinc-400 tabular-nums">
+                  <span>
+                    {skipConfig.introSec > 0 || skipConfig.outroSec > 0
+                      ? `${skipConfig.introSec > 0 ? formatDuration(skipConfig.introSec) : '0'}/${skipConfig.outroSec > 0 ? formatDuration(skipConfig.outroSec) : '0'}`
+                      : skipConfig.autoNext
+                        ? '连播已开'
+                        : '设置'}
+                  </span>
+                  <ChevronRight className="h-4 w-4 text-zinc-500" />
+                </span>
+              </button>
+
+              {activeUrl && !fatalError && !tvNative && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileSheet(null);
+                    setStatsPanelOpen(v => !v);
+                  }}
+                  className="flex w-full items-center justify-between rounded-xl border border-white/8 bg-white/[0.03] px-3.5 py-3 text-zinc-200 active:bg-white/10"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Activity className="h-4 w-4 text-zinc-400" />
+                    <span>实时播放诊断（网速 / 解码）</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-400">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        telemetry?.tone === 'bad'
+                          ? 'bg-rose-400'
+                          : telemetry?.tone === 'warn' || activeEngine === 'wasm'
+                            ? 'bg-amber-400'
+                            : 'bg-emerald-400'
+                      }`}
+                    />
+                    <span>
+                      {statsPanelOpen
+                        ? '已展开'
+                        : telemetry?.bufferIdleFull
+                          ? '满缓'
+                          : telemetry?.speedBps != null
+                            ? formatSpeedBps(telemetry.speedBps)
+                            : '查看'}
+                    </span>
+                  </span>
+                </button>
+              )}
+
+              {isPortraitShow && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileSheet(null);
+                    setPortraitOverride('portrait');
+                  }}
+                  className="flex w-full items-center justify-between rounded-xl border border-amber-400/25 bg-amber-400/10 px-3.5 py-3 text-amber-100 active:bg-amber-400/18"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Sparkles className="h-4 w-4 text-amber-300" />
+                    <span>进入竖屏短剧剧场</span>
+                  </span>
+                  <ChevronRight className="h-4 w-4 text-amber-300/70" />
+                </button>
+              )}
+
+              {separateMobileNative && (
+                <button
+                  type="button"
+                  onClick={toggleMobileAutoNative}
+                  className="flex w-full items-center justify-between rounded-xl border border-white/8 bg-white/[0.03] px-3.5 py-3 text-zinc-200 active:bg-white/10"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Tv className="h-4 w-4 text-zinc-400" />
+                    <span>进入播放页自动唤起原生播放器</span>
+                  </span>
+                  <span className={mobileAutoNative ? 'text-emerald-300' : 'text-zinc-500'}>
+                    {mobileAutoNative ? '已开启' : '已关闭'}
+                  </span>
+                </button>
+              )}
+
+              {(resolved?.availableParses?.length ?? 0) > 0 && (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.03] px-3.5 py-2.5">
+                  <span className="inline-flex items-center gap-2.5 text-zinc-200">
+                    <SlidersHorizontal className="h-4 w-4 text-zinc-400" />
+                    <span>解析接口</span>
+                  </span>
+                  <select
+                    value={selectedParseName}
+                    onChange={e => setSelectedParseName(e.target.value)}
+                    className="max-w-[55%] rounded-lg border border-white/10 bg-[#181a22] px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none"
+                  >
+                    <option value="" className="bg-zinc-900">
+                      {resolved?.usedParseName ? `自动 (${resolved.usedParseName})` : '自动解析'}
+                    </option>
+                    {resolved!.availableParses!.map(pName => (
+                      <option key={pName} value={pName} className="bg-zinc-900">
+                        {pName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {showExtensionAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileSheet(null);
+                    setExtGuideOpen(true);
+                  }}
+                  className="flex w-full items-center justify-between rounded-xl border border-white/8 bg-white/[0.03] px-3.5 py-3 text-zinc-200 active:bg-white/10"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Download className="h-4 w-4 text-zinc-400" />
+                    <span>{extNeedsUpdate ? `更新直连插件 v${extLatestVersion}` : '安装直连加速插件'}</span>
+                  </span>
+                  <ChevronRight className="h-4 w-4 text-zinc-500" />
+                </button>
+              )}
+
+              {resolved?.rawUrl && (
+                <div className="rounded-xl border border-white/8 bg-white/[0.03] p-3">
+                  <div className="mb-2 text-[11px] text-zinc-400">外置播放器与视频直链</div>
+                  <div className="flex flex-wrap gap-2">
+                    {externalLinks.map(link => (
+                      <a
+                        key={link.name}
+                        href={link.href}
+                        title={link.hint}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e25] px-2.5 text-xs text-zinc-200 active:bg-white/10"
+                      >
+                        <span>{link.name.split(' ')[0]}</span>
+                        <ExternalLink className="h-3 w-3 text-zinc-500" strokeWidth={1.5} />
+                      </a>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextToClipboard(resolved.rawUrl).then(ok => {
+                          if (ok) {
+                            setCopied(true);
+                            setTimeout(() => setCopied(false), 2000);
+                          } else {
+                            setPlayerNotice('当前浏览器限制自动复制，请长按链接手动复制');
+                          }
+                        });
+                      }}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/10 bg-[#1b1e25] px-2.5 text-xs text-zinc-200 active:bg-white/10"
+                    >
+                      {copied ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" strokeWidth={1.5} />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5 text-zinc-400" strokeWidth={1.5} />
+                      )}
+                      <span>{copied ? '已复制' : '复制直链'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </SwipeableSheet>
+      )}
 
       {/* 手机端竖屏短剧底部抽屉（选集 30 集方格 + 工具/外置播放器，支持手势下拉关闭） */}
       {isPortraitTheater && (

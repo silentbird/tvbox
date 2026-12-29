@@ -3,6 +3,7 @@ import { accountFetch, currentAccount, offlineAccount } from './accountSession';
 import { readingRequest, type Chapter } from './readingApi';
 import { isRichEbookFormat, type OnlineChapter, type ReadingBook, type ReadingLibrary, type ReadingProgress } from '../../server/shared/reading';
 import { getBookBlob } from './readingApi';
+import { queryOptions } from '@tanstack/react-query';
 
 export interface Download {
   book: ReadingBook;
@@ -56,6 +57,20 @@ export async function localChapter(owner: string, id: string, key: string): Prom
 export async function localRawFile(owner: string, id: string): Promise<Blob | undefined> {
   const rec = await localChapter(owner, id, '__raw__');
   return rec?.file;
+}
+
+export function ebookFileQuery(owner: string, id: string, offline: boolean) {
+  return queryOptions({
+    queryKey: ['reading-raw-file', owner, id, offline ? 'offline' : 'online'],
+    queryFn: async () => {
+      if (!offline) return getBookBlob(id);
+      const blob = await localRawFile(owner, id);
+      if (!blob) throw new Error('本机尚未缓存这本电子书');
+      return blob;
+    },
+    networkMode: offline ? 'always' : 'online',
+    staleTime: Infinity, gcTime: 120000, retry: false,
+  });
 }
 
 async function write(fn: (books: IDBObjectStore, chapters: IDBObjectStore) => void) {

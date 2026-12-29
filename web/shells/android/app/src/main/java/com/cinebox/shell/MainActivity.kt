@@ -29,6 +29,9 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -40,6 +43,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -61,6 +65,9 @@ class MainActivity : AppCompatActivity() {
     private var originalOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var isWebFullscreen: Boolean = false
     private var webFsOriginalOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    private var isWebAppReady: Boolean = false
+    private var showFallbackFloatingButton: Boolean = false
+    private var floatingFallbackJob: Job? = null
     private lateinit var appUpdater: AppUpdater
 
     private val settingsLauncher = registerForActivityResult(
@@ -98,8 +105,21 @@ class MainActivity : AppCompatActivity() {
         MusicEventBus.setListener { eventJson ->
             dispatchMusicEventToWebView(eventJson)
         }
+        registerLauncherShortcuts()
 
-        connectBestEndpoint()
+        if (intent?.action == ACTION_OPEN_SERVER_SETTINGS) {
+            openServerSettings()
+        } else {
+            connectBestEndpoint()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == ACTION_OPEN_SERVER_SETTINGS) {
+            openServerSettings()
+        }
     }
 
     override fun onResume() {
@@ -116,6 +136,7 @@ class MainActivity : AppCompatActivity() {
         PlayerEventBus.setListener(null)
         MusicEventBus.setListener(null)
         startupJob?.cancel()
+        floatingFallbackJob?.cancel()
         uiScope.cancel()
         binding.webView.apply {
             stopLoading()
@@ -147,6 +168,64 @@ class MainActivity : AppCompatActivity() {
             }
         }
         binding.floatingSettingsBtn.setOnClickListener { openServerSettings() }
+    }
+
+    private fun registerLauncherShortcuts() {
+        runCatching {
+            val shortcutIntent = Intent(this, MainActivity::class.java).apply {
+                action = ACTION_OPEN_SERVER_SETTINGS
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val shortcut = ShortcutInfoCompat.Builder(this, "open_server_settings")
+                .setShortLabel(getString(R.string.shortcut_server_routes_short))
+                .setLongLabel(getString(R.string.shortcut_server_routes_long))
+                .setIcon(IconCompat.createWithResource(this, R.mipmap.ic_launcher))
+                .setIntent(shortcutIntent)
+                .build()
+            ShortcutManagerCompat.pushDynamicShortcut(this, shortcut)
+        }
+    }
+
+    private fun updateFloatingButtonVisibility() {
+        val shouldShow = !isTvDevice &&
+            showFallbackFloatingButton &&
+            !isWebFullscreen &&
+            customView == null &&
+            binding.loadingOverlay.visibility != View.VISIBLE &&
+            binding.errorOverlay.visibility != View.VISIBLE
+        binding.floatingSettingsBtn.visibility = if (shouldShow) View.VISIBLE else View.GONE
+    }
+
+    private fun resetWebReadyState() {
+        isWebAppReady = false
+        showFallbackFloatingButton = false
+        floatingFallbackJob?.cancel()
+        floatingFallbackJob = null
+        updateFloatingButtonVisibility()
+    }
+
+    private fun markWebAppReady() {
+        isWebAppReady = true
+        showFallbackFloatingButton = false
+        floatingFallbackJob?.cancel()
+        floatingFallbackJob = null
+        updateFloatingButtonVisibility()
+    }
+
+    private fun scheduleFloatingFallbackIfNeeded() {
+        floatingFallbackJob?.cancel()
+        if (isTvDevice || isWebAppReady) {
+            showFallbackFloatingButton = false
+            updateFloatingButtonVisibility()
+            return
+        }
+        floatingFallbackJob = uiScope.launch {
+            delay(3000L)
+            if (!isWebAppReady) {
+                showFallbackFloatingButton = true
+                updateFloatingButtonVisibility()
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -193,6 +272,7 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                resetWebReadyState()
                 view?.evaluateJavascript(bootstrapJs, null)
             }
 
@@ -206,7 +286,8 @@ class MainActivity : AppCompatActivity() {
                     view?.evaluateJavascript(TV_FOCUS_HELPER_JS, null)
                     view?.requestFocus()
                 } else {
-                    binding.floatingSettingsBtn.visibility = View.VISIBLE
+                    updateFloatingButtonVisibility()
+                    scheduleFloatingFallbackIfNeeded()
                 }
             }
 
@@ -280,7 +361,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 binding.fullscreenContainer.visibility = View.VISIBLE
                 binding.webView.visibility = View.GONE
-                binding.floatingSettingsBtn.visibility = View.GONE
+                updateFloatingButtonVisibility()
                 enterImmersiveFullscreen()
             }
 
@@ -295,12 +376,12 @@ class MainActivity : AppCompatActivity() {
         binding.fullscreenContainer.removeView(view)
         binding.fullscreenContainer.visibility = View.GONE
         binding.webView.visibility = View.VISIBLE
-        if (!isTvDevice) binding.floatingSettingsBtn.visibility = View.VISIBLE
-        else binding.webView.requestFocus()
         customView = null
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
         requestedOrientation = originalOrientation
+        updateFloatingButtonVisibility()
+        if (isTvDevice) binding.webView.requestFocus()
         exitImmersiveFullscreen()
     }
 
@@ -323,13 +404,13 @@ class MainActivity : AppCompatActivity() {
             if (!isTvDevice) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
-            binding.floatingSettingsBtn.visibility = View.GONE
+            updateFloatingButtonVisibility()
             enterImmersiveFullscreen()
         } else {
             if (!isTvDevice) {
                 requestedOrientation = webFsOriginalOrientation
             }
-            if (!isTvDevice) binding.floatingSettingsBtn.visibility = View.VISIBLE
+            updateFloatingButtonVisibility()
             exitImmersiveFullscreen()
         }
     }
@@ -440,6 +521,7 @@ class MainActivity : AppCompatActivity() {
     private fun loadServerUrl(url: String) {
         val normalized = ServerConfigStore.normalizeUrl(url)
         currentLoadedUrl = normalized
+        resetWebReadyState()
         binding.errorOverlay.visibility = View.GONE
         binding.loadingOverlay.visibility = View.VISIBLE
         binding.loadingStatusText.text = "正在加载 $normalized …"
@@ -453,7 +535,10 @@ class MainActivity : AppCompatActivity() {
         binding.errorDetailText.text = detail
         binding.btnErrorSwitchFastest.visibility = if (showSwitchButton) View.VISIBLE else View.GONE
         binding.errorOverlay.visibility = View.VISIBLE
-        binding.floatingSettingsBtn.visibility = View.GONE
+        floatingFallbackJob?.cancel()
+        floatingFallbackJob = null
+        showFallbackFloatingButton = false
+        updateFloatingButtonVisibility()
         if (isTvDevice && !currentLoadedUrl.isNullOrBlank()) binding.btnErrorRetry.requestFocus()
         else binding.btnErrorSettings.requestFocus()
     }
@@ -567,6 +652,11 @@ class MainActivity : AppCompatActivity() {
                 },
                 openServerSettings: function() {
                   native.openServerSettings();
+                },
+                notifyWebReady: function() {
+                  if (typeof native.notifyWebReady === 'function') {
+                    native.notifyWebReady();
+                  }
                 },
                 openExternalUrl: function(url) {
                   if (typeof native.openExternalUrl === 'function') {
@@ -720,6 +810,9 @@ class MainActivity : AppCompatActivity() {
               } catch (e) {
                 window.__CINEBOX_ANDROID__ = bridge;
               }
+              if (window.__CINEBOX_WEB_READY__ && typeof bridge.notifyWebReady === 'function') {
+                bridge.notifyWebReady();
+              }
             })();
         """.trimIndent()
     }
@@ -835,6 +928,13 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openServerSettings() {
             this@MainActivity.openServerSettings()
+        }
+
+        @JavascriptInterface
+        fun notifyWebReady() {
+            runOnUiThread {
+                this@MainActivity.markWebAppReady()
+            }
         }
 
         @JavascriptInterface
@@ -975,6 +1075,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val NATIVE_BRIDGE_NAME = "__CINEBOX_ANDROID_NATIVE__"
+        private const val ACTION_OPEN_SERVER_SETTINGS = "com.cinebox.shell.ACTION_OPEN_SERVER_SETTINGS"
 
         private val TV_FOCUS_HELPER_JS = """
             (function() {

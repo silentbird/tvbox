@@ -20,12 +20,14 @@ function memberRoute(path: string, readOnly: boolean) {
   if (readOnly && [
     '/api/config/summary', '/api/jar-bridge/status', '/api/sites/health', '/api/ratings',
     '/api/live/settings', '/api/extension/direct-play.zip', '/api/shell/latest-release',
+    '/api/sports/upcoming', '/api/sports/score/:gameId',
   ].includes(path)) return true;
   if (/^\/api\/(reading|history|favorites|watchlist|search|player|spider|shorts|douban|subtitles)(\/|$)/.test(path)) return true;
   if (/^\/api\/tmdb\/(search|detail|person|match|override|discover|scan|sources|episodes|ai\/match)(\/|$)/.test(path)) return true;
   if (/^\/api\/live\/(favorites|presets|categories|recommend|search|parse|resolve|status|danmaku|emoji)(\/|$)/.test(path)) return true;
   if (/^\/api\/sports\/(schedule|match|resolve-link|go|rooms)(\/|$)/.test(path)) return readOnly;
   if (/^\/api\/sports\/wikisport\/(streams|resolve|cached|cache)(\/|$)/.test(path)) return true;
+  if (/^\/api\/sports\/jrskan\/(channels|resolve)(\/|$)/.test(path)) return true;
   if (path === '/api/sports/ingest-html') return true;
   if (/^\/api\/music\/(?!sources)/.test(path)) return true;
   if (/^\/api\/danmaku\/(?!test)/.test(path)) return true;

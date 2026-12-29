@@ -1,8 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { iptvService } from '../live/iptv.js';
-import type { IptvChannel } from '../live/iptvTypes.js';
-import { computeMatchSimilarity, extractCanonicalTokens, SPORT_KEYWORDS } from './aliases.js';
+import { computeMatchSimilarity, supplementBadges } from './aliases.js';
+import { fallbackBadge } from './clubBadges.js';
+import {
+  getJrskanSchedule,
+  isSafePublicHttpUrl,
+  resetJrskanCaches,
+  resolveJrskanExternalLink,
+} from './jrskan.js';
 import { get365ScoresMatches } from './scores365.js';
 import {
   getZhibo90Schedule,
@@ -13,16 +18,18 @@ import {
 import type {
   SportCategory,
   SportsConfig,
-  SportsIptvMatch,
+  SportsExternalSignal,
   SportsMatch,
   SportsScheduleResponse,
 } from './types.js';
 
 const DEFAULT_CONFIG: SportsConfig = {
   zhibo90BaseUrl: process.env.SPORTS_ZHIBO90_URL?.trim() || 'https://www.90zhibo.com',
+  jrskanBaseUrl: process.env.SPORTS_JRSKAN_URL?.trim() || '',
   relayUrl: process.env.SPORTS_RELAY_URL?.trim() || '',
   relayToken: process.env.SPORTS_RELAY_TOKEN?.trim() || '',
   enableZhibo90: true,
+  enableJrskan: true,
   enable365Scores: true,
 };
 
@@ -37,11 +44,19 @@ const responseCache = new Map<SportCategory, { at: number; resp: SportsScheduleR
 const RESPONSE_FAST_TTL_MS = 15_000;
 let prewarmStarted = false;
 
+export function resetSportsRuntimeCaches(): void {
+  cachedConfig = null;
+  responseCache.clear();
+  matchSnapshotById.clear();
+  resetZhibo90CircuitBreaker();
+  resetJrskanCaches();
+}
+
 export function prewarmSportsCache(): void {
   if (prewarmStarted) return;
   prewarmStarted = true;
   setTimeout(() => {
-    // 后台预热 365Scores（网球/篮球/足球）与 90zhibo 探测，让首次打开页面 0 等待直出缓存
+    // 后台预热 JRS 直播、365Scores 与 90zhibo，让首次打开页面 0 等待直出缓存
     void getSportsSchedule('all', false).catch(() => {});
   }, 1_500);
 }
@@ -62,6 +77,11 @@ export function getSportsConfig(): SportsConfig {
       typeof stored.zhibo90BaseUrl === 'string' && stored.zhibo90BaseUrl.trim()
         ? stored.zhibo90BaseUrl.trim().replace(/\/+$/, '')
         : DEFAULT_CONFIG.zhibo90BaseUrl,
+    jrskanBaseUrl:
+      typeof stored.jrskanBaseUrl === 'string' &&
+      (stored.jrskanBaseUrl.trim() === '' || isSafePublicHttpUrl(stored.jrskanBaseUrl.trim()))
+        ? stored.jrskanBaseUrl.trim().replace(/\/+$/, '')
+        : DEFAULT_CONFIG.jrskanBaseUrl,
     relayUrl:
       typeof stored.relayUrl === 'string'
         ? stored.relayUrl.trim()
@@ -72,6 +92,8 @@ export function getSportsConfig(): SportsConfig {
         : DEFAULT_CONFIG.relayToken,
     enableZhibo90:
       typeof stored.enableZhibo90 === 'boolean' ? stored.enableZhibo90 : DEFAULT_CONFIG.enableZhibo90,
+    enableJrskan:
+      typeof stored.enableJrskan === 'boolean' ? stored.enableJrskan : DEFAULT_CONFIG.enableJrskan,
     enable365Scores:
       typeof stored.enable365Scores === 'boolean'
         ? stored.enable365Scores
@@ -87,6 +109,14 @@ export function updateSportsConfig(patch: Partial<SportsConfig>): SportsConfig {
       typeof patch.zhibo90BaseUrl === 'string' && /^https?:\/\//i.test(patch.zhibo90BaseUrl.trim())
         ? patch.zhibo90BaseUrl.trim().replace(/\/+$/, '')
         : cur.zhibo90BaseUrl,
+    jrskanBaseUrl:
+      typeof patch.jrskanBaseUrl === 'string'
+        ? patch.jrskanBaseUrl.trim() === ''
+          ? ''
+          : isSafePublicHttpUrl(patch.jrskanBaseUrl.trim())
+            ? patch.jrskanBaseUrl.trim().replace(/\/+$/, '')
+            : cur.jrskanBaseUrl
+        : cur.jrskanBaseUrl,
     relayUrl:
       typeof patch.relayUrl === 'string'
         ? patch.relayUrl.trim() === '' || /^https?:\/\//i.test(patch.relayUrl.trim())
@@ -96,11 +126,14 @@ export function updateSportsConfig(patch: Partial<SportsConfig>): SportsConfig {
     relayToken: typeof patch.relayToken === 'string' ? patch.relayToken.trim() : cur.relayToken,
     enableZhibo90:
       typeof patch.enableZhibo90 === 'boolean' ? patch.enableZhibo90 : cur.enableZhibo90,
+    enableJrskan:
+      typeof patch.enableJrskan === 'boolean' ? patch.enableJrskan : cur.enableJrskan,
     enable365Scores:
       typeof patch.enable365Scores === 'boolean' ? patch.enable365Scores : cur.enable365Scores,
   };
   cachedConfig = next;
   resetZhibo90CircuitBreaker();
+  resetJrskanCaches();
   responseCache.clear();
   const file = getConfigFilePath();
   try {
@@ -114,91 +147,91 @@ export function updateSportsConfig(patch: Partial<SportsConfig>): SportsConfig {
   return { ...next };
 }
 
-function matchIptvChannelsForEvent(
-  match: SportsMatch,
-  channels: IptvChannel[],
-): SportsIptvMatch[] {
-  if (channels.length === 0) return [];
-  const matchTokens = extractCanonicalTokens(`${match.home} ${match.away} ${match.league} ${match.title}`);
-  const sportKws = SPORT_KEYWORDS[match.sport] || [];
-  const candidates: SportsIptvMatch[] = [];
+function dedupeExternalSignals(
+  primary: SportsExternalSignal[],
+  secondary: SportsExternalSignal[],
+): SportsExternalSignal[] {
+  const out: SportsExternalSignal[] = [];
+  const seen = new Set<string>();
+  for (const sig of [...primary, ...secondary]) {
+    const key = `${sig.provider}:${sig.rawId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...sig });
+  }
+  return out;
+}
 
-  for (const ch of channels) {
-    if (!ch.lines || ch.lines.length === 0) continue;
-    const chNameLower = `${ch.name} ${ch.group}`.toLowerCase();
-    const progTitle = ch.currentProgram?.title || '';
-    const progLower = progTitle.toLowerCase();
-    const isSportsChannel =
-      /体育|sport|cctv-?5|espn|tennis|网球|nba|足球|五星|劲爆|高尔夫|台球|央视/i.test(chNameLower);
-    if (!isSportsChannel) continue;
+function pickBestStatus(
+  base: SportsMatch,
+  incoming: SportsMatch,
+): 'live' | 'upcoming' | 'ended' {
+  // 若已有来自 JRS 实时事件流的状态/比分，优先保留其权威状态
+  if (base.score || base.stage) return base.status;
+  if (base.status === 'live' || incoming.status === 'live') return 'live';
+  if (base.status === 'ended' || incoming.status === 'ended') return 'ended';
+  return 'upcoming';
+}
 
-    let confidence = 0;
+export function mergeSportsSchedules(
+  jrskanMatches: SportsMatch[],
+  zhiboMatches: SportsMatch[],
+  scoreMatches: SportsMatch[],
+): SportsMatch[] {
+  // 1. 先以 JRS 直播场次为底（其信号支持 HTTPS 直连且带队标与实时比分）
+  const merged: SportsMatch[] = jrskanMatches.map(m => ({
+    ...m,
+    externalSignals: m.externalSignals.map(s => ({ ...s })),
+    sources: [...m.sources],
+  }));
 
-    // 1. EPG 当前节目精准命中选手/球队/赛事
-    if (progTitle) {
-      const progTokens = extractCanonicalTokens(progTitle);
-      let overlap = 0;
-      for (const t of matchTokens) {
-        if (progTokens.has(t)) overlap += 1;
+  // 2. 跨源去重合并 90zhibo（同项目、开赛相差 <= 3h、相似度 >= 0.45）
+  const pairedJrskanIndexes = new Set<number>();
+  for (const zm of zhiboMatches) {
+    let bestScore = 0;
+    let bestIdx = -1;
+    for (let i = 0; i < merged.length; i += 1) {
+      if (pairedJrskanIndexes.has(i)) continue;
+      const jm = merged[i];
+      if (!jm.sources.includes('jrskan')) continue;
+      if (jm.sport !== zm.sport) continue;
+      if (jm.startTs > 0 && zm.startTs > 0 && Math.abs(jm.startTs - zm.startTs) > 3 * 3600_000) {
+        continue;
       }
-      if (overlap >= 2) confidence = 0.95;
-      else if (overlap === 1) confidence = 0.78;
-      else if (sportKws.some(kw => progLower.includes(kw))) confidence = 0.55;
+      const sim = computeMatchSimilarity(jm, zm);
+      if (sim > bestScore) {
+        bestScore = sim;
+        bestIdx = i;
+      }
     }
 
-    // 2. 频道本身是专项体育台（例如 Tennis Channel FAST 对网球赛事常驻推荐）
-    if (confidence < 0.5) {
-      if (match.sport === 'tennis' && /tennis|网球/i.test(chNameLower)) {
-        confidence = 0.65;
-      } else if (match.sport === 'basketball' && /nba|篮球/i.test(chNameLower)) {
-        confidence = 0.52;
-      } else if (match.sport === 'football' && /足球|英超|西甲|欧冠/i.test(chNameLower)) {
-        confidence = 0.5;
-      } else if (match.sport === 'table_tennis' && /cctv-?5\b|乒乓/i.test(chNameLower)) {
-        confidence = 0.5;
-      } else if (match.sport === 'f1' && /f1|赛车|五星体育/i.test(chNameLower)) {
-        confidence = 0.5;
-      }
-    }
-
-    if (confidence >= 0.5) {
-      candidates.push({
-        channelId: ch.id,
-        name: ch.name,
-        group: ch.group,
-        logo: ch.logo,
-        program: progTitle || undefined,
-        confidence,
-        lineCount: ch.lines.length,
+    if (bestIdx >= 0 && bestScore >= 0.45) {
+      pairedJrskanIndexes.add(bestIdx);
+      const target = merged[bestIdx];
+      target.externalSignals = dedupeExternalSignals(target.externalSignals, zm.externalSignals);
+      if (!target.sources.includes('90zhibo')) target.sources.push('90zhibo');
+      supplementBadges(target, zm);
+      if (!target.isHot && zm.isHot) target.isHot = true;
+      target.status = pickBestStatus(target, zm);
+    } else {
+      merged.push({
+        ...zm,
+        externalSignals: zm.externalSignals.map(s => ({ ...s })),
+        sources: [...zm.sources],
       });
     }
   }
 
-  candidates.sort((a, b) => b.confidence - a.confidence || b.lineCount - a.lineCount);
-  return candidates.slice(0, 4);
-}
-
-function mergeSchedules(
-  zhiboMatches: SportsMatch[],
-  scoreMatches: SportsMatch[],
-  channels: IptvChannel[],
-): SportsMatch[] {
-  const merged: SportsMatch[] = zhiboMatches.map(m => ({
-    ...m,
-    externalSignals: [...m.externalSignals],
-    iptvSignals: [],
-    sources: [...m.sources],
-  }));
-
+  // 3. 将 365Scores 的实时比分（含分节/分盘）、状态与阶段融合进已合并的赛程卡片
   const usedScoreIds = new Set<string>();
-
-  // 将 365Scores 的实时比分、状态与阶段融合进对应的 90zhibo 赛程卡片
-  for (const zm of merged) {
+  for (const item of merged) {
     let bestScore = 0;
     let bestMatch: SportsMatch | null = null;
     for (const sm of scoreMatches) {
-      if (sm.sport !== zm.sport) continue;
-      const sim = computeMatchSimilarity(zm, sm);
+      if (usedScoreIds.has(sm.id)) continue;
+      if (sm.sport !== item.sport || sm.date !== item.date) continue;
+      if (sm.startTs && item.startTs && Math.abs(sm.startTs - item.startTs) > 3 * 3600_000) continue;
+      const sim = computeMatchSimilarity(item, sm);
       if (sim > bestScore) {
         bestScore = sim;
         bestMatch = sm;
@@ -206,33 +239,35 @@ function mergeSchedules(
     }
     if (bestMatch && bestScore >= 0.45) {
       usedScoreIds.add(bestMatch.id);
-      zm.score = bestMatch.score;
-      zm.status = bestMatch.status;
-      if (bestMatch.stage) zm.stage = bestMatch.stage;
-      if (!zm.sources.includes('365scores')) zm.sources.push('365scores');
+      supplementBadges(item, bestMatch);
+      if (item.league === '足球' || item.league === '篮球') item.league = bestMatch.league;
+      // 网球直播预告可能沿用早期签表。赛果的选手顺序必须与比分源一致。
+      if (item.sport === 'tennis' && bestMatch.status === 'ended' && bestMatch.score) {
+        const { id, externalSignals, sources } = item;
+        Object.assign(item, bestMatch, { id, externalSignals, sources });
+      }
+      // 优先使用 365Scores 分节比分；若尚未产出则保留 JRS 实时比分
+      if (bestMatch.score) {
+        item.score = bestMatch.score;
+      }
+      item.status = bestMatch.status;
+      if (bestMatch.stage) item.stage = bestMatch.stage;
+      if (!item.sources.includes('365scores')) item.sources.push('365scores');
     }
+    item.homeLogo ||= fallbackBadge(item, 'home');
+    item.awayLogo ||= fallbackBadge(item, 'away');
   }
 
-  // 未被 90zhibo 覆盖但正在进行/即将开赛的 365Scores 赛事也一并展示（保障无中继/被拦时仍有完整实时比分赛程）
-  const extraLimit = merged.length > 0 ? 40 : 120;
+  // 4. 未被覆盖的 365Scores 赛事补充展示（保障无信号源时仍有完整实时比分赛程）
   const extras = scoreMatches
     .filter(sm => !usedScoreIds.has(sm.id))
-    .sort((a, b) => {
-      const rank = { live: 0, upcoming: 1, ended: 2 };
-      return rank[a.status] - rank[b.status] || a.startTs - b.startTs;
-    })
-    .slice(0, extraLimit)
     .map(sm => ({
       ...sm,
       externalSignals: [],
-      iptvSignals: [],
       sources: [...sm.sources],
     }));
 
   const combined = [...merged, ...extras];
-  for (const item of combined) {
-    item.iptvSignals = matchIptvChannelsForEvent(item, channels);
-  }
 
   const statusOrder = { live: 0, upcoming: 1, ended: 2 };
   combined.sort(
@@ -242,7 +277,9 @@ function mergeSchedules(
       a.startTs - b.startTs,
   );
 
-  for (const m of combined) {
+  // 直播间优先命中可播场次，避免大量纯比分补充场次挤出直播快照。
+  for (const m of [...extras, ...merged]) {
+    matchSnapshotById.delete(m.id);
     matchSnapshotById.set(m.id, m);
   }
   if (matchSnapshotById.size > 1200) {
@@ -266,7 +303,7 @@ export async function getSportsSchedule(
 
   const config = getSportsConfig();
 
-  const [zhiboRes, scoresRes, iptvRes] = await Promise.all([
+  const [zhiboRes, jrskanRes, scoresRes] = await Promise.all([
     config.enableZhibo90
       ? getZhibo90Schedule(sport, config, forceRefresh)
       : Promise.resolve<{
@@ -275,19 +312,24 @@ export async function getSportsSchedule(
           blocked: boolean;
           error?: string;
         }>({ matches: [], via: 'direct', blocked: false }),
+    config.enableJrskan
+      ? getJrskanSchedule(sport, config, forceRefresh)
+      : Promise.resolve<{
+          matches: SportsMatch[];
+          ok: boolean;
+          stale: boolean;
+          baseUrl?: string;
+          error?: string;
+        }>({ matches: [], ok: true, stale: false }),
     config.enable365Scores
       ? get365ScoresMatches(sport, forceRefresh)
       : Promise.resolve<{ matches: SportsMatch[]; ok: boolean; error?: string }>({
           matches: [],
           ok: true,
         }),
-    iptvService
-      .getChannels({ httpsOnly: false })
-      .then(r => r.channels)
-      .catch(() => [] as IptvChannel[]),
   ]);
 
-  const matches = mergeSchedules(zhiboRes.matches, scoresRes.matches, iptvRes);
+  const matches = mergeSportsSchedules(jrskanRes.matches, zhiboRes.matches, scoresRes.matches);
 
   const resp: SportsScheduleResponse = {
     sport,
@@ -301,6 +343,14 @@ export async function getSportsSchedule(
         count: zhiboRes.matches.length,
         error: zhiboRes.error,
       },
+      jrskan: {
+        enabled: config.enableJrskan,
+        ok: jrskanRes.ok,
+        count: jrskanRes.matches.length,
+        ...(jrskanRes.error ? { error: jrskanRes.error } : {}),
+        ...(jrskanRes.stale ? { stale: true } : {}),
+        ...(jrskanRes.baseUrl ? { baseUrl: jrskanRes.baseUrl } : {}),
+      },
       scores365: {
         enabled: config.enable365Scores,
         ok: scoresRes.ok,
@@ -311,9 +361,11 @@ export async function getSportsSchedule(
     },
     configSummary: {
       zhibo90BaseUrl: config.zhibo90BaseUrl,
+      jrskanBaseUrl: config.jrskanBaseUrl,
       relayUrl: config.relayUrl,
       hasRelay: Boolean(config.relayUrl),
       enableZhibo90: config.enableZhibo90,
+      enableJrskan: config.enableJrskan,
       enable365Scores: config.enable365Scores,
     },
   };
@@ -321,7 +373,7 @@ export async function getSportsSchedule(
   return resp;
 }
 
-/** 接收浏览器侧（直连扩展或浏览器 CORS Worker）拉取的 90zhibo HTML，走服务端统一中英文融合与 IPTV 匹配 */
+/** 接收浏览器侧（直连扩展或浏览器 CORS Worker）拉取的 90zhibo HTML，走服务端统一多源融合 */
 export async function ingestClientZhibo90Html(
   sport: SportCategory,
   html: string,
@@ -330,19 +382,24 @@ export async function ingestClientZhibo90Html(
 ): Promise<SportsScheduleResponse> {
   const config = getSportsConfig();
   const zhiboMatches = seedZhibo90ScheduleFromClientHtml(sport, html, config, writeSharedCache);
-  const [scoresRes, iptvRes] = await Promise.all([
+  const [jrskanRes, scoresRes] = await Promise.all([
+    config.enableJrskan
+      ? getJrskanSchedule(sport, config, false)
+      : Promise.resolve<{
+          matches: SportsMatch[];
+          ok: boolean;
+          stale: boolean;
+          baseUrl?: string;
+          error?: string;
+        }>({ matches: [], ok: true, stale: false }),
     config.enable365Scores
       ? get365ScoresMatches(sport, false)
       : Promise.resolve<{ matches: SportsMatch[]; ok: boolean; error?: string }>({
           matches: [],
           ok: true,
         }),
-    iptvService
-      .getChannels({ httpsOnly: false })
-      .then(r => r.channels)
-      .catch(() => [] as IptvChannel[]),
   ]);
-  const matches = mergeSchedules(zhiboMatches, scoresRes.matches, iptvRes);
+  const matches = mergeSportsSchedules(jrskanRes.matches, zhiboMatches, scoresRes.matches);
   const resp: SportsScheduleResponse = {
     sport,
     matches,
@@ -354,6 +411,14 @@ export async function ingestClientZhibo90Html(
         via: via === 'extension' ? 'relay' : 'relay',
         count: zhiboMatches.length,
       },
+      jrskan: {
+        enabled: config.enableJrskan,
+        ok: jrskanRes.ok,
+        count: jrskanRes.matches.length,
+        ...(jrskanRes.error ? { error: jrskanRes.error } : {}),
+        ...(jrskanRes.stale ? { stale: true } : {}),
+        ...(jrskanRes.baseUrl ? { baseUrl: jrskanRes.baseUrl } : {}),
+      },
       scores365: {
         enabled: config.enable365Scores,
         ok: scoresRes.ok,
@@ -364,9 +429,11 @@ export async function ingestClientZhibo90Html(
     },
     configSummary: {
       zhibo90BaseUrl: config.zhibo90BaseUrl,
+      jrskanBaseUrl: config.jrskanBaseUrl,
       relayUrl: config.relayUrl,
       hasRelay: Boolean(config.relayUrl),
       enableZhibo90: config.enableZhibo90,
+      enableJrskan: config.enableJrskan,
       enable365Scores: config.enable365Scores,
     },
   };
@@ -400,6 +467,13 @@ export async function getSportsMatchById(
   return null;
 }
 
-export async function resolveSportsExternalLink(rawId: string) {
-  return resolveZhibo90Signal(rawId, getSportsConfig());
+export async function resolveSportsExternalLink(
+  rawId: string,
+  provider: '90zhibo' | 'jrskan' = '90zhibo',
+) {
+  const config = getSportsConfig();
+  if (provider === 'jrskan') {
+    return resolveJrskanExternalLink(rawId, config);
+  }
+  return resolveZhibo90Signal(rawId, config);
 }

@@ -44,6 +44,7 @@ import {
 } from '../lib/liveTypes';
 import { isNativeShell } from '../lib/nativeShellBridge';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { useIosLiveFallback } from '../lib/useIosLiveFallback';
 
 const LAST_CHANNEL_KEY = 'cinebox-iptv-last-channel-v1';
 const SORT_MODE_KEY = 'cinebox-iptv-sort-mode-v1';
@@ -301,6 +302,13 @@ export function LiveIptvPage() {
       ...(l.headers && Object.keys(l.headers).length > 0 ? { headers: l.headers } : {}),
     }));
   }, [activeChannel]);
+
+  const iosFallback = useIosLiveFallback({
+    playbackKey: activeChannel?.id ?? '',
+    source: viewMode === 'split' ? playerSources[playingLineIdx] ?? playerSources[0] : undefined,
+    stageRef,
+    showToast,
+  });
 
   const selectChannel = useCallback((ch: IptvChannel, switchToSplit = false) => {
     setActiveChannelId(ch.id);
@@ -644,7 +652,7 @@ export function LiveIptvPage() {
           </div>
         ) : viewMode === 'grid' ? (
           /* ==================== Grid Channel Wall ==================== */
-          <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 sm:p-6 lg:grid-cols-3 xl:grid-cols-4">
+          <div className="pv-channel-grid grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 sm:p-6 lg:grid-cols-3 xl:grid-cols-4">
             {visibleChannels.map(ch => {
               const progress = getProgramProgress(ch.currentProgram, nowTs);
               const isFav = favIptvIds.has(ch.id);
@@ -874,6 +882,7 @@ export function LiveIptvPage() {
                   {/* Video Stage */}
                   <div
                     ref={stageRef}
+                    data-cinebox-player-stage={iosFallback?.iosPlayer ? 'true' : undefined}
                     className="group relative aspect-video w-full shrink-0 bg-black lg:max-h-[58vh]"
                   >
                     <LivePlayer
@@ -883,6 +892,7 @@ export function LiveIptvPage() {
                       muted={muted}
                       volume={volume / 100}
                       autoFallbackTimeoutMs={8000}
+                      {...iosFallback}
                       label={`${activeChannel.name} · 线路 ${playingLineIdx + 1}`}
                       onStateChange={state => setPlayerState(state)}
                       onActiveSourceChange={idx => setPlayingLineIdx(idx)}

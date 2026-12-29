@@ -74,6 +74,32 @@ test('管理员创建成员，禁止重复用户名、弱口令、提权及跨�
   assert.equal((await call('POST', url, member, account)).statusCode, 403);
   assert.equal((await call('POST', '/api/quark/streams', member, { key: 'admin' })).statusCode, 403);
   assert.equal((await call('POST', '/api/site/branding', member, { siteName: 'test' })).statusCode, 403);
+  assert.equal((await call('PUT', '/api/sports/config', member, { enableJrskan: false })).statusCode, 403);
+  // 普通成员可访问 JRS 直播信号列表与解析接口（参数非法返回 400 而非 403）
+  assert.equal((await call('GET', '/api/sports/jrskan/channels?id=bad', member)).statusCode, 400);
+  assert.equal(
+    (await call('POST', '/api/sports/jrskan/resolve', member, { steamId: 'bad', playPath: 'x' })).statusCode,
+    400,
+  );
+  assert.equal((await call('GET', '/api/sports/resolve-link?provider=jrskan&id=bad', member)).statusCode, 400);
+});
+
+test('成员能读取远期赛程和分节比分，匿名请求与成员配置访问仍被拒绝', async t => {
+  const upcoming = '/api/sports/upcoming?sport=tennis';
+  const score = '/api/sports/score/123?provider=365scores';
+  for (const path of [upcoming, score]) {
+    assert.equal((await call('GET', path)).statusCode, 401, path);
+  }
+  assert.equal((await call('GET', '/api/sports/config', member)).statusCode, 403);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ games: [{
+    id: 12345, competitionDisplayName: 'Six Kings Slam - Final', statusGroup: 2,
+    startTime: new Date(Date.now() + 3 * 86400_000).toISOString(),
+    homeCompetitor: { name: 'Lorenzo Musetti' }, awayCompetitor: { name: 'Novak Djokovic' },
+  }] }));
+  const response = await call('GET', upcoming, member);
+  assert.equal(response.statusCode, 200, response.body);
+  assert.equal(response.json().matches[0].stage, '决赛');
+  assert.equal((await call('GET', score, member)).statusCode, 200);
 });
 
 test('只有管理员能生成邀请码，注册失败不消耗邀请码，成功后以普通成员身份登录', async () => {

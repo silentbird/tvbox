@@ -1,4 +1,4 @@
-import type { SportCategory } from './types.js';
+import type { SportCategory, SportsMatch } from './types.js';
 
 /** [标准英文键, 中文展示名, ...其他中英文别名] */
 const ENTITY_TABLE: Array<[string, string, ...string[]]> = [
@@ -24,6 +24,15 @@ const ENTITY_TABLE: Array<[string, string, ...string[]]> = [
   ['felix auger-aliassime', '阿利亚西姆', 'auger-aliassime'],
   ['ugo humbert', '安贝尔', 'humbert'],
   ['arthur fils', '菲斯', 'fils'],
+  ['dino prižmić', '普里兹米奇', 'dino prizmic'],
+  ['alexander shevchenko', '舍甫琴科'],
+  ['jérôme kym', '基姆', 'jerome kym'],
+  ['arthur féry', '费里', 'arthur fery'],
+  ['flavio cobolli', '科博利'],
+  ['jiří lehečka', '莱赫奇卡', 'jiri lehecka'],
+  ['alexander blockx', '布洛克斯'],
+  ['tomás martín etcheverry', '埃切维里', 'tomas martin etcheverry', 'tomas etcheverry'],
+  ['tomás etcheverry', '埃切维里'],
   ['karen khachanov', '卡恰诺夫', 'khachanov'],
   ['sebastian korda', '科达', 'korda'],
   ['matteoberrettini', '贝雷蒂尼', 'matteo berrettini', 'berrettini'],
@@ -88,6 +97,30 @@ const ENTITY_TABLE: Array<[string, string, ...string[]]> = [
   ['utah jazz', '爵士', 'jazz'],
   ['portland trail blazers', '开拓者', 'trail blazers', 'blazers'],
 
+  // CBA 与澳篮，避免同名队伍被误归为 NBA 球队
+  ['ningbo rockets', '宁波火箭'],
+  ['shenzhen leopards', '深圳'],
+  ['guangdong southern tigers', '广东'],
+  ['liaoning flying leopards', '辽宁'],
+  ['beijing ducks', '北京首钢'],
+  ['beijing royal fighters', '北京北控'],
+  ['shanghai sharks', '上海'],
+  ['zhejiang golden bulls', '浙江稠州'],
+  ['zhejiang lions', '浙江广厦'],
+  ['xinjiang flying tigers', '新疆'],
+  ['jiangsu dragons', '江苏'],
+  ['shandong golden stars', '山东'],
+  ['shanxi brave dragons', '山西'],
+  ['jilin northeast tigers', '吉林'],
+  ['tianjin gold lions', '天津'],
+  ['guangzhou loong lions', '广州'],
+  ['nanjing monkey king', '南京同曦'],
+  ['fujian sturgeons', '福建'],
+  ['qingdao eagles', '青岛'],
+  ['sichuan blue whales', '四川'],
+  ['sydney kings', '悉尼国王'],
+  ['melbourne united', '墨尔本联'],
+
   // 足球豪门与主流联赛
   ['manchester city', '曼城', 'man city'],
   ['manchester united', '曼联', 'man utd'],
@@ -142,6 +175,17 @@ const ENTITY_TABLE: Array<[string, string, ...string[]]> = [
   ['efl cup', '英联杯', 'carabao cup'],
 ];
 
+// 联合杯国家队名只做完整匹配，避免把俱乐部名的末尾误认成国家。
+const NATIONAL_TEAMS = new Map([
+  ['argentina', '阿根廷'], ['australia', '澳大利亚'], ['belgium', '比利时'],
+  ['canada', '加拿大'], ['croatia', '克罗地亚'], ['czechia', '捷克'],
+  ['czech republic', '捷克'], ['denmark', '丹麦'], ['france', '法国'],
+  ['germany', '德国'], ['great britain', '英国'], ['greece', '希腊'],
+  ['hungary', '匈牙利'], ['italy', '意大利'], ['kazakhstan', '哈萨克斯坦'],
+  ['poland', '波兰'], ['spain', '西班牙'], ['switzerland', '瑞士'],
+  ['united states', '美国'], ['united states of america', '美国'], ['usa', '美国'],
+]);
+
 const TOKEN_TO_CANONICAL = new Map<string, string>();
 const ENGLISH_TO_ZH = new Map<string, string>();
 
@@ -168,13 +212,13 @@ export function normalizeText(input: string): string {
 }
 
 /** 将英文选手名/球队名优先翻译为中文展示名（未命中保留原名） */
-export function localizeCompetitorName(raw: string): string {
+export function localizeCompetitorName(raw: string, exactOnly = false): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
   if (/[\u4e00-\u9fa5]/.test(trimmed)) return trimmed;
   const lower = trimmed.toLowerCase();
-  const exact = ENGLISH_TO_ZH.get(lower);
-  if (exact) return exact;
+  const exact = NATIONAL_TEAMS.get(lower) || ENGLISH_TO_ZH.get(lower);
+  if (exact || exactOnly) return exact || trimmed;
   // 匹配完整词或知名姓氏（例如 "C. Alcaraz"）
   for (const [eng, zh] of ENGLISH_TO_ZH.entries()) {
     if (eng.length >= 5 && (lower === eng || lower.endsWith(` ${eng}`))) {
@@ -184,11 +228,45 @@ export function localizeCompetitorName(raw: string): string {
   return trimmed;
 }
 
+// 比分源与直播源的主客顺序可能相反，不能按数组位置直接复制队徽。
+export function supplementBadges(target: SportsMatch, source: SportsMatch) {
+  if (!['football', 'basketball', 'tennis'].includes(target.sport)) return;
+  if (!source.homeLogo && !source.awayLogo) return;
+  const key = (name: string) => {
+    const normalized = normalizeText(localizeCompetitorName(name, true));
+    return TOKEN_TO_CANONICAL.get(normalized) || normalized;
+  };
+  const home = key(source.home);
+  const away = key(source.away);
+  for (const side of ['home', 'away'] as const) {
+    if (target[`${side}Logo`] || !target[side]) continue;
+    const team = key(target[side]);
+    if (team === home) target[`${side}Logo`] = source.homeLogo;
+    else if (team === away) target[`${side}Logo`] = source.awayLogo;
+  }
+}
+
 /** 将英文赛事/轮次名翻译为中文展示名 */
 export function localizeLeagueName(raw: string): string {
   let out = String(raw || '').trim();
   if (!out) return '';
   const replacements: Array<[RegExp, string]> = [
+    [/^NCAA Basketball \(W\)$/i, 'NCAA 女篮'],
+    [/^NCAA Basketball$/i, 'NCAA 男篮'],
+    [/^NBA G League(?: · Regular Season)?$/i, 'NBA-G'],
+    [/^Korean Basketball League(?: · Regular Season)?$/i, '韩篮甲'],
+    [/^Non League Premier$/i, '英格兰非职业超级联赛'],
+    [/^Club Friendlies$/i, '球会友谊赛'],
+    [/^Serie C$/i, '意丙'],
+    [/^Primera Division RFEF$/i, '西协甲'],
+    [/^Segunda RFEF$/i, '西协乙'],
+    [/^La ?Liga 2$/i, '西乙'],
+    [/^Regular Season$/i, '常规赛'],
+    [/^Group (\w+)$/i, '$1组'],
+    [/^(\d+)(?:st|nd|rd|th) Round$/i, '第$1轮'],
+    [/^(\d+)(?:st|nd|rd|th) Stage$/i, '第$1阶段'],
+    [/^Play-in$/i, '附加赛'],
+    [/^Grand Final$/i, '总决赛'],
     [/\bSix Kings Slam\b/gi, '利雅得六王赛'],
     [/\bUnited Cup\b/gi, '联合杯'],
     [/\bAustralian Open\b/gi, '澳网'],
@@ -200,7 +278,7 @@ export function localizeLeagueName(raw: string): string {
     [/\bWTA Finals\b/gi, 'WTA年终总决赛'],
     [/\bPremier League\b/gi, '英超'],
     [/\bChampionship\b/gi, '英冠'],
-    [/\bLa Liga\b/gi, '西甲'],
+    [/\bLa ?Liga\b/gi, '西甲'],
     [/\bBundesliga\b/gi, '德甲'],
     [/\bSerie A\b/gi, '意甲'],
     [/\bLigue 1\b/gi, '法甲'],
@@ -208,7 +286,7 @@ export function localizeLeagueName(raw: string): string {
     [/\bUEFA Europa League\b|\bEuropa League\b/gi, '欧联杯'],
     [/\bSemi[- ]?Finals?\b/gi, '半决赛'],
     [/\bQuarter[- ]?Finals?\b/gi, '1/4决赛'],
-    [/\bThird[- ]?Place\b/gi, '季军赛'],
+    [/\b(?:Third|3rd)[- ]?Place\b/gi, '季军赛'],
     [/\bRound of 16\b/gi, '16强赛'],
     [/\bRound of 32\b/gi, '32强赛'],
     [/\bRound of 64\b/gi, '64强赛'],
@@ -226,7 +304,7 @@ export function localizeStatusText(raw: string): string {
   const s = String(raw || '').trim();
   if (!s) return '';
   const map: Array<[RegExp, string]> = [
-    [/^Ended$/i, '已结束'],
+    [/^Ended$|^结束$/i, '已结束'],
     [/^Final$/i, '完场'],
     [/^Full[- ]?Time$|^FT$/i, '完场'],
     [/^Scheduled$/i, '未开赛'],

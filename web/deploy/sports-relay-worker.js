@@ -64,6 +64,8 @@ function parseLivePage(html) {
   }
 }
 
+const WIKISPORT_HLS_SOURCE = /^(?:(?:https:\/\/wikisport\.cc)?\/p\/ah\.html\?url=(.+)|https:\/\/[^?#]+\.m3u8(?:[?#].*)?)$/i;
+
 function decodePlayOption(html) {
   const arrMatch = /const\s+data\s*=\s*(\[[\s\S]*?\]);/.exec(html);
   if (!arrMatch) return null;
@@ -90,7 +92,7 @@ function decodePlayOption(html) {
   }
   try {
     const option = JSON.parse(decodeBase64Loose(decoded));
-    if (typeof option.url === 'string' && /^https?:\/\//i.test(option.url)) {
+    if (typeof option.url === 'string' && (/^https?:\/\//i.test(option.url) || WIKISPORT_HLS_SOURCE.test(option.url))) {
       return { url: option.url, type: typeof option.type === 'string' ? option.type : undefined };
     }
   } catch {
@@ -161,6 +163,8 @@ async function resolveWikisportOnEdge(reqUrl, cfCountry) {
     browseUrl = decoded;
   }
 
+  if (WIKISPORT_HLS_SOURCE.test(browseUrl)) return { ok: true, browseUrl, playUrl: browseUrl };
+
   let host;
   try {
     host = new URL(browseUrl).hostname.toLowerCase();
@@ -209,6 +213,10 @@ async function resolveWikisportOnEdge(reqUrl, cfCountry) {
   const playPage = await edgeFetchText(playPageUrl, liveUrl);
   const option = decodePlayOption(playPage.text);
   if (!option) return { ok: false, browseUrl, error: 'Failed to decode wikisport play option' };
+  if (WIKISPORT_HLS_SOURCE.test(option.url)) {
+    // 由观看端验证嵌入的清单，不在 Worker 上请求任意 url 参数。
+    return { ok: true, browseUrl, playUrl: option.url, title: streamData.title };
+  }
 
   let currentUrl = option.url;
   let ref = 'https://wikisport.cc/';

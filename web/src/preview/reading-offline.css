@@ -1,0 +1,33 @@
+.cm-offline .cm-heading button svg { width: 20px; height: 20px; }
+.cm-offline .cm-tools { margin-bottom: 12px; }
+.cm-offline .cm-manage {
+  border-radius: 22px;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 35px;
+  padding: 4px 16px;
+  background: var(--pv-glass);
+  box-shadow: var(--pv-edge);
+}
+.cm-offline .cm-storage {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--pv-muted);
+  font-size: 13px;
+  margin: 16px 3px;
+}
+.cm-offline .cm-shelves { --caption: 110px; }
+.cm-offline .cm-slot > :is(button, .cm-resume) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+  min-height: 36px;
+  font-size: 12px;
+  font-weight: 550;
+}
+.cm-offline .cm-slot button { color: #ffb6a5; }
+.cm-offline .cm-empty { text-align: center; }
+.cm-offline .cm-empty button { color: var(--pv-ink); min-height: 40px; }

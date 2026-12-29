@@ -10,7 +10,9 @@ interface SlidingTabsProps<T extends string> {
   items: Array<SlidingTabItem<T>>;
   value: T;
   onChange: (value: T) => void;
-  variant?: 'amber' | 'glass';
+  onHover?: (value: T) => void;
+  ariaLabel?: string;
+  variant?: 'amber' | 'glass' | 'underline';
   size?: 'sm' | 'md';
   className?: string;
 }
@@ -23,6 +25,8 @@ export function SlidingTabs<T extends string>({
   items,
   value,
   onChange,
+  onHover,
+  ariaLabel,
   variant = 'amber',
   size = 'md',
   className = '',
@@ -60,12 +64,15 @@ export function SlidingTabs<T extends string>({
   }, [measure, items.length]);
 
   const isAmber = variant === 'amber';
+  const underline = variant === 'underline';
   const padCls = size === 'sm' ? 'h-7 px-2.5 text-[11.5px]' : 'h-8 px-3 text-xs';
 
   return (
     <div
       ref={containerRef}
-      className={`no-scrollbar relative inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-xl border border-white/10 bg-[#11131a] p-1 ${className}`}
+      role={ariaLabel ? 'group' : undefined}
+      aria-label={ariaLabel}
+      className={`no-scrollbar relative ${underline ? '' : 'inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-xl border border-white/10 bg-[#11131a] p-1'} ${className}`}
     >
       {thumb.ready && thumb.width > 0 && (
         <div
@@ -76,7 +83,7 @@ export function SlidingTabs<T extends string>({
             transition:
               'transform 360ms var(--pv-spring), width 310ms var(--cb-ease)',
           }}
-          className={`pointer-events-none absolute bottom-1 top-1 left-0 rounded-lg ${
+          className={underline ? 'pointer-events-none absolute bottom-0 left-0 h-[3px] rounded-full bg-[var(--gold)]' : `pointer-events-none absolute bottom-1 top-1 left-0 rounded-lg ${
             isAmber
               ? 'bg-amber-400 shadow-[0_2px_12px_rgba(251,191,36,0.28)]'
               : 'bg-white/14 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
@@ -95,8 +102,9 @@ export function SlidingTabs<T extends string>({
             type="button"
             title={item.title}
             aria-pressed={active}
+            onPointerEnter={onHover && (e => { if (e.pointerType === 'mouse') onHover(item.value); })}
             onClick={() => onChange(item.value)}
-            className={`relative z-10 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg font-medium transition-colors duration-150 ${padCls} ${
+            className={underline ? undefined : `relative z-10 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg font-medium transition-colors duration-150 ${padCls} ${
               active
                 ? isAmber
                   ? 'font-semibold text-zinc-950'

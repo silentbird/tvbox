@@ -27,20 +27,85 @@
 @keyframes pv-rise { from { transform: translateY(12px); opacity: 0; } }
 @keyframes pv-sheet { from { opacity: .5; transform: translateY(100%); } }
 
+/* 恢复首页时不重播海报和标题的入场动画。 */
+@media (max-width: 639px), (pointer: coarse) {
+  .pv-home[data-restored] :is(.pv-copy, .pv-copy h1[data-logo] img, .pv-film-row .cb-card-frame img, .pv-discovery),
+  .pv-home[data-restored] > .grid { animation: none; }
+}
+
 @media (prefers-reduced-motion: no-preference) {
-  :is(.pv-dock, .pv-bar, .pv-work, .pv-shelf-title, .pv-discovery, .pv-hero-tools, .pv-player-tools, .pv-music, .pv-live, .pv-library, .pv-auth) :is(button:enabled, a) {
+  :is(.pv-dock, .pv-bar, .pv-work, .pv-shelf-title, .pv-discovery, .pv-hero-tools,
+      .pv-player-tools, .pv-player-nav, .pv-player-quick, .pv-music, .pv-live, .pv-library,
+      .pv-results, .pv-person, .pv-settings, .pv-auth) :is(button:enabled, a) {
     transition-property: background-color, color, box-shadow, scale;
     transition-duration: 220ms;
     transition-timing-function: var(--pv-spring);
   }
-  :is(.pv-dock, .pv-bar, .pv-work, .pv-shelf-title, .pv-discovery, .pv-hero-tools, .pv-player-tools, .pv-music, .pv-live, .pv-library, .pv-auth) :is(button:enabled, a):active {
+  :is(.pv-dock, .pv-bar, .pv-work, .pv-shelf-title, .pv-discovery, .pv-hero-tools,
+      .pv-player-tools, .pv-player-nav, .pv-player-quick, .pv-music, .pv-live, .pv-library,
+      .pv-results, .pv-person, .pv-settings, .pv-auth) :is(button:enabled, a):active {
     scale: .94;
     transition-duration: 85ms;
   }
-  .pv-results > section, .pv-library > .grid, .pv-home > .grid, .pv-player-title, .pv-suggestions [role=option],
+  .pv-results section, .pv-library > .grid, .pv-home > .grid, .pv-player-title, .pv-suggestions [role=option],
   .pv-vinyl > div, .pv-onair-copy, .pv-person h1, .pv-queue-list, .pv-settings > div:first-child,
-  .pv-discovery, .pv-music-content > section, .pv-lobby > section, .pv-auth form {
+  .pv-settings > h1:first-child, .pv-discovery, .pv-music-home > section:not(.pv-vinyl),
+  .pv-music-content > .space-y-5, .pv-lobby > section, .pv-auth form,
+  .cm-library > :is(.rd-hero, .cm-feature, .cm-rack, .rd-random-card, .rd-chart), .cm-detail > .cm-book-info {
     animation: pv-rise 360ms var(--cb-ease);
+  }
+  .pv-settings > section, .pv-onair-stage > img, .pv-live-modal, .sg-sheet::backdrop,
+  .pv-settings > dialog::backdrop { animation: cb-fade-in 220ms ease; }
+  .sg-sheet[data-closing]::backdrop { animation: pv-away 160ms ease-in forwards; }
+
+  /* 直播只动操作区和内容块，避免影响视频画面、吸顶定位和全屏侧栏。 */
+  .pv-live-direct, .pv-room-grid > article, .pv-live-filters, .pv-studio-empty,
+  .pv-dual > div:first-child, .pv-multi > div:first-child, .pv-iptv-groups,
+  .pv-channel-grid > [role=button]:nth-child(-n+12), .pv-iptv > div > aside, .pv-channel-actions,
+  .pv-room-caption > div:first-child, .pv-room-panel, .pv-chat-empty, .pv-live .safe-toast-play,
+  .pv-live .safe-toast-nav, .sg-empty, .sg-next-round, .sm-live, .sm-rows,
+  :is(.sm-event, .sm-live) > .sm-details {
+    animation: pv-rise 320ms var(--cb-ease) backwards;
+  }
+  .pv-room-view > aside > div:first-child, .pv-dual aside, .sg-heading, .sg-sidebar, .sg-tools,
+  .sm-heading { animation: cb-fade-in 240ms ease; }
+  .sm-live:nth-child(2), .pv-room-grid > article:nth-child(2) { animation-delay: 35ms; }
+  .sm-live:nth-child(3), .pv-room-grid > article:nth-child(3) { animation-delay: 60ms; }
+  .sm-live:nth-child(4), .pv-room-grid > article:nth-child(4) { animation-delay: 85ms; }
+  .pv-live-bar [aria-current]::after { animation: pv-progress 280ms var(--cb-ease); }
+  .sg-chips button:not(:last-child), .sg-league[data-selected=true] button:first-child svg {
+    animation: cb-pill-in 210ms var(--pv-spring);
+  }
+  .sg-sports [aria-pressed=true] svg, .sg-modes [aria-pressed=true] svg,
+  .sm-star[aria-pressed=true] svg, .pv-room-view > aside [aria-pressed=true] svg {
+    animation: pv-select 340ms var(--pv-spring);
+  }
+  .sm-stage::before { animation: pv-live-pulse 2s ease-in-out infinite; }
+  @keyframes pv-live-pulse { 50% { opacity: .5; transform: scale(.8); } }
+  .sm-live[data-watchable], .pv-channel-grid > [role=button] {
+    transition: translate 220ms var(--cb-ease), scale 150ms var(--cb-ease), border-color 180ms, background-color 180ms;
+  }
+  :is(.sm-live[data-watchable], .pv-channel-grid > [role=button]):active:not(:has(button:active)) {
+    scale: .985;
+    transition-duration: 85ms;
+  }
+  @media (hover: hover) {
+    .sm-live[data-watchable]:hover, .pv-channel-grid > [role=button]:hover { translate: 0 -2px; }
+    .sm-live[data-watchable] .sm-team img { transition: scale 240ms var(--cb-ease); }
+    .sm-live[data-watchable]:hover .sm-team img { scale: 1.05; }
+  }
+  .pv-room-actions, .pv-room-caption > [role=dialog] {
+    animation: pv-pop 230ms var(--pv-spring);
+    transform-origin: bottom right;
+  }
+  .pv-live-modal > div, .pv-settings > dialog[open], .sg-sheet[open] {
+    animation: pv-pop 300ms var(--pv-spring);
+  }
+  @media (max-width: 740px) {
+    .sg-sheet[open] { animation: pv-sheet 340ms var(--cb-ease); }
+  }
+  @media (max-width: 639px) {
+    .pv-iptv-sources > div { animation: pv-sheet 340ms var(--cb-ease); }
   }
   .pv-hero .pv-copy, .pv-film-row .cb-card-frame img { animation: cb-fade-in 320ms ease; }
   .pv-now { animation: pv-rise 420ms var(--cb-ease); }

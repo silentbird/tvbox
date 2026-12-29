@@ -341,7 +341,7 @@ export function LiveLobbyPage() {
                 if (directError) setDirectError('');
               }}
               aria-label="输入直播链接或 B 站房间号"
-              placeholder={isPreview ? '粘贴直播链接或 B 站房间号' : '粘贴 B 站房间号，或抖音 / 虎牙 / 斗鱼 / B 站直播间链接（支持抖音分享短链）直达播放'}
+              placeholder={isPreview ? '直播链接、Wikisport 或房间号' : '粘贴 B 站房间号、抖音 / 虎牙 / 斗鱼 / B 站直播间链接、Wikisport 播放器地址或 M3U8 / FLV 直链'}
               className="h-9 w-full bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none sm:h-8"
             />
           </div>

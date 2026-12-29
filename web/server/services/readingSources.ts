@@ -59,6 +59,7 @@ export function sourceId(type: string, key: string) {
 // Bound concurrent VMs across all users, including simultaneous searches.
 let active = 0;
 const queue: (() => void)[] = [];
+const foregroundQueue: (() => void)[] = [];
 // Only these public indexes are independent of the user, query, and chapter.
 const indexes = new Set([
   'https://www.gushiji.org/guwen', 'https://www.guoxuemeng.com/guoxue/', 'https://book.zongheng.com/rank.html',
@@ -68,11 +69,13 @@ const cached = new Map<string, { expires: number; data: { status: number; url: s
 
 export async function runSource<A extends keyof Result>(
   source: Pick<Source, 'type' | 'rule'> & { builtin?: boolean; id?: string }, action: A, args: Record<string, string> = {},
-  transport = sourceRequest,
+  transport = sourceRequest, priority?: 'foreground',
 ): Promise<Result[A]> {
-  if (queue.length >= 32) throw Error('源站请求较多，请稍后再试');
-  if (active >= 4) await new Promise<void>(resolve => queue.push(resolve));
-  active++;
+  if (queue.length + foregroundQueue.length >= 32) throw Error('源站请求较多，请稍后再试');
+  if (active >= 4) {
+    const waiting = priority === 'foreground' ? foregroundQueue : queue;
+    await new Promise<void>(resolve => waiting.push(resolve));
+  } else active++;
   try {
     const rule = source.builtin && source.id && !source.rule ? await presetRule(source.id) : source.rule;
     return await new Promise((resolve, reject) => {
@@ -112,8 +115,10 @@ export async function runSource<A extends keyof Result>(
       });
     });
   } finally {
-    active--;
-    queue.shift()?.();
+    // Hand the slot directly to the next waiter, preserving FIFO within each queue.
+    const next = foregroundQueue.shift() ?? queue.shift();
+    if (next) next();
+    else active--;
   }
 }
 

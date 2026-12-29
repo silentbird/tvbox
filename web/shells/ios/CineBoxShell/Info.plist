@@ -49,6 +49,19 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>server.rack</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>切换节点与网络诊断</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>服务器线路</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.cinebox.shell.openServerSettings</string>
+		</dict>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

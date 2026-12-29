@@ -1889,7 +1889,7 @@ export function LiveDualStudioPage() {
 
       {/* 保存组合弹窗 */}
       {saveModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
+        <div className="pv-live-modal fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
           <div className="w-full max-w-sm rounded-xl border border-white/12 bg-[#12141a] p-5">
             <h2 className="text-sm font-medium text-zinc-100">收藏双房组合预设</h2>
             <p className="mt-1 text-xs text-zinc-400">

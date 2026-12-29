@@ -1,15 +1,21 @@
-import { Suspense, useEffect, useLayoutEffect, useState } from 'react';
+import { Activity, Suspense, useEffect, useLayoutEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useMatch, useNavigationType } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2, RefreshCw, WifiOff } from 'lucide-react';
+import { Loader2, RefreshCw, Server, WifiOff } from 'lucide-react';
 import { api } from './lib/api';
 import { currentAccount, listenForAccountChange, offlineAccount } from './lib/accountSession';
 import { lazyWithRetry } from './lib/chunkReload';
 import { playbackParams, prefetchPlayFromHistory, preloadRouteChunk, routeLoaders } from './lib/routePrefetch';
-import { useOnlineStatus } from './lib/mobile';
-import { getIosShell, isNativeShell } from './lib/nativeShellBridge';
+import { isTouchPrimaryDevice, useOnlineStatus } from './lib/mobile';
+import {
+  getIosShell,
+  hasLegacyIosFloatingButton,
+  isNativeShell,
+  notifyNativeWebReady,
+  openNativeServerSettings,
+} from './lib/nativeShellBridge';
 import { routerBase } from './lib/preview';
-import { enterTvPage } from './lib/tvRemote';
+import { enterTvPage, isTvShell } from './lib/tvRemote';
 import { onRouteCommit } from './lib/viewTransition';
 import { AuthGate } from './components/AuthGate';
 import { BackgroundScanDock } from './components/BackgroundScanDock';
@@ -77,7 +83,8 @@ function RouteFallback() {
 }
 
 function AppShell() {
-  const { pathname, state, key } = useLocation();
+  const location = useLocation();
+  const { pathname, state, key } = location;
   const play = useMatch('/play/:siteKey/:vodId');
   // 刷新后路由 state 仍在，但详情页提供的内存进度已经丢失。
   const navigation = useNavigationType();
@@ -107,6 +114,14 @@ function AppShell() {
     }, 'selected');
   }, [client, play, hasPlayContext, state?.resumeHistory, foreignState]);
 
+  const isHome = pathname === '/';
+  const isVideoDetail = pathname.startsWith('/tmdb/') || pathname.startsWith('/detail/');
+  // 手机进入影视详情时暂停首页并保留原查询参数，避免 WebKit 返回首帧显示空海报。
+  const [savedHome, setSavedHome] = useState(isHome ? location : null);
+  const keepHome = isVideoDetail && isTouchPrimaryDevice() && !isTvShell();
+  const home = isHome ? location : keepHome ? savedHome : null;
+  useLayoutEffect(() => setSavedHome(home), [home]);
+
   if (foreignState) return <Navigate to="/" replace />;
   const isLiveWatchRoute =
     pathname.startsWith('/live/watch/') || pathname.startsWith('/live/sports/watch/');
@@ -115,10 +130,14 @@ function AppShell() {
     isLiveWatchRoute ||
     pathname.startsWith('/live/studio');
   const hideMobileNavbar = pathname.startsWith('/play/') || isLiveWatchRoute;
-  const isDetail = pathname.startsWith('/reading/read/') || pathname.startsWith('/tmdb/') || pathname.startsWith('/detail/');
+  const isDetail = pathname.startsWith('/reading/read/') || isVideoDetail;
 
   return (
-    <div className="cinebox-app-shell min-h-[100dvh] bg-[#0b0c10] text-zinc-100" data-ios-shell={getIosShell() ? '' : undefined}>
+    <div
+      className="cinebox-app-shell min-h-[100dvh] bg-[#0b0c10] text-zinc-100"
+      data-ios-shell={getIosShell() ? '' : undefined}
+      data-ios-floating-route={hasLegacyIosFloatingButton() ? '' : undefined}
+    >
       <div className={`sticky top-0 z-40 ${isDetail ? 'hidden' : hideMobileNavbar ? 'hidden sm:block' : ''}`}>
         <PreviewHeader />
       </div>
@@ -133,8 +152,14 @@ function AppShell() {
       )}
       <main className={isLiveWatchRoute ? '' : isPlayRoute || isDetail ? 'safe-bottom' : 'pb-mobile-nav'}>
         <Suspense fallback={<RouteFallback />}>
-          <Routes>
-            <Route path="/" element={<HomePage />} />
+          {home && (
+            <Activity mode={isHome ? 'visible' : 'hidden'}>
+              <Routes location={home}>
+                <Route path="/" element={<HomePage />} />
+              </Routes>
+            </Activity>
+          )}
+          {!isHome && <Routes>
             <Route path="/search" element={<SearchPage />} />
             <Route path="/detail/:siteKey/:vodId" element={<DetailPage />} />
             <Route path="/tmdb/:mediaType/:id" element={<TMDBDetailPage />} />
@@ -156,7 +181,7 @@ function AppShell() {
             <Route path="/account" element={user ? <AccountPage user={user} /> : <Navigate to="/" replace />} />
             <Route path="/settings" element={user?.role === 'member' ? <Navigate to="/account" replace /> : <SettingsPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+          </Routes>}
         </Suspense>
       </main>
       <BackgroundScanDock />
@@ -171,7 +196,11 @@ export function App() {
   const connected = useOnlineStatus();
   useEffect(listenForAccountChange, []);
   useEffect(() => {
+    notifyNativeWebReady();
+  }, []);
+  useEffect(() => {
     if (/^\/(?:preview\/)?play\//.test(window.location.pathname)) preloadRouteChunk('play');
+    if (/^\/(?:preview\/)?reading(?:\/|$)/.test(window.location.pathname)) preloadRouteChunk('reading');
   }, []);
 
   // 同步 iOS 壳顶部安全区：
@@ -274,15 +303,27 @@ export function App() {
             请确认手机与服务处于同一网络，或检查服务端是否已启动后重试。
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          disabled={isFetching}
-          className="inline-flex h-11 items-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} />
-          {isFetching ? '正在重连…' : '重新连接'}
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            disabled={isFetching}
+            className="inline-flex h-11 items-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-amber-300 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} />
+            {isFetching ? '正在重连…' : '重新连接'}
+          </button>
+          {isNativeShell() && (
+            <button
+              type="button"
+              onClick={() => void openNativeServerSettings()}
+              className="inline-flex h-11 items-center gap-2 rounded-xl border border-white/15 bg-white/[0.06] px-4 text-sm font-medium text-zinc-100 transition-colors hover:bg-white/12"
+            >
+              <Server className="h-4 w-4" />
+              切换服务器线路
+            </button>
+          )}
+        </div>
       </div>
     );
   }

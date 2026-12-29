@@ -17,6 +17,14 @@ import {
   resolveSportsExternalLink,
   updateSportsConfig,
 } from '../services/sports/index.js';
+import {
+  getJrskanChannels,
+  getJrskanScoreDetail,
+  resolveJrskanStream,
+  validateJrskanPlayPath,
+  validateJrskanSteamId,
+} from '../services/sports/jrskan.js';
+import { get365ScoreDetail, get365UpcomingMatches } from '../services/sports/scores365.js';
 import type { SportCategory } from '../services/sports/types.js';
 import {
   fetchWikisportStreams,
@@ -705,9 +713,11 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     }
     const body = (req.body ?? {}) as Partial<{
       zhibo90BaseUrl: string;
+      jrskanBaseUrl: string;
       relayUrl: string;
       relayToken: string;
       enableZhibo90: boolean;
+      enableJrskan: boolean;
       enable365Scores: boolean;
     }>;
     return updateSportsConfig(body);
@@ -721,6 +731,19 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
       return getSportsSchedule(sport, refresh);
     },
   );
+
+  app.get<{ Querystring: { sport?: string } }>('/api/sports/upcoming', async req => {
+    if (!getSportsConfig().enable365Scores) return { matches: [], partial: false };
+    return get365UpcomingMatches(toSportCategory(req.query.sport));
+  });
+
+  app.get<{ Params: { gameId: string }; Querystring: { provider?: string } }>('/api/sports/score/:gameId', async req => {
+    const config = getSportsConfig();
+    if (req.query.provider === 'jrskan') {
+      return { score: config.enableJrskan ? await getJrskanScoreDetail(req.params.gameId) : null };
+    }
+    return { score: config.enable365Scores ? await get365ScoreDetail(req.params.gameId) : null };
+  });
 
   app.post('/api/sports/ingest-html', async (req, reply) => {
     const body = (req.body ?? {}) as { sport?: string; html?: string; via?: string };
@@ -753,11 +776,19 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     '/api/sports/resolve-link',
     async (req, reply) => {
       const rawId = String(req.query.id || '').trim();
+      const provider =
+        String(req.query.provider || '90zhibo').trim().toLowerCase() === 'jrskan'
+          ? 'jrskan'
+          : '90zhibo';
       if (!rawId) {
         reply.code(400).send({ error: '缺少信号 id 参数' });
         return;
       }
-      return resolveSportsExternalLink(rawId);
+      if (provider === 'jrskan' && !validateJrskanSteamId(rawId)) {
+        reply.code(400).send({ error: '无效的 JRS 场次 id 参数' });
+        return;
+      }
+      return resolveSportsExternalLink(rawId, provider);
     },
   );
 
@@ -765,14 +796,60 @@ export async function registerLiveRoutes(app: FastifyInstance): Promise<void> {
     '/api/sports/go',
     async (req, reply) => {
       const rawId = String(req.query.id || '').trim();
+      const provider =
+        String(req.query.provider || '90zhibo').trim().toLowerCase() === 'jrskan'
+          ? 'jrskan'
+          : '90zhibo';
       if (!rawId) {
         reply.code(400).send({ error: '缺少信号 id 参数' });
         return;
       }
-      const res = await resolveSportsExternalLink(rawId);
+      if (provider === 'jrskan' && !validateJrskanSteamId(rawId)) {
+        reply.code(400).send({ error: '无效的 JRS 场次 id 参数' });
+        return;
+      }
+      const res = await resolveSportsExternalLink(rawId, provider);
       reply.redirect(res.url || res.fallbackUrl);
     },
   );
+
+  app.get<{ Querystring: { id?: string; force?: string } }>(
+    '/api/sports/jrskan/channels',
+    async (req, reply) => {
+      const rawId = String(req.query.id || '').trim();
+      if (!validateJrskanSteamId(rawId)) {
+        reply.code(400).send({
+          ok: false,
+          steamId: rawId,
+          channels: [],
+          error: '无效的 JRS 场次 id 参数',
+        });
+        return;
+      }
+      const force = req.query.force === '1' || req.query.force === 'true';
+      return getJrskanChannels(rawId, getSportsConfig(), force);
+    },
+  );
+
+  app.post('/api/sports/jrskan/resolve', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      steamId?: string;
+      playPath?: string;
+      force?: boolean;
+    };
+    const steamId = typeof body.steamId === 'string' ? body.steamId.trim() : '';
+    const playPath = typeof body.playPath === 'string' ? body.playPath.trim() : '';
+    if (!validateJrskanSteamId(steamId) || !validateJrskanPlayPath(playPath)) {
+      reply.code(400).send({
+        ok: false,
+        steamId,
+        playPath,
+        error: '缺少或无效的 JRS 信号解析参数',
+      });
+      return;
+    }
+    return resolveJrskanStream(steamId, playPath, getSportsConfig(), Boolean(body.force));
+  });
 
   app.post('/api/sports/wikisport/streams', async (req, reply) => {
     const body = (req.body ?? {}) as {

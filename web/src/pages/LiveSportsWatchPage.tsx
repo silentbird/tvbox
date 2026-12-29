@@ -13,6 +13,10 @@ import {
   ArrowLeft,
   BarChart3,
   Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   ChevronsLeft,
   ChevronsRight,
   Copy,
@@ -28,11 +32,9 @@ import {
   PanelRightClose,
   PanelRightOpen,
   PictureInPicture2,
-  Plus,
   RefreshCw,
   RotateCcw,
   RotateCw,
-  Tv,
   X,
 } from 'lucide-react';
 import { LiveDanmakuContent } from '../components/live/LiveDanmakuContent';
@@ -49,10 +51,9 @@ import { useDirectPlayExtension } from '../lib/directPlayExtension';
 import { liveApi, subscribeLiveDanmaku } from '../lib/liveApi';
 import { copyTextToClipboard, isMobileDevice } from '../lib/mobile';
 import {
-  assignDualSlot,
   formatOnlineCount,
+  getNextDouyuLine,
   PLATFORM_META,
-  type IptvChannel,
   type LiveDanmakuEvent,
   type LiveRoomCard,
   type LiveStreamSource,
@@ -60,46 +61,136 @@ import {
 import {
   buildWikisportSources,
   cacheSportsMatchesInSession,
+  invalidateJrskanStreamCache,
   invalidateSportsWebSignalCache,
   loadCachedSportsMatch,
   prefetchSportsWebSignal,
+  readCachedJrskanChannels,
+  readCachedJrskanStream,
   readCachedSportsWebSignal,
   resolveSportsWebSignal,
   SPORT_LABEL_MAP,
   sportsApi,
+  type JrskanChannelKind,
   type SportCategory,
+  type SportsExternalSignal,
   type SportsMatch,
 } from '../lib/sportsApi';
 import { loadHls } from '../lib/loadMediaEngines';
 import { useDanmakuPip } from '../lib/useDanmakuPip';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { useIosLiveFallback } from '../lib/useIosLiveFallback';
 import { useMobileLandscapeFullscreen } from '../lib/useMobileLandscapeFullscreen';
 import { isTvShell } from '../lib/tvRemote';
+
+type WatchLineGroup = 'jrs-hd' | 'jrs-host' | 'zhibo90' | 'room';
 
 type WatchLine =
   | {
       key: string;
       kind: 'web';
+      provider: 'jrskan';
+      group: WatchLineGroup;
       label: string;
-      badge: string;
+      metaTag: string;
+      steamId: string;
+      playPath: string;
+      channelKind: JrskanChannelKind;
+      directPlayable: boolean;
+      pageUrl: string;
+      fallbackUrl: string;
+    }
+  | {
+      key: string;
+      kind: 'web';
+      provider: '90zhibo';
+      group: 'zhibo90';
+      label: string;
+      metaTag: string;
       rawId: string;
       fallbackUrl: string;
     }
   | {
       key: string;
-      kind: 'iptv';
-      label: string;
-      badge: string;
-      channelId: string;
-      program?: string;
-    }
-  | {
-      key: string;
       kind: 'room';
+      group: 'room';
       label: string;
-      badge: string;
+      metaTag: string;
       room: LiveRoomCard;
     };
+
+const JRS_HD_CHANNEL_KINDS: ReadonlySet<JrskanChannelKind> = new Set([
+  'kbs',
+  'mgxl',
+  'pao',
+  'oo',
+  'wen',
+]);
+
+const WATCH_LINE_GROUP_META: ReadonlyArray<{
+  id: WatchLineGroup;
+  title: string;
+  hint: string;
+  dotCls: string;
+  hintBadgeCls: string;
+  activeCardCls: string;
+  activeStatusCls: string;
+}> = [
+  {
+    id: 'jrs-hd',
+    title: 'JRS 官方高清',
+    hint: '站内直连 HLS',
+    dotCls: 'bg-emerald-400',
+    hintBadgeCls: 'border-emerald-400/25 bg-emerald-400/10 text-emerald-300',
+    activeCardCls: 'border-emerald-400/55 bg-emerald-400/14 text-emerald-100',
+    activeStatusCls: 'text-emerald-300',
+  },
+  {
+    id: 'jrs-host',
+    title: 'JRS 主播解说',
+    hint: '站内直连 HLS',
+    dotCls: 'bg-emerald-400',
+    hintBadgeCls: 'border-emerald-400/25 bg-emerald-400/10 text-emerald-300',
+    activeCardCls: 'border-emerald-400/55 bg-emerald-400/14 text-emerald-100',
+    activeStatusCls: 'text-emerald-300',
+  },
+  {
+    id: 'zhibo90',
+    title: '90直播 / 备用',
+    hint: '外链 / 中继',
+    dotCls: 'bg-amber-400',
+    hintBadgeCls: 'border-amber-400/25 bg-amber-400/10 text-amber-300',
+    activeCardCls: 'border-amber-400/55 bg-amber-400/14 text-amber-100',
+    activeStatusCls: 'text-amber-300',
+  },
+  {
+    id: 'room',
+    title: '平台二路解说',
+    hint: '含互动弹幕',
+    dotCls: 'bg-sky-400',
+    hintBadgeCls: 'border-sky-400/25 bg-sky-400/10 text-sky-300',
+    activeCardCls: 'border-sky-400/55 bg-sky-400/14 text-sky-100',
+    activeStatusCls: 'text-sky-300',
+  },
+];
+
+function TeamLogo({ src, alt }: { src?: string; alt: string }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+  if (!src || failed) return null;
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className="h-4 w-4 shrink-0 rounded-full bg-white/[0.06] object-contain p-0.5"
+    />
+  );
+}
 
 export function LiveSportsWatchPage() {
   const { matchId: rawMatchId = '' } = useParams();
@@ -112,7 +203,9 @@ export function LiveSportsWatchPage() {
   const navState = location.state as {
     match?: SportsMatch;
     siblingMatches?: SportsMatch[];
+    preferredSignal?: SportsExternalSignal;
   } | null;
+  const preferredSignal = navState?.match?.id === matchId ? navState.preferredSignal : undefined;
 
   const initialMatch = useMemo(
     () => navState?.match || loadCachedSportsMatch(matchId),
@@ -134,10 +227,9 @@ export function LiveSportsWatchPage() {
   const [forceEmbedIframe, setForceEmbedIframe] = useState(false);
   const [iframeReloadSeq, setIframeReloadSeq] = useState(0);
   const forceRefreshWebRef = useRef(false);
+  const triedJrskanKeysRef = useRef<Set<string>>(new Set());
+  const userSelectedLineRef = useRef(false);
   const [sideTab, setSideTab] = useState<'score' | 'chat' | 'list'>('score');
-  const [manualIptvIds, setManualIptvIds] = useState<string[]>([]);
-  const [iptvPickerOpen, setIptvPickerOpen] = useState(false);
-  const [iptvSearch, setIptvSearch] = useState('');
   const [danmakuItems, setDanmakuItems] = useState<LiveDanmakuEvent[]>([]);
   const [danmakuRoom, setDanmakuRoom] = useState<LiveRoomCard | null>(null);
 
@@ -146,6 +238,8 @@ export function LiveSportsWatchPage() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
   const [activePopover, setActivePopover] = useState<'quality' | 'line' | null>(null);
+  const [linePickerOpen, setLinePickerOpen] = useState(false);
+  const [stageHeightPx, setStageHeightPx] = useState<number | null>(null);
   const [dmPopoverOpen, setDmPopoverOpen] = useState(false);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [showStageDanmaku, setShowStageDanmaku] = useState(true);
@@ -163,6 +257,7 @@ export function LiveSportsWatchPage() {
   const liveMediaSlotRef = useRef<HTMLDivElement | null>(null);
   const liveMediaHostRef = useRef<HTMLDivElement | null>(null);
   const hudPopRootRef = useRef<HTMLDivElement | null>(null);
+  const linePickerRef = useRef<HTMLDivElement | null>(null);
   const hudHideTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -217,59 +312,110 @@ export function LiveSportsWatchPage() {
     staleTime: 60_000,
   });
 
-  // IPTV 全频道列表（仅展开手动选台时加载）
-  const iptvAllQuery = useQuery({
-    queryKey: ['iptv', 'channels', 'sports-picker'],
-    queryFn: () => liveApi.getIptvChannels({ httpsOnly: false }),
-    enabled: iptvPickerOpen || manualIptvIds.length > 0,
-    staleTime: 120_000,
+  // JRS 直播子线路（存在 jrskan 信号时拉取）
+  const jrskanSignal = useMemo(() => {
+    const jrs = match?.externalSignals.filter(s => s.provider === 'jrskan');
+    return jrs?.find(s => s.rawId === preferredSignal?.rawId) || jrs?.[0] || null;
+  }, [match?.externalSignals, preferredSignal]);
+
+  const jrskanChannelsQuery = useQuery({
+    queryKey: ['sports', 'jrskan', 'channels', jrskanSignal?.rawId || ''],
+    queryFn: () => sportsApi.getJrskanChannels(jrskanSignal!.rawId),
+    initialData: () =>
+      jrskanSignal ? readCachedJrskanChannels(jrskanSignal.rawId) ?? undefined : undefined,
+    enabled: Boolean(jrskanSignal?.rawId),
+    staleTime: 55_000,
+    retry: 1,
   });
 
-  // 组装统一线路列表：外部网页源 + 自动/手动 IPTV + 站内解说房
+  const waitingForJrskanChannels = Boolean(
+    jrskanSignal && jrskanChannelsQuery.isLoading && !jrskanChannelsQuery.data,
+  );
+
+  // 组装统一线路列表：JRS 原生 HLS 直连（优先） + 90zhibo 外链信号 + JRS 备用外链 + 站内解说房
   const lines = useMemo<WatchLine[]>(() => {
     if (!match) return [];
     const list: WatchLine[] = [];
+    const jrskanFallbackLines: WatchLine[] = [];
 
-    match.externalSignals.forEach((sig, i) => {
-      list.push({
-        key: `web:${sig.rawId}:${i}`,
-        kind: 'web',
-        label: sig.label,
-        badge: '外链直达',
-        rawId: sig.rawId,
-        fallbackUrl: sig.fallbackUrl,
-      });
-    });
-
-    const addedIptv = new Set<string>();
-    for (const ch of match.iptvSignals) {
-      addedIptv.add(ch.channelId);
-      list.push({
-        key: `iptv:${ch.channelId}`,
-        kind: 'iptv',
-        label: ch.name,
-        badge: ch.program ? 'IPTV · EPG' : 'IPTV',
-        channelId: ch.channelId,
-        program: ch.program,
-      });
+    if (jrskanSignal) {
+      const jrskanChannels = jrskanChannelsQuery.data?.channels || [];
+      if (jrskanChannels.length > 0) {
+        for (const ch of jrskanChannels) {
+          const pageUrl =
+            ch.pageUrl ||
+            jrskanChannelsQuery.data?.pageUrl ||
+            jrskanSignal.pageUrl ||
+            jrskanSignal.fallbackUrl;
+          const isHd = ch.directPlayable && JRS_HD_CHANNEL_KINDS.has(ch.kind);
+          const isHost = ch.directPlayable && ch.kind === 'sm';
+          const group: WatchLineGroup = isHd ? 'jrs-hd' : isHost ? 'jrs-host' : 'zhibo90';
+          const metaTag = isHd
+            ? '官方直连'
+            : isHost
+              ? '主播直连'
+              : ch.directPlayable
+                ? 'JRS'
+                : 'JRS 外链';
+          const item: WatchLine = {
+            key: `jrskan:${ch.steamId}:${ch.playPath}`,
+            kind: 'web',
+            provider: 'jrskan',
+            group,
+            label: ch.label,
+            metaTag,
+            steamId: ch.steamId,
+            playPath: ch.playPath,
+            channelKind: ch.kind,
+            directPlayable: ch.directPlayable,
+            pageUrl,
+            fallbackUrl: pageUrl,
+          };
+          if (ch.directPlayable && Boolean(ch.playPath)) {
+            list.push(item);
+          } else {
+            jrskanFallbackLines.push(item);
+          }
+        }
+      } else if (jrskanChannelsQuery.isFetched) {
+        const pageUrl =
+          jrskanChannelsQuery.data?.pageUrl ||
+          jrskanSignal.pageUrl ||
+          jrskanSignal.fallbackUrl;
+        jrskanFallbackLines.push({
+          key: `jrskan:${jrskanSignal.rawId}:page`,
+          kind: 'web',
+          provider: 'jrskan',
+          group: 'zhibo90',
+          label: jrskanSignal.label || 'JRS 直播',
+          metaTag: 'JRS 外链',
+          steamId: jrskanSignal.rawId,
+          playPath: '',
+          channelKind: 'other',
+          directPlayable: false,
+          pageUrl,
+          fallbackUrl: pageUrl,
+        });
+      }
     }
 
-    const allIptvMap = new Map<string, IptvChannel>(
-      (iptvAllQuery.data?.channels || []).map(c => [c.id, c]),
-    );
-    for (const cid of manualIptvIds) {
-      if (addedIptv.has(cid)) continue;
-      const ch = allIptvMap.get(cid);
-      if (!ch) continue;
-      addedIptv.add(cid);
-      list.push({
-        key: `iptv:${ch.id}`,
-        kind: 'iptv',
-        label: ch.name,
-        badge: '自选 IPTV',
-        channelId: ch.id,
-        program: ch.currentProgram?.title,
+    match.externalSignals
+      .filter(sig => sig.provider === '90zhibo')
+      .forEach((sig, i) => {
+        list.push({
+          key: `web:${sig.rawId}:${i}`,
+          kind: 'web',
+          provider: '90zhibo',
+          group: 'zhibo90',
+          label: sig.label,
+          metaTag: '外链/中继',
+          rawId: sig.rawId,
+          fallbackUrl: sig.fallbackUrl,
+        });
       });
+
+    if (jrskanFallbackLines.length > 0) {
+      list.push(...jrskanFallbackLines);
     }
 
     const liveRooms = (roomsQuery.data?.items || []).filter(r => r.isLive).slice(0, 6);
@@ -278,18 +424,38 @@ export function LiveSportsWatchPage() {
       list.push({
         key: `room:${room.platform}:${room.roomId}`,
         kind: 'room',
+        group: 'room',
         label: `${pLabel} · ${room.anchorName}`,
-        badge: '解说+弹幕',
+        metaTag:
+          typeof room.online === 'number' && room.online > 0
+            ? formatOnlineCount(room.online)
+            : '弹幕',
         room,
       });
     }
 
     return list;
-  }, [match, manualIptvIds, iptvAllQuery.data?.channels, roomsQuery.data?.items]);
+  }, [
+    match,
+    jrskanSignal,
+    jrskanChannelsQuery.data,
+    jrskanChannelsQuery.isFetched,
+    roomsQuery.data?.items,
+  ]);
+
+  const groupedLines = useMemo(
+    () =>
+      WATCH_LINE_GROUP_META.map(meta => ({
+        ...meta,
+        items: lines.filter(l => l.group === meta.id),
+      })).filter(g => g.items.length > 0),
+    [lines],
+  );
 
   // 切换比赛时重置选中线路
   useEffect(() => {
     setSelectedLineKey('');
+    setLinePickerOpen(false);
     setActiveSubSourceIdx(0);
     setRoomQuality(undefined);
     setRoomLine('');
@@ -298,12 +464,38 @@ export function LiveSportsWatchPage() {
     setCopiedWebUrl(false);
     setDanmakuItems([]);
     setDanmakuRoom(null);
+    triedJrskanKeysRef.current.clear();
+    userSelectedLineRef.current = false;
   }, [matchId]);
 
+  useEffect(() => {
+    setLinePickerOpen(false);
+  }, [match?.id]);
+
   const activeLine = useMemo(() => {
-    if (lines.length === 0) return null;
-    return lines.find(l => l.key === selectedLineKey) || lines[0];
-  }, [lines, selectedLineKey]);
+    if (selectedLineKey) {
+      const explicit = lines.find(l => l.key === selectedLineKey);
+      if (explicit) return explicit;
+    } else if (preferredSignal) {
+      const preferred = lines.find(l =>
+        l.kind === 'web' && l.provider === preferredSignal.provider &&
+        (l.provider === 'jrskan'
+          ? l.directPlayable && Boolean(l.playPath) && l.steamId === preferredSignal.rawId
+          : l.rawId === preferredSignal.rawId),
+      );
+      if (preferred) return preferred;
+    }
+    if (waitingForJrskanChannels) return null;
+    const firstPlayable = lines.find(
+      l => l.kind === 'room' || l.provider === '90zhibo' || (l.directPlayable && Boolean(l.playPath)),
+    );
+    return firstPlayable || lines[0] || null;
+  }, [lines, selectedLineKey, preferredSignal, waitingForJrskanChannels]);
+
+  const activeIdx = useMemo(() => {
+    if (!activeLine) return -1;
+    return lines.findIndex(l => l.key === activeLine.key);
+  }, [lines, activeLine]);
 
   // 进页立即并行预热 HLS 引擎 chunk，不等信号解析完才下载播放器代码
   useEffect(() => {
@@ -326,6 +518,23 @@ export function LiveSportsWatchPage() {
     expires?: number;
   }>(() => ({ loading: false, sources: [] }));
 
+  const linesRef = useRef<WatchLine[]>(lines);
+  linesRef.current = lines;
+
+  // 仅在当前选中 90zhibo / 缺失 JRS 线路时才订阅对应依赖，避免 JRS 播放期间因无关配置刷新重建 LivePlayer
+  const isActiveZhibo90 = activeLine?.kind === 'web' && activeLine.provider === '90zhibo';
+  const activeZhibo90BaseUrl = isActiveZhibo90
+    ? siblingQuery.data?.configSummary?.zhibo90BaseUrl
+    : undefined;
+  const activeZhibo90RelayUrl = isActiveZhibo90
+    ? siblingQuery.data?.configSummary?.relayUrl
+    : undefined;
+  const activeZhibo90CanExt = isActiveZhibo90 ? extInstalled && !extNeedsUpdate : false;
+  const activeJrskanMissingError =
+    activeLine?.kind === 'web' && activeLine.provider === 'jrskan' && !activeLine.playPath
+      ? jrskanChannelsQuery.data?.error
+      : undefined;
+
   useEffect(() => {
     if (!activeLine || activeLine.kind !== 'web') {
       setWebResolveState({ loading: false, url: '', fallbackUrl: '' });
@@ -336,21 +545,175 @@ export function LiveSportsWatchPage() {
     const forceRefresh = forceRefreshWebRef.current;
     forceRefreshWebRef.current = false;
 
-    // 同步命中浏览器缓存：第 0 帧直接挂载 LivePlayer，完全跳过 loading 闪烁
+    if (activeLine.provider === 'jrskan') {
+      if (!activeLine.directPlayable || !activeLine.playPath) {
+        const msg = activeLine.playPath
+          ? '该 JRS 线路暂不支持站内直连，可切换其他线路或在新标签页打开原站。'
+          : activeJrskanMissingError || '暂未获取到可用的 JRS 播放线路';
+        setWebResolveState({
+          loading: false,
+          url: activeLine.pageUrl,
+          fallbackUrl: activeLine.fallbackUrl,
+          error: msg,
+        });
+        setWebStreamState({ loading: false, sources: [], error: msg });
+        return;
+      }
+
+      if (!forceRefresh) {
+        const cached = readCachedJrskanStream(activeLine.steamId, activeLine.playPath);
+        if (cached && cached.ok && cached.url && !cached.offline) {
+          const cachedUrl = cached.url;
+          setWebResolveState({
+            loading: false,
+            url: cached.pageUrl || activeLine.pageUrl,
+            fallbackUrl: activeLine.fallbackUrl,
+            via: 'cache',
+          });
+          setWebStreamState(prev =>
+            !prev.loading && prev.sources.length === 1 && prev.sources[0].url === cachedUrl
+              ? prev
+              : {
+                  loading: false,
+                  sources: [
+                    {
+                      url: cachedUrl,
+                      type: 'hls',
+                      quality: 0,
+                      line: activeLine.label,
+                      headers: cached.headers ?? {},
+                    },
+                  ],
+                  expires: cached.expiresAt,
+                },
+          );
+          return;
+        }
+      }
+
+      let cancelled = false;
+      triedJrskanKeysRef.current.add(activeLine.key);
+      setWebResolveState({
+        loading: true,
+        url: activeLine.pageUrl,
+        fallbackUrl: activeLine.fallbackUrl,
+      });
+      setWebStreamState({ loading: true, sources: [] });
+
+      void sportsApi
+        .resolveJrskanStream(activeLine.steamId, activeLine.playPath, { force: forceRefresh })
+        .then(res => {
+          if (cancelled) return;
+          if (res.ok && res.url && !res.offline) {
+            const resolvedUrl = res.url;
+            setWebResolveState({
+              loading: false,
+              url: res.pageUrl || activeLine.pageUrl,
+              fallbackUrl: activeLine.fallbackUrl,
+              via: res.cached ? 'cache' : 'direct',
+            });
+            setWebStreamState(prev =>
+              !forceRefresh &&
+              !prev.loading &&
+              prev.sources.length === 1 &&
+              prev.sources[0].url === resolvedUrl
+                ? prev
+                : {
+                    loading: false,
+                    sources: [
+                      {
+                        url: resolvedUrl,
+                        type: 'hls',
+                        quality: 0,
+                        line: activeLine.label,
+                        headers: res.headers ?? {},
+                      },
+                    ],
+                    expires: res.expiresAt,
+                  },
+            );
+            return;
+          }
+
+          if (!forceRefresh && !userSelectedLineRef.current) {
+            const nextJrskan = linesRef.current.find(
+              l =>
+                l.kind === 'web' &&
+                l.provider === 'jrskan' &&
+                l.directPlayable &&
+                Boolean(l.playPath) &&
+                !triedJrskanKeysRef.current.has(l.key),
+            );
+            if (nextJrskan) {
+              setSelectedLineKey(nextJrskan.key);
+              return;
+            }
+          }
+
+          const errMsg = res.offline
+            ? '当前 JRS 信号暂未开播或已离线，请切换其他线路'
+            : res.error || 'JRS 直播流解析失败';
+          setWebResolveState({
+            loading: false,
+            url: res.pageUrl || activeLine.pageUrl,
+            fallbackUrl: activeLine.fallbackUrl,
+            error: errMsg,
+          });
+          setWebStreamState({ loading: false, sources: [], error: errMsg });
+        })
+        .catch(err => {
+          if (cancelled) return;
+          if (!forceRefresh && !userSelectedLineRef.current) {
+            const nextJrskan = linesRef.current.find(
+              l =>
+                l.kind === 'web' &&
+                l.provider === 'jrskan' &&
+                l.directPlayable &&
+                Boolean(l.playPath) &&
+                !triedJrskanKeysRef.current.has(l.key),
+            );
+            if (nextJrskan) {
+              setSelectedLineKey(nextJrskan.key);
+              return;
+            }
+          }
+          const msg = err instanceof Error ? err.message : '解析 JRS 直播流失败';
+          setWebResolveState({
+            loading: false,
+            url: activeLine.pageUrl,
+            fallbackUrl: activeLine.fallbackUrl,
+            error: msg,
+          });
+          setWebStreamState({ loading: false, sources: [], error: msg });
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // 90zhibo / wikisport 分支：同步命中浏览器缓存，第 0 帧直接挂载 LivePlayer，完全跳过 loading 闪烁
     if (!forceRefresh) {
       const hit = readCachedSportsWebSignal(activeLine.rawId);
       if (hit && hit.ok && hit.urls.length > 0) {
+        const nextSources = buildWikisportSources(hit.urls);
         setWebResolveState({
           loading: false,
           url: hit.browseUrl,
           fallbackUrl: hit.fallbackUrl,
           via: hit.via,
         });
-        setWebStreamState({
-          loading: false,
-          sources: buildWikisportSources(hit.urls),
-          expires: hit.expires,
-        });
+        setWebStreamState(prev =>
+          !prev.loading &&
+          prev.sources.length === nextSources.length &&
+          prev.sources.every((s, idx) => s.url === nextSources[idx]?.url)
+            ? prev
+            : {
+                loading: false,
+                sources: nextSources,
+                expires: hit.expires,
+              },
+        );
         return;
       }
     }
@@ -363,11 +726,10 @@ export function LiveSportsWatchPage() {
     });
     setWebStreamState({ loading: true, sources: [] });
 
-    const cfg = siblingQuery.data?.configSummary;
     void resolveSportsWebSignal(activeLine.rawId, {
-      baseUrl: cfg?.zhibo90BaseUrl,
-      relayUrl: cfg?.relayUrl,
-      canUseExtension: extInstalled && !extNeedsUpdate,
+      baseUrl: activeZhibo90BaseUrl,
+      relayUrl: activeZhibo90RelayUrl,
+      canUseExtension: activeZhibo90CanExt,
       fallbackUrl: activeLine.fallbackUrl,
       forceRefresh,
     })
@@ -410,18 +772,18 @@ export function LiveSportsWatchPage() {
     activeLine?.key,
     activeLine?.kind,
     iframeReloadSeq,
-    extInstalled,
-    extNeedsUpdate,
-    siblingQuery.data?.configSummary?.zhibo90BaseUrl,
-    siblingQuery.data?.configSummary?.relayUrl,
+    activeZhibo90CanExt,
+    activeZhibo90BaseUrl,
+    activeZhibo90RelayUrl,
+    activeJrskanMissingError,
   ]);
 
-  // 主画面开始流畅播放后，静默预热相邻的 2 路外链信号，切换信号 1 -> 信号 2 实现 0ms 秒切
+  // 主画面开始流畅播放后，静默预热相邻的 2 路 90zhibo 外链信号，切换信号 1 -> 信号 2 实现 0ms 秒切
   useEffect(() => {
     if (playerState !== 'playing') return;
     const siblingWebLines = lines.filter(
-      (l): l is Extract<WatchLine, { kind: 'web' }> =>
-        l.kind === 'web' && l.key !== activeLine?.key,
+      (l): l is Extract<WatchLine, { kind: 'web'; provider: '90zhibo' }> =>
+        l.kind === 'web' && l.provider === '90zhibo' && l.key !== activeLine?.key,
     );
     if (siblingWebLines.length === 0) return;
     const cfg = siblingQuery.data?.configSummary;
@@ -445,25 +807,20 @@ export function LiveSportsWatchPage() {
     extNeedsUpdate,
   ]);
 
-  // 当选中「IPTV」或「解说房」时，复用现有 liveApi.resolveRoom 拉取播放流
+  // 当选中「解说房」时，复用现有 liveApi.resolveRoom 拉取播放流
   const resolveRoomQuery = useQuery({
     queryKey: [
       'sports',
       'watch-resolve',
       activeLine?.kind,
-      activeLine?.kind === 'iptv'
-        ? activeLine.channelId
-        : activeLine?.kind === 'room'
-          ? `${activeLine.room.platform}:${activeLine.room.roomId}`
-          : '',
+      activeLine?.kind === 'room'
+        ? `${activeLine.room.platform}:${activeLine.room.roomId}`
+        : '',
       activeLine?.kind === 'room' ? roomQuality : undefined,
       activeLine?.kind === 'room' ? roomLine : '',
     ],
     queryFn: () => {
-      if (!activeLine || activeLine.kind === 'web') return null;
-      if (activeLine.kind === 'iptv') {
-        return liveApi.resolveRoom('iptv', activeLine.channelId);
-      }
+      if (!activeLine || activeLine.kind !== 'room') return null;
       return liveApi.resolveRoom(
         activeLine.room.platform,
         activeLine.room.roomId,
@@ -471,7 +828,7 @@ export function LiveSportsWatchPage() {
         roomLine || undefined,
       );
     },
-    enabled: Boolean(activeLine && activeLine.kind !== 'web'),
+    enabled: Boolean(activeLine && activeLine.kind === 'room'),
     staleTime: 20_000,
     retry: 1,
   });
@@ -481,6 +838,8 @@ export function LiveSportsWatchPage() {
     setRoomQuality(undefined);
     setRoomLine('');
     setPaused(false);
+    setForceEmbedIframe(false);
+    setCopiedWebUrl(false);
     setActivePopover(null);
   }, [activeLine?.key]);
 
@@ -534,27 +893,35 @@ export function LiveSportsWatchPage() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // 点击外部或 Esc 关闭浮层/移动端抽屉
+  // 点击外部或 Esc 关闭浮层/移动端抽屉（捕获阶段拦截 Esc，避免网页全屏下先退出全屏）
   useEffect(() => {
-    if (!activePopover && !mobileSheetOpen) return;
+    if (!activePopover && !mobileSheetOpen && !linePickerOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (activePopover && hudPopRootRef.current && !hudPopRootRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (activePopover && hudPopRootRef.current && !hudPopRootRef.current.contains(target)) {
         setActivePopover(null);
+      }
+      if (linePickerOpen && linePickerRef.current && !linePickerRef.current.contains(target)) {
+        setLinePickerOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setActivePopover(null);
+        setLinePickerOpen(false);
         setMobileSheetOpen(false);
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [activePopover, mobileSheetOpen]);
+  }, [activePopover, linePickerOpen, mobileSheetOpen]);
 
   // 跟踪系统全屏状态
   useEffect(() => {
@@ -562,7 +929,14 @@ export function LiveSportsWatchPage() {
       document.fullscreenElement ||
       (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement ||
       null;
-    const onFsChange = () => setIsFullscreen(Boolean(getFsElement()));
+    const onFsChange = () => {
+      const fs = Boolean(getFsElement());
+      setIsFullscreen(fs);
+      if (fs) {
+        setLinePickerOpen(false);
+        setMobileSheetOpen(false);
+      }
+    };
     document.addEventListener('fullscreenchange', onFsChange);
     document.addEventListener('webkitfullscreenchange', onFsChange);
     return () => {
@@ -630,13 +1004,48 @@ export function LiveSportsWatchPage() {
   const webFs = useMobileLandscapeFullscreen({
     onEnter: () => {
       setMobileSheetOpen(false);
+      setLinePickerOpen(false);
       revealHud(3600);
     },
     onExit: () => revealHud(2600),
   });
   const isWebFullscreen = webFs.active && !isFullscreen;
   const isAnyFullscreen = isFullscreen || webFs.active;
+
+  // 非网页全屏态打开上弹线路面板时动态跟踪舞台高度，确保在手机/平板/小窗下绝不越界裁切
+  useEffect(() => {
+    if (!linePickerOpen || isWebFullscreen) {
+      setStageHeightPx(null);
+      return;
+    }
+    const el = stageContainerRef.current;
+    if (!el) return;
+    const sync = () => {
+      const h = el.clientHeight;
+      setStageHeightPx(h > 40 ? h : null);
+    };
+    sync();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(sync);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', sync, { passive: true });
+    return () => window.removeEventListener('resize', sync);
+  }, [linePickerOpen, isWebFullscreen]);
   const showWebFsSide = isWebFullscreen && !webFs.isRotated && webFsSideOpen;
+  const activeSource =
+    activeVideoSources[Math.min(activeSubSourceIdx, Math.max(0, activeVideoSources.length - 1))] ??
+    activeVideoSources[0];
+  const iosFallback = useIosLiveFallback({
+    playbackKey: `${matchId}:${activeLine?.key}`,
+    source: hasVideoPlayer ? activeSource : undefined,
+    stageRef: stageContainerRef,
+    showToast,
+    isWebFullscreen,
+    rotationDeg: webFs.rotationDeg,
+  });
+  const iosPlayer = iosFallback?.iosPlayer;
 
   const effectiveStageStyle = useMemo<CSSProperties | undefined>(() => {
     if (!isWebFullscreen) return undefined;
@@ -755,20 +1164,49 @@ export function LiveSportsWatchPage() {
     if (!isPip && webFs.active) {
       webFs.exit();
     }
-    void rawTogglePip();
-  }, [isPip, rawTogglePip, webFs]);
+    if (iosPlayer) {
+      void iosPlayer.togglePiP?.().catch(() => {});
+    } else {
+      void rawTogglePip();
+    }
+  }, [iosPlayer, isPip, rawTogglePip, webFs]);
+
+  const triggerForceRefreshWebLine = useCallback(
+    (line: Extract<WatchLine, { kind: 'web' }>) => {
+      if (line.provider === 'jrskan') {
+        if (line.playPath) {
+          invalidateJrskanStreamCache(line.steamId, line.playPath);
+          forceRefreshWebRef.current = true;
+          setIframeReloadSeq(s => s + 1);
+        } else {
+          invalidateJrskanStreamCache(line.steamId);
+          void jrskanChannelsQuery.refetch();
+        }
+      } else {
+        invalidateSportsWebSignalCache(line.rawId);
+        forceRefreshWebRef.current = true;
+        setIframeReloadSeq(s => s + 1);
+      }
+    },
+    [jrskanChannelsQuery],
+  );
 
   // 统一「刷新流」按钮：合并原重连流与刷新线路，一键追帧并在断流时自动刷新 token
   const handleRefreshStream = useCallback(() => {
     setReloading(true);
     setPaused(false);
     if (activeLine?.kind === 'web') {
-      if (webStreamState.sources.length > 0 && playerState !== 'error') {
+      const expiresMs =
+        typeof webStreamState.expires === 'number'
+          ? webStreamState.expires < 1e12
+            ? webStreamState.expires * 1000
+            : webStreamState.expires
+          : undefined;
+      const nearExpiry = Boolean(expiresMs && Date.now() >= expiresMs - 15_000);
+      if (webStreamState.sources.length > 0 && playerState !== 'error' && !nearExpiry) {
         playerRef.current?.reload();
       } else {
-        invalidateSportsWebSignalCache(activeLine.rawId);
-        forceRefreshWebRef.current = true;
-        setIframeReloadSeq(s => s + 1);
+        triggerForceRefreshWebLine(activeLine);
       }
       window.setTimeout(() => setReloading(false), 500);
     } else {
@@ -778,9 +1216,46 @@ export function LiveSportsWatchPage() {
       });
     }
     showToast('已刷新直播流并对齐最新画面');
-  }, [activeLine, playerState, resolveRoomQuery, showToast, webStreamState.sources.length]);
+  }, [
+    activeLine,
+    playerState,
+    resolveRoomQuery,
+    showToast,
+    triggerForceRefreshWebLine,
+    webStreamState.expires,
+    webStreamState.sources.length,
+  ]);
 
-  // 快捷键（与网络直播间完全一致）
+  const handleSelectWatchLine = useCallback(
+    (line: WatchLine) => {
+      userSelectedLineRef.current = true;
+      setSelectedLineKey(line.key);
+      setLinePickerOpen(false);
+      showToast(`已切换线路：${line.label}`);
+    },
+    [showToast],
+  );
+
+  const handleStepWatchLine = useCallback(
+    (delta: -1 | 1) => {
+      if (lines.length <= 1) return;
+      const currentIdx = activeLine ? lines.findIndex(l => l.key === activeLine.key) : -1;
+      const nextIdx =
+        currentIdx < 0
+          ? delta > 0
+            ? 0
+            : lines.length - 1
+          : (currentIdx + delta + lines.length) % lines.length;
+      const nextLine = lines[nextIdx];
+      if (!nextLine) return;
+      userSelectedLineRef.current = true;
+      setSelectedLineKey(nextLine.key);
+      showToast(`已切换线路：${nextLine.label}`);
+    },
+    [activeLine, lines, showToast],
+  );
+
+  // 快捷键（与网络直播间一致，额外支持 L 键切换直播线路面板）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -820,6 +1295,17 @@ export function LiveSportsWatchPage() {
       } else if (key === 'p' && canPip && hasVideoPlayer) {
         e.preventDefault();
         void handleTogglePip();
+      } else if (key === 'l') {
+        if (
+          isFullscreen ||
+          webFs.isRotated ||
+          (lines.length === 0 && !waitingForJrskanChannels)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setActivePopover(null);
+        setLinePickerOpen(v => !v);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -831,54 +1317,14 @@ export function LiveSportsWatchPage() {
     handleTogglePip,
     handleWebFullscreen,
     hasVideoPlayer,
+    isFullscreen,
     isPip,
     isWebFullscreen,
+    lines.length,
     revealHud,
+    waitingForJrskanChannels,
     webFs.isRotated,
   ]);
-
-  const handleOpenDualStudio = () => {
-    const iptvLine = lines.find(l => l.kind === 'iptv');
-    const roomCandidate =
-      activeLine?.kind === 'room'
-        ? activeLine
-        : lines.find(l => l.kind === 'room');
-    if (iptvLine && iptvLine.kind === 'iptv') {
-      assignDualSlot('a', {
-        platform: 'iptv',
-        roomId: iptvLine.channelId,
-        anchorName: iptvLine.label,
-        title: match?.title,
-      });
-    }
-    if (roomCandidate && roomCandidate.kind === 'room') {
-      assignDualSlot('b', {
-        platform: roomCandidate.room.platform,
-        roomId: roomCandidate.room.roomId,
-        anchorName: roomCandidate.room.anchorName,
-        avatar: roomCandidate.room.avatar,
-        title: roomCandidate.room.title,
-      });
-    }
-    navigate('/live/studio');
-  };
-
-  const pickerChannels = useMemo(() => {
-    const all = iptvAllQuery.data?.channels || [];
-    const q = iptvSearch.trim().toLowerCase();
-    return all
-      .filter(ch => {
-        if (q) {
-          return (
-            ch.name.toLowerCase().includes(q) ||
-            ch.group.toLowerCase().includes(q) ||
-            (ch.currentProgram?.title || '').toLowerCase().includes(q)
-          );
-        }
-        return /体育|sport|cctv-?5|tennis|网球|nba|足球|五星|劲爆/i.test(`${ch.name} ${ch.group}`);
-      })
-      .slice(0, 40);
-  }, [iptvAllQuery.data?.channels, iptvSearch]);
 
   // 组装 HUD 画质与子线路选项（与网络直播间一致）
   const hudQualities = useMemo<LiveHudOption[]>(() => {
@@ -921,15 +1367,6 @@ export function LiveSportsWatchPage() {
     resolvedRoomData?.line,
     roomLine,
   ]);
-
-  const currentQualityLabel =
-    hudQualities.find(q => q.value === selectedQualityValue)?.label || '';
-  const currentSubLineLabel =
-    hudLines.find(l => l.value === selectedLineValue)?.label || '';
-
-  const activeSource =
-    activeVideoSources[Math.min(activeSubSourceIdx, Math.max(0, activeVideoSources.length - 1))] ??
-    activeVideoSources[0];
 
   const handleSelectQuality = useCallback(
     (val: string, label: string) => {
@@ -983,12 +1420,48 @@ export function LiveSportsWatchPage() {
   }
 
   const sp = SPORT_LABEL_MAP[match.sport] || SPORT_LABEL_MAP.other;
-  const hasIptvLine = lines.some(l => l.kind === 'iptv');
-  const hasRoomLine = lines.some(l => l.kind === 'room');
   const webResolveError = webStreamState.error || webResolveState.error;
   const effectiveHudVisible = hudVisible || pinnedHud;
   const hasDanmaku = Boolean(activeDanmakuTarget);
   const mobileFullscreenActive = isMobileDevice() && isWebFullscreen;
+  const activeWebExternalUrl =
+    activeLine?.kind === 'web'
+      ? activeLine.provider === 'jrskan'
+        ? webResolveState.url || activeLine.pageUrl || sportsApi.getGoUrl(activeLine.steamId, 'jrskan')
+        : webResolveState.url || sportsApi.getGoUrl(activeLine.rawId, '90zhibo')
+      : '';
+
+  const isLineTriggerLoading =
+    waitingForJrskanChannels ||
+    webStreamState.loading ||
+    (activeLine?.kind === 'room' && resolveRoomQuery.isLoading);
+
+  const hasLineTriggerError =
+    !isLineTriggerLoading &&
+    (playerState === 'error' ||
+      (activeLine?.kind === 'web' && !isPlayingWebHls && !isPlayingIframe && Boolean(webResolveError)) ||
+      (activeLine?.kind === 'room' && !resolveRoomQuery.isLoading && resolvedSources.length === 0));
+
+  const lineTriggerToneCls =
+    activeLine?.kind === 'web' && activeLine.provider === 'jrskan'
+      ? 'border-emerald-400/35 bg-emerald-400/10 text-emerald-100 hover:border-emerald-400/55 hover:bg-emerald-400/16'
+      : activeLine?.kind === 'web' && activeLine.provider === '90zhibo'
+        ? 'border-amber-400/35 bg-amber-400/10 text-amber-100 hover:border-amber-400/55 hover:bg-amber-400/16'
+        : activeLine?.kind === 'room'
+          ? 'border-sky-400/35 bg-sky-400/10 text-sky-100 hover:border-sky-400/55 hover:bg-sky-400/16'
+          : waitingForJrskanChannels
+            ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200 hover:border-emerald-400/45'
+            : 'border-white/[0.08] bg-[#171a24] text-zinc-400';
+
+  const lineTriggerDotCls = hasLineTriggerError
+    ? 'bg-red-400'
+    : activeLine?.kind === 'web' && activeLine.provider === 'jrskan'
+      ? 'bg-emerald-400'
+      : activeLine?.kind === 'web' && activeLine.provider === '90zhibo'
+        ? 'bg-amber-400'
+        : activeLine?.kind === 'room'
+          ? 'bg-sky-400'
+          : 'bg-zinc-500';
 
   return (
     <LiveShell
@@ -1005,19 +1478,6 @@ export function LiveSportsWatchPage() {
           <span>返回</span>
         </button>
       }
-      rightSlot={
-        hasIptvLine && hasRoomLine ? (
-          <button
-            type="button"
-            onClick={handleOpenDualStudio}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#171a24] px-2.5 text-xs text-[#67c2ff] transition-colors hover:border-white/15 hover:bg-[#202433]"
-            title="主画面 + 解说房同步双房合流"
-          >
-            <PictureInPicture2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-            <span className="hidden sm:inline">双房合并</span>
-          </button>
-        ) : undefined
-      }
     >
       {/* 主区域：与网络直播间一致的一屏布局（左视频舞台 + 右 344px 侧栏） */}
       <div
@@ -1025,7 +1485,7 @@ export function LiveSportsWatchPage() {
           theaterMode ? 'lg:grid-cols-1' : 'lg:grid-cols-[minmax(0,1fr)_344px]'
         }`}
       >
-        {/* 左侧：信号切换条 + 一屏视频舞台（含统一磨砂播控 HUD） + 紧凑赛事信息条 */}
+        {/* 左侧：一屏视频舞台（含统一磨砂播控 HUD） + 紧凑赛事信息与底部线路切换条 */}
         <section
           className={`flex shrink-0 flex-col bg-[#050608] lg:min-h-0 lg:min-w-0 lg:shrink ${
             theaterMode ? '' : 'border-b border-white/[0.08] lg:border-b-0 lg:border-r'
@@ -1034,97 +1494,6 @@ export function LiveSportsWatchPage() {
           {/* 手机竖屏顶部状态栏纯黑安全区 */}
           {!isAnyFullscreen && (
             <div aria-hidden="true" className="safe-top shrink-0 bg-[#050608] sm:hidden" />
-          )}
-
-          {/* 信号切换条（单行横向可滚，紧贴舞台上方） */}
-          <div className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-white/[0.08] bg-[#0f1117] px-3 py-2 sm:px-4">
-            {lines.map((line, idx) => {
-              const isSelected = activeLine?.key === line.key;
-              const activeCls =
-                line.kind === 'iptv'
-                  ? 'border-emerald-400/50 bg-emerald-400/15 text-emerald-200'
-                  : line.kind === 'room'
-                    ? 'border-sky-400/50 bg-sky-400/15 text-sky-200'
-                    : 'border-amber-400/50 bg-amber-400/15 text-amber-200';
-              return (
-                <button
-                  key={line.key}
-                  type="button"
-                  onClick={() => setSelectedLineKey(line.key)}
-                  className={`inline-flex h-7.5 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
-                    isSelected
-                      ? activeCls
-                      : 'border-white/[0.08] bg-[#171b27] text-zinc-400 hover:border-white/15 hover:text-zinc-200'
-                  }`}
-                >
-                  <span>
-                    信号{idx + 1} · {line.label}
-                  </span>
-                  <span className="rounded bg-white/[0.08] px-1 py-0.5 text-[10px] opacity-85">
-                    {line.badge}
-                  </span>
-                </button>
-              );
-            })}
-
-            <button
-              type="button"
-              onClick={() => setIptvPickerOpen(v => !v)}
-              className="inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg border border-dashed border-white/15 bg-transparent px-2.5 text-xs text-zinc-400 transition-colors hover:border-emerald-400/40 hover:text-emerald-300"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>自选 IPTV</span>
-            </button>
-          </div>
-
-          {/* 手动选 IPTV 台快速面板 */}
-          {iptvPickerOpen && (
-            <div className="shrink-0 border-b border-white/[0.08] bg-[#0e121c] px-4 py-3">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <input
-                  type="text"
-                  value={iptvSearch}
-                  onChange={e => setIptvSearch(e.target.value)}
-                  placeholder="搜索任意 IPTV 频道（如 CCTV5、Tennis、五星体育、广东体育）…"
-                  className="h-8 flex-1 rounded-lg border border-white/[0.1] bg-[#141824] px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/50 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setIptvPickerOpen(false)}
-                  className="rounded-lg border border-white/[0.08] px-2.5 py-1 text-xs text-zinc-400 hover:text-zinc-200"
-                >
-                  收起
-                </button>
-              </div>
-              <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto">
-                {iptvAllQuery.isLoading ? (
-                  <span className="text-xs text-zinc-500">加载 IPTV 频道中…</span>
-                ) : pickerChannels.length === 0 ? (
-                  <span className="text-xs text-zinc-500">未找到匹配的 IPTV 频道</span>
-                ) : (
-                  pickerChannels.map(ch => (
-                    <button
-                      key={ch.id}
-                      type="button"
-                      onClick={() => {
-                        setManualIptvIds(prev => (prev.includes(ch.id) ? prev : [...prev, ch.id]));
-                        setSelectedLineKey(`iptv:${ch.id}`);
-                        setIptvPickerOpen(false);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#171b27] px-2.5 py-1 text-xs text-zinc-200 hover:border-emerald-400/40 hover:text-emerald-200"
-                    >
-                      <Tv className="h-3 w-3 text-emerald-400" />
-                      <span>{ch.name}</span>
-                      {ch.currentProgram?.title && (
-                        <span className="max-w-[140px] truncate text-[10px] text-zinc-500">
-                          · {ch.currentProgram.title}
-                        </span>
-                      )}
-                    </button>
-                  ))
-                )}
-              </div>
-            </div>
           )}
 
           {/* 网页全屏沉浸黑幕 */}
@@ -1191,16 +1560,17 @@ export function LiveSportsWatchPage() {
                     paused={paused}
                     label={activeLine?.label}
                     autoFallbackTimeoutMs={12_000}
+                    {...iosFallback}
                     className="h-full w-full"
                     onStateChange={state => setPlayerState(state)}
                     onActiveSourceChange={setActiveSubSourceIdx}
                     onRequestRefreshSources={() => {
                       if (activeLine?.kind === 'web') {
-                        invalidateSportsWebSignalCache(activeLine.rawId);
-                        forceRefreshWebRef.current = true;
-                        setIframeReloadSeq(s => s + 1);
+                        triggerForceRefreshWebLine(activeLine);
                       } else {
-                        void resolveRoomQuery.refetch();
+                        const next = iosPlayer && getNextDouyuLine(resolvedRoomData, roomLine);
+                        if (next) setRoomLine(next);
+                        else void resolveRoomQuery.refetch();
                       }
                     }}
                   />
@@ -1220,27 +1590,38 @@ export function LiveSportsWatchPage() {
               </div>
             </div>
 
-            {/* 非视频直连态覆盖层：无信号 / 解析中 / iframe / 外链直达面板 */}
-            {!activeLine ? (
+            {/* 非视频直连态覆盖层：加载 JRS / 无信号 / 解析中 / iframe / 外链直达面板 */}
+            {!activeLine && waitingForJrskanChannels ? (
+              <div className="relative z-10 flex h-full flex-col items-center justify-center gap-2 text-zinc-300">
+                <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
+                <span className="text-xs">正在加载 JRS 直播信号…</span>
+              </div>
+            ) : !activeLine ? (
               <div className="relative z-10 flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-zinc-400">
                 <p className="text-sm font-medium text-zinc-200">该场次暂未匹配到现成直播信号</p>
                 <p className="text-xs text-zinc-500">
-                  可点击上方「+ 自选 IPTV」播放体育电视频道，或先在体育大厅配置中继 / 直连扩展。
+                  可稍后刷新重试，或在体育大厅「源与通道」中检查 JRS 直播 / 90zhibo 配置。
                 </p>
               </div>
             ) : activeLine.kind === 'web' && (webResolveState.loading || webStreamState.loading) ? (
               <div className="relative z-10 flex h-full flex-col items-center justify-center gap-2 text-zinc-300">
-                <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
+                <Loader2
+                  className={`h-7 w-7 animate-spin ${
+                    activeLine.provider === 'jrskan' ? 'text-emerald-400' : 'text-amber-400'
+                  }`}
+                />
                 <span className="text-xs">
-                  {webResolveState.loading
-                    ? '正在实时解析最新直播地址…'
-                    : '正在解析站内直连直播流…'}
+                  {activeLine.provider === 'jrskan'
+                    ? '正在解析 JRS 站内直连直播流…'
+                    : webResolveState.loading
+                      ? '正在实时解析最新直播地址…'
+                      : '正在解析站内直连直播流…'}
                 </span>
               </div>
             ) : isPlayingIframe ? (
               <iframe
-                key={`${activeLine.key}-${iframeReloadSeq}-${webResolveState.url}`}
-                src={webResolveState.url || sportsApi.getGoUrl(activeLine.rawId)}
+                key={`${activeLine.key}-${iframeReloadSeq}-${activeWebExternalUrl}`}
+                src={activeWebExternalUrl}
                 title={`${match.title} - ${activeLine.label}`}
                 className="relative z-10 h-full w-full border-0 bg-black"
                 allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
@@ -1252,14 +1633,14 @@ export function LiveSportsWatchPage() {
                 data-hud-interactive="true"
                 className="relative z-10 flex h-full flex-col items-center justify-center bg-gradient-to-b from-[#131826] via-[#0c101a] to-[#080a10] px-6 text-center"
               >
-                <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-400/35 bg-amber-400/12 text-amber-300 shadow-lg shadow-amber-500/10">
+                <div className="mb-3 hidden h-12 w-12 items-center justify-center rounded-2xl border border-amber-400/35 bg-amber-400/12 text-amber-300 shadow-lg shadow-amber-500/10 sm:flex">
                   <MonitorPlay className="h-6 w-6" />
                 </div>
                 <h3 className="text-sm font-semibold text-zinc-100 sm:text-base">
                   {match.title} · {activeLine.label}
                 </h3>
                 <p className="mt-1.5 max-w-md text-xs leading-relaxed text-zinc-400">
-                  当前线路未能自动提取站内直播流，可重试解析，或在独立窗口 / 新标签页打开播放。
+                  暂时无法播放，可重试或在新标签页打开原站。
                 </p>
 
                 {webResolveError && (
@@ -1268,14 +1649,10 @@ export function LiveSportsWatchPage() {
                   </p>
                 )}
 
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <div className="mt-2 flex flex-wrap items-center justify-center gap-2 sm:mt-4">
                   <button
                     type="button"
-                    onClick={() => {
-                      invalidateSportsWebSignalCache(activeLine.rawId);
-                      forceRefreshWebRef.current = true;
-                      setIframeReloadSeq(s => s + 1);
-                    }}
+                    onClick={() => triggerForceRefreshWebLine(activeLine)}
                     className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-amber-400 px-4 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
@@ -1283,7 +1660,7 @@ export function LiveSportsWatchPage() {
                   </button>
 
                   <a
-                    href={webResolveState.url || sportsApi.getGoUrl(activeLine.rawId)}
+                    href={activeWebExternalUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.07] px-3.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-white/[0.12]"
@@ -1583,7 +1960,10 @@ export function LiveSportsWatchPage() {
                 selectedLine={selectedLineValue}
                 onSelectLine={handleSelectSubLine}
                 activePopover={activePopover}
-                onActivePopoverChange={setActivePopover}
+                onActivePopoverChange={next => {
+                  setActivePopover(next);
+                  if (next) setLinePickerOpen(false);
+                }}
                 theaterMode={theaterMode}
                 webFsSideOpen={webFsSideOpen}
                 sidebarLabel="赛况栏"
@@ -1604,8 +1984,11 @@ export function LiveSportsWatchPage() {
             )}
           </div>
 
-          {/* 紧凑赛事信息条（位于画布下方，镜像网络直播间主播信息条，去除冗余按钮） */}
-          <div className="pv-room-caption flex shrink-0 items-center justify-between gap-2.5 border-t border-white/[0.08] bg-[#0f1117] px-3 py-2 sm:gap-3 sm:px-4 sm:py-2.5">
+          {/* 紧凑赛事信息条 + 底部线路切换器与上弹分组网格面板 */}
+          <div
+            ref={linePickerRef}
+            className="pv-room-caption relative flex shrink-0 flex-col items-stretch gap-2 border-t border-white/[0.08] bg-[#0f1117] px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3 sm:px-4 sm:py-2.5"
+          >
             <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-amber-400/35 bg-amber-400/10 text-base sm:h-10 sm:w-10">
                 {sp.icon}
@@ -1613,8 +1996,18 @@ export function LiveSportsWatchPage() {
 
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <h1 className="truncate text-[13.5px] font-semibold leading-snug text-zinc-100 sm:text-sm">
-                    {match.title}
+                  <h1 className="flex min-w-0 items-center gap-1.5 truncate text-[13.5px] font-semibold leading-snug text-zinc-100 sm:text-sm">
+                    {match.home && match.away && (match.homeLogo || match.awayLogo) ? (
+                      <>
+                        <TeamLogo src={match.homeLogo} alt={match.home} />
+                        <span className="truncate">{match.home}</span>
+                        <span className="text-[11px] font-normal text-zinc-500">vs</span>
+                        <TeamLogo src={match.awayLogo} alt={match.away} />
+                        <span className="truncate">{match.away}</span>
+                      </>
+                    ) : (
+                      <span className="truncate">{match.title}</span>
+                    )}
                   </h1>
                   {match.score && (
                     <span className="shrink-0 rounded-md border border-rose-500/35 bg-rose-500/15 px-2 py-0.5 font-mono text-xs font-extrabold tabular-nums text-rose-200">
@@ -1640,24 +2033,67 @@ export function LiveSportsWatchPage() {
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-              {hasVideoPlayer && (
-                <div className="hidden items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-zinc-400 md:inline-flex">
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      playerState === 'playing'
-                        ? 'bg-emerald-400'
-                        : playerState === 'error'
-                          ? 'bg-red-400'
-                          : 'bg-amber-400'
-                    }`}
-                  />
-                  <span>
-                    {activeSource?.type ? activeSource.type.toUpperCase() : 'LIVE'}
-                    {currentQualityLabel ? ` · ${currentQualityLabel}` : ''}
-                    {currentSubLineLabel ? ` · ${currentSubLineLabel}` : ''}
+            <div className="flex min-w-0 items-center gap-1.5 sm:shrink-0">
+              {lines.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => handleStepWatchLine(-1)}
+                  aria-label="上一条线路"
+                  title="上一条线路"
+                  className="inline-flex h-8 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-[#171a24] text-zinc-300 transition-colors hover:border-white/15 hover:bg-[#202433] hover:text-white active:bg-[#252a3b]"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" strokeWidth={2} />
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={lines.length === 0 && !waitingForJrskanChannels}
+                aria-expanded={linePickerOpen}
+                aria-haspopup="dialog"
+                title="切换直播线路 (快捷键 L)"
+                onClick={() => {
+                  setActivePopover(null);
+                  setLinePickerOpen(v => !v);
+                }}
+                className={`inline-flex h-8 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60 sm:flex-initial sm:justify-start ${lineTriggerToneCls}`}
+              >
+                <span className="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-initial">
+                  {isLineTriggerLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${lineTriggerDotCls}`} />
+                  )}
+                  <span className="min-w-0 flex-1 truncate text-left sm:flex-initial sm:max-w-[170px] lg:max-w-[220px]">
+                    {waitingForJrskanChannels && !activeLine
+                      ? '加载 JRS 信号…'
+                      : activeLine?.label || '暂无信号'}
                   </span>
-                </div>
+                </span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  {lines.length > 0 && (
+                    <span className="shrink-0 rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums opacity-90">
+                      {activeIdx >= 0 ? `${activeIdx + 1}/${lines.length}` : `${lines.length}路`}
+                    </span>
+                  )}
+                  {linePickerOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={2} />
+                  ) : (
+                    <ChevronUp className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={2} />
+                  )}
+                </span>
+              </button>
+
+              {lines.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => handleStepWatchLine(1)}
+                  aria-label="下一条线路"
+                  title="下一条线路"
+                  className="inline-flex h-8 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-[#171a24] text-zinc-300 transition-colors hover:border-white/15 hover:bg-[#202433] hover:text-white active:bg-[#252a3b]"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" strokeWidth={2} />
+                </button>
               )}
 
               {hasVideoPlayer && (
@@ -1666,12 +2102,128 @@ export function LiveSportsWatchPage() {
                   onClick={() => setMobileSheetOpen(true)}
                   aria-label="更多播放选项"
                   title="画质、线路、弹幕与更多操作"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-[#171a24] text-zinc-300 transition-colors active:bg-[#202433] md:hidden"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-[#171a24] text-zinc-300 transition-colors active:bg-[#202433] md:hidden"
                 >
                   <MoreHorizontal className="h-4 w-4" strokeWidth={1.8} />
                 </button>
               )}
             </div>
+
+            {/* 上弹分组线路网格浮层（普通态锚定于信息条上方；网页全屏按 L 键以 fixed 悬浮） */}
+            {linePickerOpen && (
+              <div
+                role="dialog"
+                aria-label="切换直播线路"
+                data-hud-interactive="true"
+                style={
+                  !isWebFullscreen && stageHeightPx !== null
+                    ? { maxHeight: `min(${Math.max(120, stageHeightPx - 16)}px, 65vh, 440px)` }
+                    : undefined
+                }
+                className={`${
+                  isWebFullscreen
+                    ? 'fixed bottom-16 right-4 left-4 z-[65] max-h-[min(65vh,440px)] sm:left-auto sm:w-[min(600px,calc(100vw-32px))]'
+                    : 'absolute bottom-[calc(100%+8px)] right-2 left-2 z-40 max-h-[min(calc(56.25vw-16px),65vh,440px)] [@media(min-width:640px)_and_(max-width:1023px)_and_(min-height:541px)]:max-h-[min(calc(56.25vw-16px),calc(100dvh-351px),440px)] sm:left-auto sm:right-4 sm:w-[min(640px,calc(100%-32px))] lg:max-h-[min(65vh,440px)]'
+                } overflow-y-auto rounded-xl border border-white/[0.14] bg-[#0d1018]/96 p-3.5 shadow-2xl shadow-black/75 backdrop-blur-xl`}
+              >
+                <div className="mb-3 flex items-center justify-between gap-2 border-b border-white/[0.08] pb-2.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate text-xs font-semibold text-zinc-100">
+                      切换直播线路（共 {lines.length} 路）
+                    </span>
+                    {waitingForJrskanChannels && (
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-400/25 bg-emerald-400/10 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        <span>加载 JRS…</span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="hidden font-mono text-[10.5px] text-zinc-500 sm:inline">
+                      快捷键 L · Esc 关闭
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLinePickerOpen(false)}
+                      aria-label="关闭线路选择"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+                    >
+                      <X className="h-3.5 w-3.5" strokeWidth={2} />
+                    </button>
+                  </div>
+                </div>
+
+                {groupedLines.length === 0 ? (
+                  <div className="flex items-center justify-center gap-2 py-6 text-xs text-zinc-400">
+                    {waitingForJrskanChannels ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                        <span>正在加载 JRS 直播信号…</span>
+                      </>
+                    ) : (
+                      <span>暂无可用直播线路</span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {groupedLines.map(group => (
+                      <div key={group.id} className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-300">
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${group.dotCls}`}
+                            />
+                            <span>{group.title}</span>
+                            <span className="font-mono text-[10.5px] text-zinc-500">
+                              ({group.items.length})
+                            </span>
+                          </div>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${group.hintBadgeCls}`}
+                          >
+                            {group.hint}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 md:grid-cols-3">
+                          {group.items.map(line => {
+                            const isSelected = activeLine?.key === line.key;
+                            return (
+                              <button
+                                key={line.key}
+                                type="button"
+                                onClick={() => handleSelectWatchLine(line)}
+                                className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors ${
+                                  isSelected
+                                    ? group.activeCardCls
+                                    : 'border-white/[0.08] bg-white/[0.03] text-zinc-300 hover:border-white/20 hover:bg-white/[0.07] hover:text-white'
+                                }`}
+                              >
+                                <span className="min-w-0 truncate font-medium">
+                                  {line.label}
+                                </span>
+                                {isSelected ? (
+                                  <span
+                                    className={`inline-flex shrink-0 items-center gap-1 text-[10.5px] font-semibold ${group.activeStatusCls}`}
+                                  >
+                                    <Check className="h-3 w-3" strokeWidth={2.25} />
+                                    <span>播放中</span>
+                                  </span>
+                                ) : (
+                                  <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">
+                                    {line.metaTag}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </section>
 
@@ -1696,6 +2248,7 @@ export function LiveSportsWatchPage() {
                   <button
                     key={id}
                     type="button"
+                    aria-pressed={sideTab === id}
                     onClick={() => setSideTab(id)}
                     className={`flex h-10 items-center justify-center gap-1.5 border-b-2 font-medium transition-colors ${
                       sideTab === id
@@ -1727,7 +2280,7 @@ export function LiveSportsWatchPage() {
 
             {/* Tab 1: 实时赛况 */}
             {sideTab === 'score' && (
-              <div className="flex-1 space-y-4 overflow-y-auto p-3.5 text-xs">
+              <div className="pv-room-panel flex-1 space-y-4 overflow-y-auto p-3.5 text-xs">
                 {match.score && match.score.periods.length > 0 ? (
                   <div className="overflow-x-auto rounded-lg border border-white/[0.08] bg-[#131722]">
                     <table className="w-full border-collapse text-center font-mono text-xs">
@@ -1745,7 +2298,10 @@ export function LiveSportsWatchPage() {
                       <tbody>
                         <tr className="border-b border-white/[0.06]">
                           <td className="max-w-[110px] truncate px-2.5 py-2 text-left font-sans font-semibold text-zinc-100">
-                            {match.home}
+                            <span className="inline-flex items-center gap-1.5">
+                              <TeamLogo src={match.homeLogo} alt={match.home} />
+                              <span className="truncate">{match.home}</span>
+                            </span>
                           </td>
                           {match.score.periods.map(p => (
                             <td key={`h-${p.label}`} className="px-2 py-2 tabular-nums text-zinc-300">
@@ -1758,7 +2314,10 @@ export function LiveSportsWatchPage() {
                         </tr>
                         <tr>
                           <td className="max-w-[110px] truncate px-2.5 py-2 text-left font-sans font-semibold text-zinc-100">
-                            {match.away || '-'}
+                            <span className="inline-flex items-center gap-1.5">
+                              <TeamLogo src={match.awayLogo} alt={match.away || '-'} />
+                              <span className="truncate">{match.away || '-'}</span>
+                            </span>
                           </td>
                           {match.score.periods.map(p => (
                             <td key={`a-${p.label}`} className="px-2 py-2 tabular-nums text-zinc-300">
@@ -1775,7 +2334,7 @@ export function LiveSportsWatchPage() {
                 ) : (
                   <div className="rounded-lg border border-white/[0.08] bg-[#131722] p-3 text-zinc-400">
                     {match.status === 'upcoming'
-                      ? '比赛尚未开打，开赛后将自动同步 365Scores 实时比分。'
+                      ? '比赛尚未开打，开赛后将自动同步实时比分。'
                       : '暂无分段比分明细（每 25 秒自动轮询更新）。'}
                   </div>
                 )}
@@ -1828,7 +2387,10 @@ export function LiveSportsWatchPage() {
                           <button
                             key={`${r.platform}:${r.roomId}`}
                             type="button"
-                            onClick={() => setSelectedLineKey(`room:${r.platform}:${r.roomId}`)}
+                            onClick={() => {
+                              userSelectedLineRef.current = true;
+                              setSelectedLineKey(`room:${r.platform}:${r.roomId}`);
+                            }}
                             className="flex w-full items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#131722] px-2.5 py-2 text-left hover:border-sky-400/40"
                           >
                             <div className="min-w-0">
@@ -1854,7 +2416,7 @@ export function LiveSportsWatchPage() {
 
             {/* Tab 2: 弹幕聊球 */}
             {sideTab === 'chat' && (
-              <div className="flex flex-1 flex-col overflow-hidden">
+              <div className="pv-room-panel flex flex-1 flex-col overflow-hidden">
                 <div className="border-b border-white/[0.06] px-3 py-2 text-[11px] text-zinc-400">
                   {activeDanmakuTarget ? (
                     <div className="flex items-center justify-between gap-2">
@@ -1915,7 +2477,7 @@ export function LiveSportsWatchPage() {
 
             {/* Tab 3: 换场比赛 */}
             {sideTab === 'list' && (
-              <div className="flex-1 space-y-1.5 overflow-y-auto p-3">
+              <div className="pv-room-panel flex-1 space-y-1.5 overflow-y-auto p-3">
                 {siblingMatches.length === 0 ? (
                   <p className="py-10 text-center text-xs text-zinc-500">暂无其他同项目场次</p>
                 ) : (
@@ -2013,19 +2575,6 @@ export function LiveSportsWatchPage() {
                       <RefreshCw className="h-4 w-4 text-amber-300" strokeWidth={1.75} />
                       <span>刷新流</span>
                     </button>
-                    {hasIptvLine && hasRoomLine && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMobileSheetOpen(false);
-                          handleOpenDualStudio();
-                        }}
-                        className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2 py-2.5 text-xs text-[#67c2ff] active:bg-white/10"
-                      >
-                        <PictureInPicture2 className="h-4 w-4" strokeWidth={1.75} />
-                        <span>双房合并</span>
-                      </button>
-                    )}
                     {canPip && (
                       <button
                         type="button"
@@ -2045,6 +2594,72 @@ export function LiveSportsWatchPage() {
                     )}
                   </div>
                 </div>
+
+                {groupedLines.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="text-xs font-medium text-zinc-400">
+                      切换直播线路（共 {lines.length} 路）
+                    </div>
+                    <div className="space-y-2.5">
+                      {groupedLines.map(group => (
+                        <div key={group.id} className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${group.dotCls}`}
+                              />
+                              <span>{group.title}</span>
+                              <span className="font-mono text-[10px] text-zinc-500">
+                                ({group.items.length})
+                              </span>
+                            </div>
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] ${group.hintBadgeCls}`}
+                            >
+                              {group.hint}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 gap-1.5">
+                            {group.items.map(line => {
+                              const isSelected = activeLine?.key === line.key;
+                              return (
+                                <button
+                                  key={line.key}
+                                  type="button"
+                                  onClick={() => {
+                                    handleSelectWatchLine(line);
+                                    setMobileSheetOpen(false);
+                                  }}
+                                  className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors ${
+                                    isSelected
+                                      ? group.activeCardCls
+                                      : 'border-white/[0.08] bg-white/[0.04] text-zinc-200 active:bg-white/10'
+                                  }`}
+                                >
+                                  <span className="min-w-0 truncate font-medium">
+                                    {line.label}
+                                  </span>
+                                  {isSelected ? (
+                                    <span
+                                      className={`inline-flex shrink-0 items-center gap-1 text-[10.5px] font-semibold ${group.activeStatusCls}`}
+                                    >
+                                      <Check className="h-3 w-3" strokeWidth={2.25} />
+                                      <span>播放中</span>
+                                    </span>
+                                  ) : (
+                                    <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">
+                                      {line.metaTag}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {hudQualities.length > 0 && (
                   <div className="space-y-2">

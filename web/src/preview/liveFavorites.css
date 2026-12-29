@@ -140,7 +140,7 @@
 .pv-fav-rooms:not([data-mode=lobby]) [data-live=true] .pv-fav-avatar { outline: 2px solid #ff526a; outline-offset: 2px; }
 .pv-fav-slot { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: #ffffff12; font-size: 13px; }
 .pv-fav-slot[aria-pressed=true], [aria-pressed=true] > .pv-fav-slot { background: white; color: #141417; }
-@media (hover: hover) {
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .pv-fav-main:hover .pv-fav-cover { transform: scale(1.05); }
 }
 @media (prefers-reduced-motion: no-preference) {

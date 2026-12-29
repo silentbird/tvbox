@@ -3,13 +3,13 @@ import { Link, useLocation, useNavigate, useNavigationType } from 'react-router-
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowUpRight, Bookmark, BookOpen, Clock3, Ellipsis, Film, Loader2, LogOut, Search,
-  Settings, SlidersHorizontal, User, X,
+  Server, Settings, SlidersHorizontal, User, X,
 } from 'lucide-react';
 import { api, tmdbImageUrl } from '../lib/api';
 import { quickSearchOptions } from '../lib/quickSearch';
 import { prefetchNavTarget, preloadRouteChunk } from '../lib/routePrefetch';
 import { sessionChanged } from '../lib/accountSession';
-import { getAndroidShell } from '../lib/nativeShellBridge';
+import { getAndroidShell, isNativeShell, openNativeServerSettings } from '../lib/nativeShellBridge';
 import { parseTitle } from '../lib/tmdbMatcher';
 import { useSiteName } from '../lib/useDocumentTitle';
 import { BrandLogo } from './BrandLogo';
@@ -308,9 +308,9 @@ export default function PreviewHeader() {
               {auth?.user?.role !== 'member' && (
                 <Link to="/settings" onClick={() => setOpen(false)}><Settings size={17} />设置</Link>
               )}
-              {getAndroidShell()?.isTv && (
-                <button type="button" onClick={() => { setOpen(false); getAndroidShell()?.openServerSettings(); }}>
-                  <SlidersHorizontal size={17} />服务器设置
+              {isNativeShell() && (
+                <button type="button" onClick={() => { setOpen(false); void openNativeServerSettings(); }}>
+                  <Server size={17} />服务器线路
                 </button>
               )}
               {auth?.user?.role !== 'member' && config?.catNodeRunning && (

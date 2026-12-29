@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { canInstallDesktopExtension, copyTextToClipboard } from './mobile';
 import {
+  getIosShell,
   getNativeShellInfo,
   isNativeShell,
   registerNativeStreamRule,
+  rewriteUrlForNativeShell,
 } from './nativeShellBridge';
+import type { LiveStreamSource } from './liveTypes';
 import type { PlayResolveResponse } from './types';
 
 const REQ_CHANNEL = 'cinebox-direct-ext-req';
@@ -156,6 +159,32 @@ export async function applyDirectPlayRule(
     return { ok: false, error: '未检测到直连扩展响应' };
   }
   return { ok: Boolean(res.ok), error: res.error };
+}
+
+export function getIosLiveFallback(source?: LiveStreamSource) {
+  const ios = getIosShell();
+  if (!ios?.player || !source) return undefined;
+  // AVPlayer 可直接播放 HLS，FLV 需要双内核版的 KSPlayer。
+  if (source.type === 'hls' || (source.type === 'flv' && ios.hasKsPlayer)) return ios.player;
+  return undefined;
+}
+
+export async function resolveLivePlaybackUrl(
+  { url, type, headers = {} }: LiveStreamSource,
+  slot: number,
+): Promise<string> {
+  if (isNativeShell()) {
+    const httpsPage = window.location.protocol === 'https:';
+    // WKWebView 会拦截 HTTPS 页面中指向 HTTP 回环代理的直播 fetch / XHR。
+    if (httpsPage && getIosShell() && /^https:\/\//i.test(url)) return url;
+    const mixedContent = httpsPage && /^http:\/\//i.test(url);
+    if (type === 'hls' && !Object.keys(headers).length && !mixedContent) return url;
+    return rewriteUrlForNativeShell(url, headers, slot);
+  }
+  if (getInstalledExtensionVersionSync()) {
+    await applyDirectPlayRule(url, headers, slot).catch(() => {});
+  }
+  return url;
 }
 
 export async function clearDirectPlayRule(slot?: number): Promise<void> {

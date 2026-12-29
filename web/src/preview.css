@@ -306,9 +306,8 @@ html body::before { display: none; }
   .pv-result-tools [aria-pressed] { padding: 0 8px; gap: 3px; }
 }
 
-/* iOS 壳在安全区右上角叠加原生「线路」按钮。 */
+/* iOS 壳安全区适配。 */
 [data-ios-shell] {
-  --pv-native-right: calc(102px + env(safe-area-inset-right));
   --pv-gutter: max(16px, 3vw, env(safe-area-inset-left), env(safe-area-inset-right));
 }
 [data-ios-shell] .pv-art::before {
@@ -319,20 +318,25 @@ html body::before { display: none; }
   background: linear-gradient(#0006, transparent);
   z-index: 1;
 }
-[data-ios-shell] .pv-work .pv-work-nav { right: var(--pv-native-right); }
-[data-ios-shell] .pv-now header { padding-right: var(--pv-native-right); }
+
+/* 兼容旧版 iOS 壳：右上角仍常驻原生「线路」按钮时为顶栏与直播间让位。 */
+[data-ios-floating-route] {
+  --pv-native-right: calc(102px + env(safe-area-inset-right));
+}
+[data-ios-floating-route] .pv-work .pv-work-nav { right: var(--pv-native-right); }
+[data-ios-floating-route] .pv-now header { padding-right: var(--pv-native-right); }
 @media (max-width: 1060px) {
-  [data-ios-shell] .pv-header { padding-inline: max(12px, env(safe-area-inset-left)) var(--pv-native-right); }
-  [data-ios-shell] .pv-bar { max-width: 100%; }
-  [data-ios-shell] .pv-bar:has(.pv-search[data-compact][data-open]) { width: 100%; }
+  [data-ios-floating-route] .pv-header { padding-inline: max(12px, env(safe-area-inset-left)) var(--pv-native-right); }
+  [data-ios-floating-route] .pv-bar { max-width: 100%; }
+  [data-ios-floating-route] .pv-bar:has(.pv-search[data-compact][data-open]) { width: 100%; }
 }
 @media (max-width: 639px) {
-  [data-ios-shell] .pv-channels { --tab: clamp(40px, 13vw, 58px); margin-inline: 0; }
-  [data-ios-shell] .pv-search[data-compact]:not([data-open]) { width: 34px; }
-  [data-ios-shell] .pv-player-head { padding-right: calc(var(--pv-native-right) - 16px); }
-  [data-ios-shell] .pv-room-view > section > .safe-top { margin-bottom: 40px; }
+  [data-ios-floating-route] .pv-channels { --tab: clamp(40px, 13vw, 58px); margin-inline: 0; }
+  [data-ios-floating-route] .pv-search[data-compact]:not([data-open]) { width: 34px; }
+  [data-ios-floating-route] .pv-player-head { padding-right: calc(var(--pv-native-right) - 16px); }
+  [data-ios-floating-route] .pv-room-view > section > .safe-top { margin-bottom: 40px; }
 }
 @media (max-width: 379px) {
-  [data-ios-shell] .pv-brand { display: none; }
-  [data-ios-shell] .pv-work .pv-work-nav > span { display: none; }
+  [data-ios-floating-route] .pv-brand { display: none; }
+  [data-ios-floating-route] .pv-work .pv-work-nav > span { display: none; }
 }

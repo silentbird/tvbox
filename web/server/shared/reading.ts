@@ -39,10 +39,14 @@ export interface CleanupRule {
 }
 
 export type NovelMode = 'scroll' | 'slide' | 'cover' | 'flip' | 'none';
-export type ComicMode = 'scroll' | 'page' | 'spread';
+export type ComicMode = 'auto' | 'scroll' | 'page' | 'spread' | 'panel';
+export type ComicTurnMode = 'curl' | 'ribbon' | 'slide' | 'cover' | 'depth' | 'book3d' | 'fade' | 'none';
+export type ComicFilter = 'none' | 'crisp' | 'bleach' | 'ink';
+export type ComicBg = 'black' | 'night' | 'paper';
+export type ComicSpine = 'book' | 'seamless' | 'crease';
 export type TapZonePreset = 'standard' | 'onehand-right' | 'onehand-left' | 'vertical';
-export type ColumnMode = 'auto' | '1' | '2';
-export type MarginPreset = 'narrow' | 'medium' | 'wide';
+export type ColumnMode = 'auto' | '1' | '2' | '3';
+export type MarginPreset = 'xsmall' | 'narrow' | 'medium' | 'wide';
 export type OpenCCMode = 'none' | 't2s' | 's2t';
 export type ReaderTheme = 'night' | 'paper' | 'white' | 'green' | 'sepia' | 'black' | 'eink';
 
@@ -54,8 +58,10 @@ export interface ReaderPrefsData {
   letterSpacing: number;
   fontWeight: number;
   margin: MarginPreset;
+  pageWidth?: number;
   textIndent: boolean;
   justify: boolean;
+  titleCenter?: boolean;
   columns: ColumnMode;
   theme: ReaderTheme;
   followSystem: boolean;
@@ -65,6 +71,13 @@ export interface ReaderPrefsData {
   keepAwake: boolean;
   novelMode: NovelMode;
   comicMode: ComicMode;
+  comicTurn: ComicTurnMode;
+  comicFilter: ComicFilter;
+  comicBg: ComicBg;
+  comicSpine: ComicSpine;
+  comicFlip: boolean;
+  outerAutoPanel: boolean;
+  showFilmstrip: boolean;
   rtl: boolean;
   speed: number;
   tapZone: TapZonePreset;
@@ -108,6 +121,7 @@ export interface ReadingSearch {
 }
 
 export interface OnlineChapter {
+  chapterKey?: string;
   source: string;
   name: string;
   switched: boolean;

@@ -7,11 +7,13 @@ import { builtins, matchChapter, normalize, runSource, sourceId, type Source, ty
 import { createReadingUpdates, chapterKey } from '../services/readingUpdates.js';
 import { createDiscovery, discoveryTarget } from '../services/readingDiscovery.js';
 import { createSourceHealth } from '../services/readingHealth.js';
+import { createReadingCache } from '../services/readingCache.js';
 import { sourceRequest } from '../services/readingTransport.js';
 import type { OnlineChapter, ReadingBook, ReadingChart, ReadingSearch } from '../shared/reading.js';
 
 type ById = { Params: { id: string } };
 type OnlineBook = { book: ReadingBook; refs: Candidate[]; primary: string; toc: Contents };
+type ChapterAccess = { book: string; index: number; key: string; revision?: number };
 const owner = () => accountScope.getStore()!.id;
 const admin = () => accountScope.getStore()!.role === 'admin';
 const clean = (s: unknown, limit = 150) => typeof s === 'string' ? s.trim().slice(0, limit) : '';
@@ -32,7 +34,7 @@ export function groupBooks(hits: Candidate[], sources: Source[], groups: Candida
   return groups;
 }
 
-export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute = runSource) {
+export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute = runSource, fetchImage = sourceRequest) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS reading (
       owner TEXT, id TEXT, saved INTEGER DEFAULT 0, chapter INTEGER, offset REAL, updated INTEGER,
@@ -63,7 +65,7 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
   }
   // Opaque, short-lived references keep client-supplied URLs out of content and image requests.
   const searches = new Map<string, { owner: string; refs: Candidate[][]; expires: number }>();
-  const images = new Map<string, { owner: string; pages: ComicImage[]; source: string; id: string; chapter: string; expires: number }>();
+  const images = new Map<string, { owner: string; pages: ComicImage[]; source: string; id: string; chapter: string; expires: number; access?: ChapterAccess }>();
   function cache<T extends { expires: number }>(map: Map<string, T>, value: T) {
     for (const [key, item] of map) if (item.expires < Date.now()) map.delete(key);
     if (map.size >= 128) map.delete(map.keys().next().value!);
@@ -72,12 +74,33 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     return key;
   }
 
+  // At most 8 MiB of chapter data and 16 MiB of opening images, excluding map overhead.
+  const content = createReadingCache<string | ComicImage[]>(32, 256 * 1024, value =>
+    typeof value === 'string' ? value.length * 2 : JSON.stringify(value).length * 2);
+  const firstPages = createReadingCache<{ type: string; bytes: Buffer }>(16, 1024 * 1024, file => file.bytes.length);
+  function contentKey(work: OnlineBook, index: number, source: Source, id: string, entry: string) {
+    const chapter = work.toc.chapters[index];
+    if (!chapter || !work.refs.some(ref => ref.source === source.id && ref.id === id)) return;
+    return JSON.stringify([owner(), work.book.id, chapterKey(work.primary, chapter), chapter.title,
+      source.id, sourceId(source.type, JSON.stringify([source.builtin, source.rule])), id, entry]);
+  }
+  // A source may be disabled or replaced, or a chapter relocked, while a request is in flight.
+  function activeSource(access: ChapterAccess, sourceId: string, id: string, chapter: string) {
+    const source = sources().find(s => s.enabled && s.id === sourceId);
+    const work = online(access.book);
+    return source && work && contentKey(work, access.index, source, id, chapter) === access.key ? source : undefined;
+  }
+
   const health = createSourceHealth(db, sources, execute);
   function priority(a: Source, b: Source) {
     return Number(health.degraded(a.id)) - Number(health.degraded(b.id));
   }
   const check = (manual: boolean) => health.schedule(manual).catch(err => app.log.warn({ err }, '书源检测失败'));
-  const timer = setInterval(() => void check(false), 60_000);
+  const timer = setInterval(() => {
+    content.prune();
+    firstPages.prune();
+    void check(false);
+  }, 60_000);
   timer.unref();
   app.addHook('onClose', async () => { clearInterval(timer); health.stop(); });
 
@@ -295,8 +318,8 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     return reply.send(stream);
   });
 
-  async function getToc(source: Source, ref: Candidate) {
-    const result = await execute(source, 'toc', { id: ref.id });
+  async function getToc(source: Source, ref: Candidate, priority?: 'foreground') {
+    const result = await execute(source, 'toc', { id: ref.id }, undefined, priority);
     const chapters = result.chapters.slice(0, 20000).map(c => ({ title: clean(c.title, 240), id: clean(c.id, 4096) }))
       .filter(c => c.title);
     if (!chapters.length) throw Error('目录为空');
@@ -309,7 +332,7 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     return getToc(source, { id, title: '', author: '', source: primary });
   });
 
-  app.post<ById>('/api/reading/open/:id', async (req, reply) => {
+  app.post<ById & { Querystring: { include?: string } }>('/api/reading/open/:id', async (req, reply) => {
     const [token, n] = req.params.id.split('.');
     const batch = searches.get(token);
     let refs = batch?.refs[Number(n)];
@@ -376,7 +399,7 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     }
     for (const source of list) {
       try {
-        const toc = await getToc(source, refs.find(r => r.source === source.id)!);
+        const toc = await getToc(source, refs.find(r => r.source === source.id)!, 'foreground');
         const book: ReadingBook = { id, title: refs[0].title, author: displayAuthor, hasCover, kind, format: 'online', sources: available,
           description: toc.description, count: toc.chapters.length };
         if (existing) {
@@ -391,6 +414,9 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
         db.prepare(`INSERT INTO online(owner,id,book,refs,primarySource,toc) VALUES(?,?,?,?,?,?)
           ON CONFLICT(owner,id) DO UPDATE SET book=excluded.book,refs=excluded.refs,primarySource=excluded.primarySource,toc=excluded.toc`)
           .run(owner(), id, JSON.stringify(book), JSON.stringify(candidates), source.id, JSON.stringify(toc));
+        if (!existing && req.query.include === 'book') {
+          return { id, book, chapters: toc.chapters.map(c => ({ title: c.title, key: chapterKey(source.id, c) })) };
+        }
         return { id };
       } catch { /* 尝试下一份目录 */ }
     }
@@ -398,14 +424,19 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     return reply.code(502).send({ error: '所有匹配源均无法取得目录，请稍后重试' });
   });
 
-  app.get<{ Params: { id: string; index: string }; Querystring: { prefer?: string; skip?: string; key?: string; download?: string } }>(
+  app.get<{ Params: { id: string; index: string }; Querystring: { prefer?: string; skip?: string; key?: string; download?: string; opening?: string } }>(
     '/api/reading/chapters/:id/:index', async (req, reply) => {
       const { id, index } = req.params;
       const work = online(id);
-      const chapter = req.query.key && work
+      const indexed = work?.toc.chapters[Number(index)];
+      const chapter = req.query.key && work && (!indexed || chapterKey(work.primary, indexed) !== req.query.key)
         ? work.toc.chapters.find(c => chapterKey(work.primary, c) === req.query.key)
-        : work?.toc.chapters[Number(index)];
+        : indexed;
       if (!work || !chapter) return reply.code(404).send({ error: '章节不存在' });
+      const at = chapter === indexed ? Number(index) : work.toc.chapters.indexOf(chapter);
+      const opening = req.query.opening === '1';
+      if (opening && chapter.title.startsWith('🔒')) return reply.code(403).send({ error: '章节未解锁' });
+      const priority = !req.query.download || opening ? 'foreground' : undefined;
       const preferred = clean(req.query.prefer) || db.prepare('SELECT preferred FROM online WHERE owner=? AND id=?').get(owner(), id)?.preferred || work.primary;
       const skipped = clean(req.query.skip, 900).split(',').filter(Boolean);
       const list = sources().filter(s => s.enabled && !skipped.includes(s.id));
@@ -416,24 +447,36 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
         const source = list.find(s => s.id === ref.source);
         if (!source) continue;
         try {
-          const toc = source.id === work.primary ? work.toc : await getToc(source, ref);
+          const toc = source.id === work.primary ? work.toc : await getToc(source, ref, priority);
           const entry = source.id === work.primary ? chapter : matchChapter(chapter.title, toc.chapters, work.book.title);
           if (!entry || entry.title.startsWith('🔒')) continue;
-          const data = await execute(source, 'content', { id: ref.id, chapter: entry.id });
+          const key = contentKey(work, at, source, ref.id, entry.id);
+          if (!key) continue;
+          // 追更追加章节时刷新缓存，已签发的同章图片仍按实际章节和书源校验。
+          const access = { book: id, index: at, key, revision: work.book.revision };
+          const data = await content.get(JSON.stringify([key, access.revision]), async () => {
+            const raw = await execute(source, 'content', { id: ref.id, chapter: entry.id }, undefined, priority);
+            if (work.book.kind === 'novel') {
+              const text = clean(raw.text, 1500000);
+              if (!text || /^(请先登录|章节不存在|请完成验证|本章为VIP章节)/i.test(text)) throw Error('正文不可用');
+              return text;
+            }
+            const pages = raw.pages?.map(p => ({ url: webUrl(p.url), referer: webUrl(p.referer), deferred: p.deferred }));
+            if (!pages?.length || pages.some(p => !p.url)) throw Error('图片目录不可用');
+            return pages;
+          });
+          if (!activeSource(access, source.id, ref.id, entry.id)) continue;
           const result: OnlineChapter = {
+            chapterKey: chapterKey(work.primary, chapter),
             source: source.id, name: source.name, switched: source.id !== preferred || skipped.length > 0, url: toc.url,
           };
-          if (work.book.kind === 'novel') {
-            const text = clean(data.text, 1500000);
-            if (!text || /^(请先登录|章节不存在|请完成验证|本章为VIP章节)/i.test(text)) continue;
-            result.text = text;
+          if (typeof data === 'string') {
+            result.text = data;
           } else {
-            const pages = data.pages?.map(p => ({ url: webUrl(p.url), referer: webUrl(p.referer), deferred: p.deferred }));
-            if (!pages?.length || pages.some(p => !p.url)) continue;
-            const token = cache(images, { owner: owner(), source: source.id, id: ref.id, chapter: entry.id, pages, expires: Date.now() + 3600000 });
-            result.pages = pages.map((_, i) => '/api/reading/images/' + token + '/' + i);
+            const token = cache(images, { owner: owner(), source: source.id, id: ref.id, chapter: entry.id, pages: data, access, expires: Date.now() + 3600000 });
+            result.pages = data.map((_, i) => '/api/reading/images/' + token + '/' + i);
           }
-          if (!req.query.download) db.prepare('UPDATE online SET preferred=? WHERE owner=? AND id=?').run(source.id, owner(), id);
+          if (!req.query.download && !opening) db.prepare('UPDATE online SET preferred=? WHERE owner=? AND id=?').run(source.id, owner(), id);
           return result;
         } catch { /* 源不可用时保留原作品和章节 */ }
       }
@@ -462,16 +505,23 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
 
   app.get<{ Params: { token: string; page: string } }>('/api/reading/images/:token/:page', async (req, reply) => {
     const item = images.get(req.params.token);
-    const page = item?.pages[Number(req.params.page)];
+    const index = Number(req.params.page);
+    const page = item?.pages[index];
     if (!page || item?.owner !== owner() || item.expires < Date.now()) return reply.code(404).send();
+    const source = item.access && activeSource(item.access, item.source, item.id, item.chapter);
+    if (item.access && !source) return reply.code(404).send();
     try {
-      let image = page;
-      if (page.deferred) {
-        const source = sources().find(s => s.enabled && s.id === item.source);
-        if (!source) return reply.code(404).send();
-        image = await execute(source, 'image', { id: item.id, chapter: item.chapter, url: page.url });
-      }
-      const result = await sourceRequest(webUrl(image.url), { headers: image.referer ? { referer: webUrl(image.referer) } : {} }, true);
+      const load = async () => {
+        const image = page.deferred && source
+          ? await execute(source, 'image', { id: item.id, chapter: item.chapter, url: page.url })
+          : page;
+        const { type, bytes } = await fetchImage(webUrl(image.url), { headers: image.referer ? { referer: webUrl(image.referer) } : {} }, true);
+        return { type, bytes };
+      };
+      const result = item.access && index < 2
+        ? await firstPages.get(JSON.stringify([item.access.key, item.access.revision, index, page]), load)
+        : await load();
+      if (item.access && !activeSource(item.access, item.source, item.id, item.chapter)) return reply.code(404).send();
       return reply.type(result.type).header('X-Content-Type-Options', 'nosniff').send(result.bytes);
     } catch { return reply.code(502).send(); }
   });

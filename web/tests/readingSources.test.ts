@@ -6,6 +6,7 @@ import { builtins, matchChapter, runSource, type Source } from '../server/servic
 import { gzipSync, brotliCompressSync, deflateSync } from 'node:zlib';
 import { decodeSourceBody, isReadingAddress, sourceRequest } from '../server/services/readingTransport.js';
 import { registerOnline, groupBooks } from '../server/routes/readingOnline.js';
+import { chapterKey } from '../server/services/readingUpdates.js';
 import { accountScope } from '../server/services/accounts.js';
 
 test('规则网络请求拒绝回环、私网、IPv6 映射和非 HTTP 地址', async () => {
@@ -118,9 +119,21 @@ test('断源、空正文、章节偏移和禁用时自动切换，拒绝跨用�
   assert.equal(result.status.filter(s => s.failed).length, builtins.filter(s => s.type === 'venera' && s.enabled).length);
   const open = 'open/' + result.results[0].key;
   assert.equal((await call(open, 'POST', 'other')).statusCode, 410);
-  const { id } = (await call(open, 'POST')).json();
+  const { id, book, chapters } = (await call(open + '?include=book', 'POST')).json();
+  assert.equal(book.id, id);
+  assert.equal(book.format, 'online');
+  assert.deepEqual(chapters, [{ title: '第一章', key: chapterKey(builtins[0].id, { id: '1', title: '第一章' }) }]);
+  assert.deepEqual((await call(open, 'POST')).json(), { id });
   const path = 'chapters/' + id + '/0';
   assert.equal((await call(path, 'GET', 'other')).statusCode, 404);
+  const key = chapterKey(builtins[0].id, { id: '1', title: '第一章' });
+  const early = (await call(path + '?opening=1')).json();
+  assert.equal(early.chapterKey, key);
+  assert.equal(early.text, 'correct');
+  assert.equal(db.prepare('SELECT preferred FROM online WHERE id=?').get(id)?.preferred, null);
+  assert.equal((await call(path + '?download=1&key=' + key)).json().text, 'correct');
+  assert.equal((await call('chapters/' + id + '/9?download=1&key=' + key)).json().text, 'correct');
+  assert.equal((await call(path + '?key=missing')).statusCode, 404);
   assert.equal((await call(path)).json().text, 'correct');
   assert.equal((await call(path)).json().switched, false);
   failure = 'empty';

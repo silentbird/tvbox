@@ -1,6 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { isIosDevice, isMobileDevice, useBodyScrollLock } from './mobile';
-import { setNativeWebFullscreen } from './nativeShellBridge';
+import { getAndroidShell, getIosShell, setNativeWebFullscreen } from './nativeShellBridge';
+
+const MOTION_PERM_SESSION_KEY = 'cinebox:motion-perm-asked';
+let motionPermissionPrompted = false;
+
+function hasNativeOrientationShell(): boolean {
+  return Boolean(getIosShell() || getAndroidShell());
+}
+
+function wasMotionPermissionAsked(): boolean {
+  if (motionPermissionPrompted) return true;
+  try {
+    return window.sessionStorage.getItem(MOTION_PERM_SESSION_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markMotionPermissionAsked(): void {
+  motionPermissionPrompted = true;
+  try {
+    window.sessionStorage.setItem(MOTION_PERM_SESSION_KEY, '1');
+  } catch {
+    // ignore storage errors in private mode
+  }
+}
 
 export type LandscapeRotationDeg = 0 | 90 | -90;
 export type PreferredLandscapeSide = 90 | -90;
@@ -137,9 +162,9 @@ export function useMobileLandscapeFullscreen(
     };
   }, [active]);
 
-  // 水平重力感应旋转（在物理竖屏的 CSS 模拟横屏态下，左右横持手机自动 90° <-> -90° 平滑翻转；竖屏短剧模式禁用横转）
+  // 水平重力感应旋转（仅在普通移动浏览器物理竖屏的 CSS 模拟横屏态下启用；原生壳由系统原生横屏接管，不监听 Web 传感器）
   useEffect(() => {
-    if (!active || !isMobileDevice() || preferPortrait || typeof window === 'undefined') return;
+    if (!isRotated || hasNativeOrientationShell() || typeof window === 'undefined') return;
 
     let pendingSide: PreferredLandscapeSide | null = null;
     let pendingSince = 0;
@@ -225,7 +250,7 @@ export function useMobileLandscapeFullscreen(
       window.removeEventListener('devicemotion', onDeviceMotion);
       window.removeEventListener('deviceorientation', onDeviceOrientation);
     };
-  }, [active, preferPortrait, motionPermissionVersion]);
+  }, [isRotated, motionPermissionVersion]);
 
   // 清理动画定时器
   useEffect(() => {
@@ -245,12 +270,21 @@ export function useMobileLandscapeFullscreen(
       enterRafRef.current = null;
     }
 
-    // 必须在点击手势同步栈内请求 iOS 13+ 传感器权限（非 iOS 或已授权环境静默跳过）
-    if (typeof window !== 'undefined' && isMobileDevice()) {
+    const vp = readViewportSize();
+    const needsCssRotation =
+      isMobileDevice() &&
+      vp.height >= vp.width &&
+      !Boolean(callbacksRef.current?.preferPortrait) &&
+      !hasNativeOrientationShell();
+
+    // 仅在普通移动浏览器（非 iOS/Android 原生壳）需要 CSS 模拟旋转且本会话尚未询问时请求传感器权限，
+    // 避免原生壳内每次全屏反复弹出「想要访问动作与方向」系统弹窗。
+    if (typeof window !== 'undefined' && needsCssRotation && !wasMotionPermissionAsked()) {
       const dm = window.DeviceMotionEvent as unknown as {
         requestPermission?: () => Promise<string>;
       } | undefined;
       if (typeof dm?.requestPermission === 'function') {
+        markMotionPermissionAsked();
         void dm
           .requestPermission()
           .then(res => {
@@ -260,7 +294,7 @@ export function useMobileLandscapeFullscreen(
       }
     }
 
-    setViewport(readViewportSize());
+    setViewport(vp);
     setLeaving(false);
     setEntered(false);
     setActive(true);

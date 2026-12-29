@@ -1,34 +1,12 @@
 import type { FastifyInstance } from 'fastify';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { chapterKey } from '../services/readingUpdates.js';
 import { registerOnline } from './readingOnline.js';
 import { accountScope } from '../services/accounts.js';
 import { IMPORTABLE_FORMATS, type ReaderPrefsData, type ReadingBook, type ReadingLibrary, type ReadingProgress } from '../shared/reading.js';
-
-const assets = fileURLToPath(new URL('../../server/reading/', import.meta.url));
-const editions: [string, string, string, number, string][] = [
-  ['journey', '西游记', '吴承恩', 100, '一根金箍棒，十万八千里。师徒四人越过流沙河，穿过火焰山，一路向西。'],
-  ['kingdoms', '三国演义', '罗贯中', 120, '从桃园结义到三分归晋，读魏、蜀、吴百年间的谋略与兴亡。'],
-  ['dream', '红楼梦', '曹雪芹 · 高鹗', 120, '一块顽石入了红尘。大观园里的诗社、筵席与离别，写尽一个家族的盛衰。'],
-  ['outlaws', '水浒传', '施耐庵', 121, '从鲁提辖拳打镇关西到一百单八将聚义梁山，江湖里有义气，也有各自的无奈。'],
-  ['gods', '封神演义', '许仲琳', 100, '商周更替之际，哪吒闹海，子牙出山，神仙与凡人一同卷入封神之战。'],
-  ['scholars', '儒林外史', '吴敬梓', 55, '范进中举，严监生临终还惦记着两茎灯草。吴敬梓以冷笔写尽科举场上的众生相。'],
-];
-const classics: ReadingBook[] = editions.map(([id, title, author, count, description]) => ({
-  id, title, author, count, description, kind: 'novel', format: 'classic',
-}));
-
-const episodes: { title: string; url: string; credit: string; pages: string[] }[] =
-  JSON.parse(readFileSync(path.join(assets, 'comic.json'), 'utf8'));
-const catalog: ReadingBook[] = [...classics, {
-  id: 'pepper', title: '小辣椒与萝卜头', author: 'David Revoy', kind: 'comic', format: 'pepper',
-  count: episodes.length, description: '小女巫小辣椒和她的猫萝卜头住在森林里。每次调制魔药，都可能变成一场意想不到的冒险。',
-}];
 
 const mb = 1024 * 1024;
 const owner = () => accountScope.getStore()!.id;
@@ -69,13 +47,11 @@ export async function registerReadingRoutes(app: FastifyInstance) {
   const imported = db.prepare('SELECT metadata FROM imports WHERE owner=? AND id=?');
   function find(id: string): ReadingBook | undefined {
     if (id.startsWith('net-')) return online(id)?.book;
-    const builtIn = catalog.find(b => b.id === id);
-    if (builtIn) return builtIn;
     const row = imported.get(owner(), id);
     return row && JSON.parse(String(row.metadata));
   }
 
-  app.get('/api/reading/library', async (): Promise<ReadingLibrary> => {
+  app.get<{ Querystring: { open?: string } }>('/api/reading/library', async req => {
     const books = db.prepare('SELECT metadata FROM imports WHERE owner=? ORDER BY rowid DESC')
       .all(owner()).map(r => JSON.parse(String(r.metadata)));
     const network = db.prepare('SELECT book FROM online WHERE owner=? ORDER BY rowid DESC')
@@ -86,13 +62,16 @@ export async function registerReadingRoutes(app: FastifyInstance) {
       try { prefs = { ...JSON.parse(String(prefRow.prefs)), updated: Number(prefRow.updated) || 0 }; }
       catch { /* ignore malformed prefs */ }
     }
+    const allBooks: ReadingBook[] = [...books, ...network];
+    const bookIds = new Set(allBooks.map(b => b.id));
     const library: ReadingLibrary = {
-      books: [...books, ...catalog, ...network], shelf: [], progress: {}, follows: updates.list(owner()),
-      episodes: episodes.map(e => ({ ...e, pages: e.pages.length })),
+      books: allBooks, shelf: [], progress: {}, follows: updates.list(owner()),
+      episodes: [],
       ...(prefs ? { prefs } : {}),
     };
     for (const row of db.prepare('SELECT * FROM reading WHERE owner=?').all(owner())) {
       const id = String(row.id);
+      if (!bookIds.has(id)) continue;
       if (row.saved) library.shelf.push(id);
       if (row.updated) {
         const entry: ReadingProgress = {
@@ -102,6 +81,12 @@ export async function registerReadingRoutes(app: FastifyInstance) {
         if (typeof row.fraction === 'number' && Number.isFinite(row.fraction)) entry.fraction = row.fraction;
         library.progress[id] = entry;
       }
+    }
+    // 直达时只随书库发送当前作品的公开目录字段，省去一次往返。
+    const id = req.query.open;
+    if (id && /^net-[a-f0-9]{24}$/.test(id)) {
+      const row = online(id);
+      if (row) return { ...library, directory: row.toc.chapters.map(c => ({ title: c.title, key: chapterKey(row.primary, c) })) };
     }
     return library;
   });
@@ -113,30 +98,10 @@ export async function registerReadingRoutes(app: FastifyInstance) {
       if (!row) return reply.code(404).send({ error: '未找到这本书' });
       return row.toc.chapters.map(c => ({ title: c.title, key: chapterKey(row.primary, c) }));
     }
-    if (classics.some(b => b.id === id)) {
-      return reply.type('application/json').header('Content-Encoding', 'gzip')
-        .send(await readFile(path.join(assets, id + '.json.gz')));
-    }
     const file = db.prepare('SELECT file FROM imports WHERE owner=? AND id=?').get(owner(), id)?.file;
     if (!file) return reply.code(404).send({ error: '未找到这本书' });
     return reply.type('application/octet-stream').header('X-Content-Type-Options', 'nosniff')
       .header('Content-Disposition', 'attachment').send(Buffer.from(file as Uint8Array));
-  });
-
-  app.get<{ Params: { episode: string; page: string } }>('/api/reading/pepper/:episode/:page', async (req, reply) => {
-    const chapter = Number(req.params.episode);
-    const page = Number(req.params.page);
-    const file = episodes[chapter]?.pages[page];
-    if (!file) return reply.code(404).send();
-    reply.header('Cache-Control', 'private, max-age=604800');
-    if (!chapter) return reply.type('image/jpeg').send(await readFile(path.join(assets, 'page' + page + '.jpg')));
-    try {
-      const res = await fetch('https://www.peppercarrot.com/0_sources/' + file, { signal: AbortSignal.timeout(30000) });
-      if (res.ok && res.headers.get('content-type')?.startsWith('image/')) {
-        return reply.type('image/jpeg').send(Buffer.from(await res.arrayBuffer()));
-      }
-    } catch { /* 由阅读器显示重试按钮 */ }
-    return reply.code(502).header('Cache-Control', 'no-store').send({ error: '漫画图片暂时无法加载' });
   });
 
   app.put<ByBook & { Body: { enabled?: boolean; seen?: boolean } }>('/api/reading/follow/:id', async (req, reply) => {

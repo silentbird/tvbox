@@ -1,0 +1,102 @@
+.rd-page-turn {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  isolation: isolate;
+  contain: strict;
+}
+.rd-turn-under, .rd-turn-front, .rd-turn-back, .rd-turn-3d-leaf {
+  position: absolute;
+  inset: 0;
+  isolation: isolate;
+  overflow: hidden;
+  background: var(--paper);
+  transform-origin: 0 0;
+}
+.rd-page-turn :is(.rd-turn-under,.rd-turn-front,.rd-turn-back,.rd-turn-3d-leaf) > :not(.rd-turn-shadow):not(.rd-turn-scrim):not(.rd-turn-3d-shade) {
+  position: absolute;
+  inset-inline: 0;
+  width: 100%;
+  animation: none;
+}
+.rd-page-turn[data-style=cover] .rd-turn-front,
+.rd-page-turn[data-style=cover] .rd-turn-under,
+.rd-page-turn[data-style=depth] .rd-turn-front,
+.rd-page-turn[data-style=depth] .rd-turn-under {
+  overflow: visible;
+}
+.rd-page-turn[data-style=slide] :is(.rd-turn-front,.rd-turn-under),
+.rd-page-turn[data-style=cover] :is(.rd-turn-front,.rd-turn-under),
+.rd-page-turn[data-style=depth] :is(.rd-turn-front,.rd-turn-under),
+.rd-page-turn[data-style=fade] :is(.rd-turn-front,.rd-turn-under),
+.rd-page-turn[data-style=book3d] :is(.rd-turn-front,.rd-turn-under,.rd-turn-3d-leaf) {
+  will-change: transform, opacity;
+}
+.rd-turn-shadow {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: clamp(22px, 5vw, 48px);
+  pointer-events: none;
+  opacity: 0;
+}
+.rd-turn-shadow[data-edge=right] {
+  left: 100%;
+  background: linear-gradient(90deg, rgba(0, 0, 0, 0.42), rgba(0, 0, 0, 0.14) 40%, transparent);
+}
+.rd-turn-shadow[data-edge=left] {
+  right: 100%;
+  background: linear-gradient(270deg, rgba(0, 0, 0, 0.42), rgba(0, 0, 0, 0.14) 40%, transparent);
+}
+.rd-turn-scrim,
+.rd-turn-3d-shade {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: #000;
+  opacity: 0;
+}
+.rd-turn-3d-leaf {
+  z-index: 3;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+.rd-turn-flap {
+  position: absolute;
+  inset: 0;
+  filter: drop-shadow(0 3px 7px #0006);
+}
+.rd-turn-back:not(.rd-turn-reverse) { background: color-mix(in srgb, var(--paper) 86%, #c5bca8); }
+.rd-turn-back > * { opacity: .12; }
+.rd-turn-back.rd-turn-reverse > * { transform: scaleX(-1); opacity: 1; }
+.rd-turn-back :is(.rd-spine-shadow,.rd-book-spine,.rd-crease-gutter) { display: none; }
+.rd-turn-back::after {
+  position: absolute;
+  content: "";
+  inset: 0;
+  background: linear-gradient(90deg, #0001, #ffffff16 50%, #0001);
+}
+.rd-turn-ridge {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: clamp(44px, 12vw, 110px);
+  transform-origin: left center;
+  background: linear-gradient(90deg, #0008, #0004 20%, #0001 62%, transparent);
+}
+.rd-turn-ridge::before {
+  position: absolute;
+  content: "";
+  inset: 0 100% 0 -100%;
+  background: linear-gradient(90deg, transparent, #00000009 12%, #0002 36%, #ffffff0d 63%, #fff4 85%, #ffffff6e 93%, #0004 99%, #0006);
+}
+@media (prefers-reduced-motion: reduce) {
+  .rd-page-turn { display: none; }
+}
+.rd-book-session { display: contents; }
+.rd-page-turn .rd-scroll { overflow: hidden; }
+.rd-page-turn .rd-pages img { animation: none; }

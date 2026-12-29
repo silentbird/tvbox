@@ -11,18 +11,19 @@ import type mpegts from 'mpegts.js';
 import { AlertCircle, Download, Loader2, Play, RefreshCw } from 'lucide-react';
 import { loadHls, loadMpegts } from '../../lib/loadMediaEngines';
 import {
-  applyDirectPlayRule,
   clearDirectPlayRule,
   getInstalledExtensionVersionSync,
+  resolveLivePlaybackUrl,
   useDirectPlayExtension,
 } from '../../lib/directPlayExtension';
 import { canInstallDesktopExtension, isMobileDevice } from '../../lib/mobile';
-import { isNativeShell, rewriteUrlForNativeShell } from '../../lib/nativeShellBridge';
+import { isNativeShell, type EmbeddedNativePlayerApi } from '../../lib/nativeShellBridge';
 import type { BufferedRange } from '../../lib/liveSync';
 import type { LiveStreamSource } from '../../lib/liveTypes';
 import { ExtensionGuideModal } from '../ExtensionGuideModal';
 
 let nextLiveRuleSlot = 1;
+const HLS_NOT_FOUND = '未找到直播清单（HTTP 404），请检查链接或切换信号';
 
 export interface LivePlayerHandle {
   getVideo: () => HTMLVideoElement | null;
@@ -48,6 +49,8 @@ export interface LivePlayerProps {
   onStateChange?: (state: 'loading' | 'playing' | 'error' | 'idle', message?: string) => void;
   onActiveSourceChange?: (index: number) => void;
   onRequestRefreshSources?: () => void;
+  iosPlayer?: EmbeddedNativePlayerApi;
+  onRequestIosPlayer?: () => void;
 }
 
 export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function LivePlayer(
@@ -65,6 +68,8 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     onStateChange,
     onActiveSourceChange,
     onRequestRefreshSources,
+    iosPlayer,
+    onRequestIosPlayer,
   },
   ref,
 ) {
@@ -87,6 +92,8 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
   const onStateChangeRef = useRef(onStateChange);
   const onActiveSourceChangeRef = useRef(onActiveSourceChange);
   const onRefreshRef = useRef(onRequestRefreshSources);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
   onStateChangeRef.current = onStateChange;
   onActiveSourceChangeRef.current = onActiveSourceChange;
   onRefreshRef.current = onRequestRefreshSources;
@@ -140,13 +147,22 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
 
   // Sync volume & muted & paused
   useEffect(() => {
+    if (iosPlayer) {
+      void iosPlayer.setMuted(muted).catch(() => {});
+      void iosPlayer.setVolume(volume).catch(() => {});
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     video.muted = muted;
     video.volume = Math.max(0, Math.min(1, volume));
-  }, [muted, volume]);
+  }, [muted, volume, iosPlayer]);
 
   useEffect(() => {
+    if (iosPlayer) {
+      void (paused ? iosPlayer.pause() : iosPlayer.play()).catch(() => {});
+      return;
+    }
     const video = videoRef.current;
     if (!video || syncManaged) return;
     if (paused) {
@@ -154,18 +170,22 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     } else if (video.readyState >= 2) {
       void video.play().catch(() => {});
     }
-  }, [paused, syncManaged]);
+  }, [paused, syncManaged, iosPlayer]);
 
   // Attach / destroy media engine
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
 
-    const cleanupEngine = () => {
+    const clearPendingRetry = () => {
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
+    };
+
+    const cleanupEngine = () => {
+      clearPendingRetry();
       if (flvRef.current) {
         try {
           flvRef.current.pause();
@@ -233,6 +253,10 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     const scheduleFallback = (reason: string) => {
       clearLoadTimeout();
       if (disposed || retryTimerRef.current !== null) return;
+      if (!iosPlayer && onRequestIosPlayer) {
+        onRequestIosPlayer();
+        return;
+      }
       if (sourceIdx + 1 < sources.length) {
         setStatus('loading');
         retryTimerRef.current = window.setTimeout(() => {
@@ -278,7 +302,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
       };
     }
 
-    if (autoFallbackTimeoutMs > 0 && sourceIdx + 1 < sources.length) {
+    if (autoFallbackTimeoutMs > 0 && (sourceIdx + 1 < sources.length || onRequestIosPlayer || iosPlayer)) {
       loadTimeoutTimer = window.setTimeout(() => {
         loadTimeoutTimer = null;
         if (!disposed) {
@@ -290,12 +314,33 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     const onPlaying = () => {
       if (disposed) return;
       clearLoadTimeout();
+      clearPendingRetry();
       retryAttemptRef.current = 0;
       setAutoplayBlocked(false);
       setStatus('playing');
       setErrorText('');
       onStateChangeRef.current?.('playing');
     };
+
+    // WebKit 拉流失败时，让客户端携带原始请求头拉流，网页继续绘制弹幕和播控。
+    if (iosPlayer) {
+      const unsubscribe = iosPlayer.onEvent(event => {
+        if (event.type === 'ready') {
+          if (pausedRef.current) void iosPlayer.pause().catch(() => {});
+          onPlaying();
+        }
+        if (event.type === 'error' || event.type === 'ended') scheduleFallback('内置播放器连接中断');
+      });
+      void iosPlayer.load({ url: playUrl, headers: src.headers, title: label })
+        .catch(() => scheduleFallback('内置播放器启动失败'));
+      return () => {
+        disposed = true;
+        clearLoadTimeout();
+        unsubscribe();
+        void iosPlayer.stop().catch(() => {});
+        cleanupEngine();
+      };
+    }
 
     const onWaiting = () => {
       if (disposed) return;
@@ -340,25 +385,10 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
     video.addEventListener('error', onVideoError);
 
     const startEngine = async () => {
-      let effectiveUrl = playUrl;
-      const needsExtRule = !isNativeShell() && Boolean(getInstalledExtensionVersionSync());
-
       try {
+        const url = resolveLivePlaybackUrl(src, extSlotRef.current);
         if (src.type === 'flv') {
-          const [mpegts] = await Promise.all([
-            loadMpegts(),
-            isNativeShell()
-              ? (async () => {
-                  effectiveUrl = await rewriteUrlForNativeShell(
-                    playUrl,
-                    src.headers ?? {},
-                    extSlotRef.current,
-                  );
-                })()
-              : needsExtRule
-                ? applyDirectPlayRule(playUrl, src.headers ?? {}, extSlotRef.current).catch(() => {})
-                : Promise.resolve(),
-          ]);
+          const [mpegts, effectiveUrl] = await Promise.all([loadMpegts(), url]);
           if (disposed) return;
           if (mpegts.isSupported()) {
             const player = mpegts.createPlayer(
@@ -397,26 +427,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
             scheduleFallback('当前浏览器不支持 FLV，正在切换 HLS 线路');
           }
         } else if (src.type === 'hls') {
-          const shouldNativeRewrite =
-            isNativeShell() &&
-            (needsCustomHeaders ||
-              (typeof window !== 'undefined' &&
-                window.location.protocol === 'https:' &&
-                /^http:\/\//i.test(playUrl)));
-          const [Hls] = await Promise.all([
-            loadHls(),
-            shouldNativeRewrite
-              ? (async () => {
-                  effectiveUrl = await rewriteUrlForNativeShell(
-                    playUrl,
-                    src.headers ?? {},
-                    extSlotRef.current,
-                  );
-                })()
-              : needsExtRule
-                ? applyDirectPlayRule(playUrl, src.headers ?? {}, extSlotRef.current).catch(() => {})
-                : Promise.resolve(),
-          ]);
+          const [Hls, effectiveUrl] = await Promise.all([loadHls(), url]);
           if (disposed) return;
           if (Hls.isSupported()) {
             const mobile = isMobileDevice();
@@ -433,7 +444,8 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
             hlsRef.current = hls;
             hls.on(Hls.Events.ERROR, (_ev, data) => {
               if (!disposed && data.fatal) {
-                scheduleFallback(String(data.details || 'HLS 直播流中断'));
+                const missing = data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR && data.response?.code === 404;
+                scheduleFallback(missing ? HLS_NOT_FOUND : String(data.details || 'HLS 直播流中断'));
               }
             });
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -450,17 +462,8 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
             }
           }
         } else {
-          if (isNativeShell()) {
-            effectiveUrl = await rewriteUrlForNativeShell(
-              playUrl,
-              src.headers ?? {},
-              extSlotRef.current,
-            );
-            if (disposed) return;
-          } else if (needsExtRule) {
-            await applyDirectPlayRule(playUrl, src.headers ?? {}, extSlotRef.current).catch(() => {});
-            if (disposed) return;
-          }
+          const effectiveUrl = await url;
+          if (disposed) return;
           video.src = effectiveUrl;
           if (!paused && !syncManaged) {
             tryPlayMedia(() => video.play());
@@ -483,7 +486,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
       cleanupEngine();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sources, sourceIdx, reloadNonce, syncManaged]);
+  }, [sources, sourceIdx, reloadNonce, syncManaged, iosPlayer, onRequestIosPlayer, autoFallbackTimeoutMs]);
 
   const x5Attrs = {
     'webkit-playsinline': 'true',
@@ -493,14 +496,14 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
   } as Record<string, string>;
 
   return (
-    <div className={`relative h-full w-full overflow-hidden bg-[#06070a] ${className}`}>
+    <div className={`relative h-full w-full overflow-hidden ${iosPlayer ? 'bg-transparent' : 'bg-[#06070a]'} ${className}`}>
       <video
         ref={videoRef}
         playsInline
         {...x5Attrs}
         autoPlay={!paused && !syncManaged}
         muted={muted}
-        className="h-full w-full object-contain"
+        className={iosPlayer ? 'hidden' : 'h-full w-full object-contain'}
         style={videoStyle}
       />
 
@@ -544,7 +547,7 @@ export const LivePlayer = forwardRef<LivePlayerHandle, LivePlayerProps>(function
               : errorText || '直播流连接中断'}
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2">
-            {extSupported && !isNativeShell() && (!extInstalled || extNeedsUpdate) && (
+            {errorText !== HLS_NOT_FOUND && extSupported && !isNativeShell() && (!extInstalled || extNeedsUpdate) && (
               <button
                 type="button"
                 data-hud-interactive="true"

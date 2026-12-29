@@ -1,20 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
-import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, List, Maximize2, ScrollText, Search, Settings2, X } from 'lucide-react';
+import { BookLink, BookOpening } from './BookOpening';
+import { BookOpen, ChevronLeft, ChevronRight, Columns2, List, Maximize2, Moon, ScrollText, Search, Settings2, Sun, Type, X } from 'lucide-react';
 import type {
   FoliateLocation, FoliateTOCItem, FoliateViewElement,
 } from 'foliate-js/view.js';
 import type { FootnoteHandler, FootnoteRenderDetail } from 'foliate-js/footnotes.js';
 import type { ReaderPrefsData, ReadingBook, ReadingProgress } from '../../../server/shared/reading';
-import { getBookBlob, type Chapter } from '../../lib/readingApi';
-import { localRawFile, readerId, type Download } from '../../lib/readingOffline';
-import { marginMetrics, resolveTapAction, shouldUseTwoColumns } from '../../lib/readerLayout';
+import type { Chapter } from '../../lib/readingApi';
+import { ebookFileQuery, readerId, type Download } from '../../lib/readingOffline';
+import { computeNovelContainerWidth, marginMetrics, readerToolbar, resolveColumnCount, resolveTapAction } from '../../lib/readerLayout';
 import { getIframeFontRule } from '../../lib/readerFonts';
 import { getChineseConverter } from '../../lib/readerText';
 import { useReaderProgress } from './readerProgress';
-import { THEME_PALETTE, useClock, useReaderPrefs, useWakeLock } from './readerPrefs';
+import { readerMotionReduced, readerScrollBehavior, THEME_PALETTE, useClock, useReaderPrefs, useWakeLock } from './readerPrefs';
 import { ReaderSettings } from './ReaderSettings';
+import { foliatePage } from './foliatePage';
+import { beginPageTurn, type PageTurn, type TurnDirection } from './pageTurn';
 import {
   EyeCareOverlay, ImmersiveStatusBar, JumpBackPill, SearchDialog, TocDialog, type SearchHitItem,
 } from './ReaderOverlays';
@@ -90,10 +92,16 @@ export function FoliateReader(props: Props) {
   const searchDialog = useRef<HTMLDialogElement>(null);
   const footnoteHost = useRef<HTMLDivElement>(null);
   const lastWheel = useRef(0);
+  const leaf = useRef<PageTurn | null>(null);
   const searchAbort = useRef(0);
 
-  const [immersive, setImmersive] = useState(false);
+  const [toolbar, updateToolbar] = useReducer(readerToolbar, 'hidden');
+  const immersive = toolbar === 'immersive';
+  const toolsHidden = toolbar === 'hidden' || toolbar === 'turning';
   const [settings, setSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'layout' | 'visual' | 'tools'>('layout');
+  const [showHint, setShowHint] = useState(true);
+  const dismissHint = useCallback(() => setShowHint(false), []);
   const [ready, setReady] = useState(false);
   const [openError, setOpenError] = useState('');
   const [tocItems, setTocItems] = useState<Chapter[]>(fallbackChapters);
@@ -119,25 +127,22 @@ export function FoliateReader(props: Props) {
     owner, book.id, current, undefined, initial, !!download, disconnected, remember, initialAnchor, initialFraction,
   );
 
-  const fileQuery = useQuery({
-    queryKey: ['reading-raw-file', owner, book.id, offline ? 'offline' : 'online'],
-    queryFn: async () => {
-      if (offline) {
-        const blob = await localRawFile(owner, book.id);
-        if (!blob) throw new Error('本机尚未缓存这本电子书');
-        return blob;
-      }
-      return getBookBlob(book.id);
-    },
-    networkMode: offline ? 'always' : 'online',
-    staleTime: Infinity,
-    gcTime: 120000,
-    retry: false,
-  });
+  const fileQuery = useQuery(ebookFileQuery(owner, book.id, offline));
 
   const palette = THEME_PALETTE[effectiveTheme] || THEME_PALETTE.night;
-  const twoCols = shouldUseTwoColumns(viewport.w, viewport.h, prefs.columns);
-  const metrics = marginMetrics(prefs.margin);
+  const colCount = resolveColumnCount(viewport.w, viewport.h, prefs.columns);
+  const twoCols = colCount === 2;
+  const metrics = useMemo(() => marginMetrics(prefs.margin), [prefs.margin]);
+  const widthLayout = useMemo(
+    () => computeNovelContainerWidth({
+      viewportWidth: viewport.w,
+      colCount,
+      margin: prefs.margin,
+      pageWidth: prefs.pageWidth ?? 0,
+      paged: prefs.novelMode !== 'scroll',
+    }),
+    [viewport.w, colCount, prefs.margin, prefs.pageWidth, prefs.novelMode],
+  );
 
   const readerCSS = useMemo(() => {
     const fontRule = getIframeFontRule(prefs.font);
@@ -162,10 +167,19 @@ export function FoliateReader(props: Props) {
         color: inherit;
         background-color: transparent !important;
       }
+      p, div, span, li, blockquote, dd {
+        font-family: ${fontFamily} !important;
+        letter-spacing: ${prefs.letterSpacing}em !important;
+      }
+      code, pre, kbd, samp {
+        font-family: "SF Mono","Sarasa Mono SC",ui-monospace,monospace !important;
+      }
       a:link, a:visited {
         color: ${palette.link} !important;
       }
       p, li, blockquote, dd {
+        font-size: inherit;
+        font-weight: ${prefs.fontWeight};
         line-height: ${prefs.spacing} !important;
         margin-block: ${(prefs.paragraphSpacing / 2).toFixed(2)}em !important;
         text-align: ${prefs.justify ? 'justify' : 'start'};
@@ -173,12 +187,14 @@ export function FoliateReader(props: Props) {
         line-break: strict;
         -webkit-hyphens: auto;
         hyphens: auto;
-        widows: 2;
-        orphans: 2;
+        widows: 1;
+        orphans: 1;
       }
       h1, h2, h3, h4, h5, h6, figcaption, [align="center"] {
+        font-family: ${fontFamily} !important;
         text-indent: 0 !important;
       }
+      ${prefs.titleCenter ? 'h1, h2 { text-align: center !important; }' : ''}
       [align="left"] { text-align: left !important; }
       [align="right"] { text-align: right !important; }
       [align="center"] { text-align: center !important; }
@@ -198,10 +214,16 @@ export function FoliateReader(props: Props) {
         display: none;
       }
     `;
-  }, [palette, fontFamily, prefs.font, prefs.size, prefs.spacing, prefs.letterSpacing, prefs.fontWeight, prefs.paragraphSpacing, prefs.justify, prefs.textIndent]);
+  }, [palette, fontFamily, prefs.font, prefs.size, prefs.spacing, prefs.letterSpacing, prefs.fontWeight, prefs.paragraphSpacing, prefs.justify, prefs.textIndent, prefs.titleCenter]);
+
+  useEffect(() => {
+    if (!ready || !showHint) return;
+    const timer = window.setTimeout(() => setShowHint(false), 2800);
+    return () => window.clearTimeout(timer);
+  }, [ready, showHint]);
 
   const latestRef = useRef({
-    prefs, effectiveTheme, immersive, settings, readerCSS,
+    prefs, effectiveTheme, immersive, settings, readerCSS, twoCols,
     openSearch: () => {},
     toggleImmersive: () => {},
   });
@@ -212,10 +234,10 @@ export function FoliateReader(props: Props) {
   }, []);
 
   latestRef.current = {
-    prefs, effectiveTheme, immersive, settings, readerCSS, openSearch,
+    prefs, effectiveTheme, immersive, settings, readerCSS, twoCols, openSearch,
     toggleImmersive: () => {
       if (settings) setSettings(false);
-      else setImmersive(v => !v);
+      else updateToolbar('toggle');
     },
   };
 
@@ -225,23 +247,60 @@ export function FoliateReader(props: Props) {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  const canCurl = useCallback(() => {
+    const state = latestRef.current;
+    return state.prefs.novelMode === 'flip' && !readerMotionReduced(state.effectiveTheme);
+  }, []);
+
+  const startCurl = useCallback((direction: TurnDirection, startY?: number) => {
+    const view = viewRef.current;
+    const stage = hostRef.current?.parentElement;
+    if (!view || !stage || !canCurl()) return;
+    const spread = latestRef.current.twoCols;
+    const pages = foliatePage(view, stage, direction, spread || startY !== undefined);
+    // Across sections there is no next iframe to preview. Curl upon release.
+    if (!pages || (startY !== undefined && !pages.next)) return;
+    leaf.current?.cancel();
+    const animation = beginPageTurn(stage, direction, {
+      ...pages, spread, startY,
+      dispose: () => { if (leaf.current === animation) leaf.current = null; },
+    });
+    leaf.current = animation;
+    return animation;
+  }, [canCurl]);
+
+  const turn = useCallback((direction: TurnDirection, drag?: PageTurn) => {
+    const view = viewRef.current;
+    if (!view || (drag && drag !== leaf.current)) return;
+    const animation = drag ?? startCurl(direction);
+    const before = view.lastLocation;
+    updateToolbar('drag');
+    const moved = direction > 0 ? view.goRight() : view.goLeft();
+    const finish = () => {
+      const changed = view.lastLocation !== before;
+      updateToolbar(changed ? 'turn' : 'cancel');
+      if (animation && leaf.current === animation) animation.finish(changed);
+    };
+    if (view.lastLocation !== before) finish();
+    else void moved.then(finish, () => { updateToolbar('cancel'); animation?.cancel(); });
+  }, [startCurl]);
+
   const applyRendererLayout = useCallback((view: FoliateViewElement | null) => {
     if (!view?.renderer) return;
     const { renderer } = view;
     const isScroll = prefs.novelMode === 'scroll';
     renderer.setAttribute('flow', isScroll ? 'scrolled' : 'paginated');
-    const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (prefs.novelMode === 'none' || effectiveTheme === 'eink' || reduced) {
+    if (prefs.novelMode === 'none' || prefs.novelMode === 'flip' || readerMotionReduced(effectiveTheme)) {
       renderer.removeAttribute('animated');
     } else {
       renderer.setAttribute('animated', '');
     }
-    renderer.setAttribute('max-column-count', twoCols ? '2' : '1');
+    renderer.setAttribute('max-column-count', String(colCount));
     renderer.setAttribute('margin', metrics.foliateMargin + 'px');
     renderer.setAttribute('gap', metrics.foliateGap);
-    renderer.setAttribute('max-inline-size', metrics.foliateInline + 'px');
+    renderer.setAttribute('max-inline-size', widthLayout.foliateInlinePx + 'px');
     renderer.setStyles?.(readerCSS);
-  }, [prefs.novelMode, effectiveTheme, twoCols, metrics, readerCSS]);
+  }, [prefs.novelMode, effectiveTheme, colCount, metrics, widthLayout.foliateInlinePx, readerCSS]);
 
   // Apply style & layout updates reactively.
   useEffect(() => {
@@ -282,6 +341,8 @@ export function FoliateReader(props: Props) {
     let view: FoliateViewElement | null = null;
     let footnoteHandler: FootnoteHandler | null = null;
 
+    const advance = (dir: TurnDirection) => turn(view?.book.dir === 'rtl' ? (dir === 1 ? -1 : 1) : dir);
+
     function handleKey(event: KeyboardEvent) {
       if (tocDialog.current?.open || searchDialog.current?.open) return;
       if ((event.target as HTMLElement)?.closest?.('input,select,textarea')) return;
@@ -293,7 +354,7 @@ export function FoliateReader(props: Props) {
       if (event.key === 'Escape') {
         setFootnote(null);
         setSettings(false);
-        setImmersive(false);
+        updateToolbar('show');
         return;
       }
       if (latestRef.current.settings || event.altKey || event.metaKey || event.ctrlKey) return;
@@ -303,7 +364,10 @@ export function FoliateReader(props: Props) {
         const scroller = view?.renderer?.shadowRoot?.querySelector<HTMLElement>('#container')
           || view?.renderer?.getContents?.()[0]?.doc?.scrollingElement as HTMLElement | undefined;
         if (scroller) {
-          scroller.scrollBy({ top: dir * (scroller.clientHeight || window.innerHeight) * 0.88, behavior: 'smooth' });
+          scroller.scrollBy({
+            top: dir * (scroller.clientHeight || window.innerHeight) * 0.88,
+            behavior: readerScrollBehavior(latestRef.current.effectiveTheme),
+          });
         } else {
           if (dir > 0) void view?.next();
           else void view?.prev();
@@ -312,26 +376,22 @@ export function FoliateReader(props: Props) {
       if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
         event.preventDefault();
         const dir = event.key === 'ArrowRight' ? 1 : -1;
-        if (isScroll) {
-          scrollPage(dir);
-        } else {
-          if (dir > 0) void view.goRight();
-          else void view.goLeft();
-        }
+        if (isScroll) scrollPage(dir);
+        else turn(dir);
       } else if (event.key === 'PageDown' || (event.key === ' ' && !event.shiftKey) || event.key === 'j' || event.key === 'J') {
         event.preventDefault();
         if (isScroll) scrollPage(1);
-        else void view.next();
+        else advance(1);
       } else if (event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) || event.key === 'k' || event.key === 'K') {
         event.preventDefault();
         if (isScroll) scrollPage(-1);
-        else void view.prev();
+        else advance(-1);
       } else if (!isScroll && event.key === 'ArrowDown') {
         event.preventDefault();
-        void view.next();
+        advance(1);
       } else if (!isScroll && event.key === 'ArrowUp') {
         event.preventDefault();
-        void view.prev();
+        advance(-1);
       }
     }
 
@@ -344,16 +404,16 @@ export function FoliateReader(props: Props) {
       const now = Date.now();
       if (now - lastWheel.current < 240) return;
       lastWheel.current = now;
-      if (delta > 0) void view.next();
-      else void view.prev();
+      advance(delta > 0 ? 1 : -1);
     }
 
     async function mount() {
       setReady(false);
       setOpenError('');
       try {
-        await import('foliate-js/view.js');
-        const { FootnoteHandler } = await import('foliate-js/footnotes.js');
+        const [, { FootnoteHandler }] = await Promise.all([
+          import('foliate-js/view.js'), import('foliate-js/footnotes.js'),
+        ]);
         if (disposed) return;
 
         view = document.createElement('foliate-view') as FoliateViewElement;
@@ -408,6 +468,73 @@ export function FoliateReader(props: Props) {
           const { doc } = (ev as CustomEvent<{ doc: Document; index: number }>).detail;
           doc.addEventListener('keydown', handleKey);
           doc.addEventListener('wheel', handleWheel, { passive: false });
+          // In flip mode take ownership of horizontal swipes before Foliate's
+          // touchmove/snap handlers. Plain taps still use its text hit testing.
+          let swipe: { x: number; y: number; when: number; native: boolean; dir?: TurnDirection; drag?: PageTurn } | undefined;
+          const interactive = (e: Event) => (e.target as Element)?.closest?.('a,button,input,select,summary,textarea');
+          const cancelSwipe = () => {
+            if (swipe?.dir) updateToolbar('cancel');
+            swipe?.drag?.cancel();
+            swipe = undefined;
+          };
+          doc.addEventListener('touchstart', e => {
+            cancelSwipe();
+            if (latestRef.current.prefs.novelMode === 'scroll' || view?.isFixedLayout ||
+                e.touches.length !== 1 || interactive(e) || doc.getSelection()?.toString()) return;
+            const native = !canCurl() || doc.defaultView?.getComputedStyle(doc.body).writingMode !== 'horizontal-tb';
+            const touch = e.touches[0];
+            swipe = { x: touch.screenX, y: touch.screenY, when: e.timeStamp, native };
+          }, { passive: true });
+          doc.addEventListener('touchmove', e => {
+            if (!swipe) return;
+            if (e.touches.length !== 1 || doc.getSelection()?.toString() || (window.visualViewport?.scale ?? 1) > 1) {
+              cancelSwipe();
+              return;
+            }
+            const touch = e.touches[0];
+            const dx = swipe.x - touch.screenX;
+            const dy = touch.screenY - swipe.y;
+            const starting = !swipe.dir;
+            if (!swipe.dir) {
+              if (Math.max(Math.abs(dx), Math.abs(dy)) < 10 || (!swipe.native && Math.abs(dx) < Math.abs(dy))) {
+                e.stopPropagation();
+                return;
+              }
+              swipe.dir = dx > 0 ? 1 : -1;
+              updateToolbar('drag');
+            }
+            if (swipe.native) return;
+            e.stopPropagation();
+            e.preventDefault();
+            const bounds = host!.getBoundingClientRect();
+            const frameTop = doc.defaultView?.frameElement?.getBoundingClientRect().top ?? bounds.top;
+            const y = (frameTop + touch.clientY - bounds.top) / bounds.height;
+            if (starting) swipe.drag = startCurl(swipe.dir, y - dy / bounds.height);
+            swipe.drag?.drag(Math.max(0, dx * swipe.dir / bounds.width), y);
+          }, { capture: true, passive: false });
+          doc.addEventListener('touchend', e => {
+            if (!swipe) return;
+            const { dir, drag, x, when, native } = swipe;
+            swipe = undefined;
+            if (native && dir && view) {
+              // Foliate snaps to the old page on a short drag and emits relocate either way.
+              const before = view.lastLocation?.cfi;
+              view.addEventListener('relocate', () => {
+                updateToolbar(view?.lastLocation?.cfi === before ? 'cancel' : 'turn');
+              }, { once: true });
+              return;
+            }
+            // A tap was handled on pointerup. Do not snap back over that turn.
+            e.stopPropagation();
+            if (!dir) return;
+            const distance = (x - e.changedTouches[0].screenX) * dir;
+            if (distance > host!.clientWidth * 0.25 || (distance > 32 && e.timeStamp - when < 280)) turn(dir, drag);
+            else {
+              updateToolbar('cancel');
+              drag?.finish(false);
+            }
+          }, true);
+          doc.addEventListener('touchcancel', cancelSwipe);
           let downX = 0, downY = 0, downTime = 0;
           doc.addEventListener('pointerdown', pe => {
             downX = pe.screenX;
@@ -415,8 +542,7 @@ export function FoliateReader(props: Props) {
             downTime = pe.timeStamp;
           });
           doc.addEventListener('pointerup', pe => {
-            if (pe.button !== 0) return;
-            if ((pe.target as Element)?.closest?.('a,button,input,select,summary')) return;
+            if (pe.button !== 0 || swipe?.dir || interactive(pe)) return;
             if (doc.getSelection()?.toString()) return;
             if (Math.hypot(pe.screenX - downX, pe.screenY - downY) > 10 || pe.timeStamp - downTime > 400) return;
             const hostRect = host!.getBoundingClientRect();
@@ -430,8 +556,8 @@ export function FoliateReader(props: Props) {
               return;
             }
             const action = resolveTapAction(x, y, latestRef.current.prefs.tapZone, view?.book.dir === 'rtl');
-            if (action === 'next') void view?.next();
-            else if (action === 'prev') void view?.prev();
+            if (action === 'next') advance(1);
+            else if (action === 'prev') advance(-1);
             else latestRef.current.toggleImmersive();
           });
           if (latestRef.current.prefs.opencc !== 'none') {
@@ -495,6 +621,8 @@ export function FoliateReader(props: Props) {
 
     return () => {
       disposed = true;
+      leaf.current?.cancel();
+      leaf.current = null;
       searchAbort.current++;
       document.removeEventListener('keydown', handleKey);
       host.removeEventListener('wheel', handleWheel);
@@ -505,7 +633,7 @@ export function FoliateReader(props: Props) {
       viewRef.current = null;
       host.replaceChildren();
     };
-  }, [fileQuery.data, book.id, book.format, book.title, book.count]);
+  }, [fileQuery.data, book.id, book.format, book.title, book.count, canCurl, startCurl, turn]);
 
   const runSearch = useCallback(async (q: string) => {
     const view = viewRef.current;
@@ -559,14 +687,10 @@ export function FoliateReader(props: Props) {
     setSearchProgress(undefined);
   }, []);
 
-  if (fileQuery.isPending) {
-    return <div className="rd-empty">正在加载电子书…</div>;
-  }
-  if (fileQuery.error || openError) {
-    return <div className="rd-empty" role="alert">
-      {openError || (fileQuery.error as Error)?.message || '无法加载电子书'}
-      <Link to={'/reading/book/' + book.id + (offline ? '?offline=1' : '')}>返回作品页</Link>
-    </div>;
+  if (fileQuery.isPending || fileQuery.error || openError) {
+    return <BookOpening book={book} chapter={fallbackChapters[current]?.title} offline={offline}
+      status="正在打开电子书" error={openError || fileQuery.error?.message}
+      retry={fileQuery.error ? () => void fileQuery.refetch() : undefined} />;
   }
 
   const chapterTitle = location?.tocItem?.label || fallbackChapters[current]?.title || book.title;
@@ -574,46 +698,47 @@ export function FoliateReader(props: Props) {
   const bookPct = (fraction * 100).toFixed(1) + '%';
   const locText = location?.pageItem?.label
     ? `第 ${location.pageItem.label} 页`
-    : location?.location
-      ? `${location.location.current} / ${location.location.total}`
-      : bookPct;
+    : location?.location?.total
+      ? `${Math.min(location.location.current + 1, location.location.total)} / ${location.location.total}`
+      : '';
+  const progressText = (locText ? locText + ' · ' : '') + '全书 ' + bookPct;
   const remainingMins = location?.location
     ? Math.max(1, Math.ceil(((location.location.total - location.location.current) * 1500) / 450))
     : 0;
 
   const isScrollMode = prefs.novelMode === 'scroll';
-  const layoutLabel = isScrollMode ? '滚动' : twoCols ? '双页' : '单页';
-  const layoutIcon = layoutLabel === '双页' ? <Columns2 size={16} /> : layoutLabel === '单页' ? <BookOpen size={16} /> : <ScrollText size={16} />;
+  const isDarkTheme = palette.dark;
+  const toggleDayNight = () => change({ theme: isDarkTheme ? 'paper' : 'night', followSystem: false });
+  const layoutLabel = isScrollMode ? '滚动' : colCount === 3 ? '三栏' : twoCols ? '双页' : '单页';
+  const layoutIcon = colCount >= 2 && !isScrollMode ? <Columns2 size={16} /> : layoutLabel === '单页' ? <BookOpen size={16} /> : <ScrollText size={16} />;
   const cycleLayout = () => {
-    if (isScrollMode) change({ novelMode: 'slide', columns: 'auto' });
-    else if (twoCols) change({ novelMode: 'slide', columns: '1' });
+    if (isScrollMode) change({ novelMode: 'flip', columns: 'auto' });
+    else if (colCount >= 2) change({ columns: '1' });
     else change({ novelMode: 'scroll' });
   };
 
   return <section className="rd-reader rd-foliate-shell" data-theme={effectiveTheme}
+    onPointerDownCapture={dismissHint} onWheelCapture={dismissHint} onClickCapture={dismissHint}
     data-immersive={immersive || undefined} data-statusbar={(immersive && prefs.statusBar) || undefined}>
-    <header className="safe-top">
-      <Link aria-label="返回作品" to={'/reading/book/' + book.id + (offline ? '?offline=1' : '')} replace><ArrowLeft /></Link>
+    <header inert={toolsHidden} className="rd-novel-head">
+      <BookLink aria-label="返回作品" to={'/reading/book/' + book.id + (offline ? '?offline=1' : '')} replace><X size={21} /></BookLink>
       <div><b>{book.title}</b><span>{offline ? '离线 · ' : ''}{chapterTitle}</span></div>
-      <button type="button" className="rd-mode-btn" title="点击切换 双页 / 单页 / 滚动 阅读模式"
-        aria-label={'阅读布局：' + layoutLabel + '，点击切换'} onClick={cycleLayout}>
-        {layoutIcon}<span>{layoutLabel}</span>
-      </button>
-      <button type="button" aria-label="书内搜索" onClick={openSearch}><Search size={18} /></button>
-      <button type="button" aria-label="沉浸阅读" onClick={() => { setSettings(false); setImmersive(true); }}><Maximize2 size={18} /></button>
-      <button type="button" onClick={() => {
-        setSettings(false);
-        tocDialog.current?.showModal();
-        tocDialog.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'center' });
-      }}><List size={19} />目录</button>
-      <button type="button" aria-label="阅读设置" aria-expanded={settings} onClick={() => setSettings(s => !s)}><Settings2 /></button>
+      <span className="rd-head-actions">
+        <button type="button" aria-label={isDarkTheme ? '切换日间纸张' : '切换夜间模式'}
+          title={isDarkTheme ? '切换日间纸张' : '切换夜间模式'} onClick={toggleDayNight}>
+          {isDarkTheme ? <Sun size={19} /> : <Moon size={19} />}
+        </button>
+        <button type="button" aria-label="阅读设置" aria-expanded={settings}
+          onClick={() => { setSettingsTab('layout'); setSettings(s => !s); }}><Settings2 /></button>
+      </span>
     </header>
 
-    {settings && <ReaderSettings
-      prefs={prefs} change={change} comic={false} richEbook zoom={100} magnify={() => {}}
+    <ReaderSettings open={settings}
+      prefs={prefs} change={change} comic={false} effectiveTheme={effectiveTheme} fontFamily={fontFamily}
+      initialTab={settingsTab} richEbook zoom={100} magnify={() => {}}
       close={() => setSettings(false)}
       customFonts={customFonts} fontError={fontError} onUploadFont={uploadFont} onDeleteFont={removeFont}
-    />}
+    />
 
     <div className="rd-foliate-stage">
       <div className="rd-foliate-host" ref={hostRef} />
@@ -621,22 +746,22 @@ export function FoliateReader(props: Props) {
       {!isScrollMode && ready && (
         <>
           <button type="button" className="rd-side-turn rd-side-left" aria-label="上一页"
-            onClick={() => void viewRef.current?.goLeft()}>
+            onClick={() => turn(-1)}>
             <ChevronLeft size={24} />
           </button>
           <button type="button" className="rd-side-turn rd-side-right" aria-label="下一页"
-            onClick={() => void viewRef.current?.goRight()}>
+            onClick={() => turn(1)}>
             <ChevronRight size={24} />
           </button>
         </>
       )}
-      {!ready && <div className="rd-foliate-loading">正在排版…</div>}
+      {!ready && <BookOpening book={book} chapter={chapterTitle} offline={offline} status="正在排版" />}
     </div>
 
     {immersive && prefs.statusBar && (
       <ImmersiveStatusBar
         title={chapterTitle}
-        leftText={`${locText} · 全书 ${bookPct}`}
+        leftText={progressText}
         rightText={remainingMins > 0 ? `约余 ${remainingMins} 分钟` : ''}
         clock={clock}
       />
@@ -668,16 +793,36 @@ export function FoliateReader(props: Props) {
       </div>
     )}
 
-    <footer>
-      <button type="button" onClick={() => void viewRef.current?.goLeft()}><ChevronLeft size={17} />上一页</button>
+    {ready && showHint && <div className="rd-comic-hint">
+      轻点中央唤出菜单与排版设置
+    </div>}
+    <footer inert={toolsHidden}>
+      <button type="button" aria-label="上一页" onClick={() => turn(-1)}><ChevronLeft size={17} /></button>
       <div className="rd-scrubber">
         <input
           type="range" aria-label="全书进度" min={0} max={1} step={0.001} value={fraction}
           onChange={e => void viewRef.current?.goToFraction(parseFloat(e.target.value))}
         />
-        <span>{failed ? '进度未同步' : `${locText} · ${bookPct}`}</span>
+        <span>{failed ? '进度未同步' : progressText}</span>
       </div>
-      <button type="button" onClick={() => void viewRef.current?.goRight()}>下一页<ChevronRight size={17} /></button>
+      <button type="button" aria-label="下一页" onClick={() => turn(1)}><ChevronRight size={17} /></button>
+      <nav className="rd-novel-actions" aria-label="阅读工具">
+        <button type="button" aria-label="字体与排版设置" aria-expanded={settings}
+          onClick={() => { setSettingsTab('layout'); setSettings(true); }}>
+          <Type size={17} /><span>排版</span>
+        </button>
+        <button type="button" title="点击切换 双页 / 单页 / 滚动 阅读模式"
+          aria-label={'阅读布局：' + layoutLabel + '，点击切换'} onClick={cycleLayout}>
+          {layoutIcon}<span>{layoutLabel}</span>
+        </button>
+        <button type="button" aria-label="书内搜索" onClick={openSearch}><Search size={18} />搜索</button>
+        <button type="button" aria-label="沉浸阅读" onClick={() => { setSettings(false); updateToolbar('immerse'); }}><Maximize2 size={18} />沉浸</button>
+        <button type="button" onClick={() => {
+          setSettings(false);
+          tocDialog.current?.showModal();
+          tocDialog.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'center' });
+        }}><List size={19} />目录</button>
+      </nav>
     </footer>
 
     <EyeCareOverlay brightness={prefs.brightness} warmth={prefs.warmth} />

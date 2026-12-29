@@ -3,7 +3,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, KeyRound, Loader2, LogOut, Plus, ShieldCheck, Ticket, UserRound, UsersRound, X } from 'lucide-react';
 import { api } from '../lib/api';
 import { sessionChanged, type Account, type AccountListItem } from '../lib/accountSession';
+import { isNativeShell } from '../lib/nativeShellBridge';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { DirectPlayExtensionSection } from '../components/DirectPlayExtensionSection';
 
 type Action =
   | { kind: 'create' | 'password' | 'logout' }
@@ -159,6 +161,11 @@ export default function AccountPage({ user }: { user: Account }) {
         </div>
       </section>
       {notice && <p role="status" className="mt-4 flex items-center gap-2 text-sm text-emerald-300"><Check size={16} />{notice}</p>}
+      {isNativeShell() && (
+        <div className="mt-8">
+          <DirectPlayExtensionSection />
+        </div>
+      )}
       {admin && (
         <section className="mt-10">
           <div className="flex flex-wrap items-center justify-between gap-3">

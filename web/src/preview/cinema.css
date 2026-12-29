@@ -333,24 +333,13 @@
 }
 @media (max-width: 639px) {
   .pv-player { padding-inline: 16px; }
-  .pv-player-head { padding-block: 9px; }
+  .pv-player-head { padding-block: 8px; }
   .pv-player-title { min-width: 0; }
   .pv-player-title h1 { font-size: 16px; }
   .pv-player-title h1 > span { margin-left: 8px; font-size: 13px; }
   .pv-player-title p { font-size: 11px; }
-  .pv-player-quick > div { gap: 6px; padding: 0; mask-image: none; flex-wrap: wrap; }
-  .pv-player-quick button, .pv-player-tools button {
-    min-height: 39px;
-    font-size: 12px;
-    padding-inline: 8px;
-    flex: 1 0 auto;
-    white-space: nowrap;
-    gap: 5px;
-    justify-content: center;
-  }
-  .pv-player-tools > div { gap: 6px; }
-  .pv-player-tools > div:first-child button:not([aria-expanded]) { background: none; border-color: transparent; }
-  .pv-queue { border: 0; padding: 14px 0 0; border-radius: 0; border-top: 1px solid var(--pv-line); background: none; }
+  .pv-queue { border: 0; padding: 12px 0 0; border-radius: 0; border-top: 1px solid var(--pv-line); background: none; }
+  .pv-queue-title { margin-bottom: 10px; }
   .pv-queue-list > div > button > div:first-child { width: 100px; height: 56px; }
 }
 

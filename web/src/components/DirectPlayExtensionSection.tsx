@@ -84,7 +84,7 @@ export function DirectPlayExtensionSection() {
               className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
             >
               <Settings2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              客户端服务器设置
+              服务器线路设置
             </button>
           </div>
         </div>

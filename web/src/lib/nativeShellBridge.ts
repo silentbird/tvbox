@@ -288,6 +288,7 @@ export interface CineBoxAndroidBridge {
   registerStreamRule(payloadJson: string): string;
   playNative(payloadJson: string): void;
   openServerSettings(): void;
+  notifyWebReady?(): void;
   openExternalUrl?(url: string): Promise<boolean> | boolean | void;
   setWebFullscreen?(enabled: boolean): void;
   getSystemBrightness?(): Promise<number> | number;
@@ -319,6 +320,7 @@ export interface CineBoxIosBridge {
   }): Promise<boolean> | void;
   openExternalUrl?(url: string): Promise<boolean> | void;
   openServerSettings(): Promise<void> | void;
+  notifyWebReady?(): Promise<boolean> | void;
   setWebFullscreen?(enabled: boolean): Promise<boolean> | void;
   getSystemBrightness?(): Promise<number>;
   setSystemBrightness?(val01: number): Promise<number>;
@@ -334,6 +336,7 @@ declare global {
     __CINEBOX_DESKTOP__?: CineBoxDesktopBridge;
     __CINEBOX_ANDROID__?: CineBoxAndroidBridge;
     __CINEBOX_IOS__?: CineBoxIosBridge;
+    __CINEBOX_WEB_READY__?: boolean;
   }
 }
 
@@ -715,6 +718,40 @@ export async function openNativeServerSettings(): Promise<boolean> {
     }
   }
   return false;
+}
+
+/**
+ * 通知原生壳（iOS / Android）CineBox Web 前端已正常挂载：
+ * 新版原生壳收到信号后保持隐藏右上角兜底「线路」浮标，避免常驻遮挡画面。
+ */
+export function notifyNativeWebReady(): void {
+  if (typeof window === 'undefined') return;
+  window.__CINEBOX_WEB_READY__ = true;
+  const ios = getIosShell();
+  if (ios && typeof ios.notifyWebReady === 'function') {
+    try {
+      void Promise.resolve(ios.notifyWebReady()).catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+  const android = getAndroidShell();
+  if (android && typeof android.notifyWebReady === 'function') {
+    try {
+      android.notifyWebReady();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * 旧版 iOS 壳（无 notifyWebReady 桥接）仍在右上角常驻悬浮「线路」按钮，
+ * 仅对旧版壳保留右侧避让样式；新版壳不再挤压顶栏与直播间安全区。
+ */
+export function hasLegacyIosFloatingButton(): boolean {
+  const ios = getIosShell();
+  return Boolean(ios && typeof ios.notifyWebReady !== 'function');
 }
 
 /**

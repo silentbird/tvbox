@@ -1,3 +1,4 @@
+import { parseWikisportHlsUrl } from '../../shared/wikisport.js';
 import { fetchWithSafeRedirects } from '../proxy.js';
 
 const BROWSER_UA =
@@ -313,6 +314,10 @@ export async function resolveWikisportPlayUrl(
   playUrlInput: string,
   meta?: { rawId?: string; browseUrl?: string; title?: string },
 ): Promise<WikispotResolvedPlayResult> {
+  // 直链由观看端校验后写缓存，服务端不代取媒体。
+  const direct = parseWikisportHlsUrl(playUrlInput);
+  if (direct) return { ok: true, urls: [direct] };
+
   let current: URL;
   try {
     current = new URL(String(playUrlInput || ''));
