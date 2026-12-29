@@ -4,6 +4,7 @@
 @layer base {
   :root {
     color-scheme: dark;
+    --cb-safe-top: max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px));
     --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
     --cb-ease: cubic-bezier(0.2, 0, 0, 1);
     --cb-ease-spring: cubic-bezier(0.22, 1.15, 0.36, 1);
@@ -142,7 +143,7 @@
 }
 
 .safe-top {
-  padding-top: max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px));
+  padding-top: var(--cb-safe-top);
 }
 
 .safe-bottom {
@@ -181,12 +182,12 @@
 }
 
 .safe-sticky-live {
-  top: calc(3.5rem + max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px)));
+  top: calc(3.5rem + var(--cb-safe-top));
 }
 
 @media (min-width: 640px) {
   .safe-sticky-live {
-    top: calc(3.75rem + max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px)));
+    top: calc(3.75rem + var(--cb-safe-top));
   }
 }
 

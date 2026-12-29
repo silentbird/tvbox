@@ -955,7 +955,7 @@ export function LiveWatchPage() {
             className={
               webFs.active && !isFullscreen
                 ? 'group overflow-hidden bg-[#050608] select-none'
-                : 'cb-live-stage group relative aspect-video w-full shrink-0 overflow-hidden bg-[#050608] sm:sticky sm:top-[calc(3.75rem+max(env(safe-area-inset-top),var(--cb-safe-top-fallback,0px)))] sm:z-20 lg:relative lg:top-0 lg:aspect-auto lg:min-h-0 lg:flex-1'
+                : 'cb-live-stage group relative aspect-video w-full shrink-0 overflow-hidden bg-[#050608] sm:sticky sm:top-[calc(3.75rem+var(--cb-safe-top))] sm:z-20 lg:relative lg:top-0 lg:aspect-auto lg:min-h-0 lg:flex-1'
             }
           >
             {/* 持久化媒体层容器（供 Document PiP 零断流搬移至置顶小窗，直播流与弹幕层不断连） */}

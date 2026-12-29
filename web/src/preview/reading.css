@@ -112,14 +112,14 @@ div.rd-cover {
 .rd-reader footer { border-top: 1px solid #8883; border-bottom: none; padding-block: 4px max(6px,env(safe-area-inset-bottom)); }
 .rd-reader[data-immersive] > :is(header,footer,.rd-current,.rd-credit) { display: none; }
 .rd-reader[data-immersive] {
-  padding-block: max(env(safe-area-inset-top),var(--cb-safe-top-fallback,0px)) env(safe-area-inset-bottom);
+  padding-block: var(--cb-safe-top) env(safe-area-inset-bottom);
 }
 .rd-reader[data-immersive][data-statusbar] {
-  padding-block: calc(22px + max(env(safe-area-inset-top),var(--cb-safe-top-fallback,0px))) calc(22px + env(safe-area-inset-bottom));
+  padding-block: calc(22px + var(--cb-safe-top)) calc(22px + env(safe-area-inset-bottom));
 }
 .rd-setting-shade {
   position: absolute; z-index: 2; inset: 0; background: #0004; display: flex;
-  justify-content: flex-end; align-items: flex-start; padding: calc(68px + env(safe-area-inset-top)) 3vw 12px;
+  justify-content: flex-end; align-items: flex-start; padding: calc(68px + var(--cb-safe-top)) 3vw 12px;
 }
 .rd-settings {
   width: min(100%,390px); padding: 10px 18px 16px; display: grid; gap: 11px; max-height: 100%;
@@ -199,7 +199,7 @@ div.rd-cover {
   padding-inline: max(20px, 3vw); font-size: 11px; opacity: .48;
   font-variant-numeric: tabular-nums;
 }
-.rd-micro-top { top: max(4px, env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px)); }
+.rd-micro-top { top: max(4px, var(--cb-safe-top)); }
 .rd-micro-top span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-micro-bottom { bottom: max(5px, env(safe-area-inset-bottom)); }
 
@@ -331,7 +331,7 @@ div.rd-cover {
 .rd-toc { background: var(--paper); color: var(--ink); margin: auto 0 auto auto; width: min(90vw,420px); height: 100dvh; max-height: 100dvh; }
 .rd-toc::backdrop { background: #0008; }
 .rd-toc > div { padding: 0 16px 36px; }
-.rd-toc header { padding: max(10px,env(safe-area-inset-top)) 0 10px; background: var(--paper); position: sticky; top: 0; gap: 6px; }
+.rd-toc header { padding: max(10px, var(--cb-safe-top)) 0 10px; background: var(--paper); position: sticky; top: 0; gap: 6px; }
 .rd-toc header b { margin-right: auto; }
 .rd-toc > div > button { width: 100%; text-align: left; }
 @media (max-width: 960px) {

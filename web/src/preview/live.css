@@ -316,17 +316,17 @@
   .pv-channel-actions button { justify-content: center; height: 36px; }
 }
 @media (max-width: 767px) and (orientation: landscape) and (max-height: 540px) {
-  .pv-room-view > section > .aspect-video:not(:fullscreen) { max-height: calc(100dvh - 60px - env(safe-area-inset-top)); }
+  .pv-room-view > section > .aspect-video:not(:fullscreen) { max-height: calc(100dvh - 60px - var(--cb-safe-top)); }
 }
 @media (min-width: 640px) and (max-width: 1023px) and (min-height: 541px) {
   .pv-live:has(.pv-room-view) { min-height: 0; }
   .pv-room-view {
-    height: calc(100dvh - 61px - max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px)));
+    height: calc(100dvh - 61px - var(--cb-safe-top));
     overflow: hidden;
   }
   .pv-room-view > section > .aspect-video:not(:fullscreen) { position: relative; top: 0; max-height: calc(100dvh - 335px); }
   .pv-room-view > aside:not(.fixed) { height: auto; flex: 1; }
 }
 @media (min-width: 768px) and (max-width: 1023px) and (min-height: 541px) {
-  .pv-room-view { height: calc(100dvh - 110px - max(env(safe-area-inset-top), var(--cb-safe-top-fallback, 0px))); }
+  .pv-room-view { height: calc(100dvh - 110px - var(--cb-safe-top)); }
 }

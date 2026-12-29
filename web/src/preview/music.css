@@ -5,7 +5,7 @@
 .pv-music { max-width: none; padding-inline: var(--pv-gutter); gap: clamp(25px, 2.6vw, 44px); }
 .pv-music-rail {
   position: sticky;
-  top: calc(61px + env(safe-area-inset-top));
+  top: calc(61px + var(--cb-safe-top));
   align-self: flex-start;
   width: clamp(175px, 15vw, 220px);
   min-height: 0;

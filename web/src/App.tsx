@@ -107,37 +107,6 @@ function AppShell() {
     }, 'selected');
   }, [client, play, hasPlayContext, state?.resumeHistory, foreignState]);
 
-  // 兼容旧版 iOS 壳（contentInsetAdjustmentBehavior=.automatic 导致 env(safe-area-inset-top) 为 0）
-  useEffect(() => {
-    const syncIosSafeTopFallback = () => {
-      const root = document.documentElement;
-      const iosShell = getIosShell();
-      if (!iosShell || iosShell.isPad || window.innerWidth > window.innerHeight) {
-        root.style.removeProperty('--cb-safe-top-fallback');
-        return;
-      }
-      const probe = document.createElement('div');
-      probe.style.cssText =
-        'position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top)';
-      document.body.appendChild(probe);
-      const nativeTop = parseFloat(window.getComputedStyle(probe).paddingTop) || 0;
-      probe.remove();
-      if (nativeTop > 0) {
-        root.style.removeProperty('--cb-safe-top-fallback');
-      } else {
-        const longSide = Math.max(window.screen.height || 0, window.screen.width || 0);
-        root.style.setProperty('--cb-safe-top-fallback', longSide >= 812 ? '54px' : '22px');
-      }
-    };
-    syncIosSafeTopFallback();
-    window.addEventListener('resize', syncIosSafeTopFallback, { passive: true });
-    window.addEventListener('orientationchange', syncIosSafeTopFallback, { passive: true });
-    return () => {
-      window.removeEventListener('resize', syncIosSafeTopFallback);
-      window.removeEventListener('orientationchange', syncIosSafeTopFallback);
-    };
-  }, []);
-
   if (foreignState) return <Navigate to="/" replace />;
   const isLiveWatchRoute =
     pathname.startsWith('/live/watch/') || pathname.startsWith('/live/sports/watch/');
@@ -203,6 +172,59 @@ export function App() {
   useEffect(listenForAccountChange, []);
   useEffect(() => {
     if (/^\/(?:preview\/)?play\//.test(window.location.pathname)) preloadRouteChunk('play');
+  }, []);
+
+  // 同步 iOS 壳顶部安全区：
+  // - 旧版 iOS 壳（pre-c9afdff，无 getSystemBrightness，contentInsetAdjustmentBehavior=.automatic）：
+  //   WKWebView 已在原生层把页面整体下移 safeAreaTop，CSS 不应再叠加 env(safe-area-inset-top)，否则顶部栏会出现双倍留白并掉到「线路」按钮下方。
+  // - 新版 iOS 壳（contentInsetAdjustmentBehavior=.never）：
+  //   页面顶满刘海屏，首次挂载瞬间 env(safe-area-inset-top) 可能短暂为 0，临时给兜底值并在安全区就绪后撤回。
+  useEffect(() => {
+    let rafId = 0;
+    let settleTimer = 0;
+    const syncIosSafeTop = () => {
+      const root = document.documentElement;
+      const iosShell = getIosShell();
+      if (!iosShell) {
+        root.style.removeProperty('--cb-safe-top');
+        root.style.removeProperty('--cb-safe-top-fallback');
+        return;
+      }
+      const isLegacyAutoInsetShell = typeof iosShell.getSystemBrightness !== 'function';
+      if (isLegacyAutoInsetShell) {
+        root.style.setProperty('--cb-safe-top', '0px');
+        root.style.removeProperty('--cb-safe-top-fallback');
+        return;
+      }
+      root.style.removeProperty('--cb-safe-top');
+      if (iosShell.isPad || window.innerWidth > window.innerHeight) {
+        root.style.removeProperty('--cb-safe-top-fallback');
+        return;
+      }
+      const probe = document.createElement('div');
+      probe.style.cssText =
+        'position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top)';
+      document.body.appendChild(probe);
+      const nativeTop = parseFloat(window.getComputedStyle(probe).paddingTop) || 0;
+      probe.remove();
+      if (nativeTop > 0) {
+        root.style.removeProperty('--cb-safe-top-fallback');
+      } else {
+        const longSide = Math.max(window.screen.height || 0, window.screen.width || 0);
+        root.style.setProperty('--cb-safe-top-fallback', longSide >= 812 ? '54px' : '22px');
+      }
+    };
+    syncIosSafeTop();
+    rafId = window.requestAnimationFrame(syncIosSafeTop);
+    settleTimer = window.setTimeout(syncIosSafeTop, 450);
+    window.addEventListener('resize', syncIosSafeTop, { passive: true });
+    window.addEventListener('orientationchange', syncIosSafeTop, { passive: true });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
+      window.removeEventListener('resize', syncIosSafeTop);
+      window.removeEventListener('orientationchange', syncIosSafeTop);
+    };
   }, []);
   const {
     data: auth,

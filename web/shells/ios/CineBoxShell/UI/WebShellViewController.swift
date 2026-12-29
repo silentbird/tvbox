@@ -524,23 +524,28 @@ final class WebShellViewController: UIViewController {
     }
 
     private func setupFloatingButton() {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let buttonHeight: CGFloat = 36
+        // 与 Web 顶栏胶囊（手机 56pt 内居中 44pt 胶囊，中心在 safeTop+28pt；iPad 60pt 内居中 48pt 胶囊，中心在 safeTop+30pt）垂直居中对齐
+        let topOffset: CGFloat = isPad ? 12 : 10
+
         var cfg = UIButton.Configuration.filled()
         cfg.title = "线路"
         cfg.image = UIImage(systemName: "server.rack")
-        cfg.imagePadding = 4
-        cfg.baseBackgroundColor = UIColor(red: 0.08, green: 0.095, blue: 0.13, alpha: 0.85)
-        cfg.baseForegroundColor = UIColor.white.withAlphaComponent(0.88)
+        cfg.imagePadding = 5
+        cfg.baseBackgroundColor = UIColor(red: 0.10, green: 0.10, blue: 0.125, alpha: 0.78)
+        cfg.baseForegroundColor = UIColor.white.withAlphaComponent(0.92)
         cfg.cornerStyle = .capsule
-        cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 11, bottom: 7, trailing: 11)
         cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
-            out.font = .systemFont(ofSize: 11, weight: .semibold)
+            out.font = .systemFont(ofSize: 12, weight: .semibold)
             return out
         }
         floatingSettingsButton.configuration = cfg
         floatingSettingsButton.layer.borderWidth = 1
-        floatingSettingsButton.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
-        floatingSettingsButton.layer.cornerRadius = 15
+        floatingSettingsButton.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        floatingSettingsButton.layer.cornerRadius = buttonHeight / 2
         floatingSettingsButton.clipsToBounds = true
         floatingSettingsButton.isHidden = true
         floatingSettingsButton.addTarget(self, action: #selector(handleOpenSettings), for: .touchUpInside)
@@ -548,9 +553,9 @@ final class WebShellViewController: UIViewController {
         view.addSubview(floatingSettingsButton)
 
         NSLayoutConstraint.activate([
-            floatingSettingsButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-            floatingSettingsButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -10),
-            floatingSettingsButton.heightAnchor.constraint(equalToConstant: 30),
+            floatingSettingsButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: topOffset),
+            floatingSettingsButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            floatingSettingsButton.heightAnchor.constraint(equalToConstant: buttonHeight),
         ])
     }
 

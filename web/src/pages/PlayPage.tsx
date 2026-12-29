@@ -3561,7 +3561,7 @@ export function PlayPage() {
 
                 {/* 手机端竖屏沉浸悬浮操作（安全区顶部返回 + 右侧极简操作栈：上下集/选集/换站/工具，避让 iOS 壳右上角悬浮按钮） */}
                 <div
-                  style={{ top: 'max(0.75rem, env(safe-area-inset-top))' }}
+                  style={{ top: 'max(0.75rem, var(--cb-safe-top))' }}
                   className="pointer-events-none absolute left-3 z-20 flex items-center gap-2 lg:hidden"
                 >
                   <button
