@@ -752,6 +752,28 @@ final class NativeMusicAudioEngine: NSObject {
 
     // MARK: - MTAudioProcessingTap Builder
 
+    // 兼容 iOS 18 SDK (tapOut 为 Unmanaged<MTAudioProcessingTap>?) 与 iOS 26+ SDK (CM_RETURNS_RETAINED_PARAMETER -> MTAudioProcessingTap?)
+    private static func createAudioTap(
+        using factory: (CFAllocator?, UnsafePointer<MTAudioProcessingTapCallbacks>, MTAudioProcessingTapCreationFlags, UnsafeMutablePointer<MTAudioProcessingTap?>) -> OSStatus,
+        callbacks: UnsafePointer<MTAudioProcessingTapCallbacks>
+    ) -> MTAudioProcessingTap? {
+        var tap: MTAudioProcessingTap?
+        let err = factory(kCFAllocatorDefault, callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+        return err == noErr ? tap : nil
+    }
+
+    private static func createAudioTap(
+        using factory: (CFAllocator?, UnsafePointer<MTAudioProcessingTapCallbacks>, MTAudioProcessingTapCreationFlags, UnsafeMutablePointer<Unmanaged<MTAudioProcessingTap>?>) -> OSStatus,
+        callbacks: UnsafePointer<MTAudioProcessingTapCallbacks>
+    ) -> MTAudioProcessingTap? {
+        var unmanagedTap: Unmanaged<MTAudioProcessingTap>?
+        let err = factory(kCFAllocatorDefault, callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &unmanagedTap)
+        guard err == noErr, let created = unmanagedTap?.takeRetainedValue() else {
+            return nil
+        }
+        return created
+    }
+
     private func buildDspAudioMix(for asset: AVURLAsset) async -> AVAudioMix? {
         guard let tracks = try? await asset.loadTracks(withMediaType: .audio),
               let audioTrack = tracks.first else {
@@ -802,14 +824,7 @@ final class NativeMusicAudioEngine: NSObject {
             }
         )
 
-        var tap: MTAudioProcessingTap?
-        let err = MTAudioProcessingTapCreate(
-            kCFAllocatorDefault,
-            &callbacks,
-            kMTAudioProcessingTapCreationFlag_PostEffects,
-            &tap
-        )
-        guard err == noErr, let createdTap = tap else {
+        guard let createdTap = Self.createAudioTap(using: MTAudioProcessingTapCreate, callbacks: &callbacks) else {
             retainedCtx.release()
             return nil
         }
