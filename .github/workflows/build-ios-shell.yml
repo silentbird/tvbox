@@ -32,7 +32,7 @@ permissions:
 jobs:
   build-ios-ipa:
     name: Build iOS IPA (iPhone & iPad)
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
