@@ -70,6 +70,9 @@ class CineBoxApp : Application() {
     lateinit var dlnaCastManager: DlnaCastManager
         private set
 
+    lateinit var offlineMediaManager: OfflineMediaManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         configStore = ServerConfigStore(this)
@@ -80,6 +83,11 @@ class CineBoxApp : Application() {
         )
         // Start local 127.0.0.1 streaming proxy immediately so WebView always has a live port
         localStreamProxy.start()
+        offlineMediaManager = OfflineMediaManager(
+            context = this,
+            proxyBaseProvider = { localStreamProxy.getBaseUrl() }
+        )
+        localStreamProxy.setOfflineManager(offlineMediaManager)
         dlnaCastManager = DlnaCastManager(this, localStreamProxy)
     }
 

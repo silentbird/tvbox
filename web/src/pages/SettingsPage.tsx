@@ -29,6 +29,7 @@ import { api } from '../lib/api';
 import { copyTextToClipboard } from '../lib/mobile';
 import { useDocumentTitle, useSiteName } from '../lib/useDocumentTitle';
 import { BrandLogo } from '../components/BrandLogo';
+import { ClientCacheSection } from '../components/ClientCacheSection';
 import { DirectPlayExtensionSection } from '../components/DirectPlayExtensionSection';
 import { JarBridgeSection } from '../components/JarBridgeSection';
 import { LiveSettingsSection } from '../components/live/LiveSettingsSection';
@@ -735,6 +736,7 @@ export function SettingsPage() {
     { id: 'sec-tmdb', label: 'TMDB' },
     { id: 'sec-danmaku', label: '弹幕' },
     { id: 'sec-backup', label: '备份' },
+    { id: 'sec-cache', label: '缓存与离线' },
     { id: 'sec-status', label: '服务状态' },
   ];
 
@@ -2132,6 +2134,9 @@ export function SettingsPage() {
           </div>
         )}
       </section>
+
+      {/* 本机缓存与离线存储管理 */}
+      <ClientCacheSection />
 
       {/* Mac mini 服务器状态 */}
       <section id="sec-status" className="scroll-mt-28 rounded-2xl border border-white/8 bg-[#12141a] p-4 sm:p-5">

@@ -13,6 +13,7 @@ final class WebShellViewController: UIViewController {
     private let networkResilience: NetworkResilience
     private let localStreamProxy: LocalStreamProxy
     private let dlnaCastManager: DlnaCastManager
+    private var offlineMediaStore: OfflineMediaStore!
     private var embeddedPlayer: EmbeddedShellPlayerController!
     private var nativeMusicEngine: NativeMusicAudioEngine!
 
@@ -32,9 +33,13 @@ final class WebShellViewController: UIViewController {
     private let errorRetryButton = UIButton(type: .system)
     private let errorFastestButton = UIButton(type: .system)
     private let errorSettingsButton = UIButton(type: .system)
+    private let errorOfflineButton = UIButton(type: .system)
+    private var offlineMusicPlaying = false
 
     private let floatingSettingsButton = UIButton(type: .system)
     private var isWebFullscreen = false
+    private var webSwipeBackEnabled = true
+    private var webUrlObservation: NSKeyValueObservation?
     private var isWebAppReady = false
     private var showFallbackFloatingButton = false
     private var floatingFallbackTask: Task<Void, Never>?
@@ -63,6 +68,21 @@ final class WebShellViewController: UIViewController {
     override var prefersHomeIndicatorAutoHidden: Bool { isWebFullscreen }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
         OrientationController.shared.currentMask
+    }
+
+    static func isReaderUrl(_ url: URL?) -> Bool {
+        guard let path = url?.path else { return false }
+        return path == "/reading/read"
+            || path.hasPrefix("/reading/read/")
+            || path == "/preview/reading/read"
+            || path.hasPrefix("/preview/reading/read/")
+    }
+
+    private func updateSwipeBackGesture() {
+        let allowed = webSwipeBackEnabled && !Self.isReaderUrl(webView?.url)
+        if webView?.allowsBackForwardNavigationGestures != allowed {
+            webView?.allowsBackForwardNavigationGestures = allowed
+        }
     }
 
     private func applyWebFullscreen(_ enabled: Bool) {
@@ -117,6 +137,7 @@ final class WebShellViewController: UIViewController {
         view.backgroundColor = UIColor(red: 0.043, green: 0.051, blue: 0.071, alpha: 1)
 
         setupWebView()
+        setupOfflineMediaStore()
         setupEmbeddedPlayer()
         setupNativeMusicEngine()
         setupOverlays()
@@ -155,6 +176,7 @@ final class WebShellViewController: UIViewController {
     deinit {
         startupTask?.cancel()
         floatingFallbackTask?.cancel()
+        webUrlObservation?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -198,11 +220,16 @@ final class WebShellViewController: UIViewController {
         wv.scrollView.bounces = false
         wv.scrollView.delegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .never
-        wv.allowsBackForwardNavigationGestures = true
+        wv.allowsBackForwardNavigationGestures = webSwipeBackEnabled
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.customUserAgent = nil
         wv.translatesAutoresizingMaskIntoConstraints = false
+        webUrlObservation = wv.observe(\.url, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.updateSwipeBackGesture()
+            }
+        }
 
         // Append CineBoxIosShell marker while preserving Safari's native UA
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
@@ -232,6 +259,30 @@ final class WebShellViewController: UIViewController {
         }
         self.embeddedPlayer = controller
         view.insertSubview(controller.hostView, belowSubview: webView)
+    }
+
+    private func setupOfflineMediaStore() {
+        let proxy = localStreamProxy
+        let store = OfflineMediaStore(
+            proxyBaseProvider: { proxy.getBaseUrl() },
+            onEvent: { [weak self] payload in
+                Task { @MainActor [weak self] in
+                    self?.dispatchOfflineEvent(payload)
+                }
+            }
+        )
+        self.offlineMediaStore = store
+        localStreamProxy.setOfflineStore(store)
+    }
+
+    private func dispatchOfflineEvent(_ payload: [String: Any]) {
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let js = "if (window.__CINEBOX_IOS_OFFLINE_DISPATCH__) { window.__CINEBOX_IOS_OFFLINE_DISPATCH__(\(json)); }"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     private func setupNativeMusicEngine() {
@@ -270,12 +321,13 @@ final class WebShellViewController: UIViewController {
         let proxyBase = localStreamProxy.getBaseUrl()
         return """
         (function() {
-          if (window.__CINEBOX_IOS__ && window.__CINEBOX_IOS__.dlna && window.__CINEBOX_IOS__.player && window.__CINEBOX_IOS__.music && typeof window.__CINEBOX_IOS__.openExternalUrl === 'function') {
+          if (window.__CINEBOX_IOS__ && window.__CINEBOX_IOS__.dlna && window.__CINEBOX_IOS__.player && window.__CINEBOX_IOS__.music && window.__CINEBOX_IOS__.offline && typeof window.__CINEBOX_IOS__.openExternalUrl === 'function' && typeof window.__CINEBOX_IOS__.setSwipeBackEnabled === 'function') {
             window.__CINEBOX_IOS__.localProxyBaseUrl = '\(proxyBase)';
             return;
           }
           var playerListeners = new Set();
           var musicListeners = new Set();
+          var offlineListeners = new Set();
           window.__CINEBOX_IOS_PLAYER_DISPATCH__ = function(ev) {
             if (!ev || typeof ev !== 'object') return;
             playerListeners.forEach(function(cb) {
@@ -287,6 +339,14 @@ final class WebShellViewController: UIViewController {
           window.__CINEBOX_IOS_MUSIC_DISPATCH__ = function(ev) {
             if (!ev || typeof ev !== 'object') return;
             musicListeners.forEach(function(cb) {
+              try {
+                cb(ev);
+              } catch (_) {}
+            });
+          };
+          window.__CINEBOX_IOS_OFFLINE_DISPATCH__ = function(ev) {
+            if (!ev || typeof ev !== 'object') return;
+            offlineListeners.forEach(function(cb) {
               try {
                 cb(ev);
               } catch (_) {}
@@ -336,6 +396,9 @@ final class WebShellViewController: UIViewController {
             },
             setWebFullscreen: function(enabled) {
               return callNative('setWebFullscreen', { enabled: Boolean(enabled) });
+            },
+            setSwipeBackEnabled: function(enabled) {
+              return callNative('setSwipeBackEnabled', { enabled: Boolean(enabled) });
             },
             getSystemBrightness: function() {
               return callNative('getSystemBrightness', {});
@@ -476,6 +539,37 @@ final class WebShellViewController: UIViewController {
                 musicListeners.add(cb);
                 return function() { musicListeners.delete(cb); };
               }
+            },
+            offline: {
+              download: function(req) {
+                return callNative('offlineDownload', req || {});
+              },
+              cancel: function(id) {
+                return callNative('offlineCancel', { id: String(id || '') });
+              },
+              remove: function(id) {
+                return callNative('offlineRemove', { id: String(id || '') });
+              },
+              get: function(id) {
+                return callNative('offlineGet', { id: String(id || '') });
+              },
+              list: function(kind) {
+                return callNative('offlineList', { kind: kind ? String(kind) : '' });
+              },
+              clearKind: function(kind) {
+                return callNative('offlineClearKind', { kind: String(kind || '') });
+              },
+              getUsage: function() {
+                return callNative('offlineGetUsage', {});
+              },
+              setCacheLimit: function(kind, maxBytes) {
+                return callNative('offlineSetCacheLimit', { kind: String(kind || ''), maxBytes: Number(maxBytes) || 0 });
+              },
+              onEvent: function(cb) {
+                if (typeof cb !== 'function') return function() {};
+                offlineListeners.add(cb);
+                return function() { offlineListeners.delete(cb); };
+              }
             }
           };
           try {
@@ -556,13 +650,14 @@ final class WebShellViewController: UIViewController {
         configurePrimaryButton(errorSettingsButton, title: "服务器设置", action: #selector(handleOpenSettings))
         configureSecondaryButton(errorFastestButton, title: "自动切最快线路", action: #selector(handleSwitchFastest))
         configureSecondaryButton(errorRetryButton, title: "重试", action: #selector(handleRetryLoad))
+        configureSecondaryButton(errorOfflineButton, title: "进入离线模式", action: #selector(handleOpenOfflineLibrary))
 
         let btnRow = UIStackView(arrangedSubviews: [errorSettingsButton, errorFastestButton, errorRetryButton])
         btnRow.axis = .horizontal
         btnRow.spacing = 10
         btnRow.alignment = .center
 
-        let errStack = UIStackView(arrangedSubviews: [errorTitleLabel, errorDetailLabel, btnRow])
+        let errStack = UIStackView(arrangedSubviews: [errorTitleLabel, errorDetailLabel, btnRow, errorOfflineButton])
         errStack.axis = .vertical
         errStack.alignment = .center
         errStack.spacing = 14
@@ -751,6 +846,90 @@ final class WebShellViewController: UIViewController {
         }
     }
 
+    @objc private func handleOpenOfflineLibrary() {
+        openOfflineLibrary()
+    }
+
+    private func loadCachedOfflineWeb() {
+        let baseRaw = currentLoadedUrl ?? configStore.load().activeEndpoint()?.url ?? ""
+        let normalized = ServerConfigStore.normalizeUrl(baseRaw).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !normalized.isEmpty, let url = URL(string: "\(normalized)/offline") else {
+            return
+        }
+        embeddedPlayer?.stop()
+        resetWebReadyState()
+        currentLoadedUrl = url.absoluteString
+        errorOverlay.isHidden = true
+        loadingOverlay.isHidden = false
+        loadingSpinner.startAnimating()
+        loadingLabel.text = "正在从本机缓存打开离线页面…"
+        var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+        req.networkServiceType = .responsiveData
+        webView.load(req)
+    }
+
+    func openOfflineLibrary() {
+        guard presentedViewController == nil else { return }
+        localStreamProxy.ensureRunning()
+        embeddedPlayer?.setTemporarilySuppressed(true)
+        let offlineView = OfflineLibraryView(
+            offlineStore: offlineMediaStore,
+            onPlayMusic: { [weak self] item in
+                guard let self else { return }
+                self.offlineMusicPlaying = true
+                self.nativeMusicEngine.load(payload: [
+                    "url": item.localUrl,
+                    "title": item.title,
+                    "artist": item.subtitle,
+                    "durationSec": item.durationSec,
+                    "autoplay": true,
+                    "volume": 0.9,
+                    "muted": false,
+                ])
+            },
+            onToggleMusicPlayPause: { [weak self] in
+                guard let self else { return }
+                if self.offlineMusicPlaying {
+                    self.offlineMusicPlaying = false
+                    self.nativeMusicEngine.pause()
+                } else {
+                    self.offlineMusicPlaying = true
+                    self.nativeMusicEngine.play()
+                }
+            },
+            onPlayVideo: { [weak self] item in
+                guard let self else { return }
+                self.dismiss(animated: true) {
+                    self.embeddedPlayer?.setTemporarilySuppressed(false)
+                    let payload = NativePlayPayload(
+                        url: item.localUrl,
+                        headers: [:],
+                        title: item.title,
+                        positionSec: 0,
+                        durationSec: item.durationSec,
+                        subs: [],
+                        hasNext: false,
+                        hasPrev: false
+                    )
+                    self.launchNativePlayer(payload: payload)
+                }
+            },
+            onOpenCachedWebOffline: { [weak self] in
+                self?.embeddedPlayer?.setTemporarilySuppressed(false)
+                self?.loadCachedOfflineWeb()
+            },
+            onDismiss: { [weak self] in
+                self?.dismiss(animated: true) {
+                    self?.embeddedPlayer?.setTemporarilySuppressed(false)
+                }
+            }
+        )
+        let host = UIHostingController(rootView: offlineView)
+        host.modalPresentationStyle = .pageSheet
+        host.presentationController?.delegate = self
+        present(host, animated: true)
+    }
+
     func openServerSettings() {
         guard presentedViewController == nil else { return }
         embeddedPlayer?.setTemporarilySuppressed(true)
@@ -887,6 +1066,12 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
         case "setWebFullscreen":
             let enabled = (payload["enabled"] as? Bool) ?? false
             applyWebFullscreen(enabled)
+            replyHandler(true, nil)
+
+        case "setSwipeBackEnabled":
+            let enabled = (payload["enabled"] as? Bool) ?? true
+            webSwipeBackEnabled = enabled
+            updateSwipeBackGesture()
             replyHandler(true, nil)
 
         case "getSystemBrightness":
@@ -1121,6 +1306,72 @@ extension WebShellViewController: WKScriptMessageHandlerWithReply {
 
         case "musicSetDsp":
             nativeMusicEngine.setDsp(payload: payload)
+            replyHandler(true, nil)
+
+        case "offlineDownload":
+            localStreamProxy.ensureRunning()
+            let id = (payload["id"] as? String) ?? ""
+            let kind = (payload["kind"] as? String) ?? "music"
+            let url = (payload["url"] as? String) ?? ""
+            let fileName = payload["fileName"] as? String
+            let mimeType = payload["mimeType"] as? String
+            let meta = payload["meta"]
+            var headers: [String: String] = [:]
+            if let rawHeaders = payload["headers"] as? [String: Any] {
+                for (k, v) in rawHeaders {
+                    let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let val = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !key.isEmpty && !val.isEmpty { headers[key] = val }
+                }
+            }
+            let store = offlineMediaStore!
+            Task {
+                let res = await store.download(
+                    id: id,
+                    kind: kind,
+                    urlString: url,
+                    headers: headers,
+                    fileName: fileName,
+                    mimeType: mimeType,
+                    meta: meta
+                )
+                replyHandler(res, nil)
+            }
+
+        case "offlineCancel":
+            let id = (payload["id"] as? String) ?? ""
+            offlineMediaStore.cancel(id: id)
+            replyHandler(true, nil)
+
+        case "offlineRemove":
+            let id = (payload["id"] as? String) ?? ""
+            replyHandler(offlineMediaStore.remove(id: id), nil)
+
+        case "offlineGet":
+            localStreamProxy.ensureRunning()
+            let id = (payload["id"] as? String) ?? ""
+            if let item = offlineMediaStore.get(id: id) {
+                replyHandler(item, nil)
+            } else {
+                replyHandler(NSNull(), nil)
+            }
+
+        case "offlineList":
+            localStreamProxy.ensureRunning()
+            let kind = (payload["kind"] as? String)
+            replyHandler(offlineMediaStore.list(kind: kind), nil)
+
+        case "offlineClearKind":
+            let kind = (payload["kind"] as? String) ?? ""
+            replyHandler(offlineMediaStore.clearKind(kind), nil)
+
+        case "offlineGetUsage":
+            replyHandler(offlineMediaStore.getUsage(), nil)
+
+        case "offlineSetCacheLimit":
+            let kind = (payload["kind"] as? String) ?? ""
+            let maxBytes = (payload["maxBytes"] as? NSNumber)?.int64Value ?? 0
+            offlineMediaStore.setCacheLimit(kind: kind, maxBytes: maxBytes)
             replyHandler(true, nil)
 
         default:

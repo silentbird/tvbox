@@ -3,6 +3,7 @@ import type { MusicDspConfig, MusicPeqBand } from './musicTypes';
 export interface NativeMusicLoadPayload {
   url: string;
   headers?: Record<string, string>;
+  cacheKey?: string;
   title: string;
   artist: string;
   album?: string;
@@ -164,6 +165,62 @@ export interface DesktopLiveAuthApi {
   closeLogin(): Promise<boolean>;
 }
 
+export type NativeOfflineKind = 'music' | 'music_cache' | 'video';
+
+export interface NativeOfflineDownloadRequest {
+  id: string;
+  kind: NativeOfflineKind;
+  url: string;
+  headers?: Record<string, string>;
+  fileName?: string;
+  mimeType?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface NativeOfflineItem {
+  id: string;
+  kind: NativeOfflineKind;
+  bytes: number;
+  mimeType?: string;
+  localUrl: string;
+  createdAt: number;
+  accessedAt: number;
+  meta?: Record<string, unknown>;
+}
+
+export interface NativeOfflineEvent {
+  id: string;
+  kind: NativeOfflineKind;
+  status: 'downloading' | 'completed' | 'cancelled' | 'error';
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  localUrl?: string;
+  message?: string;
+}
+
+export interface NativeOfflineUsage {
+  totalBytes: number;
+  byKind: Record<string, { count: number; bytes: number }>;
+}
+
+export interface NativeOfflineApi {
+  download(req: NativeOfflineDownloadRequest): Promise<{
+    ok: boolean;
+    localUrl?: string;
+    bytes?: number;
+    error?: string;
+  }>;
+  cancel(id: string): Promise<boolean>;
+  remove(id: string): Promise<boolean>;
+  get(id: string): Promise<NativeOfflineItem | null>;
+  list(kind?: NativeOfflineKind): Promise<NativeOfflineItem[]>;
+  clearKind(kind: NativeOfflineKind): Promise<boolean>;
+  getUsage(): Promise<NativeOfflineUsage>;
+  setCacheLimit?(kind: NativeOfflineKind, maxBytes: number): Promise<boolean>;
+  onEvent(cb: (ev: NativeOfflineEvent) => void): () => void;
+}
+
 export interface CineBoxDesktopBridge {
   version: string;
   platform: 'windows' | 'macos';
@@ -178,6 +235,7 @@ export interface CineBoxDesktopBridge {
   miniWindow?: DesktopMiniWindowApi;
   updater?: ShellUpdaterApi;
   liveAuth?: DesktopLiveAuthApi;
+  offline?: NativeOfflineApi;
   openExternalUrl?(url: string): Promise<boolean> | void;
   openServerSettings(): Promise<void>;
 }
@@ -298,6 +356,7 @@ export interface CineBoxAndroidBridge {
   updater?: ShellUpdaterApi;
   dlna?: NativeDlnaApi;
   music?: NativeMusicEngineApi;
+  offline?: NativeOfflineApi;
 }
 
 export interface CineBoxIosBridge {
@@ -322,6 +381,7 @@ export interface CineBoxIosBridge {
   openServerSettings(): Promise<void> | void;
   notifyWebReady?(): Promise<boolean> | void;
   setWebFullscreen?(enabled: boolean): Promise<boolean> | void;
+  setSwipeBackEnabled?(enabled: boolean): Promise<boolean> | void;
   getSystemBrightness?(): Promise<number>;
   setSystemBrightness?(val01: number): Promise<number>;
   getSystemVolume?(): Promise<number>;
@@ -329,6 +389,7 @@ export interface CineBoxIosBridge {
   player?: EmbeddedNativePlayerApi;
   dlna?: NativeDlnaApi;
   music?: NativeMusicEngineApi;
+  offline?: NativeOfflineApi;
 }
 
 declare global {
@@ -759,6 +820,19 @@ export function hasLegacyIosFloatingButton(): boolean {
  * 进入时隐藏系统状态栏、底部指示条与悬浮按钮并允许水平重力感应横屏；退出时恢复。
  * 若运行在旧版壳或普通移动浏览器中则静默跳过，由 Web 侧 CSS 模拟旋转兜底。
  */
+/**
+ * 控制 iOS 原生壳是否允许左滑返回上一页手势（小说与漫画阅读器内禁用，防止翻页误触退出）。
+ */
+export function setNativeSwipeBackEnabled(enabled: boolean): void {
+  const ios = getIosShell();
+  if (!ios || typeof ios.setSwipeBackEnabled !== 'function') return;
+  try {
+    void Promise.resolve(ios.setSwipeBackEnabled(enabled)).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
 export async function setNativeWebFullscreen(enabled: boolean): Promise<boolean> {
   const ios = getIosShell();
   if (ios && typeof ios.setWebFullscreen === 'function') {
@@ -985,6 +1059,26 @@ export function getNativeMusicEngine(): NativeMusicEngineApi | null {
 
 export function hasNativeMusicEngine(): boolean {
   return getNativeMusicEngine() !== null;
+}
+
+export function getNativeOfflineApi(): NativeOfflineApi | null {
+  const ios = getIosShell();
+  if (ios?.offline && typeof ios.offline.download === 'function') {
+    return ios.offline;
+  }
+  const android = getAndroidShell();
+  if (android?.offline && typeof android.offline.download === 'function') {
+    return android.offline;
+  }
+  const desktop = getDesktopShell();
+  if (desktop?.offline && typeof desktop.offline.download === 'function') {
+    return desktop.offline;
+  }
+  return null;
+}
+
+export function hasNativeOfflineApi(): boolean {
+  return getNativeOfflineApi() !== null;
 }
 
 export function getShellUpdater(): ShellUpdaterApi | null {

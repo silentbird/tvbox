@@ -1,21 +1,138 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Bell, BellOff, ChevronLeft, ChevronRight, Download as DownloadIcon, HardDrive, RefreshCw, Search, Trash2, WifiOff, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Bell,
+  BellOff,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Download as DownloadIcon,
+  HardDrive,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Trash2,
+  WifiOff,
+  X,
+} from 'lucide-react';
 import { isRichEbookFormat, type ReadingLibrary, type ReadingBook } from '../../../server/shared/reading';
 import { readingRequest, type Chapter } from '../../lib/readingApi';
-import { clearDownload, downloadRange, localPosition, readerId, type Download } from '../../lib/readingOffline';
+import { readingDownloadQueue, type ReadingDownloadTaskSnapshot } from '../../lib/readingDownloadQueue';
+import { cacheKey, clearDownload, localPosition, readerId, type Download } from '../../lib/readingOffline';
 import { BookCover } from './BookCover';
 import { BookLink } from './BookOpening';
 
 const bytes = (n: number) => n < 1048576 ? Math.ceil(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 const size = (entry: Download) => Object.values(entry.sizes).reduce((n, count) => n + count, 0);
 
+function taskPercent(task: ReadingDownloadTaskSnapshot): number {
+  if (task.status === 'completed') return 100;
+  const ratio = task.progress > 0 ? task.progress : task.total > 0 ? task.completed / task.total : 0;
+  return Math.min(100, Math.max(0, Math.round(ratio * 100)));
+}
+
+function DownloadQueuePanel({ owner, tasks }: { owner: string; tasks: ReadingDownloadTaskSnapshot[] }) {
+  if (!tasks.length) return null;
+  const hasFinished = tasks.some(t => t.status === 'completed' || t.status === 'cancelled');
+  return (
+    <div className="cm-queue" aria-label="后台下载队列">
+      <div className="cm-queue-head">
+        <b>下载队列 · {tasks.length}</b>
+        {hasFinished && (
+          <button type="button" onClick={() => readingDownloadQueue.clearFinished(owner)}>
+            清除已完成
+          </button>
+        )}
+      </div>
+      <div className="cm-queue-list">
+        {tasks.map(task => {
+          const pct = taskPercent(task);
+          const active = task.status === 'downloading' || task.status === 'queued';
+          return (
+            <div key={task.id} className="cm-queue-item" data-status={task.status}>
+              <div className="cm-queue-row">
+                {active ? (
+                  <Loader2 size={14} className="cm-spin cm-dl-icon" aria-hidden="true" />
+                ) : task.status === 'completed' ? (
+                  <CheckCircle2 size={14} className="cm-ok cm-dl-icon" aria-hidden="true" />
+                ) : task.status === 'error' ? (
+                  <AlertCircle size={14} className="cm-err cm-dl-icon" aria-hidden="true" />
+                ) : (
+                  <Pause size={14} className="cm-dl-icon" aria-hidden="true" />
+                )}
+                <BookLink className="cm-queue-title" to={'/reading/book/' + task.bookId}>
+                  {task.bookTitle}
+                </BookLink>
+                <span className="cm-queue-meta">
+                  {pct}% · {task.completed}/{task.total}
+                  {task.bytes > 0 ? ` · ${bytes(task.bytes)}` : ''}
+                </span>
+                <div className="cm-queue-actions">
+                  {active ? (
+                    <button
+                      type="button"
+                      title="暂停"
+                      aria-label={`暂停下载《${task.bookTitle}》`}
+                      onClick={() => readingDownloadQueue.pause(owner, task.bookId)}
+                    >
+                      <Pause size={13} />
+                    </button>
+                  ) : task.status === 'paused' ? (
+                    <button
+                      type="button"
+                      title="继续"
+                      aria-label={`继续下载《${task.bookTitle}》`}
+                      onClick={() => readingDownloadQueue.resume(owner, task.bookId)}
+                    >
+                      <Play size={13} />
+                    </button>
+                  ) : task.status === 'error' ? (
+                    <button
+                      type="button"
+                      title="重试"
+                      aria-label={`重试下载《${task.bookTitle}》`}
+                      onClick={() => readingDownloadQueue.retry(owner, task.bookId)}
+                    >
+                      <RotateCcw size={13} />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    title={task.status === 'completed' ? '移除记录' : '取消下载'}
+                    aria-label={`取消《${task.bookTitle}》下载任务`}
+                    onClick={() => readingDownloadQueue.cancel(owner, task.bookId)}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+              <div className="cm-queue-bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                <span style={{ width: `${Math.max(task.status === 'completed' ? 100 : active ? 8 : 3, pct)}%` }} />
+              </div>
+              <small className="cm-queue-status">{task.label}</small>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function OfflineList({ items, disconnected, reconnect, embedded = false, externalQuery = '' }: {
   items: Download[]; disconnected: boolean; reconnect?: () => void; embedded?: boolean; externalQuery?: string;
 }) {
   const client = useQueryClient();
   const owner = readerId();
+  const queueTasks = useSyncExternalStore(
+    readingDownloadQueue.subscribe,
+    readingDownloadQueue.getSnapshot,
+    readingDownloadQueue.getSnapshot,
+  ).filter(t => t.owner === owner);
   const [kind, setKind] = useState('all');
   const [search, setSearch] = useState<string | null>(null);
   const [managing, setManaging] = useState(false);
@@ -63,6 +180,7 @@ export function OfflineList({ items, disconnected, reconnect, embedded = false, 
       {disconnected ? <WifiOff size={16} /> : <HardDrive size={16} />}
       {disconnected ? '当前离线' : '本机缓存'} · {items.length} 部 · {bytes(items.reduce((n, item) => n + size(item), 0))}
     </div>
+    <DownloadQueuePanel owner={owner} tasks={queueTasks} />
     {remove.error && <p role="alert">{remove.error.message}</p>}
     {!!visible.length && <div className="cm-rack"><div className="cm-shelves">{visible.map(entry => {
       const { book, sizes, chapters } = entry;
@@ -106,63 +224,254 @@ export function OfflineList({ items, disconnected, reconnect, embedded = false, 
 export function DownloadPanel({ book, chapters, library, item }: {
   book: ReadingBook; chapters: Chapter[]; library: ReadingLibrary; item?: Download;
 }) {
-  const client = useQueryClient();
   const owner = readerId();
-  const startAt = (library.progress[book.id]?.chapter ?? 0) + 1;
-  const [start, setStart] = useState(startAt);
-  const [end, setEnd] = useState(startAt);
-  const [status, setStatus] = useState('');
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const abort = useRef<AbortController | null>(null);
-  useEffect(() => () => abort.current?.abort(), []);
-
-  async function download() {
-    const controller = new AbortController();
-    abort.current = controller;
-    setBusy(true);
-    setStatus('准备离线阅读…');
-    try {
-      await downloadRange(owner, book, chapters, library, start - 1, end - 1, controller.signal, setStatus);
-      setStatus('已缓存到本机');
-    } catch (error) {
-      setStatus(controller.signal.aborted ? '已停止，已完成的章节会保留' :
-        error instanceof DOMException && error.name === 'QuotaExceededError' ? '本机空间不足，请先清理缓存' :
-          (error as Error).message || '下载失败，请重试');
-    } finally {
-      await client.invalidateQueries({ queryKey: ['downloads', owner] });
-      abort.current = null;
-      setBusy(false);
-    }
-  }
-
+  const allTasks = useSyncExternalStore(
+    readingDownloadQueue.subscribe,
+    readingDownloadQueue.getSnapshot,
+    readingDownloadQueue.getSnapshot,
+  );
+  const task = allTasks.find(t => t.owner === owner && t.bookId === book.id);
   const isRich = isRichEbookFormat(book.format);
   const unit = book.kind === 'novel' ? '章' : book.format === 'online' || book.format === 'pepper' ? '话' : '页';
+  const totalChapters = Math.max(chapters.length, book.count, 1);
+  const startAt = Math.min(totalChapters, Math.max(1, (library.progress[book.id]?.chapter ?? 0) + 1));
+  const defaultEnd = Math.min(totalChapters, startAt + 19);
+  const [start, setStart] = useState(startAt);
+  const [end, setEnd] = useState(defaultEnd);
+  const [open, setOpen] = useState(false);
+
+  const safeStart = Math.min(totalChapters, Math.max(1, Number.isFinite(start) && start > 0 ? Math.floor(start) : 1));
+  const safeEnd = Math.min(totalChapters, Math.max(safeStart, Number.isFinite(end) && end > 0 ? Math.floor(end) : safeStart));
+  const selectedCount = safeEnd - safeStart + 1;
+
+  let cachedInRange = 0;
+  if (!isRich && item) {
+    const upper = Math.min(chapters.length, safeEnd);
+    for (let i = safeStart - 1; i < upper; i++) {
+      if (item.sizes[cacheKey(chapters[i], i)]) cachedInRange++;
+    }
+  }
+  const pendingInRange = Math.max(0, selectedCount - cachedInRange);
+  const totalCachedCount = item
+    ? Object.keys(item.sizes).filter(k => k !== '__raw__').length
+    : 0;
+
+  const busy = task?.status === 'downloading' || task?.status === 'queued';
+  const paused = task?.status === 'paused';
+  const errored = task?.status === 'error';
+  const completed = task?.status === 'completed';
+  const percent = task ? taskPercent(task) : 0;
+
+  function enqueueDownload(from = safeStart, to = safeEnd) {
+    const clampedStart = Math.min(totalChapters, Math.max(1, Math.floor(from)));
+    const clampedEnd = Math.min(totalChapters, Math.max(clampedStart, Math.floor(to)));
+    setStart(clampedStart);
+    setEnd(clampedEnd);
+    setOpen(false);
+    readingDownloadQueue.enqueue({
+      owner,
+      book,
+      chapters,
+      library,
+      startIndex: isRich ? 0 : clampedStart - 1,
+      endIndex: isRich ? 0 : clampedEnd - 1,
+    });
+  }
+
+  const presets: { label: string; from: number; to: number }[] = [];
+  const next20End = Math.min(totalChapters, startAt + 19);
+  if (next20End < totalChapters || startAt > 1) {
+    presets.push({ label: `后 ${next20End - startAt + 1} ${unit}`, from: startAt, to: next20End });
+  }
+  if (totalChapters - startAt + 1 > 20) {
+    const next50End = Math.min(totalChapters, startAt + 49);
+    if (next50End > next20End && next50End < totalChapters) {
+      presets.push({ label: `后 50 ${unit}`, from: startAt, to: next50End });
+    }
+  }
+  if (startAt > 1 && next20End < totalChapters) {
+    presets.push({ label: '剩余全部', from: startAt, to: totalChapters });
+  }
+  presets.push({ label: '全本', from: 1, to: totalChapters });
+
+  const statusHeading = task?.status === 'queued'
+    ? '排队等待缓存'
+    : task?.status === 'downloading'
+      ? '正在后台缓存'
+      : task?.status === 'paused'
+        ? '已暂停缓存'
+        : task?.status === 'error'
+          ? '缓存失败'
+          : '缓存已完成';
+
   return <section className="rd-download">
     <div className="rd-actions">
       {isRich ? (
-        <button className="rd-action" disabled={busy} onClick={() => void download()}>
-          <DownloadIcon size={16} />{busy ? '正在缓存…' : item?.hasRawFile ? '重新缓存整本' : '缓存整本离线阅读'}
+        <button
+          type="button"
+          className="rd-action"
+          data-downloading={busy || undefined}
+          data-completed={completed || undefined}
+          disabled={busy}
+          onClick={() => enqueueDownload(1, 1)}
+        >
+          {busy ? <Loader2 size={15} className="cm-spin" /> : completed ? <CheckCircle2 size={15} className="cm-ok" /> : <DownloadIcon size={16} />}
+          {busy ? `正在缓存 ${percent}%` : item?.hasRawFile ? '重新缓存整本' : '缓存整本离线阅读'}
         </button>
       ) : (
-        <button className="rd-action" onClick={() => setOpen(!open)} aria-expanded={open}>
-          <DownloadIcon size={16} />离线缓存</button>
+        <button
+          type="button"
+          className="rd-action"
+          data-downloading={busy || undefined}
+          data-completed={completed || undefined}
+          onClick={() => setOpen(!open)}
+          aria-expanded={open}
+        >
+          {busy ? (
+            <Loader2 size={15} className="cm-spin" />
+          ) : completed ? (
+            <CheckCircle2 size={15} className="cm-ok" />
+          ) : errored ? (
+            <AlertCircle size={15} className="cm-err" />
+          ) : (
+            <DownloadIcon size={16} />
+          )}
+          {busy
+            ? `缓存中 ${task!.completed}/${task!.total}${percent > 0 ? ` · ${percent}%` : ''}`
+            : paused
+              ? `已暂停 ${task!.completed}/${task!.total}`
+              : errored
+                ? '缓存失败'
+                : '离线缓存'}
+        </button>
       )}
-      {item && <Link to="/reading?tab=offline">{isRich ? '已整本缓存' : `已缓存 ${Object.keys(item.sizes).length} ${unit}`} · {bytes(size(item))}</Link>}
+      {item && (
+        <Link to="/reading?tab=offline">
+          {isRich ? '已整本缓存' : `已缓存 ${totalCachedCount} ${unit}`} · {bytes(size(item))}
+        </Link>
+      )}
     </div>
-    {!isRich && open && <form onSubmit={e => { e.preventDefault(); void download(); }}>
-      <div className="rd-actions">
-        <label>第 <input aria-label="开始序号" type="number" min={1} max={book.count} value={start || ''} required disabled={busy}
-          onChange={e => { const n = Number(e.target.value); setStart(n); setEnd(Math.max(n, end)); }} /></label>
-        <label>到 <input aria-label="结束序号" type="number" min={start || 1} max={book.count} value={end || ''} required disabled={busy}
-          onChange={e => setEnd(Number(e.target.value))} /> {unit}</label>
-        <button type="button" className="rd-action" disabled={busy} onClick={() => { setStart(1); setEnd(book.count); }}>全部</button>
-        {busy ? <button className="rd-action" type="button" onClick={() => abort.current?.abort()}><X size={14} />停止</button>
-          : <button className="rd-action rd-primary" type="submit">开始缓存</button>}
+    {task && (
+      <div className="cm-dl-progress" data-status={task.status}>
+        <div className="cm-dl-head">
+          <span className="cm-dl-title">
+            {busy ? (
+              <Loader2 size={14} className="cm-spin cm-dl-icon" aria-hidden="true" />
+            ) : completed ? (
+              <CheckCircle2 size={14} className="cm-ok cm-dl-icon" aria-hidden="true" />
+            ) : errored ? (
+              <AlertCircle size={14} className="cm-err cm-dl-icon" aria-hidden="true" />
+            ) : (
+              <Pause size={14} className="cm-dl-icon" aria-hidden="true" />
+            )}
+            <b>{statusHeading}</b>
+          </span>
+          <span className="cm-dl-stats">
+            <strong>{percent}%</strong>
+            <span>
+              {task.completed}/{task.total} {unit}
+              {task.bytes > 0 ? ` · ${bytes(task.bytes)}` : ''}
+            </span>
+          </span>
+        </div>
+        <div className="cm-queue-bar" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+          <span style={{ width: `${Math.max(completed ? 100 : busy ? 8 : 3, percent)}%` }} />
+        </div>
+        <div className="cm-dl-progress-row">
+          <p role="status">{task.label}</p>
+          <div className="cm-dl-actions">
+            {busy && (
+              <>
+                <button type="button" onClick={() => readingDownloadQueue.pause(owner, book.id)}>
+                  <Pause size={12} />暂停
+                </button>
+                <button type="button" onClick={() => readingDownloadQueue.cancel(owner, book.id)}>
+                  <X size={12} />取消
+                </button>
+              </>
+            )}
+            {paused && (
+              <>
+                <button type="button" className="cm-dl-primary-btn" onClick={() => readingDownloadQueue.resume(owner, book.id)}>
+                  <Play size={12} />继续
+                </button>
+                <button type="button" onClick={() => readingDownloadQueue.cancel(owner, book.id)}>
+                  <X size={12} />取消
+                </button>
+              </>
+            )}
+            {errored && (
+              <>
+                <button type="button" className="cm-dl-primary-btn" onClick={() => readingDownloadQueue.retry(owner, book.id)}>
+                  <RotateCcw size={12} />重试
+                </button>
+                <button type="button" onClick={() => readingDownloadQueue.cancel(owner, book.id)}>
+                  <X size={12} />关闭
+                </button>
+              </>
+            )}
+            {completed && (
+              <>
+                <Link to="/reading?tab=offline">离线书库</Link>
+                <button type="button" onClick={() => readingDownloadQueue.cancel(owner, book.id)}>
+                  收起
+                </button>
+              </>
+            )}
+          </div>
+        </div>
       </div>
-      <p>按目录顺序下载，自动跳过已缓存的章节。下载期间请留在本页。</p>
+    )}
+    {!isRich && open && <form noValidate onSubmit={e => { e.preventDefault(); enqueueDownload(safeStart, safeEnd); }}>
+      <div className="cm-dl-presets" role="group" aria-label="快捷范围">
+        {presets.map(preset => {
+          const activePreset = safeStart === preset.from && safeEnd === preset.to;
+          return (
+            <button
+              key={preset.label}
+              type="button"
+              className="cm-dl-preset"
+              aria-pressed={activePreset}
+              disabled={busy}
+              onClick={() => { setStart(preset.from); setEnd(preset.to); }}
+            >
+              {preset.label}
+            </button>
+          );
+        })}
+      </div>
+      <div className="rd-actions">
+        <label>第 <input aria-label="开始序号" type="number" min={1} max={totalChapters} value={start || ''} disabled={busy}
+          onChange={e => { const n = Number(e.target.value); setStart(n); if (n > end) setEnd(n); }} /></label>
+        <label>到 <input aria-label="结束序号" type="number" min={1} max={totalChapters} value={end || ''} disabled={busy}
+          onChange={e => setEnd(Number(e.target.value))} /> {unit}</label>
+        {busy ? (
+          <button className="rd-action" type="button" disabled>
+            <Loader2 size={14} className="cm-spin" />正在缓存中…
+          </button>
+        ) : paused ? (
+          <button className="rd-action rd-primary" type="button" onClick={() => readingDownloadQueue.resume(owner, book.id)}>
+            <Play size={14} />继续缓存
+          </button>
+        ) : errored ? (
+          <button className="rd-action rd-primary" type="button" onClick={() => readingDownloadQueue.retry(owner, book.id)}>
+            <RotateCcw size={14} />重试缓存
+          </button>
+        ) : (
+          <button className="rd-action rd-primary" type="submit">
+            <DownloadIcon size={14} />
+            {pendingInRange > 0 ? `开始缓存 ${pendingInRange} ${unit}` : `重新校验 ${selectedCount} ${unit}`}
+          </button>
+        )}
+      </div>
+      <p className="cm-dl-hint">
+        {pendingInRange === 0
+          ? `已选第 ${safeStart}–${safeEnd} ${unit}均已缓存在本机，可点上方快捷范围缓存后续内容。`
+          : cachedInRange > 0
+            ? `已选第 ${safeStart}–${safeEnd} ${unit}（${pendingInRange} ${unit}待下载，跳过 ${cachedInRange} ${unit}已缓存），切页后自动后台继续。`
+            : `按目录顺序后台缓存第 ${safeStart}–${safeEnd} ${unit}（共 ${selectedCount} ${unit}），切页后继续下载并支持断点续传。`}
+      </p>
     </form>}
-    {status && <p role="status">{status}</p>}
   </section>;
 }
 

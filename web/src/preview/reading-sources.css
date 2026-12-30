@@ -62,6 +62,30 @@
 }
 .cm-source-list i svg { width: 21px; }
 .cm-source-name, .cm-source-health { display: grid; gap: 4px; }
+.cm-source-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.cm-source-score {
+  font-style: normal;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ffffff14;
+  color: var(--pv-ink);
+  white-space: nowrap;
+}
+.cm-source-score[data-tier=high] { color: #a6e1cb; background: #76d6bb1c; }
+.cm-source-score[data-tier=mid] { color: #ffe2aa; background: #ffd1661c; }
+.cm-source-score[data-tier=low] { color: #ffb6a5; background: #ff8c751c; }
+.cm-source-sort {
+  min-height: 36px;
+  padding: 0 10px;
+  font-size: 13px;
+  color: var(--pv-ink);
+  color-scheme: dark;
+  background: var(--pv-glass);
+  border: 1px solid var(--pv-line);
+  border-radius: 18px;
+}
 .cm-source-name b { font-weight: 600; overflow-wrap: anywhere; }
 .cm-source-list small { font-size: 12px; color: var(--pv-muted); }
 .cm-source-health span { display: flex; gap: 6px; align-items: center; font-size: 13px; }

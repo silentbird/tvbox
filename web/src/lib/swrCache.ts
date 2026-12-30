@@ -109,3 +109,37 @@ export function wrapSwrQuery<T>(key: string, fetcher: () => Promise<T>): () => P
     return data;
   };
 }
+
+export function getSwrCacheStats(): { count: number; bytes: number } {
+  if (typeof window === 'undefined') return { count: 0, bytes: 0 };
+  let count = 0;
+  let bytes = 0;
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (!k || !k.startsWith(PREFIX)) continue;
+      const v = window.localStorage.getItem(k);
+      count++;
+      bytes += (k.length + (v ? v.length : 0)) * 2;
+    }
+  } catch {
+    // ignore
+  }
+  return { count, bytes };
+}
+
+export function clearAllSwrCache(): void {
+  memCache.clear();
+  pendingWrites.clear();
+  if (typeof window === 'undefined') return;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(PREFIX)) keys.push(k);
+    }
+    for (const k of keys) window.localStorage.removeItem(k);
+  } catch {
+    // ignore
+  }
+}

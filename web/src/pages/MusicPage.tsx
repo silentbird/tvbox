@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -8,10 +8,12 @@ import {
   BarChart3,
   BookmarkPlus,
   CalendarDays,
+  Check,
   ChevronRight,
   Compass,
   Disc3,
   Download,
+  HardDrive,
   Heart,
   LayoutGrid,
   Loader2,
@@ -29,11 +31,22 @@ import {
 import { isPreview } from '../lib/preview';
 import { currentAccount } from '../lib/accountSession';
 import { musicApi } from '../lib/musicApi';
+import { clientCache } from '../lib/clientCache';
+import { musicDownloadQueue } from '../lib/musicDownloadQueue';
+import {
+  getMusicOfflineVersion,
+  musicOfflineStore,
+  musicOwner,
+  subscribeMusicOffline,
+} from '../lib/musicOffline';
 import { useMusicPlayer } from '../lib/musicPlayerContext';
 import type {
   MusicAlbumSummary,
   MusicArtistRef,
   MusicArtistSummary,
+  MusicChartDetail,
+  MusicDailyRecommendResponse,
+  MusicHomeResponse,
   MusicImportPreview,
   MusicPlatform,
   MusicPlaylist,
@@ -50,6 +63,7 @@ import {
   MusicArtistLinks,
 } from '../components/music/MusicArtistLinks';
 import { MusicAiRadioView } from '../components/music/MusicAiRadioView';
+import { MusicOfflineView } from '../components/music/MusicOfflineView';
 
 type MusicView =
   | 'home'
@@ -60,6 +74,7 @@ type MusicView =
   | 'charts'
   | 'playlist'
   | 'favorites'
+  | 'offline'
   | 'import'
   | 'sources'
   | 'search'
@@ -75,6 +90,7 @@ const VALID_VIEWS = new Set<MusicView>([
   'charts',
   'playlist',
   'favorites',
+  'offline',
   'import',
   'sources',
   'search',
@@ -279,17 +295,94 @@ export function MusicPage() {
     }, 2600);
   };
 
-  // 首页 & 音乐库数据
+  // 本机离线曲库索引与后台下载队列状态
+  const mOwner = musicOwner();
+  const offlineVersion = useSyncExternalStore(
+    subscribeMusicOffline,
+    getMusicOfflineVersion,
+    getMusicOfflineVersion,
+  );
+  const musicTasks = useSyncExternalStore(
+    musicDownloadQueue.subscribe,
+    musicDownloadQueue.getSnapshot,
+    musicDownloadQueue.getSnapshot,
+  );
+  const [offlineTrackIds, setOfflineTrackIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    let active = true;
+    void musicOfflineStore
+      .listBucket('offline', mOwner)
+      .then(list => {
+        if (active) setOfflineTrackIds(new Set(list.map(e => e.trackId)));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [mOwner, offlineVersion]);
+
+  const ownerDownloadMap = useMemo(() => {
+    const map = new Map<string, (typeof musicTasks)[number]>();
+    for (const t of musicTasks) {
+      if (t.owner === mOwner) map.set(t.track.id, t);
+    }
+    return map;
+  }, [mOwner, musicTasks]);
+  const activeDownloadCount = useMemo(
+    () =>
+      musicTasks.filter(
+        t => t.owner === mOwner && (t.status === 'downloading' || t.status === 'queued'),
+      ).length,
+    [mOwner, musicTasks],
+  );
+
+  const handleDownloadTrack = (track: MusicTrack) => {
+    if (offlineTrackIds.has(track.id)) {
+      showToast(`「${track.title}」已在离线音乐库中`);
+      return;
+    }
+    const existing = ownerDownloadMap.get(track.id);
+    if (existing && (existing.status === 'downloading' || existing.status === 'queued')) {
+      musicDownloadQueue.cancel(track.id, mOwner);
+      showToast(`已取消下载「${track.title}」`);
+      return;
+    }
+    musicDownloadQueue.enqueueTrack(track, preferredQuality, mOwner);
+    showToast(`已加入后台离线下载：「${track.title}」`);
+  };
+
+  const handleDownloadBatch = (tracks: MusicTrack[], label: string) => {
+    const pending = tracks.filter(t => !offlineTrackIds.has(t.id));
+    if (pending.length === 0) {
+      showToast(`「${label}」全部曲目均已离线`);
+      return;
+    }
+    const added = musicDownloadQueue.enqueueBatch(pending, preferredQuality, mOwner);
+    showToast(`已加入 ${added} 首曲目到后台离线下载队列`);
+  };
+
+  // 首页 & 音乐库数据（优先复用本机缓存镜像，切页返回 0ms 秒出并后台静默刷新）
+  const cachedMusicHome = clientCache.peek<MusicHomeResponse>('music', 'home', 12 * 3600_000);
   const { data: homeData, isLoading: homeLoading } = useQuery({
     queryKey: ['music', 'home'],
     queryFn: musicApi.getHome,
     staleTime: 60_000,
+    initialData: cachedMusicHome?.data,
+    initialDataUpdatedAt: cachedMusicHome?.savedAt,
   });
 
+  const cachedMusicLibrary = clientCache.peek<{
+    preferredQuality: MusicQuality;
+    favorites: MusicTrack[];
+    recent: MusicTrack[];
+    playlists: MusicPlaylist[];
+  }>('music', 'library', 12 * 3600_000);
   const { data: libraryData } = useQuery({
     queryKey: ['music', 'library'],
     queryFn: musicApi.getLibrary,
     staleTime: 30_000,
+    initialData: cachedMusicLibrary?.data,
+    initialDataUpdatedAt: cachedMusicLibrary?.savedAt,
   });
 
   const { data: sourcesData } = useQuery({
@@ -299,6 +392,11 @@ export function MusicPage() {
     staleTime: 30_000,
   });
 
+  const cachedChartDetail = clientCache.peek<MusicChartDetail>(
+    'music',
+    `chart:${activeChartId}`,
+    6 * 3600_000,
+  );
   const {
     data: chartDetail,
     isLoading: chartLoading,
@@ -308,8 +406,15 @@ export function MusicPage() {
     queryFn: () => musicApi.getChartDetail(activeChartId),
     enabled: view === 'charts' || view === 'home',
     staleTime: 20 * 60_000,
+    initialData: cachedChartDetail?.data,
+    initialDataUpdatedAt: cachedChartDetail?.savedAt,
   });
 
+  const cachedDaily = clientCache.peek<MusicDailyRecommendResponse>(
+    'music',
+    'daily',
+    6 * 3600_000,
+  );
   const {
     data: dailyData,
     isLoading: dailyLoading,
@@ -320,6 +425,8 @@ export function MusicPage() {
     queryFn: () => musicApi.getDailyRecommendations(false),
     enabled: view === 'home' || view === 'daily',
     staleTime: 30 * 60_000,
+    initialData: cachedDaily?.data,
+    initialDataUpdatedAt: cachedDaily?.savedAt,
   });
 
   const refreshDailyMutation = useMutation({
@@ -748,6 +855,42 @@ export function MusicPage() {
                   >
                     <Radio className="h-3.5 w-3.5" strokeWidth={1.6} />
                   </button>
+                  {(() => {
+                    const isOffline = offlineTrackIds.has(track.id);
+                    const dlTask = ownerDownloadMap.get(track.id);
+                    const isDlBusy = dlTask?.status === 'downloading' || dlTask?.status === 'queued';
+                    return (
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation();
+                          handleDownloadTrack(track);
+                        }}
+                        title={
+                          isOffline
+                            ? '已离线缓存'
+                            : isDlBusy
+                              ? `下载中 ${Math.round(dlTask?.percent ?? 0)}%（点击取消）`
+                              : '离线下载到本机'
+                        }
+                        className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-white/6 ${
+                          isOffline
+                            ? 'text-[#4cc38a]'
+                            : isDlBusy
+                              ? 'text-[#d9a441]'
+                              : 'text-[#6c707a] hover:text-[#ededf0]'
+                        }`}
+                      >
+                        {isDlBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.7} />
+                        ) : isOffline ? (
+                          <Check className="h-3.5 w-3.5" strokeWidth={2} />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
+                        )}
+                      </button>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={e => {
@@ -984,6 +1127,7 @@ export function MusicPage() {
               ['aiRadio', 'AI 心情电台', Sparkles],
               ['charts', '榜单', BarChart3],
               ['favorites', '我喜欢的音乐', Heart],
+              ['offline', '离线音乐', HardDrive],
               ['import', '导入歌单', Download],
               ['sources', '音源管理', SlidersHorizontal],
             ] as const
@@ -1011,6 +1155,14 @@ export function MusicPage() {
                 {id === 'favorites' && favorites.length > 0 && (
                   <span className="ml-auto font-mono text-[11px] tabular-nums text-[#6c707a]">
                     {favorites.length}
+                  </span>
+                )}
+                {id === 'offline' && (offlineTrackIds.size > 0 || activeDownloadCount > 0) && (
+                  <span className="ml-auto inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-[#6c707a]">
+                    {activeDownloadCount > 0 && (
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#d9a441]" />
+                    )}
+                    {offlineTrackIds.size}
                   </span>
                 )}
                 {id === 'sources' && (
@@ -1135,6 +1287,7 @@ export function MusicPage() {
               ['aiRadio', 'AI 电台'],
               ['charts', '榜单'],
               ['favorites', '喜欢'],
+              ['offline', '离线'],
               ['import', '导入歌单'],
               ['sources', '音源'],
             ] as const
@@ -2092,7 +2245,7 @@ export function MusicPage() {
                   跨设备自动同步的个人收藏曲目，更换音源站不会丢失收藏。
                 </p>
                 {favorites.length > 0 && (
-                  <div className="mt-4 flex items-center gap-2">
+                  <div className="mt-4 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={() => playQueue(favorites, 0, '我喜欢的音乐')}
@@ -2100,6 +2253,14 @@ export function MusicPage() {
                     >
                       <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
                       <span>播放全部</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadBatch(favorites, '我喜欢的音乐')}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1a1d27] px-3.5 text-[13px] font-medium text-[#ededf0] transition-colors hover:bg-[#242836]"
+                    >
+                      <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
+                      <span>离线全部</span>
                     </button>
                   </div>
                 )}
@@ -2142,6 +2303,16 @@ export function MusicPage() {
                     <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
                     <span>播放全部</span>
                   </button>
+                  {activePlaylist.tracks.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadBatch(activePlaylist.tracks, activePlaylist.name)}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1a1d27] px-3.5 text-[13px] font-medium text-[#ededf0] transition-colors hover:bg-[#242836]"
+                    >
+                      <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
+                      <span>离线全部</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => deletePlaylistMutation.mutate(activePlaylist.id)}
@@ -2158,6 +2329,9 @@ export function MusicPage() {
             })}
           </div>
         )}
+
+        {/* 视图 4.5：离线音乐与边听边存 */}
+        {view === 'offline' && <MusicOfflineView onShowToast={showToast} />}
 
         {/* 视图 5：导入歌单 */}
         {view === 'import' && (

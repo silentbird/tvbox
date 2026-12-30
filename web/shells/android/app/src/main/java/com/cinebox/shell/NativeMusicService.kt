@@ -28,6 +28,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -37,6 +41,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -363,10 +368,30 @@ class NativeMusicService : Service() {
             }
         }
 
-        val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
+        val upstreamFactory = OkHttpDataSource.Factory(httpClient)
             .setDefaultRequestProperties(headers)
+        val isLocalLoopback = url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:")
+        val cacheKey = payload.optString("cacheKey", "").trim()
+        val dataSourceFactory = if (!isLocalLoopback) {
+            val cache = getOrCreateMusicCache(applicationContext)
+            if (cache != null) {
+                CacheDataSource.Factory()
+                    .setCache(cache)
+                    .setUpstreamDataSourceFactory(upstreamFactory)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            } else {
+                upstreamFactory
+            }
+        } else {
+            upstreamFactory
+        }
+
+        val mediaItemBuilder = MediaItem.Builder().setUri(url)
+        if (!isLocalLoopback && cacheKey.isNotEmpty()) {
+            mediaItemBuilder.setCustomCacheKey(cacheKey)
+        }
         val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
-            .createMediaSource(MediaItem.fromUri(url))
+            .createMediaSource(mediaItemBuilder.build())
 
         val player = exoPlayer ?: return
         player.volume = if (currentMuted) 0f else currentVolume
@@ -650,6 +675,27 @@ class NativeMusicService : Service() {
     }
 
     companion object {
+        private const val MUSIC_CACHE_MAX_BYTES = 512L * 1024L * 1024L
+
+        @Volatile
+        private var sharedMusicCache: SimpleCache? = null
+
+        @OptIn(UnstableApi::class)
+        private fun getOrCreateMusicCache(context: Context): SimpleCache? {
+            sharedMusicCache?.let { return it }
+            return synchronized(this) {
+                sharedMusicCache?.let { return@synchronized it }
+                runCatching {
+                    val dir = File(context.cacheDir, "music_exo_cache").apply { mkdirs() }
+                    SimpleCache(
+                        dir,
+                        LeastRecentlyUsedCacheEvictor(MUSIC_CACHE_MAX_BYTES),
+                        StandaloneDatabaseProvider(context),
+                    ).also { sharedMusicCache = it }
+                }.getOrNull()
+            }
+        }
+
         private const val CHANNEL_ID = "cinebox_music_playback"
         private const val NOTIFICATION_ID = 4102
         private const val DEFAULT_UA =

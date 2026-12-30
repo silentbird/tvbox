@@ -4,7 +4,7 @@ import {
   BookOpen,
   Bookmark,
   Clock,
-  Compass,
+  Film,
   LogOut,
   Music2,
   Radio,
@@ -263,7 +263,10 @@ export function MobileBottomNav() {
   const queryClient = useQueryClient();
   const member = currentAccount()?.role === 'member';
   const { pathname } = useLocation();
-  const active = ['', 'live', 'music', 'reading', 'favorites', 'history', member ? 'account' : 'settings'].indexOf(pathname.split('/')[1]);
+  const seg = pathname.split('/')[1] || '';
+  const isVideoDomain = seg === '' || seg === 'favorites' || seg === 'history' || seg === 'search';
+  const otherIdx = ['live', 'music', 'reading', member ? 'account' : 'settings'].indexOf(seg);
+  const active = isVideoDomain ? 0 : otherIdx >= 0 ? otherIdx + 1 : -1;
   const tabClass = 'flex flex-1 flex-col items-center justify-center';
 
   return (
@@ -273,10 +276,10 @@ export function MobileBottomNav() {
     >
       <div className="mx-auto flex max-w-lg items-center">
         {active >= 0 && <i aria-hidden="true" style={{ transform: `translateX(${active * 100}%)` }} />}
-        <NavLink to="/" end className={tabClass}>
-          <Compass className="h-5 w-5" strokeWidth={1.75} />
-          <span>发现</span>
-        </NavLink>
+        <Link to="/" aria-current={isVideoDomain ? 'page' : undefined} className={tabClass}>
+          <Film className="h-5 w-5" strokeWidth={1.75} />
+          <span>影视</span>
+        </Link>
         <NavLink
           to="/live"
           className={tabClass}
@@ -298,24 +301,6 @@ export function MobileBottomNav() {
         <NavLink to="/reading" className={tabClass} onPointerDown={() => preloadRouteChunk('reading')}>
           <BookOpen className="h-5 w-5" strokeWidth={1.75} />
           <span>阅读</span>
-        </NavLink>
-        <NavLink
-          to="/favorites"
-          className={tabClass}
-          onTouchStart={() => prefetchNavTarget('/favorites', queryClient)}
-          onPointerDown={() => prefetchNavTarget('/favorites', queryClient)}
-        >
-          <Bookmark className="h-5 w-5" strokeWidth={1.75} />
-          <span>片单</span>
-        </NavLink>
-        <NavLink
-          to="/history"
-          className={tabClass}
-          onTouchStart={() => prefetchNavTarget('/history', queryClient)}
-          onPointerDown={() => prefetchNavTarget('/history', queryClient)}
-        >
-          <Clock className="h-5 w-5" strokeWidth={1.75} />
-          <span>历史</span>
         </NavLink>
         <NavLink
           to={member ? '/account' : '/settings'}

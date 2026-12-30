@@ -378,6 +378,176 @@
     $('connecting-banner').classList.add('hidden');
   });
 
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  }
+
+  let offlineItems = [];
+  let activeOfflineIdx = -1;
+
+  function playOfflineAudio(idx) {
+    const item = offlineItems[idx];
+    if (!item || !item.localUrl) return;
+    activeOfflineIdx = idx;
+    const meta = item.meta || {};
+    const title = meta.title || item.id;
+    const sub = [meta.artist, meta.album, meta.quality].filter(Boolean).join(' · ');
+    const bar = $('offline-player-bar');
+    const audio = $('offline-audio');
+    if (bar) bar.classList.remove('hidden');
+    if ($('offline-now-title')) $('offline-now-title').textContent = title;
+    if ($('offline-now-sub')) $('offline-now-sub').textContent = sub;
+    if (audio) {
+      audio.src = item.localUrl;
+      audio.play().catch(() => {});
+    }
+    renderOfflineList();
+  }
+
+  function renderOfflineList() {
+    const list = $('offline-list');
+    if (!list) return;
+    list.innerHTML = '';
+    if (!offlineItems.length) {
+      const empty = document.createElement('div');
+      empty.className = 'endpoint-empty';
+      empty.textContent =
+        '本机暂无离线音乐或视频。连接服务器后，在音乐页点击下载按钮或播放歌曲自动「边听边存」，断网时可在此直接播放。';
+      list.appendChild(empty);
+      return;
+    }
+
+    offlineItems.forEach((item, idx) => {
+      const meta = item.meta || {};
+      const title = meta.title || item.id;
+      const isVideo = item.kind === 'video';
+      const badgeLabel = isVideo ? '视频' : item.kind === 'music_cache' ? '音乐缓存' : (meta.quality || '离线音乐');
+      const subParts = [meta.artist, meta.album, meta.episode, formatBytes(item.bytes)].filter(Boolean);
+
+      const row = document.createElement('div');
+      row.className = 'endpoint-row' + (idx === activeOfflineIdx ? ' offline-active' : '');
+
+      const info = document.createElement('div');
+      info.className = 'endpoint-info';
+
+      const titleLine = document.createElement('div');
+      titleLine.className = 'endpoint-title';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = title;
+      titleLine.appendChild(nameSpan);
+
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + (item.kind === 'music' ? 'ok' : isVideo ? 'ip' : '');
+      badge.textContent = badgeLabel;
+      titleLine.appendChild(badge);
+
+      const subLine = document.createElement('div');
+      subLine.className = 'endpoint-url';
+      subLine.textContent = subParts.join(' · ');
+
+      info.appendChild(titleLine);
+      info.appendChild(subLine);
+
+      const actions = document.createElement('div');
+      actions.className = 'endpoint-actions';
+
+      const btnPlay = document.createElement('button');
+      btnPlay.className = 'btn btn-primary btn-sm';
+      btnPlay.textContent = idx === activeOfflineIdx ? '播放中' : '播放';
+      btnPlay.addEventListener('click', () => {
+        if (isVideo) {
+          invoke('mpv_load', {
+            opts: { url: item.localUrl, title, headers: {}, startSec: 0, subs: [] },
+          }).catch((err) => showToast('打开离线视频失败：' + String(err), 'error'));
+        } else {
+          playOfflineAudio(idx);
+        }
+      });
+
+      const btnDel = document.createElement('button');
+      btnDel.className = 'btn btn-danger btn-sm';
+      btnDel.textContent = '删除';
+      btnDel.addEventListener('click', async () => {
+        try {
+          await invoke('offline_remove', { id: item.id });
+          if (idx === activeOfflineIdx) {
+            activeOfflineIdx = -1;
+            const audio = $('offline-audio');
+            if (audio) {
+              audio.pause();
+              audio.removeAttribute('src');
+            }
+            const bar = $('offline-player-bar');
+            if (bar) bar.classList.add('hidden');
+          }
+          await loadOfflineLibrary();
+        } catch (err) {
+          showToast('删除失败：' + String(err), 'error');
+        }
+      });
+
+      actions.appendChild(btnPlay);
+      actions.appendChild(btnDel);
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+  }
+
+  async function loadOfflineLibrary() {
+    try {
+      const [items, usage] = await Promise.all([
+        invoke('offline_list', { kind: null }),
+        invoke('offline_get_usage', {}),
+      ]);
+      offlineItems = Array.isArray(items) ? items : [];
+      const summary = $('offline-summary');
+      if (summary) {
+        const total = usage && typeof usage.totalBytes === 'number' ? usage.totalBytes : 0;
+        summary.textContent = `共 ${offlineItems.length} 项本地文件 · 已占用 ${formatBytes(total)}（通过本机 127.0.0.1 零延迟供流）`;
+      }
+      renderOfflineList();
+    } catch {
+      const summary = $('offline-summary');
+      if (summary) summary.textContent = '本机离线存储暂不可用';
+    }
+  }
+
+  const audioEl = $('offline-audio');
+  if (audioEl) {
+    audioEl.addEventListener('ended', () => {
+      if (activeOfflineIdx < 0) return;
+      for (let i = activeOfflineIdx + 1; i < offlineItems.length; i++) {
+        if (offlineItems[i].kind !== 'video') {
+          playOfflineAudio(i);
+          return;
+        }
+      }
+    });
+  }
+  const btnOfflineRefresh = $('btn-offline-refresh');
+  if (btnOfflineRefresh) {
+    btnOfflineRefresh.addEventListener('click', () => loadOfflineLibrary());
+  }
+  const btnOfflineClearCache = $('btn-offline-clear-cache');
+  if (btnOfflineClearCache) {
+    btnOfflineClearCache.addEventListener('click', async () => {
+      try {
+        await invoke('offline_clear_kind', { kind: 'music_cache' });
+        showToast('已清空本机音乐边听边存缓存', 'ok');
+        await loadOfflineLibrary();
+      } catch (err) {
+        showToast('清理失败：' + String(err), 'error');
+      }
+    });
+  }
+
   async function init() {
     applyPlatformUi(isMac ? 'macos' : 'windows');
     try {
@@ -388,6 +558,7 @@
     renderEndpoints();
     renderSettings();
     loadDiagnostics();
+    loadOfflineLibrary();
 
     const isExplicitSettings = window.location.hash === '#settings';
     if (!isExplicitSettings && appConfig.endpoints.some((e) => e.enabled !== false)) {

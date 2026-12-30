@@ -9,7 +9,8 @@ const console = { log() {}, error() {}, warn() {} }
 const Convert = { decodeBase64: __decodeBase64, decodeUtf8: __decodeUtf8 }
 const Network = {
   async fetch(method, url, headers, body) {
-    return JSON.parse(await __request(JSON.stringify([url, { method, headers, body }])))
+    const payload = body != null && typeof body === 'object' ? JSON.stringify(body) : body
+    return JSON.parse(await __request(JSON.stringify([url, { method, headers, body: payload }])))
   },
   get(url, headers) { return this.fetch('GET', url, headers) },
   post(url, headers, body) { return this.fetch('POST', url, headers, body) }

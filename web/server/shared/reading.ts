@@ -17,6 +17,7 @@ export interface ReadingBook {
   count: number;
   description?: string;
   hasCover?: boolean;
+  directCover?: string;
   revision?: number;
 }
 
@@ -81,6 +82,7 @@ export interface ReaderPrefsData {
   rtl: boolean;
   speed: number;
   tapZone: TapZonePreset;
+  allowTextSelect?: boolean;
   opencc: OpenCCMode;
   cleanupEnabled: boolean;
   cleanupRules: CleanupRule[];
@@ -120,6 +122,11 @@ export interface ReadingSearch {
   status: { name: string; count: number; failed: boolean }[];
 }
 
+export interface ComicSourcePage {
+  url: string;
+  referer?: string;
+}
+
 export interface OnlineChapter {
   chapterKey?: string;
   source: string;
@@ -127,10 +134,27 @@ export interface OnlineChapter {
   switched: boolean;
   text?: string;
   pages?: string[];
+  directPages?: (string | null)[];
+  directCors?: boolean;
+  sourcePages?: (ComicSourcePage | null)[];
   url?: string;
 }
 
 export type ReadingHealthStage = 'search' | 'toc' | 'text' | 'image' | 'ok' | 'empty';
+export type ComicClarityLabel = '原画' | '超清' | '高清' | '标清' | '偏糊' | '低清';
+
+export interface ComicClarityInfo {
+  width: number;
+  height: number;
+  shortEdge: number;
+  bytes: number;
+  kbPerMp: number;
+  format: string;
+  label: ComicClarityLabel;
+  samples: number;
+  pages?: number;
+  imageMs?: number;
+}
 
 export interface ReadingHealth {
   checked: number;
@@ -138,6 +162,14 @@ export interface ReadingHealth {
   stage: ReadingHealthStage;
   failures: number;
   degraded: boolean;
+  score?: number;
+  clarityScore?: number;
+  speedScore?: number;
+  coverageScore?: number;
+  clarity?: ComicClarityInfo;
+  directOk?: boolean;
+  directCors?: boolean;
+  coverDirectOk?: boolean;
 }
 
 export const readingGenres = {
@@ -150,5 +182,5 @@ export interface ReadingChart {
   url: string;
   updated: number;
   stale: boolean;
-  items: { key: string; title: string; author: string; genre: string; cover: string }[];
+  items: { key: string; title: string; author: string; genre: string; cover: string; directCover?: string }[];
 }

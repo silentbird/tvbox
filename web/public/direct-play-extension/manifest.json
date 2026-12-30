@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "CineBox 网盘直连助手",
-  "version": "1.0.3",
-  "description": "为 CineBox / TVBox Web 自动注入网盘与直播播放请求头（UA / Cookie / Referer）与 CORS 头，并支持体育赛程本地兜底抓取。",
+  "version": "1.0.4",
+  "description": "为 CineBox / TVBox Web 自动注入网盘、直播与漫画图床请求头（UA / Cookie / Referer）与 CORS 头，实现 0 服务器流量直连，并支持体育赛程本地兜底抓取。",
   "permissions": ["declarativeNetRequest", "tabs"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": {

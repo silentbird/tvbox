@@ -139,3 +139,22 @@ test('追更追加章节后仍能看完当前话，新目录重新取图且不�
   assert.equal(calls.content, 2);
   assert.equal(calls.image, 2);
 });
+
+test('在线书籍封面服务端缓存复用并附带私有浏览器缓存头', async t => {
+  const { calls, get, db, source } = setup(t);
+  db.exec('CREATE TABLE IF NOT EXISTS imports (owner TEXT, id TEXT, cover BLOB, coverType TEXT, PRIMARY KEY(owner,id))');
+  db.prepare('UPDATE online SET refs=? WHERE owner=? AND id=?').run(
+    JSON.stringify([{ source, id: 'ref', cover: 'https://img.test/cover.jpg' }]),
+    'one',
+    'net-book',
+  );
+  const first = await get('/api/reading/covers/net-book');
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.headers['cache-control'], 'private, max-age=86400');
+  assert.equal(first.body, 'page');
+  const second = await get('/api/reading/covers/net-book');
+  assert.equal(second.statusCode, 200);
+  assert.equal(second.headers['cache-control'], 'private, max-age=86400');
+  assert.equal(second.body, 'page');
+  assert.equal(calls.image, 1);
+});

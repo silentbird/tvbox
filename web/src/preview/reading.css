@@ -85,6 +85,7 @@ div.rd-cover {
   position: fixed; inset: 0; z-index: 105; display: flex; flex-direction: column;
   padding-block: var(--cb-safe-top) env(safe-area-inset-bottom);
   color: var(--ink); background: var(--paper);
+  overscroll-behavior: none;
 }
 .rd-reader[data-theme=paper] { --paper: #f4ebd7; --ink: #372f26; }
 .rd-reader[data-theme=white] { --paper: #fbfbfc; --ink: #1e2024; }
@@ -134,6 +135,15 @@ div.rd-cover {
 .rd-scroll article {
   max-width: 38em; margin: 0 auto; padding: var(--page-inset) max(20px,2vw) 0; font-family: "Songti SC","Noto Serif CJK SC",STSong,serif;
   overflow-wrap: anywhere; user-select: text;
+}
+@media (hover: none) and (pointer: coarse) {
+  .rd-reader:not([data-text-select]) .rd-scroll:not([data-comic]),
+  .rd-reader:not([data-text-select]) .rd-scroll:not([data-comic]) article,
+  .rd-reader:not([data-text-select]) .rd-foliate-stage {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
 }
 .rd-scroll[data-paged] { overflow: hidden; touch-action: pan-y; min-height: 0; min-width: 0; }
 .rd-scroll[data-comic] { touch-action: none; user-select: none; -webkit-user-select: none; }
@@ -446,11 +456,13 @@ div.rd-cover {
   .rd-paper[data-mode=slide] > article { transition: none; }
 }
 .rd-retry, .rd-end { width: 100%; text-align: center; justify-content: center; padding: 28px 12px 68px; }
-.rd-toc { background: var(--paper); color: var(--ink); margin: auto 0 auto auto; width: min(90vw,420px); height: 100dvh; max-height: 100dvh; }
+.rd-toc { background: var(--paper); color: var(--ink); margin: auto 0 auto auto; width: min(74vw,312px); height: 100dvh; max-height: 100dvh; }
+.rd-toc.rd-search-dialog { width: min(84vw,360px); }
 .rd-toc::backdrop { background: #0008; }
-.rd-toc > div { padding: 0 16px 36px; }
-.rd-toc header { padding: max(10px, var(--cb-safe-top)) 0 10px; background: var(--paper); position: sticky; top: 0; gap: 6px; }
-.rd-toc header b { margin-right: auto; }
+.rd-toc > div { padding: 0 14px max(36px, env(safe-area-inset-bottom)); }
+.rd-toc header { padding: max(10px, var(--cb-safe-top)) 0 10px; background: var(--paper); position: sticky; top: 0; gap: 4px; }
+.rd-toc header b { margin-right: auto; min-width: 0; }
+.rd-toc header button { flex: none; white-space: nowrap; }
 .rd-toc > div > button { width: 100%; text-align: left; }
 @media (max-width: 960px) {
   .rd-feature { padding-right: 7%; }
@@ -1162,7 +1174,7 @@ div.rd-cover {
 /* iPhone Duo 展开内屏书本态（覆盖 890×626 与双屏段视口，单侧半屏避让中缝折痕） */
 .rd-reader[data-posture="inner-book"] .rd-toc {
   margin: auto 0 auto auto;
-  width: min(46vw, 400px);
+  width: min(40vw, 312px);
   max-width: calc(50vw - 16px);
 }
 .rd-reader[data-posture="inner-book"] .rd-setting-shade {
@@ -1180,7 +1192,7 @@ div.rd-cover {
 @media (horizontal-viewport-segments: 2) {
   .rd-reader .rd-toc {
     margin: auto 0 auto auto;
-    width: min(46vw, 400px);
+    width: min(40vw, 312px);
     max-width: env(viewport-segment-width 1 0, calc(50vw - 16px));
   }
   .rd-reader .rd-setting-shade {

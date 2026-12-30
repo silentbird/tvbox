@@ -72,3 +72,52 @@ export async function sourceRequest(input: string, options: RequestOptions = {},
   const charset = options.charset || /charset=["']?([\w-]+)/i.exec(type + ' ' + bytes.toString('ascii', 0, 1024))?.[1];
   return { status, type, bytes, url: url.href, body: image ? '' : iconv.decode(bytes, charset && iconv.encodingExists(charset) ? charset : 'utf8') };
 }
+
+/**
+ * Checks whether an HTTPS image CDN serves the resource with no Referer (browser `referrerPolicy="no-referrer"`)
+ * and whether it grants CORS read access. Destroys the response immediately after reading headers to save bandwidth.
+ */
+export async function probeDirectImageHeader(
+  input: string,
+  origin = 'https://tv.flyo.fun',
+  redirects = 2,
+): Promise<{ directOk: boolean; directCors: boolean }> {
+  try {
+    const url = new URL(input);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || input.length > 8192) {
+      return { directOk: false, directCors: false };
+    }
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    const { address, family } = await lookup(host, { order: 'ipv4first' });
+    if (!isReadingAddress(address)) return { directOk: false, directCors: false };
+    const response = await new Promise<import('node:http').IncomingMessage>((resolve, reject) => {
+      const req = https(url, {
+        method: 'GET',
+        agent: false,
+        family,
+        headers: {
+          'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          origin,
+        },
+        lookup: (_name, _opts, done) => done(null, address, family),
+        signal: AbortSignal.timeout(5000),
+      }, resolve);
+      req.on('error', reject);
+      req.end();
+    });
+    const status = response.statusCode || 0;
+    const location = response.headers.location;
+    const contentType = String(response.headers['content-type'] || '');
+    const acao = String(response.headers['access-control-allow-origin'] || '').trim();
+    response.destroy();
+    if ([301, 302, 303, 307, 308].includes(status) && location && redirects > 0) {
+      return probeDirectImageHeader(new URL(location, url).href, origin, redirects - 1);
+    }
+    const directOk = status === 200 && /^image\/(?:png|jpeg|webp|gif|avif)\b/i.test(contentType);
+    const directCors = directOk && (acao === '*' || acao === origin);
+    return { directOk, directCors };
+  } catch {
+    return { directOk: false, directCors: false };
+  }
+}

@@ -213,8 +213,21 @@ export function FoliateReader(props: Props) {
       aside[epub|type~="rearnote"] {
         display: none;
       }
+      ${prefs.allowTextSelect ? '' : `
+      @media (hover: none) and (pointer: coarse) {
+        html, body, body *:not(input):not(textarea) {
+          -webkit-user-select: none !important;
+          user-select: none !important;
+          -webkit-touch-callout: none !important;
+        }
+        input, textarea {
+          -webkit-user-select: text !important;
+          user-select: text !important;
+          -webkit-touch-callout: default !important;
+        }
+      }`}
     `;
-  }, [palette, fontFamily, prefs.font, prefs.size, prefs.spacing, prefs.letterSpacing, prefs.fontWeight, prefs.paragraphSpacing, prefs.justify, prefs.textIndent, prefs.titleCenter]);
+  }, [palette, fontFamily, prefs.font, prefs.size, prefs.spacing, prefs.letterSpacing, prefs.fontWeight, prefs.paragraphSpacing, prefs.justify, prefs.textIndent, prefs.titleCenter, prefs.allowTextSelect]);
 
   useEffect(() => {
     if (!ready || !showHint) return;
@@ -718,6 +731,7 @@ export function FoliateReader(props: Props) {
   };
 
   return <section className="rd-reader rd-foliate-shell" data-theme={effectiveTheme}
+    data-text-select={prefs.allowTextSelect || undefined}
     onPointerDownCapture={dismissHint} onWheelCapture={dismissHint} onClickCapture={dismissHint}
     data-immersive={immersive || undefined} data-statusbar={(immersive && prefs.statusBar) || undefined}>
     <header inert={toolsHidden} className="rd-novel-head">

@@ -1,11 +1,12 @@
 import { useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
   ArrowDownNarrowWide, ArrowUpNarrowWide, Bell, BookOpen, Bookmark, BookmarkCheck,
   ChevronDown, ChevronLeft, ChevronRight, LocateFixed, Trash2,
 } from 'lucide-react';
 import { isRichEbookFormat, type ReadingBook, type ReadingLibrary, type ReadingProgress } from '../../../server/shared/reading';
-import type { Chapter } from '../../lib/readingApi';
+import { formatComicSourceScore, getReadingSources, type Chapter } from '../../lib/readingApi';
 import type { Download } from '../../lib/readingOffline';
 import { DownloadPanel, FollowControls } from './ReadingTools';
 import { BookCover } from './BookCover';
@@ -61,6 +62,16 @@ export function BookDetail({
   const batches = Math.ceil(indices.length / batchSize);
   const from = Math.min(batch, Math.max(0, batches - 1)) * batchSize;
   const description = book.description?.trim();
+  const sourceScores = useQuery({
+    queryKey: ['reading-sources'],
+    queryFn: getReadingSources,
+    enabled: online && !novel && !!book.sources?.length,
+    staleTime: 60_000,
+  });
+  const scoreById = new Map((sourceScores.data ?? []).map(s => [s.id, s.health]));
+  const rankedSources = !book.sources ? [] : novel ? book.sources : [...book.sources].sort(
+    (a, b) => (scoreById.get(b.id)?.score ?? -1) - (scoreById.get(a.id)?.score ?? -1),
+  );
 
   function showBatch(index: number) {
     setBatch(index);
@@ -120,7 +131,10 @@ export function BookDetail({
           {expanded ? '收起' : '展开'}
         </button>}
       </p>}
-      {!!book.sources?.length && <p className="cm-source-note">可选来源　{book.sources.map(s => s.name).join(' · ')}</p>}
+      {!!rankedSources.length && <p className="cm-source-note">可选来源　{rankedSources.map(s => {
+        const badge = !novel ? formatComicSourceScore(scoreById.get(s.id)) : '';
+        return badge ? `${s.name}（${badge}）` : s.name;
+      }).join(' · ')}</p>}
       {classic && <p className="cm-source-note">简体整理自 <a href="https://github.com/xp44mm/hanchuancaolu" target="_blank" rel="noreferrer">漢川草廬</a></p>}
       {pepper && <p className="cm-source-note">© David Revoy · <a href="https://www.peppercarrot.com/cn/webcomics/peppercarrot.html">Pepper&amp;Carrot</a> · <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a></p>}
     </section>

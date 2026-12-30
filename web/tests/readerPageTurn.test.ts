@@ -166,4 +166,7 @@ test('小说排版预设、字号/行距扩展范围、边距档位及国内可�
   assert.equal(extremeHigh.pageWidth, 100);
   assert.equal(extremeHigh.columns, 'auto');
   assert.equal(normalizePrefs({ pageWidth: 0 }).pageWidth, 0);
+  assert.equal(normalizePrefs({}).allowTextSelect, false);
+  assert.equal(normalizePrefs({ allowTextSelect: true }).allowTextSelect, true);
+  assert.equal(normalizePrefs({ allowTextSelect: 'yes' as never }).allowTextSelect, false);
 });

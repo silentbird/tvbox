@@ -296,6 +296,68 @@ final class CineBoxShellTests: XCTestCase {
         XCTAssertFalse(invalidRot.visible)
         XCTAssertEqual(invalidRot.rotationDeg, 0)
     }
+
+    @MainActor
+    func testReaderUrlDetectionDisablesSwipeBackOnlyInReader() {
+        XCTAssertTrue(WebShellViewController.isReaderUrl(URL(string: "https://tv.flyo.fun/reading/read/book123/0")))
+        XCTAssertTrue(WebShellViewController.isReaderUrl(URL(string: "https://tv.flyo.fun/reading/read/book123/12?offline=1")))
+        XCTAssertTrue(WebShellViewController.isReaderUrl(URL(string: "https://tv.flyo.fun/preview/reading/read/book123/3")))
+        XCTAssertFalse(WebShellViewController.isReaderUrl(URL(string: "https://tv.flyo.fun/reading")))
+        XCTAssertFalse(WebShellViewController.isReaderUrl(URL(string: "https://tv.flyo.fun/reading/book/book123")))
+        XCTAssertFalse(WebShellViewController.isReaderUrl(URL(string: "https://tv.flyo.fun/music")))
+        XCTAssertFalse(WebShellViewController.isReaderUrl(nil))
+    }
+
+    func testOfflineMediaStoreDownloadRangeServeAndCleanup() async throws {
+        let mockUpstream = try MockRangeHttpServer()
+        defer { mockUpstream.stop() }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cinebox-offline-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let proxy = LocalStreamProxy()
+        let port = proxy.start()
+        defer { proxy.stop() }
+        XCTAssertGreaterThan(port, 0)
+
+        let store = OfflineMediaStore(
+            rootDir: tempRoot,
+            proxyBaseProvider: { proxy.getBaseUrl() }
+        )
+        proxy.setOfflineStore(store)
+
+        let res = await store.download(
+            id: "mo_test_song1",
+            kind: "music",
+            urlString: "http://127.0.0.1:\(mockUpstream.port)/demo.flac",
+            headers: ["Referer": "https://www.bilibili.com/"],
+            fileName: "demo.flac",
+            mimeType: "audio/flac",
+            meta: ["title": "Demo"]
+        )
+        XCTAssertEqual(res["ok"] as? Bool, true)
+        let localUrlStr = try XCTUnwrap(res["localUrl"] as? String)
+        XCTAssertTrue(localUrlStr.contains("/local/mo_test_song1.flac"))
+        XCTAssertEqual(res["bytes"] as? Int64, Int64(mockUpstream.payload.count))
+        XCTAssertEqual(mockUpstream.lastHeaders["referer"], "https://www.bilibili.com/")
+
+        // Verify local Range 206 + CORS streaming via LocalStreamProxy
+        var rangeReq = URLRequest(url: URL(string: localUrlStr)!)
+        rangeReq.setValue("bytes=4-9", forHTTPHeaderField: "Range")
+        let (slice, resp) = try await URLSession.shared.data(for: rangeReq)
+        let http = try XCTUnwrap(resp as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 206)
+        XCTAssertEqual(http.value(forHTTPHeaderField: "Access-Control-Allow-Origin"), "*")
+        XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Range"), "bytes 4-9/26")
+        XCTAssertEqual(String(data: slice, encoding: .utf8), "EFGHIJ")
+
+        // Verify usage & removal
+        let usage = store.getUsage()
+        XCTAssertEqual(usage["totalBytes"] as? Int64, 26)
+        XCTAssertTrue(store.remove(id: "mo_test_song1"))
+        XCTAssertNil(store.get(id: "mo_test_song1"))
+    }
 }
 
 /// Tiny loopback HTTP server for verifying Range/206 and custom header injection in unit tests.

@@ -634,9 +634,11 @@ final class NativeMusicAudioEngine: NSObject {
             }
         }
 
-        // 统一经本地 127.0.0.1 代理注入防盗链头与可靠 Range 支持（0 VPS 流量）
+        // 统一经本地 127.0.0.1 代理注入防盗链头与可靠 Range 支持（0 VPS 流量）；已是本地回环地址则直接播放避免套娃
+        let lowerUrl = rawUrl.lowercased()
+        let isAlreadyLoopback = lowerUrl.hasPrefix("http://127.0.0.1:") || lowerUrl.hasPrefix("http://localhost:")
         let playUrlString: String
-        if !headers.isEmpty || rawUrl.lowercased().hasPrefix("http://") {
+        if !isAlreadyLoopback && (!headers.isEmpty || lowerUrl.hasPrefix("http://")) {
             localProxy.ensureRunning()
             playUrlString = localProxy.registerRule(url: rawUrl, headers: headers)
         } else {

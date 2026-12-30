@@ -42,6 +42,7 @@ export const routeLoaders = {
     import('../pages/LiveSportsWatchPage').then(m => ({ default: m.LiveSportsWatchPage })),
   reading: () => import('../pages/ReadingPage').then(m => ({ default: m.ReadingPage })),
   music: () => import('../pages/MusicPage').then(m => ({ default: m.MusicPage })),
+  offline: () => import('../pages/OfflineHubPage').then(m => ({ default: m.OfflineHubPage })),
 } as const;
 
 export type RouteKey = keyof typeof routeLoaders;

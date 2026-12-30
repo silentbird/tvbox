@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		0336677D6C9BAA1B58EE8914 /* ServerSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CDE84658E1D14A8F02839D7 /* ServerSettingsView.swift */; };
+		9D41E2B7A3F0418C8E1A5504 /* OfflineLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D41E2B7A3F0418C8E1A5503 /* OfflineLibraryView.swift */; };
 		128465AB2EB047ED88378E6F /* EmbeddedShellPlayerController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 643514655919FBE0C638F359 /* EmbeddedShellPlayerController.swift */; };
 		1F8E360FB6B62D05F3184532 /* NetworkResilience.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2C703190F15EBE08D879A45 /* NetworkResilience.swift */; };
 		2FD2BD818354FC42ED6B9554 /* NativePlayPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 871C9CEFC7A1EBD215ACE659 /* NativePlayPayload.swift */; };
@@ -19,6 +20,7 @@
 		716314906DE05D2D3C0B1A01 /* ShellPlayerEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD85DA023C0E706346CB8FE /* ShellPlayerEngine.swift */; };
 		7F5FD1DF347B3B6CE55CBB1D /* OrientationController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1179D2F0BEFDB81F3D16B7A /* OrientationController.swift */; };
 		891580DAF3F8ACD8B13CB0D3 /* LocalStreamProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBCBC644909EB66DFED41957 /* LocalStreamProxy.swift */; };
+		9D41E2B7A3F0418C8E1A5502 /* OfflineMediaStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D41E2B7A3F0418C8E1A5501 /* OfflineMediaStore.swift */; };
 		A78C9C43A0AB79CEB4CF3495 /* KSPlayer in Frameworks */ = {isa = PBXBuildFile; productRef = A0D8E2AE10FB1712048E1D43 /* KSPlayer */; };
 		A89F18CF1AC35359FAB3957E /* CineBoxShellTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B24C9A57F4F7AB09A8B659CA /* CineBoxShellTests.swift */; };
 		AE26813F82BE76CB9C5E5B5E /* NativePlayerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C87D6A682B0F23A4800EA3 /* NativePlayerViewController.swift */; };
@@ -42,6 +44,7 @@
 		2FD8FE07700200B5EF82DB47 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		3311F1D32C3CC17E2867144F /* WebShellViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebShellViewController.swift; sourceTree = "<group>"; };
 		4CDE84658E1D14A8F02839D7 /* ServerSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerSettingsView.swift; sourceTree = "<group>"; };
+		9D41E2B7A3F0418C8E1A5503 /* OfflineLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineLibraryView.swift; sourceTree = "<group>"; };
 		4D38D3EB08120AE3C5FC87A8 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		643514655919FBE0C638F359 /* EmbeddedShellPlayerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedShellPlayerController.swift; sourceTree = "<group>"; };
 		6AD85DA023C0E706346CB8FE /* ShellPlayerEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellPlayerEngine.swift; sourceTree = "<group>"; };
@@ -57,6 +60,7 @@
 		D2C703190F15EBE08D879A45 /* NetworkResilience.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkResilience.swift; sourceTree = "<group>"; };
 		E869827FCC28D8931817609D /* DlnaCastManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DlnaCastManager.swift; sourceTree = "<group>"; };
 		FBCBC644909EB66DFED41957 /* LocalStreamProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalStreamProxy.swift; sourceTree = "<group>"; };
+		9D41E2B7A3F0418C8E1A5501 /* OfflineMediaStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineMediaStore.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -127,6 +131,7 @@
 			isa = PBXGroup;
 			children = (
 				4CDE84658E1D14A8F02839D7 /* ServerSettingsView.swift */,
+				9D41E2B7A3F0418C8E1A5503 /* OfflineLibraryView.swift */,
 				3311F1D32C3CC17E2867144F /* WebShellViewController.swift */,
 			);
 			path = UI;
@@ -147,6 +152,7 @@
 			children = (
 				E869827FCC28D8931817609D /* DlnaCastManager.swift */,
 				FBCBC644909EB66DFED41957 /* LocalStreamProxy.swift */,
+				9D41E2B7A3F0418C8E1A5501 /* OfflineMediaStore.swift */,
 				D2C703190F15EBE08D879A45 /* NetworkResilience.swift */,
 				023E90409C17A3AA1720EBE2 /* ServerConfigStore.swift */,
 			);
@@ -260,6 +266,7 @@
 				128465AB2EB047ED88378E6F /* EmbeddedShellPlayerController.swift in Sources */,
 				FBA0C1756604CDA98A05524D /* ExternalSubtitleParser.swift in Sources */,
 				891580DAF3F8ACD8B13CB0D3 /* LocalStreamProxy.swift in Sources */,
+				9D41E2B7A3F0418C8E1A5502 /* OfflineMediaStore.swift in Sources */,
 				2FD2BD818354FC42ED6B9554 /* NativePlayPayload.swift in Sources */,
 				3A91C4E78F21406BB50E7D21 /* NativeMusicAudioEngine.swift in Sources */,
 				AE26813F82BE76CB9C5E5B5E /* NativePlayerViewController.swift in Sources */,
@@ -267,6 +274,7 @@
 				7F5FD1DF347B3B6CE55CBB1D /* OrientationController.swift in Sources */,
 				63328636C6EEA88E2C0BD2D0 /* ServerConfigStore.swift in Sources */,
 				0336677D6C9BAA1B58EE8914 /* ServerSettingsView.swift in Sources */,
+				9D41E2B7A3F0418C8E1A5504 /* OfflineLibraryView.swift in Sources */,
 				716314906DE05D2D3C0B1A01 /* ShellPlayerEngine.swift in Sources */,
 				693073558B12688211FC016A /* WebShellViewController.swift in Sources */,
 			);

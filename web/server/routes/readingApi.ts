@@ -25,7 +25,7 @@ export async function registerReadingRoutes(app: FastifyInstance) {
       owner TEXT PRIMARY KEY, prefs TEXT, updated INTEGER
     );
   `);
-  const { online, updates } = registerOnline(app, db);
+  const { online, updates, directCover } = registerOnline(app, db);
   for (const migration of [
     'ALTER TABLE imports ADD COLUMN cover BLOB',
     'ALTER TABLE imports ADD COLUMN coverType TEXT',
@@ -55,7 +55,11 @@ export async function registerReadingRoutes(app: FastifyInstance) {
     const books = db.prepare('SELECT metadata FROM imports WHERE owner=? ORDER BY rowid DESC')
       .all(owner()).map(r => JSON.parse(String(r.metadata)));
     const network = db.prepare('SELECT book FROM online WHERE owner=? ORDER BY rowid DESC')
-      .all(owner()).map(r => JSON.parse(String(r.book)));
+      .all(owner()).map(r => {
+        const book = JSON.parse(String(r.book)) as ReadingBook;
+        const dc = book.hasCover ? directCover(book.id) : undefined;
+        return dc ? { ...book, directCover: dc } : book;
+      });
     const prefRow = db.prepare('SELECT prefs, updated FROM reader_prefs WHERE owner=?').get(owner());
     let prefs: Partial<ReaderPrefsData> | undefined;
     if (prefRow?.prefs) {

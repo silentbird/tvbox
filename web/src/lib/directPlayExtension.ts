@@ -7,6 +7,7 @@ import {
   registerNativeStreamRule,
   rewriteUrlForNativeShell,
 } from './nativeShellBridge';
+import type { ComicSourcePage, OnlineChapter } from '../../server/shared/reading';
 import type { LiveStreamSource } from './liveTypes';
 import type { PlayResolveResponse } from './types';
 
@@ -14,7 +15,7 @@ const REQ_CHANNEL = 'cinebox-direct-ext-req';
 const RES_CHANNEL = 'cinebox-direct-ext-res';
 
 export const DIRECT_PLAY_EXT_DOWNLOAD_URL = '/api/extension/direct-play.zip';
-export const LATEST_DIRECT_PLAY_EXT_VERSION = '1.0.3';
+export const LATEST_DIRECT_PLAY_EXT_VERSION = '1.0.4';
 
 interface ExtMessageResponse {
   ok: boolean;
@@ -254,6 +255,123 @@ export function isPublicHttpUrlForBrowser(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** 判断是否可用 Chrome/Edge 直连扩展（>=1.0.4）接管强校验漫画图床（注入 Referer + CORS，0 VPS 流量） */
+export function canUseExtensionForComics(): boolean {
+  if (isNativeShell()) return false;
+  const ver = getInstalledExtensionVersionSync();
+  return Boolean(ver && compareSemver(ver, '1.0.4') >= 0);
+}
+
+/** 判断是否可用原生壳本地回环代理接管强校验漫画图床（iOS WKWebView 在 HTTPS 页面拦截 HTTP 回环 fetch，跳过） */
+export function canUseNativeShellForComics(): boolean {
+  return isNativeShell() && !getIosShell();
+}
+
+export function shouldRequestComicSourcePages(): boolean {
+  return canUseExtensionForComics() || canUseNativeShellForComics();
+}
+
+const COMIC_SLOT_BASE = 16;
+const COMIC_SLOT_COUNT = 12;
+const activeComicSlotRules = new Map<number, string>();
+const nativeComicUrlCache = new Map<string, string>();
+
+function comicRuleSlot(hostname: string): number {
+  let hash = 0;
+  for (let i = 0; i < hostname.length; i += 1) {
+    hash = (hash * 31 + hostname.charCodeAt(i)) | 0;
+  }
+  return COMIC_SLOT_BASE + (Math.abs(hash) % COMIC_SLOT_COUNT);
+}
+
+/**
+ * 若安装了直连扩展 >=1.0.4，则按域名/Referer 激活 MV3 declarativeNetRequest 规则（含 image + CORS），
+ * 使强校验 Referer 的图床（如 Komiic、动漫屋）也能直接从浏览器拉取（0 VPS 流量，Komiic 额度按本机 IP 计算）。
+ */
+export async function prepareChapterDirectPages(chapter: OnlineChapter): Promise<OnlineChapter> {
+  const sourcePages = chapter.sourcePages;
+  if (!sourcePages?.length || !canUseExtensionForComics()) return chapter;
+
+  const alreadyFullDirectCors = Boolean(
+    chapter.directCors &&
+      chapter.directPages?.length === sourcePages.length &&
+      sourcePages.every((p, i) => !p || Boolean(chapter.directPages?.[i])),
+  );
+  if (alreadyFullDirectCors) return chapter;
+
+  const uniqueHosts = new Map<string, { url: string; referer: string; slot: number }>();
+  for (const page of sourcePages) {
+    if (!page?.url) continue;
+    try {
+      const host = new URL(page.url).hostname.toLowerCase();
+      if (!host) continue;
+      if (!uniqueHosts.has(host)) {
+        uniqueHosts.set(host, {
+          url: page.url,
+          referer: page.referer || '',
+          slot: comicRuleSlot(host),
+        });
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  const readyHosts = new Set<string>();
+  await Promise.all(Array.from(uniqueHosts.entries()).map(async ([host, entry]) => {
+    const signature = `${host}\0${entry.referer}`;
+    if (activeComicSlotRules.get(entry.slot) === signature) {
+      readyHosts.add(host);
+      return;
+    }
+    const headers: Record<string, string> = entry.referer ? { Referer: entry.referer } : {};
+    const res = await applyDirectPlayRule(entry.url, headers, entry.slot);
+    if (res.ok) {
+      activeComicSlotRules.set(entry.slot, signature);
+      readyHosts.add(host);
+    }
+  }));
+
+  if (!readyHosts.size) return chapter;
+  let allCovered = true;
+  const upgraded = sourcePages.map((page, idx) => {
+    const existing = chapter.directPages?.[idx] ?? null;
+    if (!page?.url) return existing;
+    try {
+      const host = new URL(page.url).hostname.toLowerCase();
+      if (readyHosts.has(host)) return page.url;
+    } catch {
+      // ignore
+    }
+    allCovered = false;
+    return existing;
+  });
+
+  if (!upgraded.some(Boolean)) return chapter;
+  return {
+    ...chapter,
+    directPages: upgraded,
+    directCors: allCovered || Boolean(chapter.directCors),
+  };
+}
+
+/** 为 Android / 桌面壳懒注册单张漫画图片的本机代理地址（带 Referer + CORS，0 VPS 流量） */
+export async function resolveComicNativePageUrl(page: ComicSourcePage): Promise<string | undefined> {
+  if (!canUseNativeShellForComics() || !page?.url) return undefined;
+  const cacheKey = `${page.url}\0${page.referer || ''}`;
+  const cached = nativeComicUrlCache.get(cacheKey);
+  if (cached) return cached;
+  const headers: Record<string, string> = page.referer ? { Referer: page.referer } : {};
+  const res = await registerNativeStreamRule(page.url, headers);
+  if (!res.ok || !res.proxyUrl) return undefined;
+  if (nativeComicUrlCache.size >= 200) {
+    const oldest = nativeComicUrlCache.keys().next().value;
+    if (oldest) nativeComicUrlCache.delete(oldest);
+  }
+  nativeComicUrlCache.set(cacheKey, res.proxyUrl);
+  return res.proxyUrl;
 }
 
 /** 判断该播放流是否可以通过「浏览器直连扩展」绕过服务端代理（0 服务器流量） */

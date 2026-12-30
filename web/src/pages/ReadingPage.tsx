@@ -6,14 +6,17 @@ import '../preview/page-turn.css';
 import '../preview/reading-offline.css';
 import '../preview/reading-sources.css';
 import '../preview/book-opening.css';
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, Dices } from 'lucide-react';
 import { useOnlineStatus } from '../lib/mobile';
+import { clientCache, swrClientFetch } from '../lib/clientCache';
+import { setNativeSwipeBackEnabled } from '../lib/nativeShellBridge';
+import { readingDownloadQueue } from '../lib/readingDownloadQueue';
 import { cacheKey, clearDownload, downloads, ebookFileQuery, localPosition, localRawFile, readerId, syncPositions, type Download } from '../lib/readingOffline';
 import { OfflineList } from '../components/reading/ReadingTools';
-import { getBookBlob, getChapters, getLibrary, importBook, readingRequest, saveReading } from '../lib/readingApi';
+import { getBookBlob, getChapters, getLibrary, importBook, readingRequest, saveReading, type Chapter } from '../lib/readingApi';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { isRichEbookFormat, type ReaderPrefsData, type ReadingBook as Book, type ReadingChart as ChartData, type ReadingLibrary as Library, type ReadingProgress, type ReadingSource } from '../../server/shared/reading';
 import { BookDetail } from '../components/reading/BookDetail';
@@ -67,6 +70,8 @@ function Discovery({ library, offlineItems, refresh }: { library: Library; offli
     .sort((a, b) => library.follows[b.id].checked - library.follows[a.id].checked);
   const featured = recent[0] ?? books.find(b => shelf.includes(b.id)) ?? books[0];
   const home = !q && tab === 'discover';
+  const [visitedTabs, setVisitedTabs] = useState<PortalTab[]>(() => [tab]);
+  if (!visitedTabs.includes(tab)) setVisitedTabs([...visitedTabs, tab]);
 
   const sourcesQuery = useQuery<ReadingSource[]>({
     queryKey: ['reading-sources'],
@@ -158,49 +163,51 @@ function Discovery({ library, offlineItems, refresh }: { library: Library; offli
         onClose={() => setRandomPick(null)}
       />
     )}
-    {tab === 'discover' && home && (
-      <div className="rd-tab-panel">
-        {featured && !randomPick && <ShelfPreload book={featured} library={library} />}
-        {!randomPick && (
-          <ReadingHeroCarousel
-            featured={featured}
-            library={library}
-            novelHot={novelHot.data}
-            fanqieHot={fanqieHot.data}
-            baoziHot={baoziHot.data}
-            kuaikanHot={kuaikanHot.data}
-            mkzhanHot={mkzhanHot.data}
-          />
-        )}
-        <ReadingResumeShelf recent={recent.slice(randomPick ? 0 : 1, 13)} library={library} onRefresh={refresh} />
-        {updated.length > 0 && (
-          <section className="rd-updates-section" aria-label="书架更新">
-            <div className="pv-shelf-title">
-              <h2><Link to="/reading?tab=shelf&list=updates">书架更新<ArrowRight size={16} /></Link></h2>
-            </div>
-            <div className="rd-updates">
-              {updated.slice(0, 8).map(b => (
-                <BookLink key={b.id} to={readPath(b.id, library.follows[b.id].unread[0])}>
-                  <b>{b.title}</b><span>{library.follows[b.id].unread.length} {unit(b)}更新</span>
-                </BookLink>
-              ))}
-            </div>
-          </section>
-        )}
-        <ReadingChartShelf kind="novel" filter="hot" title="起点月票榜" sourceTag="起点中文网" eager showRank />
-        <ReadingChartShelf kind="novel" filter="fanqie_hot" title="番茄小说精选" sourceTag="番茄小说" eager showRank />
-        <ReadingChartShelf kind="comic" filter="baozi_hot" title="全站热漫" sourceTag="包子漫画 · 热门" eager showRank />
-        <ReadingChartShelf kind="comic" filter="hot" title="人气国漫" sourceTag="快看 · 人气榜" eager showRank />
-        <ReadingGenreShelf novelItems={portalNovelItems} comicItems={portalComicItems} />
-        <ReadingChartShelf kind="novel" filter="zongheng_hot" title="纵横月票榜" sourceTag="纵横中文网" showRank />
-        <ReadingChartShelf kind="novel" filter="faloo_hot" title="飞卢热门榜" sourceTag="飞卢小说网" showRank />
-        <ReadingChartShelf kind="comic" filter="mkzhan_hot" title="漫客栈热榜" sourceTag="漫客栈 · 国漫" />
-        <ReadingChartShelf kind="novel" filter="finished" title="完结小说佳作" sourceTag="QQ 阅读" />
-        <ReadingChartShelf kind="comic" filter="finished" title="完结漫画佳作" sourceTag="快看漫画" />
-        <ReadingChartShelf kind="novel" filter="qq_female" title="QQ 阅读 · 女生热榜" sourceTag="QQ 阅读" />
-        <ReadingChartShelf kind="novel" filter="new" title="起点新书速递" sourceTag="起点 · 新书榜" />
-        <ReadingChartShelf kind="comic" filter="baozi_dayup" title="漫画今日更新" sourceTag="包子漫画 · 日更" />
-      </div>
+    {visitedTabs.includes('discover') && (
+      <Activity mode={tab === 'discover' && home ? 'visible' : 'hidden'}>
+        <div className="rd-tab-panel">
+          {featured && !randomPick && <ShelfPreload book={featured} library={library} />}
+          {!randomPick && (
+            <ReadingHeroCarousel
+              featured={featured}
+              library={library}
+              novelHot={novelHot.data}
+              fanqieHot={fanqieHot.data}
+              baoziHot={baoziHot.data}
+              kuaikanHot={kuaikanHot.data}
+              mkzhanHot={mkzhanHot.data}
+            />
+          )}
+          <ReadingResumeShelf recent={recent.slice(randomPick ? 0 : 1, 13)} library={library} onRefresh={refresh} />
+          {updated.length > 0 && (
+            <section className="rd-updates-section" aria-label="书架更新">
+              <div className="pv-shelf-title">
+                <h2><Link to="/reading?tab=shelf&list=updates">书架更新<ArrowRight size={16} /></Link></h2>
+              </div>
+              <div className="rd-updates">
+                {updated.slice(0, 8).map(b => (
+                  <BookLink key={b.id} to={readPath(b.id, library.follows[b.id].unread[0])}>
+                    <b>{b.title}</b><span>{library.follows[b.id].unread.length} {unit(b)}更新</span>
+                  </BookLink>
+                ))}
+              </div>
+            </section>
+          )}
+          <ReadingChartShelf kind="novel" filter="hot" title="起点月票榜" sourceTag="起点中文网" eager showRank />
+          <ReadingChartShelf kind="novel" filter="fanqie_hot" title="番茄小说精选" sourceTag="番茄小说" eager showRank />
+          <ReadingChartShelf kind="comic" filter="baozi_hot" title="全站热漫" sourceTag="包子漫画 · 热门" eager showRank />
+          <ReadingChartShelf kind="comic" filter="hot" title="人气国漫" sourceTag="快看 · 人气榜" eager showRank />
+          <ReadingGenreShelf novelItems={portalNovelItems} comicItems={portalComicItems} />
+          <ReadingChartShelf kind="novel" filter="zongheng_hot" title="纵横月票榜" sourceTag="纵横中文网" showRank />
+          <ReadingChartShelf kind="novel" filter="faloo_hot" title="飞卢热门榜" sourceTag="飞卢小说网" showRank />
+          <ReadingChartShelf kind="comic" filter="mkzhan_hot" title="漫客栈热榜" sourceTag="漫客栈 · 国漫" />
+          <ReadingChartShelf kind="novel" filter="finished" title="完结小说佳作" sourceTag="QQ 阅读" />
+          <ReadingChartShelf kind="comic" filter="finished" title="完结漫画佳作" sourceTag="快看漫画" />
+          <ReadingChartShelf kind="novel" filter="qq_female" title="QQ 阅读 · 女生热榜" sourceTag="QQ 阅读" />
+          <ReadingChartShelf kind="novel" filter="new" title="起点新书速递" sourceTag="起点 · 新书榜" />
+          <ReadingChartShelf kind="comic" filter="baozi_dayup" title="漫画今日更新" sourceTag="包子漫画 · 日更" />
+        </div>
+      </Activity>
     )}
     {tab === 'discover' && q && results.length > 0 && <>
       <h2>书库中的“{keyword}”</h2>
@@ -218,12 +225,16 @@ function Discovery({ library, offlineItems, refresh }: { library: Library; offli
         )}
       />
     )}
-    {(tab === 'novel' || tab === 'comic' || tab === 'shelf') && (
-      <BookLibrary key={tab} embedded kind={tab} library={library} refresh={refresh}
-        onImport={onImport} importing={upload.isPending} error={upload.error?.message} />
-    )}
-    {tab === 'offline' && (
-      <OfflineList embedded items={offlineItems} disconnected={false} externalQuery={keyword} />
+    {(['novel', 'comic', 'shelf'] as const).map(kind => visitedTabs.includes(kind) ? (
+      <Activity key={kind} mode={tab === kind ? 'visible' : 'hidden'}>
+        <BookLibrary embedded active={tab === kind} kind={kind} library={library} refresh={refresh}
+          onImport={onImport} importing={upload.isPending} error={upload.error?.message} />
+      </Activity>
+    ) : null)}
+    {visitedTabs.includes('offline') && (
+      <Activity mode={tab === 'offline' ? 'visible' : 'hidden'}>
+        <OfflineList embedded items={offlineItems} disconnected={false} externalQuery={tab === 'offline' ? keyword : ''} />
+      </Activity>
     )}
   </div>;
 }
@@ -237,22 +248,41 @@ export function ReadingPage({ cold = false }: { cold?: boolean }) {
   const owner = readerId();
   const onlineId = id && /^net-[a-f0-9]{24}$/.test(id) ? id : undefined;
   const queryKey = ['reading-library', owner];
+  const cachedLibrary = clientCache.peek<Library>('reading-meta', 'library', 24 * 3600_000, owner);
   const library = useQuery({
     queryKey, enabled: !cold && connected,
+    initialData: cachedLibrary?.data,
+    initialDataUpdatedAt: cachedLibrary?.savedAt,
     queryFn: async () => {
       const open = !params.has('offline') && !client.getQueryData(queryKey) ? onlineId : undefined;
-      const { directory, ...data } = await getLibrary(open);
-      if (open && directory && owner === readerId()) {
-        const book = data.books.find(b => b.id === open);
-        if (book) client.setQueryData(['reading-content', open, owner, book.revision, undefined], directory);
+      try {
+        const { directory, ...data } = await getLibrary(open);
+        if (open && directory && owner === readerId()) {
+          const book = data.books.find(b => b.id === open);
+          if (book) {
+            client.setQueryData(['reading-content', open, owner, book.revision, undefined], directory);
+            void clientCache.write('reading-meta', `toc:${open}:${book.revision ?? 0}`, directory, { owner });
+          }
+        }
+        const synced = await syncPositions(owner, data);
+        void clientCache.write('reading-meta', 'library', synced, { owner });
+        return synced;
+      } catch (err) {
+        const fallback = await clientCache.read<Library>('reading-meta', 'library', { owner, allowExpired: true });
+        if (fallback) return fallback.data;
+        throw err;
       }
-      return syncPositions(owner, data);
     },
     refetchOnWindowFocus: chapter === undefined, refetchInterval: chapter === undefined ? 60000 : false,
   });
   const local = useQuery({
     queryKey: ['downloads', owner], queryFn: () => downloads(owner), networkMode: 'always', retry: false,
   });
+  useEffect(() => readingDownloadQueue.onDownloadsChanged(changedOwner => {
+    if (changedOwner === owner) {
+      void client.invalidateQueries({ queryKey: ['downloads', owner] });
+    }
+  }), [client, owner]);
   const items = local.data ?? [];
   const item = items.find(d => d.book.id === id);
   const disconnected = cold || !connected || !!library.error && !library.data;
@@ -260,16 +290,37 @@ export function ReadingPage({ cold = false }: { cold?: boolean }) {
   const data = library.data;
   const book = offline ? item?.book : data?.books.find(b => b.id === id);
   const tab = params.get('tab');
+  const isReadingView = chapter !== undefined;
+  useEffect(() => {
+    if (!isReadingView) return;
+    setNativeSwipeBackEnabled(false);
+    return () => {
+      setNativeSwipeBackEnabled(true);
+    };
+  }, [isReadingView]);
   const titles: Record<string, string> = { comic: '漫画书库', novel: '小说书库', shelf: '我的书架', offline: '离线书库', sources: '书源管理' };
   useDocumentTitle(book?.title || (disconnected ? '离线书库' : titles[tab || '']) || '阅读');
   const txtRule = loadPrefs('reading:' + owner, data?.prefs).txtRule;
   const richEbook = !!book && isRichEbookFormat(book.format);
+  const tocCacheable = !!book && (book.format === 'online' || book.format === 'classic');
+  const tocCacheKey = book ? `toc:${book.id}:${book.revision ?? 0}` : '';
+  const cachedToc = tocCacheable
+    ? clientCache.peek<Chapter[]>('reading-meta', tocCacheKey, 24 * 3600_000, owner)
+    : undefined;
   const content = useQuery({
     queryKey: ['reading-content', id, owner, book?.revision, book?.format === 'txt' ? txtRule : undefined],
     enabled: !offline && !!book && (chapter === undefined || !richEbook),
+    initialData: cachedToc?.data,
+    initialDataUpdatedAt: cachedToc?.savedAt,
     staleTime: Infinity, gcTime: 60000,
-    queryFn: () => getChapters(book!, data!, book?.format === 'txt' ? txtRule : undefined,
-      richEbook ? client.fetchQuery(ebookFileQuery(owner, book!.id, false)) : undefined), retry: false,
+    queryFn: () => {
+      const load = () => getChapters(book!, data!, book?.format === 'txt' ? txtRule : undefined,
+        richEbook ? client.fetchQuery(ebookFileQuery(owner, book!.id, false)) : undefined);
+      return tocCacheable
+        ? swrClientFetch('reading-meta', tocCacheKey, load, { owner, ttlMs: 24 * 3600_000 })
+        : load();
+    },
+    retry: false,
   });
   // 直达阅读页时，正文与书库并行；详情页等续读位置明确后再与目录并行。
   const openingIndex = chapter === undefined ? book && (data?.progress[book.id]?.chapter ?? 0) : Number(chapter);
@@ -308,6 +359,11 @@ export function ReadingPage({ cold = false }: { cold?: boolean }) {
         if (item) {
           await clearDownload(owner, id!);
           await local.refetch();
+        }
+        if (id) {
+          void clientCache.removeByPrefix('reading-auto', `ch:${id}:`, owner);
+          void clientCache.removeByPrefix('reading-auto', `img:${id}:`, owner);
+          void clientCache.removeByPrefix('reading-meta', `toc:${id}:`, owner);
         }
         navigate('/reading?tab=shelf', { replace: true });
         client.removeQueries({ queryKey: ['reading-content', id] });

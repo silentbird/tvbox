@@ -19,9 +19,11 @@ self.addEventListener('fetch', event => {
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
-  if (request.mode === 'navigate' && /^\/(?:preview\/)?(?:reading(?:\/.*)?)?$/.test(url.pathname)) {
+  if (request.mode === 'navigate' && /^\/(?:preview\/)?(?:(?:reading|offline|music)(?:\/.*)?)?$/.test(url.pathname)) {
     event.respondWith(fetch(request).catch(async () => {
-      if (!url.pathname.includes('/reading')) return Response.redirect(new URL('reading?tab=offline', url));
+      if (!/\/(?:reading|offline|music)(?:\/|$)/.test(url.pathname)) {
+        return Response.redirect(new URL('offline', url));
+      }
       return (await caches.open(cacheName)).match('/index.html');
     }));
   } else if (url.pathname !== '/index.html' && files.includes(url.pathname)) {

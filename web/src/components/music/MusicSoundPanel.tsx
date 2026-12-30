@@ -52,6 +52,8 @@ function audioPathLabel(
   switch (path) {
     case 'native_engine':
       return { text: '原生硬件引擎', tone: 'emerald' };
+    case 'web_dsp_local_offline':
+      return { text: 'Web DSP · 本机离线', tone: 'emerald' };
     case 'web_dsp_local_proxy':
       return { text: 'Web DSP · 本地零流量代理', tone: 'gold' };
     case 'web_dsp_direct':

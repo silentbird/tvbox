@@ -33,6 +33,7 @@ import {
   scheduleHoverIntent,
 } from '../lib/routePrefetch';
 import { readSwrCache, wrapSwrQuery } from '../lib/swrCache';
+import { clientCache } from '../lib/clientCache';
 import { isMobileDevice, useBodyScrollLock, useEscapeKey } from '../lib/mobile';
 import { formatDuration } from '../lib/player';
 import { getTmdbWorkKey, tmdbScanManager } from '../lib/tmdbScanManager';
@@ -81,6 +82,7 @@ import type {
   TMDBMediaType,
   TMDBSearchItem,
   VodInfo,
+  VodMetadata,
   WatchHistoryItem,
   WatchStatus,
 } from '../lib/types';
@@ -224,6 +226,9 @@ export function TMDBDetailPage() {
       : 1;
   const seasonKey = mediaType === 'tv' ? String(season) : '0';
 
+  const cachedTmdbDetail = Number.isFinite(tmdbId)
+    ? clientCache.peek<{ metadata: VodMetadata }>('tmdb', `detail:${mediaType}:${tmdbId}:${season}`, 6 * 3600_000)
+    : undefined;
   const {
     data: tmdbRes,
     isLoading: tmdbLoading,
@@ -233,6 +238,8 @@ export function TMDBDetailPage() {
     queryFn: () => api.tmdbDetail(mediaType, tmdbId, season),
     enabled: Number.isFinite(tmdbId),
     staleTime: 10 * 60_000,
+    initialData: cachedTmdbDetail?.data,
+    initialDataUpdatedAt: cachedTmdbDetail?.savedAt,
   });
 
   const cachedConfigSummary = readSwrCache<ConfigSummary>('config:summary');

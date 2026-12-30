@@ -1,7 +1,7 @@
 import { Activity, Suspense, useEffect, useLayoutEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useMatch, useNavigationType } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2, RefreshCw, Server, WifiOff } from 'lucide-react';
+import { HardDrive, Loader2, RefreshCw, Server, WifiOff } from 'lucide-react';
 import { api } from './lib/api';
 import { currentAccount, listenForAccountChange, offlineAccount } from './lib/accountSession';
 import { lazyWithRetry } from './lib/chunkReload';
@@ -19,6 +19,7 @@ import { enterTvPage, isTvShell } from './lib/tvRemote';
 import { onRouteCommit } from './lib/viewTransition';
 import { AuthGate } from './components/AuthGate';
 import { BackgroundScanDock } from './components/BackgroundScanDock';
+import { ReadingDownloadDock } from './components/ReadingDownloadDock';
 import { MobileBottomNav } from './components/Navbar';
 import PreviewHeader from './components/PreviewHeader';
 import { MusicPlayerProvider, useMusicPlayer } from './lib/musicPlayerContext';
@@ -67,6 +68,7 @@ const LiveSportsPage = lazyWithRetry(routeLoaders.liveSports);
 const LiveSportsWatchPage = lazyWithRetry(routeLoaders.liveSportsWatch);
 const ReadingPage = lazyWithRetry(routeLoaders.reading);
 const MusicPage = lazyWithRetry(routeLoaders.music);
+const OfflineHubPage = lazyWithRetry(routeLoaders.offline);
 
 function RouteFallback() {
   // 延迟 120ms 再显示微弱加载指示，避免已预热/极快切页时出现一闪而过的转圈闪烁
@@ -176,6 +178,7 @@ function AppShell() {
             <Route path="/reading/book/:id" element={<ReadingPage />} />
             <Route path="/reading/read/:id/:chapter" element={<ReadingPage />} />
             <Route path="/music" element={<MusicPage />} />
+            <Route path="/offline" element={<OfflineHubPage />} />
             <Route path="/history" element={<HistoryPage />} />
             <Route path="/favorites" element={<FavoritesPage />} />
             <Route path="/account" element={user ? <AccountPage user={user} /> : <Navigate to="/" replace />} />
@@ -185,6 +188,7 @@ function AppShell() {
         </Suspense>
       </main>
       <BackgroundScanDock />
+      <ReadingDownloadDock />
       {isNativeShell() && <Suspense fallback={null}><AppUpdateManager /></Suspense>}
       <MusicControls />
       {!isPlayRoute && !isDetail && <MobileBottomNav />}
@@ -194,6 +198,7 @@ function AppShell() {
 
 export function App() {
   const connected = useOnlineStatus();
+  const [offlineEntered, setOfflineEntered] = useState(false);
   useEffect(listenForAccountChange, []);
   useEffect(() => {
     notifyNativeWebReady();
@@ -201,6 +206,7 @@ export function App() {
   useEffect(() => {
     if (/^\/(?:preview\/)?play\//.test(window.location.pathname)) preloadRouteChunk('play');
     if (/^\/(?:preview\/)?reading(?:\/|$)/.test(window.location.pathname)) preloadRouteChunk('reading');
+    if (/^\/(?:preview\/)?offline(?:\/|$)/.test(window.location.pathname)) preloadRouteChunk('offline');
   }, []);
 
   // 同步 iOS 壳顶部安全区：
@@ -269,18 +275,38 @@ export function App() {
     refetchInterval: 60_000,
   });
 
-  if (!auth && (!connected || isError) && offlineAccount() && /^\/(?:preview\/)?reading(?:\/|$)/.test(location.pathname)) {
-    return <BrowserRouter basename={routerBase}>
-      <div className="cinebox-app-shell min-h-[100dvh] bg-[#101013] text-zinc-100 safe-top">
-        <Suspense fallback={<RouteFallback />}>
-          <Routes>
-            <Route path="/reading" element={<ReadingPage cold />} />
-            <Route path="/reading/book/:id" element={<ReadingPage cold />} />
-            <Route path="/reading/read/:id/:chapter" element={<ReadingPage cold />} />
-          </Routes>
-        </Suspense>
-      </div>
-    </BrowserRouter>;
+  const isOfflineRoute =
+    /^\/(?:preview\/)?(?:offline|reading)(?:\/|$)/.test(location.pathname) ||
+    (/^\/(?:preview\/)?music(?:\/|$)/.test(location.pathname) &&
+      new URLSearchParams(location.search).get('view') === 'offline');
+  const canUseOfflineShell = Boolean(offlineAccount() || isNativeShell());
+
+  if (!auth && (!connected || isError) && (offlineEntered || (canUseOfflineShell && isOfflineRoute))) {
+    return (
+      <BrowserRouter basename={routerBase}>
+        <MusicPlayerProvider>
+          <div className="cinebox-app-shell min-h-[100dvh] bg-[#0b0c10] text-zinc-100 safe-top">
+            <Suspense fallback={<RouteFallback />}>
+              <Routes>
+                <Route
+                  path="/offline"
+                  element={<OfflineHubPage cold onReconnect={() => void refetch()} />}
+                />
+                <Route
+                  path="/music"
+                  element={<OfflineHubPage cold initialTab="music" onReconnect={() => void refetch()} />}
+                />
+                <Route path="/reading" element={<ReadingPage cold />} />
+                <Route path="/reading/book/:id" element={<ReadingPage cold />} />
+                <Route path="/reading/read/:id/:chapter" element={<ReadingPage cold />} />
+                <Route path="*" element={<Navigate to="/offline" replace />} />
+              </Routes>
+            </Suspense>
+            <MusicControls />
+          </div>
+        </MusicPlayerProvider>
+      </BrowserRouter>
+    );
   }
 
   if (isLoading) {
@@ -300,7 +326,7 @@ export function App() {
         <div className="max-w-xs space-y-1.5">
           <h1 className="text-base font-semibold text-white">无法连接到 CineBox 服务</h1>
           <p className="text-xs leading-relaxed text-zinc-400">
-            请确认手机与服务处于同一网络，或检查服务端是否已启动后重试。
+            请确认手机与服务处于同一网络，或直接进入离线模式使用本机已缓存的音乐与书籍。
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -312,6 +338,14 @@ export function App() {
           >
             <RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} />
             {isFetching ? '正在重连…' : '重新连接'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setOfflineEntered(true)}
+            className="inline-flex h-11 items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/12 px-4 text-sm font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20"
+          >
+            <HardDrive className="h-4 w-4" />
+            进入离线模式
           </button>
           {isNativeShell() && (
             <button

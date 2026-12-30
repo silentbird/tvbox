@@ -46,6 +46,13 @@ final class LocalStreamProxy {
     private let upstreamSession: URLSession
     private let configProvider: (() -> ServerConfig)?
     private let networkResilience: NetworkResilience?
+    private weak var offlineStore: OfflineMediaStore?
+
+    func setOfflineStore(_ store: OfflineMediaStore?) {
+        stateLock.lock()
+        offlineStore = store
+        stateLock.unlock()
+    }
 
     init(
         configProvider: (() -> ServerConfig)? = nil,
@@ -514,6 +521,17 @@ final class LocalStreamProxy {
             return
         }
 
+        if path.hasPrefix("/local/") {
+            guard method == "GET" || method == "HEAD" else {
+                sendSimpleResponse(connection: connection, code: 405, reason: "Method Not Allowed", body: "Only GET/HEAD/OPTIONS supported")
+                return
+            }
+            let suffix = String(path.dropFirst("/local/".count))
+            let rawId = suffix.split(separator: ".").first.map(String.init) ?? suffix
+            serveLocalOfflineFile(method: method, id: rawId, clientHeaders: clientHeaders, connection: connection)
+            return
+        }
+
         guard path == "/stream" || path.hasPrefix("/stream/") else {
             sendSimpleResponse(connection: connection, code: 404, reason: "Not Found", body: "Unknown route")
             return
@@ -535,6 +553,122 @@ final class LocalStreamProxy {
         }
 
         proxyUpstream(method: method, rule: rule, clientHeaders: clientHeaders, connection: connection)
+    }
+
+    private func serveLocalOfflineFile(
+        method: String,
+        id: String,
+        clientHeaders: [String: String],
+        connection: NWConnection
+    ) {
+        stateLock.lock()
+        let store = offlineStore
+        stateLock.unlock()
+
+        guard let info = store?.fileInfo(for: id),
+              let handle = try? FileHandle(forReadingFrom: info.fileUrl) else {
+            sendSimpleResponse(connection: connection, code: 404, reason: "Not Found", body: "Offline file not found")
+            return
+        }
+
+        let totalSize = info.bytes
+        guard totalSize > 0 else {
+            try? handle.close()
+            sendSimpleResponse(connection: connection, code: 404, reason: "Not Found", body: "Empty offline file")
+            return
+        }
+
+        var start: Int64 = 0
+        var end: Int64 = totalSize - 1
+        var isPartial = false
+
+        if let rangeHeader = clientHeaders["range"], rangeHeader.lowercased().hasPrefix("bytes=") {
+            let spec = rangeHeader.dropFirst("bytes=".count).split(separator: ",").first.map(String.init) ?? ""
+            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+            if bounds.count == 2 {
+                if bounds[0].isEmpty, let suffixLen = Int64(bounds[1]), suffixLen > 0 {
+                    start = max(0, totalSize - suffixLen)
+                    end = totalSize - 1
+                    isPartial = true
+                } else if let s = Int64(bounds[0]), s >= 0 {
+                    if s >= totalSize {
+                        try? handle.close()
+                        let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                        return
+                    }
+                    start = s
+                    if !bounds[1].isEmpty, let e = Int64(bounds[1]) {
+                        end = min(totalSize - 1, max(start, e))
+                    } else {
+                        end = totalSize - 1
+                    }
+                    isPartial = true
+                }
+            }
+        }
+
+        let contentLength = end - start + 1
+        var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: \(info.mimeType)\r\n"
+        header += "Content-Length: \(contentLength)\r\n"
+        header += "Accept-Ranges: bytes\r\n"
+        if isPartial {
+            header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+        }
+        header += "Cache-Control: private, max-age=3600\r\n"
+        header += "Access-Control-Allow-Origin: *\r\n"
+        header += "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+        header += "Access-Control-Allow-Headers: Range, Origin, Accept, Content-Type\r\n"
+        header += "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n"
+        header += "Connection: close\r\n\r\n"
+
+        if method == "HEAD" {
+            try? handle.close()
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+
+        do {
+            try handle.seek(toOffset: UInt64(start))
+        } catch {
+            try? handle.close()
+            sendSimpleResponse(connection: connection, code: 500, reason: "Internal Server Error", body: "Seek failed")
+            return
+        }
+
+        connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                try? handle.close()
+                connection.cancel()
+                return
+            }
+            self?.streamLocalFileChunk(handle: handle, remaining: contentLength, connection: connection)
+        })
+    }
+
+    private func streamLocalFileChunk(handle: FileHandle, remaining: Int64, connection: NWConnection) {
+        guard remaining > 0 else {
+            try? handle.close()
+            connection.cancel()
+            return
+        }
+        let readLen = Int(min(remaining, 64 * 1024))
+        let chunk = (try? handle.read(upToCount: readLen)) ?? Data()
+        if chunk.isEmpty {
+            try? handle.close()
+            connection.cancel()
+            return
+        }
+        let nextRemaining = remaining - Int64(chunk.count)
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            if error != nil || nextRemaining <= 0 {
+                try? handle.close()
+                connection.cancel()
+                return
+            }
+            self?.streamLocalFileChunk(handle: handle, remaining: nextRemaining, connection: connection)
+        })
     }
 
     private func proxyUpstream(

@@ -5,15 +5,31 @@ import { ArrowRight, Loader2 } from 'lucide-react';
 import { readingGenres, type ReadingChart as Chart, type ReadingBook } from '../../../server/shared/reading';
 import { readingRequest } from '../../lib/readingApi';
 import { useOpenReadingBook } from './ReadingSources';
-import { BookCover } from './BookCover';
+import { BookCover, isCoverLoaded, markCoverLoaded } from './BookCover';
 
-function ChartCover({ src, name }: { src: string; name: string }) {
-  const [failed, setFailed] = useState(false);
-  return failed || !src ? <div className="rd-cover"><strong>{name.slice(0, 6)}</strong></div>
-    : <img className="rd-cover" src={src} loading="lazy" alt="" onError={() => setFailed(true)} />;
+function ChartCover({ src, directSrc, name }: { src: string; directSrc?: string; name: string }) {
+  const [failed, setFailed] = useState('');
+  const [directFailed, setDirectFailed] = useState('');
+  const usingDirect = Boolean(directSrc && directFailed !== directSrc);
+  const activeUrl = usingDirect ? directSrc! : src;
+  const loaded = isCoverLoaded(activeUrl);
+  return !activeUrl || failed === activeUrl ? <div className="rd-cover"><strong>{name.slice(0, 6)}</strong></div>
+    : <img
+        className="rd-cover"
+        src={activeUrl}
+        referrerPolicy={usingDirect ? 'no-referrer' : undefined}
+        loading={loaded ? 'eager' : 'lazy'}
+        decoding={loaded ? 'sync' : 'async'}
+        alt=""
+        onLoad={() => markCoverLoaded(activeUrl)}
+        onError={() => {
+          if (usingDirect) setDirectFailed(directSrc!);
+          else setFailed(activeUrl);
+        }}
+      />;
 }
 
-export function ReadingChart({ kind, preview = false, summary = false }: { kind: ReadingBook['kind']; preview?: boolean; summary?: boolean }) {
+export function ReadingChart({ kind, preview = false, summary = false, active = true }: { kind: ReadingBook['kind']; preview?: boolean; summary?: boolean; active?: boolean }) {
   const [params] = useSearchParams();
   const [chosen, setChosen] = useState('hot');
   const open = useOpenReadingBook();
@@ -45,12 +61,15 @@ export function ReadingChart({ kind, preview = false, summary = false }: { kind:
       ];
   const genres = Object.keys(readingGenres[kind]);
   const request = preview ? chosen : params.get('filter') || 'hot';
-  const filter = ranks.some(([id]) => id === request) || genres.includes(request) ? request : 'hot';
+  const paramFilter = ranks.some(([id]) => id === request) || genres.includes(request) ? request : 'hot';
+  const [filter, setFilter] = useState(paramFilter);
+  if (active && filter !== paramFilter) setFilter(paramFilter);
   const target = (id: string) => '/reading?tab=' + kind + '&filter=' + encodeURIComponent(id);
   const query = useQuery<Chart>({
     queryKey: ['reading-chart', kind, filter],
     queryFn: async ({ signal }) => (await readingRequest('chart?kind=' + kind + '&filter=' + encodeURIComponent(filter), { signal })).json(),
-    staleTime: 5 * 60_000, refetchInterval: 10 * 60_000, refetchOnWindowFocus: true, retry: false,
+    enabled: active,
+    staleTime: 15 * 60_000, gcTime: 30 * 60_000, refetchInterval: 20 * 60_000, refetchOnWindowFocus: false, retry: false,
   });
   const chart = query.data;
   return <section className={'rd-chart' + (preview ? ' rd-mini-chart' : '')}>
@@ -74,14 +93,14 @@ export function ReadingChart({ kind, preview = false, summary = false }: { kind:
       {!preview ? <div className="cm-rack"><div className="cm-shelves">
         {chart.items.slice(0, summary ? 6 : undefined).map((item, i) =>
           <button key={item.key} disabled={open.isPending} className="cm-slot" onClick={() => open.mutate(item.key)}>
-            <BookCover kind={kind} src={item.cover} title={item.title} author={item.author} />
+            <BookCover kind={kind} src={item.cover} directSrc={item.directCover} title={item.title} author={item.author} />
             <em>{open.isPending && open.variables === item.key ? <Loader2 size={14} className="animate-spin" /> : i + 1}</em>
             <b>{item.title}</b><small>{item.author || item.genre}</small>
           </button>)}
       </div></div> : <div className="rd-top-books">
         {chart.items.slice(0, 6).map((item, i) =>
           <button key={item.key} disabled={open.isPending} className="rd-ranked" onClick={() => open.mutate(item.key)}>
-            <ChartCover src={item.cover} name={item.title} />
+            <ChartCover src={item.cover} directSrc={item.directCover} name={item.title} />
             <em>{open.isPending && open.variables === item.key ? <Loader2 size={16} className="animate-spin" /> : i + 1}</em>
             <div><b>{item.title}</b><span>{item.author || label}</span>
             {item.genre && <span>{item.genre}</span>}</div>

@@ -1,4 +1,5 @@
 import { accountFetch } from './accountSession';
+import { cachedFetch, clientCache, swrClientFetch } from './clientCache';
 import type {
   MusicAiRadioResponse,
   MusicAiRadioStatus,
@@ -52,17 +53,34 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
+function invalidateMusicLibraryCache() {
+  void clientCache.remove('music', 'home');
+  void clientCache.remove('music', 'library');
+}
+
 export const musicApi = {
   getHome(): Promise<MusicHomeResponse> {
-    return requestJson<MusicHomeResponse>('/api/music/home');
+    return swrClientFetch('music', 'home', () => requestJson<MusicHomeResponse>('/api/music/home'), {
+      ttlMs: 12 * 3600_000,
+    });
   },
 
   getCharts(): Promise<{ charts: MusicChartSummary[] }> {
-    return requestJson<{ charts: MusicChartSummary[] }>('/api/music/charts');
+    return swrClientFetch(
+      'music',
+      'charts',
+      () => requestJson<{ charts: MusicChartSummary[] }>('/api/music/charts'),
+      { ttlMs: 12 * 3600_000 },
+    );
   },
 
   getChartDetail(chartId: string): Promise<MusicChartDetail> {
-    return requestJson<MusicChartDetail>(`/api/music/charts/${encodeURIComponent(chartId)}`);
+    return swrClientFetch(
+      'music',
+      `chart:${chartId}`,
+      () => requestJson<MusicChartDetail>(`/api/music/charts/${encodeURIComponent(chartId)}`),
+      { ttlMs: 6 * 3600_000 },
+    );
   },
 
   search(
@@ -208,10 +226,19 @@ export const musicApi = {
   },
 
   getLyrics(track: MusicTrack): Promise<MusicLyricsResult> {
-    return requestJson<MusicLyricsResult>('/api/music/lyrics', {
-      method: 'POST',
-      body: JSON.stringify({ track }),
-    });
+    return cachedFetch(
+      'music',
+      `lyrics:${track.id}`,
+      () =>
+        requestJson<MusicLyricsResult>('/api/music/lyrics', {
+          method: 'POST',
+          body: JSON.stringify({ track }),
+        }),
+      {
+        ttlMs: 30 * 24 * 3600_000,
+        shouldCache: res => Array.isArray(res?.lines) && res.lines.length > 0,
+      },
+    );
   },
 
   getLibrary(): Promise<{
@@ -220,61 +247,77 @@ export const musicApi = {
     recent: MusicTrack[];
     playlists: MusicPlaylist[];
   }> {
-    return requestJson('/api/music/library');
-  },
-
-  toggleFavorite(track: MusicTrack): Promise<{ liked: boolean; favorites: MusicTrack[] }> {
-    return requestJson('/api/music/favorites/toggle', {
-      method: 'POST',
-      body: JSON.stringify({ track }),
+    return swrClientFetch('music', 'library', () => requestJson('/api/music/library'), {
+      ttlMs: 12 * 3600_000,
     });
   },
 
-  recordRecent(track: MusicTrack): Promise<{ recent: MusicTrack[] }> {
-    return requestJson('/api/music/recent', {
+  async toggleFavorite(track: MusicTrack): Promise<{ liked: boolean; favorites: MusicTrack[] }> {
+    const res = await requestJson<{ liked: boolean; favorites: MusicTrack[] }>('/api/music/favorites/toggle', {
       method: 'POST',
       body: JSON.stringify({ track }),
     });
+    invalidateMusicLibraryCache();
+    return res;
   },
 
-  setPreferredQuality(preferredQuality: MusicQuality): Promise<{ preferredQuality: MusicQuality }> {
-    return requestJson('/api/music/preferences', {
+  async recordRecent(track: MusicTrack): Promise<{ recent: MusicTrack[] }> {
+    const res = await requestJson<{ recent: MusicTrack[] }>('/api/music/recent', {
+      method: 'POST',
+      body: JSON.stringify({ track }),
+    });
+    invalidateMusicLibraryCache();
+    return res;
+  },
+
+  async setPreferredQuality(preferredQuality: MusicQuality): Promise<{ preferredQuality: MusicQuality }> {
+    const res = await requestJson<{ preferredQuality: MusicQuality }>('/api/music/preferences', {
       method: 'PUT',
       body: JSON.stringify({ preferredQuality }),
     });
+    invalidateMusicLibraryCache();
+    return res;
   },
 
-  createPlaylist(input: {
+  async createPlaylist(input: {
     name: string;
     cover?: string | null;
     origin?: string;
     description?: string;
     tracks?: MusicTrack[];
   }): Promise<MusicPlaylist> {
-    return requestJson('/api/music/playlists', {
+    const res = await requestJson<MusicPlaylist>('/api/music/playlists', {
       method: 'POST',
       body: JSON.stringify(input),
     });
+    invalidateMusicLibraryCache();
+    return res;
   },
 
-  deletePlaylist(id: string): Promise<{ ok: boolean }> {
-    return requestJson(`/api/music/playlists/${encodeURIComponent(id)}`, {
+  async deletePlaylist(id: string): Promise<{ ok: boolean }> {
+    const res = await requestJson<{ ok: boolean }>(`/api/music/playlists/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
+    invalidateMusicLibraryCache();
+    return res;
   },
 
-  addTrackToPlaylist(playlistId: string, track: MusicTrack): Promise<MusicPlaylist> {
-    return requestJson(`/api/music/playlists/${encodeURIComponent(playlistId)}/tracks`, {
+  async addTrackToPlaylist(playlistId: string, track: MusicTrack): Promise<MusicPlaylist> {
+    const res = await requestJson<MusicPlaylist>(`/api/music/playlists/${encodeURIComponent(playlistId)}/tracks`, {
       method: 'POST',
       body: JSON.stringify({ track }),
     });
+    invalidateMusicLibraryCache();
+    return res;
   },
 
-  removeTrackFromPlaylist(playlistId: string, trackId: string): Promise<MusicPlaylist> {
-    return requestJson(
+  async removeTrackFromPlaylist(playlistId: string, trackId: string): Promise<MusicPlaylist> {
+    const res = await requestJson<MusicPlaylist>(
       `/api/music/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`,
       { method: 'DELETE' },
     );
+    invalidateMusicLibraryCache();
+    return res;
   },
 
   parseImport(input: { mode: 'link' | 'text'; content: string; name?: string }): Promise<MusicImportPreview> {
@@ -331,9 +374,19 @@ export const musicApi = {
     return requestJson('/api/music/sources/probe', { method: 'POST' });
   },
 
-  getDailyRecommendations(refresh = false): Promise<MusicDailyRecommendResponse> {
+  async getDailyRecommendations(refresh = false): Promise<MusicDailyRecommendResponse> {
     const qs = refresh ? '?refresh=1' : '';
-    return requestJson<MusicDailyRecommendResponse>(`/api/music/recommend/daily${qs}`);
+    if (refresh) {
+      const fresh = await requestJson<MusicDailyRecommendResponse>(`/api/music/recommend/daily${qs}`);
+      void clientCache.write('music', 'daily', fresh, { ttlMs: 6 * 3600_000 });
+      return fresh;
+    }
+    return swrClientFetch(
+      'music',
+      'daily',
+      () => requestJson<MusicDailyRecommendResponse>(`/api/music/recommend/daily${qs}`),
+      { ttlMs: 6 * 3600_000 },
+    );
   },
 
   getSimilarTracks(
@@ -361,14 +414,26 @@ export const musicApi = {
 
   getDiscoverPlaylists(cat = '全部精选'): Promise<MusicDiscoverPlaylistsResponse> {
     const params = new URLSearchParams({ cat });
-    return requestJson<MusicDiscoverPlaylistsResponse>(
-      `/api/music/discover/playlists?${params.toString()}`,
+    return swrClientFetch(
+      'music',
+      `discover:${cat}`,
+      () =>
+        requestJson<MusicDiscoverPlaylistsResponse>(
+          `/api/music/discover/playlists?${params.toString()}`,
+        ),
+      { ttlMs: 6 * 3600_000 },
     );
   },
 
   getDiscoverPlaylistDetail(id: string): Promise<MusicDiscoverPlaylistDetail> {
-    return requestJson<MusicDiscoverPlaylistDetail>(
-      `/api/music/discover/playlists/${encodeURIComponent(id)}`,
+    return swrClientFetch(
+      'music',
+      `discover-detail:${id}`,
+      () =>
+        requestJson<MusicDiscoverPlaylistDetail>(
+          `/api/music/discover/playlists/${encodeURIComponent(id)}`,
+        ),
+      { ttlMs: 6 * 3600_000 },
     );
   },
 

@@ -9,11 +9,11 @@ const ALLOWED_REQUEST_HEADERS = new Set([
   'accept',
 ]);
 
-const SLOTS_PER_TAB = 16;
+const SLOTS_PER_TAB = 32;
 
 function ruleIdForTab(tabId, slot = 0) {
   const safeSlot = Math.abs(Number(slot) || 0) % SLOTS_PER_TAB;
-  return (Math.abs(Number(tabId) || 1) % 20000) * SLOTS_PER_TAB + 1000 + safeSlot;
+  return (Math.abs(Number(tabId) || 1) % 10000) * SLOTS_PER_TAB + 1000 + safeSlot;
 }
 
 /** 根据目标视频域名补齐网盘与直播平台常见的 302 跳转同系域名 */
@@ -74,6 +74,16 @@ function expandRequestDomains(hostname) {
     domains.add('douyucdn.cn');
     domains.add('douyucdn2.cn');
     domains.add('douyu.com');
+  } else if (host.endsWith('cdndm5.com')) {
+    domains.add('cdndm5.com');
+  } else if (host.endsWith('komiic.cc')) {
+    domains.add('komiic.cc');
+  } else if (host.endsWith('5um.net')) {
+    domains.add('5um.net');
+  } else if (host.endsWith('dogemanga.com')) {
+    domains.add('dogemanga.com');
+  } else if (host.endsWith('mangabz.com')) {
+    domains.add('mangabz.com');
   }
 
   return Array.from(domains);
@@ -159,7 +169,7 @@ async function applyTabRule(tabId, rawUrl, headers, pageOrigin, slot = 0) {
         condition: {
           tabIds: [tabId],
           requestDomains,
-          resourceTypes: ['media', 'xmlhttprequest', 'other'],
+          resourceTypes: ['media', 'xmlhttprequest', 'image', 'other'],
         },
       },
     ],

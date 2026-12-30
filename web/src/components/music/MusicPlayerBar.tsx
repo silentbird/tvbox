@@ -274,6 +274,15 @@ export function MusicPlayerBar() {
                 <ListMusic size={18} />
               </button>
             )}
+            <button
+              type="button"
+              onClick={stopAndClear}
+              title="停止并关闭播放栏"
+              aria-label="停止并关闭音乐播放栏"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#9b9fa8] transition-colors hover:bg-white/6 hover:text-[#ededf0] active:scale-92 sm:hidden"
+            >
+              <X className="h-4 w-4" strokeWidth={1.75} />
+            </button>
           </div>
           <div className="hidden font-mono text-[11px] tabular-nums text-[#6c707a] sm:block">
             {formatMusicTime(positionSec)} / {formatMusicTime(durationSec)}

@@ -99,11 +99,18 @@ function offlineReader(): Plugin {
             }
           }
         }
+        const offlineChunkNames = new Set([
+          'ReadingPage',
+          'OfflineHubPage',
+          'MusicPlayerBar',
+          'MusicNowPlayingOverlay',
+          'MusicSoundPanel',
+        ]);
         for (const chunk of Object.values(bundle)) {
-          if (chunk.type === 'chunk' && (chunk.isEntry || chunk.name === 'ReadingPage')) {
+          if (chunk.type === 'chunk' && (chunk.isEntry || offlineChunkNames.has(chunk.name))) {
             collect(chunk.fileName, chunk.name === 'ReadingPage');
           }
-          if (/^assets\/(index|ReadingPage|webview)-.*\.css$/.test(chunk.fileName)) collect(chunk.fileName);
+          if (/^assets\/(index|ReadingPage|OfflineHubPage|webview)-.*\.css$/.test(chunk.fileName)) collect(chunk.fileName);
         }
         for (const name of fs.readdirSync(path.join(__dirname, 'public/reading'))) files.add('/reading/' + name);
         const shell = JSON.stringify([...files]);

@@ -1,4 +1,5 @@
 import { accountFetch, currentAccount, setAccount, type Account, type AccountListItem, type AuthStatus } from './accountSession';
+import { cachedFetch, clientCache, swrClientFetch } from './clientCache';
 import { clearVodPlaylists } from './vodPlaylist';
 import type { QuarkStream } from '../../server/shared/quark';
 import type {
@@ -617,8 +618,14 @@ export const api = {
       body: JSON.stringify({ key, ...patch }),
     }),
   tmdbDetail: (type: TMDBMediaType, id: number, season = 1) =>
-    request<{ metadata: VodMetadata }>(
-      `/api/tmdb/detail?type=${encodeURIComponent(type)}&id=${id}&season=${season}`,
+    swrClientFetch(
+      'tmdb',
+      `detail:${type}:${id}:${season}`,
+      () =>
+        request<{ metadata: VodMetadata }>(
+          `/api/tmdb/detail?type=${encodeURIComponent(type)}&id=${id}&season=${season}`,
+        ),
+      { ttlMs: 6 * 3600_000 },
     ),
   async *batchSpiderDetails(
     targets: Array<{ siteKey: string; vodId: string }>,
@@ -727,7 +734,7 @@ export const api = {
         body: JSON.stringify(payload),
       },
     ),
-  setDanmakuBinding: (
+  setDanmakuBinding: async (
     key: string,
     binding: {
       providerId: string;
@@ -735,19 +742,31 @@ export const api = {
       animeId: string;
       animeTitle: string;
     } | null,
-  ) =>
-    request<{ ok: boolean; bindingCount: number }>('/api/danmaku/binding', {
+  ) => {
+    const res = await request<{ ok: boolean; bindingCount: number }>('/api/danmaku/binding', {
       method: 'POST',
       body: JSON.stringify({ key, binding }),
-    }),
-  clearDanmakuBindings: () =>
-    request<{ ok: boolean; bindingCount: number }>('/api/danmaku/bindings', {
+    });
+    void clientCache.removeByPrefix('danmaku', 'auto:');
+    return res;
+  },
+  clearDanmakuBindings: async () => {
+    const res = await request<{ ok: boolean; bindingCount: number }>('/api/danmaku/bindings', {
       method: 'DELETE',
-    }),
+    });
+    void clientCache.removeByPrefix('danmaku', 'auto:');
+    return res;
+  },
   fetchDanmakuUrl: (url: string, signal?: AbortSignal) =>
-    request<{ items: DanmakuItem[]; count: number }>(
-      `/api/danmaku/fetch?url=${encodeURIComponent(url)}`,
-      { signal },
+    cachedFetch(
+      'danmaku',
+      `url:${url}`,
+      () =>
+        request<{ items: DanmakuItem[]; count: number }>(
+          `/api/danmaku/fetch?url=${encodeURIComponent(url)}`,
+          { signal },
+        ),
+      { ttlMs: 7 * 24 * 3600_000, shouldCache: res => res.items.length > 0 },
     ),
   searchDanmaku: (keyword: string, episode?: string, sourceId?: string) => {
     const params = new URLSearchParams({ keyword });
@@ -759,8 +778,14 @@ export const api = {
     const params = new URLSearchParams();
     if (providerId) params.set('providerId', providerId);
     const qs = params.toString();
-    return request<{ items: DanmakuItem[]; count: number }>(
-      `/api/danmaku/episode/${encodeURIComponent(episodeId)}${qs ? `?${qs}` : ''}`,
+    return cachedFetch(
+      'danmaku',
+      `ep:${providerId || ''}:${episodeId}`,
+      () =>
+        request<{ items: DanmakuItem[]; count: number }>(
+          `/api/danmaku/episode/${encodeURIComponent(episodeId)}${qs ? `?${qs}` : ''}`,
+        ),
+      { ttlMs: 7 * 24 * 3600_000, shouldCache: res => res.items.length > 0 },
     );
   },
   autoDanmaku: (opts: {
@@ -793,7 +818,17 @@ export const api = {
     if (opts.bindingKey) params.set('bindingKey', opts.bindingKey);
     if (opts.sourceId) params.set('sourceId', opts.sourceId);
     if (opts.ignoreBinding) params.set('ignoreBinding', '1');
-    return request<DanmakuAutoMatchResponse>(`/api/danmaku/auto?${params.toString()}`, { signal });
+    const url = `/api/danmaku/auto?${params.toString()}`;
+    return cachedFetch(
+      'danmaku',
+      `auto:${params.toString()}`,
+      () => request<DanmakuAutoMatchResponse>(url, { signal }),
+      {
+        ttlMs: 3 * 24 * 3600_000,
+        bypassCache: Boolean(opts.ignoreBinding),
+        shouldCache: res => Array.isArray(res.items) && res.items.length > 0,
+      },
+    );
   },
 
   // Site Management & Health

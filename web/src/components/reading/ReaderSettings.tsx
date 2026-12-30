@@ -495,6 +495,8 @@ function SettingsPanel({
             options={[['standard', '标准左右'], ['onehand-right', '右手单手'], ['onehand-left', '左手单手'], ['vertical', '上下翻页']]} />
           <Choices<OpenCCMode> label="繁简转换" value={prefs.opencc} select={opencc => change({ opencc })}
             options={[['none', '保持原文'], ['t2s', '繁 → 简'], ['s2t', '简 → 繁']]} />
+          <Toggle label="触屏允许长按选择文本" checked={Boolean(prefs.allowTextSelect)}
+            onChange={allowTextSelect => change({ allowTextSelect })} />
 
           {isTxt && onApplyTxtRule && (
             <div className="rd-section-box">

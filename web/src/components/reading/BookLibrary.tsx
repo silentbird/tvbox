@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Activity, useEffect, useRef, useState } from 'react';
 import { useQueries } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { BookOpen, ChevronLeft, ChevronRight, LayoutGrid, LibraryBig, Loader2, Plus, Search, SlidersHorizontal } from 'lucide-react';
@@ -125,9 +125,9 @@ export function BookHeader({
   </>;
 }
 
-export function BookLibrary({ kind, library, refresh, onImport, importing, error, embedded = false }: {
+export function BookLibrary({ kind, library, refresh, onImport, importing, error, embedded = false, active = true }: {
   kind: ReadingBook['kind'] | 'shelf'; library: ReadingLibrary; refresh: () => Promise<void>;
-  onImport: () => void; importing: boolean; error?: string; embedded?: boolean;
+  onImport: () => void; importing: boolean; error?: string; embedded?: boolean; active?: boolean;
 }) {
   const isShelf = kind === 'shelf';
   const label = isShelf ? '书架' : kind === 'novel' ? '小说' : '漫画';
@@ -143,9 +143,13 @@ export function BookLibrary({ kind, library, refresh, onImport, importing, error
   ];
   const [params] = useSearchParams();
   const navigate = useNavigate();
-  const keyword = params.get('q')?.trim() || '';
+  const keyword = active ? (params.get('q')?.trim() || '') : '';
   const list = params.get('list');
-  const section = !isShelf && params.has('filter') ? 'chart' : sections.find(([key]) => key === list)?.[0] ?? 'all';
+  const paramSection = !isShelf && params.has('filter') ? 'chart' : sections.find(([key]) => key === list)?.[0] ?? 'all';
+  const [section, setSection] = useState(paramSection);
+  if (active && section !== paramSection) setSection(paramSection);
+  const [chartVisited, setChartVisited] = useState(paramSection === 'chart');
+  if (active && section === 'chart' && !chartVisited) setChartVisited(true);
   const [spines, setSpines] = useState(() => {
     try { return localStorage.getItem(layoutKey) === 'spines'; } catch { return false; }
   });
@@ -206,7 +210,12 @@ export function BookLibrary({ kind, library, refresh, onImport, importing, error
       </div>
     ))}
     {isShelf && !keyword && shelf.length > 0 && <FollowControls library={library} refresh={refresh} />}
-    {!isShelf && !keyword && section === 'chart' ? <ReadingChart kind={kind} /> : <>
+    {!isShelf && chartVisited && (
+      <Activity mode={active && !keyword && section === 'chart' ? 'visible' : 'hidden'}>
+        <ReadingChart kind={kind} active={active && !keyword && section === 'chart'} />
+      </Activity>
+    )}
+    {(isShelf || !!keyword || section !== 'chart') && <>
       {keyword && books.length > 0 && <h2>{isShelf ? '书架' : '书库'}中找到 {books.length} 部</h2>}
       {!!books.length && <BookShelf books={books} library={library} spines={spines && !keyword} featured={!isShelf && !keyword && section === 'all'} onRefresh={refresh} />}
       {!books.length && !keyword && (isShelf ? <div className="cm-empty">
@@ -221,7 +230,7 @@ export function BookLibrary({ kind, library, refresh, onImport, importing, error
       </div>)}
       {keyword ? <OnlineResults key={keyword} query={keyword} kind={isShelf ? 'all' : kind} onChangeKind={next =>
         navigate('/reading?' + (next === 'all' ? '' : 'tab=' + next + '&') + 'q=' + encodeURIComponent(keyword))} />
-        : !isShelf && section === 'all' && <ReadingChart kind={kind} summary />}
+        : !isShelf && section === 'all' && <ReadingChart kind={kind} summary active={active} />}
     </>}
     {isShelf && !keyword && <p className="cm-import-note">支持导入 EPUB、MOBI、AZW3、KF8、FB2、TXT 电子书与 CBZ、ZIP 漫画，保留插图、封面与原书排版，保存在当前账号下（单本限 50 MB，共 256 MB）。</p>}
   </>;

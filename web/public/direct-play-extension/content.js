@@ -1,6 +1,6 @@
 /* CineBox Direct-Play Extension Content Bridge */
 (() => {
-  const VERSION = '1.0.3';
+  const VERSION = '1.0.4';
   const REQ_CHANNEL = 'cinebox-direct-ext-req';
   const RES_CHANNEL = 'cinebox-direct-ext-res';
 

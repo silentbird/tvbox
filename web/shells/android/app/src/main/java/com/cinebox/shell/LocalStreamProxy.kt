@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
@@ -166,6 +167,13 @@ class LocalStreamProxy(
         return token
     }
 
+    @Volatile
+    private var offlineManager: OfflineMediaManager? = null
+
+    fun setOfflineManager(manager: OfflineMediaManager?) {
+        offlineManager = manager
+    }
+
     fun getRule(token: String): StreamRule? = rules[token]
 
     private fun pruneOldRulesIfNeeded() {
@@ -262,6 +270,17 @@ class LocalStreamProxy(
                 return
             }
 
+            if (path.startsWith("/local/")) {
+                if (method != "GET" && method != "HEAD") {
+                    writeSimpleResponse(output, 405, "Method Not Allowed", "Only GET/HEAD/OPTIONS supported")
+                    return
+                }
+                val suffix = path.removePrefix("/local/")
+                val rawId = suffix.substringBefore('.')
+                serveLocalOfflineFile(method, rawId, clientHeaders, output)
+                return
+            }
+
             if (path != "/stream" && !path.startsWith("/stream/")) {
                 writeSimpleResponse(output, 404, "Not Found", "Unknown route")
                 return
@@ -286,6 +305,94 @@ class LocalStreamProxy(
 
             proxyUpstream(method, rule, clientHeaders, output)
         }
+    }
+
+    private fun serveLocalOfflineFile(
+        method: String,
+        id: String,
+        clientHeaders: Map<String, String>,
+        output: OutputStream,
+    ) {
+        val local = offlineManager?.resolveLocalFile(id)
+        if (local == null || local.bytes <= 0L) {
+            writeSimpleResponse(output, 404, "Not Found", "Offline file not found")
+            return
+        }
+
+        val total = local.bytes
+        var start = 0L
+        var end = total - 1L
+        var isPartial = false
+
+        val rangeHeader = clientHeaders["range"]
+        if (!rangeHeader.isNullOrBlank() && rangeHeader.lowercase().startsWith("bytes=")) {
+            val spec = rangeHeader.substring(6).substringBefore(',').trim()
+            val parts = spec.split('-', limit = 2)
+            if (parts.size == 2) {
+                if (parts[0].isEmpty()) {
+                    val suffix = parts[1].toLongOrNull()
+                    if (suffix != null && suffix > 0L) {
+                        start = (total - suffix).coerceAtLeast(0L)
+                        end = total - 1L
+                        isPartial = true
+                    }
+                } else {
+                    val s = parts[0].toLongOrNull()
+                    if (s != null && s >= 0L) {
+                        if (s >= total) {
+                            val resp = buildString {
+                                append("HTTP/1.1 416 Range Not Satisfiable\r\n")
+                                append("Content-Range: bytes */$total\r\n")
+                                append("Access-Control-Allow-Origin: *\r\n")
+                                append("Content-Length: 0\r\n")
+                                append("Connection: close\r\n\r\n")
+                            }
+                            output.write(resp.toByteArray(Charsets.ISO_8859_1))
+                            output.flush()
+                            return
+                        }
+                        start = s
+                        val e = parts[1].toLongOrNull()
+                        end = if (e != null) e.coerceIn(start, total - 1L) else total - 1L
+                        isPartial = true
+                    }
+                }
+            }
+        }
+
+        val contentLen = end - start + 1L
+        val header = buildString {
+            append(if (isPartial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
+            append("Content-Type: ${local.mimeType}\r\n")
+            append("Content-Length: $contentLen\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (isPartial) append("Content-Range: bytes $start-$end/$total\r\n")
+            append("Cache-Control: private, max-age=3600\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n")
+            append("Access-Control-Allow-Headers: Range, Origin, Accept, Content-Type\r\n")
+            append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        output.write(header.toByteArray(Charsets.ISO_8859_1))
+        if (method == "HEAD") {
+            output.flush()
+            return
+        }
+
+        RandomAccessFile(local.file, "r").use { raf ->
+            raf.seek(start)
+            val buf = ByteArray(STREAM_BUFFER_SIZE)
+            var remaining = contentLen
+            while (remaining > 0L) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val read = raf.read(buf, 0, toRead)
+                if (read <= 0) break
+                output.write(buf, 0, read)
+                remaining -= read
+            }
+        }
+        output.flush()
     }
 
     private fun proxyUpstream(

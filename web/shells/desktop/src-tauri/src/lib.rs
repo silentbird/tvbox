@@ -2,6 +2,7 @@ pub mod cookie_login;
 pub mod local_bridge;
 pub mod mini_window;
 pub mod mpv_engine;
+pub mod offline_store;
 pub mod server_config;
 pub mod updater;
 pub mod window_overlay;
@@ -10,6 +11,9 @@ use crate::cookie_login::{close_login_window, open_login_window, read_login_cook
 use crate::local_bridge::{LocalBridge, RegisterRuleRequest, RegisterRuleResponse};
 use crate::mini_window::{parse_resize_direction, MiniModeOpts, MiniWindowController};
 use crate::mpv_engine::{MpvEngine, MpvEngineStatus, MpvLoadOpts};
+use crate::offline_store::{
+    OfflineDownloadRequest, OfflineDownloadResponse, OfflineMediaItem, OfflineStore, OfflineUsage,
+};
 use crate::server_config::{
     default_config_path, load_config, normalize_endpoint_url, probe_all_endpoints, probe_endpoint,
     save_config, select_best_endpoint, AppConfig, EndpointHealth, ServerEndpoint,
@@ -29,6 +33,7 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub config: Mutex<AppConfig>,
     pub bridge: LocalBridge,
+    pub offline: Arc<OfflineStore>,
     pub mpv: Arc<MpvEngine>,
     pub overlay: Arc<WindowOverlay>,
     pub mini_window: Arc<MiniWindowController>,
@@ -278,6 +283,49 @@ fn updater_open_external_url(url: String) -> Result<(), String> {
     crate::updater::open_external_url(&url)
 }
 
+#[tauri::command]
+async fn offline_download(
+    state: State<'_, AppState>,
+    req: OfflineDownloadRequest,
+) -> Result<OfflineDownloadResponse, String> {
+    Ok(state.offline.download(req).await)
+}
+
+#[tauri::command]
+fn offline_cancel(state: State<'_, AppState>, id: String) -> bool {
+    state.offline.cancel(&id)
+}
+
+#[tauri::command]
+fn offline_remove(state: State<'_, AppState>, id: String) -> bool {
+    state.offline.remove(&id)
+}
+
+#[tauri::command]
+fn offline_get(state: State<'_, AppState>, id: String) -> Option<OfflineMediaItem> {
+    state.offline.get(&id)
+}
+
+#[tauri::command]
+fn offline_list(state: State<'_, AppState>, kind: Option<String>) -> Vec<OfflineMediaItem> {
+    state.offline.list(kind.as_deref())
+}
+
+#[tauri::command]
+fn offline_clear_kind(state: State<'_, AppState>, kind: String) -> bool {
+    state.offline.clear_kind(&kind)
+}
+
+#[tauri::command]
+fn offline_get_usage(state: State<'_, AppState>) -> OfflineUsage {
+    state.offline.get_usage()
+}
+
+#[tauri::command]
+fn offline_set_cache_limit(state: State<'_, AppState>, kind: String, max_bytes: u64) -> bool {
+    state.offline.set_cache_limit(&kind, max_bytes)
+}
+
 // =========================================================================
 // Launcher & Server Settings UI Commands (called by desktop/ui/app.js)
 // =========================================================================
@@ -474,6 +522,13 @@ pub fn run() {
             let bridge = tauri::async_runtime::block_on(LocalBridge::start())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+            let offline_dir = config_path
+                .parent()
+                .map(|p| p.join("offline"))
+                .unwrap_or_else(|| PathBuf::from("offline"));
+            let offline = Arc::new(OfflineStore::new(offline_dir, bridge.base_url().to_string()));
+            bridge.set_offline_store(Arc::clone(&offline));
+
             let search_dirs = collect_libmpv_search_dirs(app.handle());
             let mpv = Arc::new(MpvEngine::new(search_dirs, config.mpv.clone()));
             let overlay = Arc::new(WindowOverlay::new());
@@ -557,10 +612,24 @@ pub fn run() {
                 }
             }));
 
+            let offline_app_handle = app.handle().clone();
+            offline.set_event_sink(Arc::new(move |ev| {
+                if let Some(w) = offline_app_handle.get_webview_window("main") {
+                    if let Ok(json) = serde_json::to_string(&ev) {
+                        let js = format!(
+                            "window.__CINEBOX_DESKTOP_OFFLINE_DISPATCH__&&window.__CINEBOX_DESKTOP_OFFLINE_DISPATCH__({});",
+                            json
+                        );
+                        let _ = w.eval(&js);
+                    }
+                }
+            }));
+
             app.manage(AppState {
                 config_path,
                 config: Mutex::new(config),
                 bridge,
+                offline,
                 mpv,
                 overlay,
                 mini_window,
@@ -597,6 +666,14 @@ pub fn run() {
             live_cookie_open,
             live_cookie_read,
             live_cookie_close,
+            offline_download,
+            offline_cancel,
+            offline_remove,
+            offline_get,
+            offline_list,
+            offline_clear_kind,
+            offline_get_usage,
+            offline_set_cache_limit,
             get_app_config,
             save_app_config,
             probe_servers,
@@ -641,6 +718,14 @@ mod acl_tests {
         "live_cookie_open",
         "live_cookie_read",
         "live_cookie_close",
+        "offline_download",
+        "offline_cancel",
+        "offline_remove",
+        "offline_get",
+        "offline_list",
+        "offline_clear_kind",
+        "offline_get_usage",
+        "offline_set_cache_limit",
     ];
 
     const LOCAL_ONLY_LAUNCHER_COMMANDS: &[&str] = &[

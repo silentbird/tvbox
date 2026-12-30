@@ -7,6 +7,8 @@ import { pageQuery } from './readerPreload';
 export interface FilmstripThumbSource {
   index: number;
   url?: string;
+  directUrl?: string;
+  directCors?: boolean;
   blob?: Blob;
   loadImage?: () => Promise<Blob>;
 }
@@ -154,34 +156,42 @@ function FilmstripImage({ item, queue, loadVisible }: {
 }) {
   const client = useQueryClient();
   const owner = readerId();
-  const { url } = item;
-  const remote = useQuery({ ...pageQuery(owner, url || ''), enabled: false });
+  const { url, directUrl, directCors } = item;
+  const [directFailed, setDirectFailed] = useState(false);
+  const useImgDirect = Boolean(directUrl && !directCors && !directFailed);
+  const fetchUrl = directUrl && directCors && !directFailed ? directUrl : url;
+  const isDirectFetch = Boolean(directUrl && directCors && !directFailed && fetchUrl === directUrl);
+  const remote = useQuery({ ...pageQuery(owner, fetchUrl || '', false, isDirectFetch), enabled: false });
   const blob = item.blob || remote.data;
   const [objectSrc, setObjectSrc] = useState('');
   const [failed, setFailed] = useState(false);
 
-  // 先复用正片和预读缓存。主图就绪后，胶卷只串行补齐仍在视口内的图片。
+  // 先复用正片和预读缓存。非 CORS 直连图直接由浏览器拉取（0 VPS 流量）。
   useEffect(() => {
-    if (!url || blob || !loadVisible || shouldSkipBackgroundIdlePrefetch()) return;
+    if (useImgDirect || !fetchUrl || blob || !loadVisible || shouldSkipBackgroundIdlePrefetch()) return;
     let disposed = false;
     queue.current = queue.current.then(async () => {
       if (disposed || document.hidden || !navigator.onLine) return;
-      await client.prefetchQuery(pageQuery(owner, url, true));
+      try {
+        await client.prefetchQuery(pageQuery(owner, fetchUrl, true, isDirectFetch));
+      } catch {
+        if (!disposed && isDirectFetch) setDirectFailed(true);
+      }
     });
     return () => { disposed = true; };
-  }, [url, blob, loadVisible, queue, owner, client]);
+  }, [useImgDirect, fetchUrl, isDirectFetch, blob, loadVisible, queue, owner, client]);
 
   useEffect(() => {
     setFailed(false);
     setObjectSrc('');
-    if (!blob && !item.loadImage) return;
+    if (useImgDirect || (!blob && !item.loadImage)) return;
     let cancelled = false;
     let createdUrl = '';
     const source = blob ? Promise.resolve(blob) : item.loadImage!();
     source
-      .then(blob => {
+      .then(b => {
         if (cancelled) return;
-        createdUrl = URL.createObjectURL(blob);
+        createdUrl = URL.createObjectURL(b);
         setObjectSrc(createdUrl);
       })
       .catch(() => {
@@ -193,8 +203,12 @@ function FilmstripImage({ item, queue, loadVisible }: {
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [blob, item.loadImage]);
+  }, [useImgDirect, blob, item.loadImage]);
 
+  if (useImgDirect && directUrl && !failed) {
+    return <img loading="lazy" decoding="async" draggable={false} referrerPolicy="no-referrer" src={directUrl}
+      alt={`第 ${item.index + 1} 页`} onError={() => setDirectFailed(true)} />;
+  }
   if (!objectSrc || failed) return null;
   return <img loading="lazy" decoding="async" draggable={false} src={objectSrc}
     alt={`第 ${item.index + 1} 页`} onError={() => setFailed(true)} />;

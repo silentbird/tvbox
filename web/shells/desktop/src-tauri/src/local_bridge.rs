@@ -1,3 +1,4 @@
+use crate::offline_store::OfflineStore;
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use http_body_util::combinators::BoxBody;
@@ -11,6 +12,8 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -85,6 +88,7 @@ struct BridgeState {
     base_url: String,
     client: reqwest::Client,
     store: RwLock<RuleStore>,
+    offline: RwLock<Option<Arc<OfflineStore>>>,
     seq: AtomicU64,
 }
 
@@ -142,6 +146,7 @@ impl LocalBridge {
             base_url,
             client,
             store: RwLock::new(RuleStore::new()),
+            offline: RwLock::new(None),
             seq: AtomicU64::new(0),
         });
 
@@ -172,6 +177,12 @@ impl LocalBridge {
 
     pub fn register_rule(&self, req: RegisterRuleRequest) -> RegisterRuleResponse {
         self.state.register(req)
+    }
+
+    pub fn set_offline_store(&self, store: Arc<OfflineStore>) {
+        if let Ok(mut guard) = self.state.offline.write() {
+            *guard = Some(store);
+        }
     }
 }
 
@@ -355,8 +366,141 @@ async fn handle_request(req: Request<Incoming>, state: Arc<BridgeState>) -> Resp
         (&Method::GET, "/stream") | (&Method::HEAD, "/stream") => {
             handle_stream_proxy(req, state).await
         }
+        (&Method::GET, p) | (&Method::HEAD, p) if p.starts_with("/local/") => {
+            handle_local_offline(req, state).await
+        }
         _ => text_response(StatusCode::NOT_FOUND, "Not Found"),
     }
+}
+
+async fn handle_local_offline(
+    req: Request<Incoming>,
+    state: Arc<BridgeState>,
+) -> Response<BoxedBody> {
+    let suffix = req.uri().path().trim_start_matches("/local/");
+    let raw_id = suffix.split('.').next().unwrap_or(suffix);
+    let store = state.offline.read().ok().and_then(|g| g.clone());
+    let Some(store) = store else {
+        return text_response(StatusCode::NOT_FOUND, "Offline store not available");
+    };
+    let Some(local) = store.resolve_local_file(raw_id) else {
+        return text_response(StatusCode::NOT_FOUND, "Offline file not found");
+    };
+    if local.bytes == 0 {
+        return text_response(StatusCode::NOT_FOUND, "Empty offline file");
+    }
+
+    let total = local.bytes;
+    let mut start: u64 = 0;
+    let mut end: u64 = total - 1;
+    let mut is_partial = false;
+
+    if let Some(range_val) = req.headers().get("range").and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range_val.strip_prefix("bytes=").or_else(|| range_val.strip_prefix("BYTES=")) {
+            let first = spec.split(',').next().unwrap_or("").trim();
+            if let Some((a, b)) = first.split_once('-') {
+                if a.is_empty() {
+                    if let Ok(suffix_len) = b.parse::<u64>() {
+                        if suffix_len > 0 {
+                            start = total.saturating_sub(suffix_len);
+                            end = total - 1;
+                            is_partial = true;
+                        }
+                    }
+                } else if let Ok(s) = a.parse::<u64>() {
+                    if s >= total {
+                        let mut resp = Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header("content-range", format!("bytes */{}", total))
+                            .body(full_body(Bytes::new()))
+                            .unwrap();
+                        add_cors_headers(&mut resp);
+                        return resp;
+                    }
+                    start = s;
+                    end = if b.is_empty() {
+                        total - 1
+                    } else if let Ok(e) = b.parse::<u64>() {
+                        e.max(start).min(total - 1)
+                    } else {
+                        total - 1
+                    };
+                    is_partial = true;
+                }
+            }
+        }
+    }
+
+    let content_len = end - start + 1;
+    let status = if is_partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+
+    if req.method() == Method::HEAD {
+        let mut builder = Response::builder()
+            .status(status)
+            .header("content-type", local.mime_type)
+            .header("content-length", content_len.to_string())
+            .header("accept-ranges", "bytes")
+            .header("cache-control", "private, max-age=3600");
+        if is_partial {
+            builder = builder.header("content-range", format!("bytes {}-{}/{}", start, end, total));
+        }
+        let mut resp = builder.body(full_body(Bytes::new())).unwrap();
+        add_cors_headers(&mut resp);
+        return resp;
+    }
+
+    let Ok(mut file) = File::open(&local.path) else {
+        return text_response(StatusCode::NOT_FOUND, "Unable to open offline file");
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to seek file");
+    }
+
+    let body_stream = futures_util::stream::unfold(
+        (file, content_len),
+        |(mut f, mut remaining)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            let read_len = (remaining.min(64 * 1024)) as usize;
+            let (f, res) = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; read_len];
+                let r = f.read(&mut buf).map(|n| {
+                    buf.truncate(n);
+                    buf
+                });
+                (f, r)
+            })
+            .await
+            .ok()?;
+
+            match res {
+                Ok(buf) if !buf.is_empty() => {
+                    remaining = remaining.saturating_sub(buf.len() as u64);
+                    Some((Ok::<_, std::io::Error>(Frame::data(Bytes::from(buf))), (f, remaining)))
+                }
+                Ok(_) => None,
+                Err(e) => Some((Err(e), (f, 0))),
+            }
+        },
+    );
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", local.mime_type)
+        .header("content-length", content_len.to_string())
+        .header("accept-ranges", "bytes")
+        .header("cache-control", "private, max-age=3600");
+    if is_partial {
+        builder = builder.header("content-range", format!("bytes {}-{}/{}", start, end, total));
+    }
+    let mut resp = builder.body(StreamBody::new(body_stream).boxed()).unwrap();
+    add_cors_headers(&mut resp);
+    resp
 }
 
 async fn handle_stream_proxy(

@@ -337,6 +337,53 @@
     },
   };
 
+  var offlineListeners = new Set();
+  window.__CINEBOX_DESKTOP_OFFLINE_DISPATCH__ = function (ev) {
+    if (!ev || typeof ev !== 'object') return;
+    offlineListeners.forEach(function (cb) {
+      try {
+        cb(ev);
+      } catch (_) {}
+    });
+  };
+
+  var offlineApi = {
+    download: function (req) {
+      return tauriInvoke('offline_download', { req: req || {} });
+    },
+    cancel: function (id) {
+      return tauriInvoke('offline_cancel', { id: String(id || '') });
+    },
+    remove: function (id) {
+      return tauriInvoke('offline_remove', { id: String(id || '') });
+    },
+    get: function (id) {
+      return tauriInvoke('offline_get', { id: String(id || '') });
+    },
+    list: function (kind) {
+      return tauriInvoke('offline_list', { kind: kind ? String(kind) : null });
+    },
+    clearKind: function (kind) {
+      return tauriInvoke('offline_clear_kind', { kind: String(kind || '') });
+    },
+    getUsage: function () {
+      return tauriInvoke('offline_get_usage', {});
+    },
+    setCacheLimit: function (kind, maxBytes) {
+      return tauriInvoke('offline_set_cache_limit', {
+        kind: String(kind || ''),
+        maxBytes: Math.max(0, Math.floor(Number(maxBytes) || 0)),
+      });
+    },
+    onEvent: function (cb) {
+      if (typeof cb !== 'function') return function () {};
+      offlineListeners.add(cb);
+      return function () {
+        offlineListeners.delete(cb);
+      };
+    },
+  };
+
   // Global desktop shortcut: Ctrl+Shift+, / Cmd+Shift+, / Cmd+, / F9 opens built-in server/decoder settings
   window.addEventListener(
     'keydown',
@@ -378,6 +425,7 @@
       miniWindow: Object.freeze(miniWindowApi),
       updater: Object.freeze(updaterApi),
       liveAuth: Object.freeze(liveAuthApi),
+      offline: Object.freeze(offlineApi),
       openExternalUrl: openExternalUrl,
       openServerSettings: openServerSettings,
     }),

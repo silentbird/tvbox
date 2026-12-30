@@ -14,6 +14,13 @@ import { useQueryClient } from '@tanstack/react-query';
 import { musicApi } from './musicApi';
 import { MusicAudioEngine } from './musicAudioEngine';
 import {
+  buildMusicStreamCacheKey,
+  musicOfflineStore,
+  triggerMusicStreamAutoCache,
+  type MusicOfflineBucket,
+  type ResolvedLocalMusicPlayback,
+} from './musicOffline';
+import {
   DEFAULT_DSP_CONFIG,
   MUSIC_DSP_PRESETS,
   applyDspPreset,
@@ -101,6 +108,7 @@ interface MusicPlayerContextValue {
   deviceBindings: Record<string, MusicDeviceBinding>;
   autoSwitchNotice: string | null;
   audioPath: MusicAudioPathKind;
+  localSourceKind: MusicOfflineBucket | null;
   outputDeviceInfo: MusicOutputDeviceInfo | null;
   soundPanelOpen: boolean;
   nativeEngineAvailable: boolean;
@@ -258,6 +266,27 @@ async function resolveStreamTarget(
   path: MusicAudioPathKind;
 }> {
   const rawUrl = audio.url || audio.playUrl;
+  if (rawUrl.startsWith('blob:') || isLocalShellProxyUrl(rawUrl)) {
+    if (opts.useNative) {
+      return {
+        url: rawUrl,
+        crossOriginAnonymous: false,
+        path: 'native_engine',
+      };
+    }
+    if (!opts.useWebDsp) {
+      return {
+        url: rawUrl,
+        crossOriginAnonymous: false,
+        path: 'bypass',
+      };
+    }
+    return {
+      url: rawUrl,
+      crossOriginAnonymous: isLocalShellProxyUrl(rawUrl),
+      path: 'web_dsp_local_offline',
+    };
+  }
   const isBili =
     audio.resolvedPlatform === 'bili' || /bilivideo|bilibili|akamaized/i.test(rawUrl);
   const upstreamHeaders = isBili ? { Referer: 'https://www.bilibili.com/' } : undefined;
@@ -368,6 +397,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   );
   const [autoSwitchNotice, setAutoSwitchNotice] = useState<string | null>(null);
   const [audioPath, setAudioPath] = useState<MusicAudioPathKind>('bypass');
+  const [localSourceKind, setLocalSourceKind] = useState<MusicOfflineBucket | null>(null);
   const [outputDeviceInfo, setOutputDeviceInfo] = useState<MusicOutputDeviceInfo | null>(null);
   const [soundPanelOpen, setSoundPanelOpen] = useState(false);
 
@@ -405,7 +435,21 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   const effectiveNativeEngine = nativeEngineAvailable && useNativeEngineState;
 
   const engineRef = useRef<MusicAudioEngine | null>(null);
+  const activeObjectUrlRef = useRef<string | null>(null);
   const nativeActiveRef = useRef(false);
+
+  const revokeActiveObjectUrl = useCallback(() => {
+    if (activeObjectUrlRef.current) {
+      try {
+        URL.revokeObjectURL(activeObjectUrlRef.current);
+      } catch {
+        // ignore
+      }
+      activeObjectUrlRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => revokeActiveObjectUrl, [revokeActiveObjectUrl]);
   const playTokenRef = useRef(0);
   const hotSwitchTokenRef = useRef(0);
   const resolveAbortRef = useRef<AbortController | null>(null);
@@ -472,7 +516,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       queueContext: queueContextRef.current,
       positionSec: positionSecRef.current,
       durationSec: durationSecRef.current,
-      resolved: resolvedRef.current,
+      resolved: resolvedRef.current?.url?.startsWith('blob:') ? null : resolvedRef.current,
       savedAt: now,
     });
   }, []);
@@ -611,37 +655,98 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       }
 
       try {
-        let resolvedAudio: MusicResolvedAudio;
-        if (opts?.directAudio) {
-          resolvedAudio = opts.directAudio;
-        } else if (
-          !opts?.sourceId &&
-          !opts?.bypassCache &&
-          prefetchRef.current?.trackId === track.id
-        ) {
-          resolvedAudio = prefetchRef.current.audio;
-          prefetchRef.current = null;
-        } else {
-          resolvedAudio = await musicApi.resolveAudio(track, {
-            sourceId: opts?.sourceId,
-            quality: preferredQualityRef.current,
-            bypassCache: opts?.bypassCache,
-            signal: abortCtrl.signal,
-          });
+        let localHit: ResolvedLocalMusicPlayback | null = null;
+        if (!opts?.directAudio && !opts?.sourceId && !opts?.bypassCache) {
+          localHit = await musicOfflineStore.resolveLocalPlayback(track.id).catch(() => null);
+          if (token !== playTokenRef.current) {
+            if (localHit?.isObjectUrl) URL.revokeObjectURL(localHit.url);
+            return;
+          }
         }
-        if (token !== playTokenRef.current) return;
+
+        let resolvedAudio: MusicResolvedAudio;
+        if (localHit) {
+          const entry = localHit.entry;
+          if (entry.lyrics?.lines?.length) {
+            queryClient.setQueryData(['music', 'lyrics', track.id], entry.lyrics);
+          }
+          resolvedAudio = {
+            url: localHit.url,
+            playUrl: localHit.url,
+            needsProxy: false,
+            corsOk: true,
+            sourceId: entry.sourceId || 'local',
+            sourceName: localHit.source === 'offline' ? '本机离线库' : '本机缓存',
+            resolvedPlatform: track.platform,
+            requestedQuality: entry.quality,
+            actualQuality: entry.actualQuality || 'LOCAL',
+            format: entry.mimeType?.includes('flac')
+              ? 'FLAC'
+              : entry.mimeType?.includes('mp4')
+                ? 'M4A'
+                : 'MP3',
+            sizeBytes: entry.bytes,
+            latencyMs: 0,
+            spec: entry.spec,
+          };
+          setLocalSourceKind(localHit.source);
+        } else {
+          setLocalSourceKind(null);
+          if (opts?.directAudio) {
+            resolvedAudio = opts.directAudio;
+          } else if (
+            !opts?.sourceId &&
+            !opts?.bypassCache &&
+            prefetchRef.current?.trackId === track.id
+          ) {
+            resolvedAudio = prefetchRef.current.audio;
+            prefetchRef.current = null;
+          } else {
+            resolvedAudio = await musicApi.resolveAudio(track, {
+              sourceId: opts?.sourceId,
+              quality: preferredQualityRef.current,
+              bypassCache: opts?.bypassCache,
+              signal: abortCtrl.signal,
+            });
+          }
+        }
+        if (token !== playTokenRef.current) {
+          if (localHit?.isObjectUrl) URL.revokeObjectURL(localHit.url);
+          return;
+        }
 
         setResolved(resolvedAudio);
         resolvedRef.current = resolvedAudio;
 
         const wantWebDsp = dspActiveRef.current;
-        const target = await resolveStreamTarget(resolvedAudio, {
-          useNative: Boolean(nativeMusic),
-          useWebDsp: wantWebDsp,
-        });
-        if (token !== playTokenRef.current) return;
+        // 浏览器 IndexedDB Blob (blob: URL) 仅 WebView 内可读，此时平滑切由 Web Audio 引擎播（保留完整 DSP）
+        const canUseNative = Boolean(nativeMusic && (!localHit || localHit.isNativeLocal));
+        const target = localHit
+          ? {
+              url: localHit.url,
+              headers: undefined,
+              crossOriginAnonymous: false,
+              path: (canUseNative
+                ? 'native_engine'
+                : wantWebDsp
+                  ? 'web_dsp_local_offline'
+                  : 'bypass') as MusicAudioPathKind,
+            }
+          : await resolveStreamTarget(resolvedAudio, {
+              useNative: canUseNative,
+              useWebDsp: wantWebDsp,
+            });
+        if (token !== playTokenRef.current) {
+          if (localHit?.isObjectUrl) URL.revokeObjectURL(localHit.url);
+          return;
+        }
 
-        if (nativeMusic) {
+        revokeActiveObjectUrl();
+        if (localHit?.isObjectUrl) {
+          activeObjectUrlRef.current = localHit.url;
+        }
+
+        if (canUseNative && nativeMusic) {
           engine.stopAndClear();
           nativeActiveRef.current = true;
           setAudioPath('native_engine');
@@ -653,6 +758,9 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
             nativeMusic.load({
               url: target.url,
               headers: target.headers,
+              cacheKey: localHit
+                ? undefined
+                : buildMusicStreamCacheKey(track.id, preferredQualityRef.current),
               title: track.title,
               artist: track.artist,
               album: track.album || queueContextRef.current,
@@ -716,6 +824,11 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
           setStatus(shouldAutoplay ? 'playing' : 'paused');
         }
 
+        // 在线起播后静默触发「边听边存」，后续重听 / 断网 0 流量秒开
+        if (!localHit) {
+          triggerMusicStreamAutoCache(track, preferredQualityRef.current, resolvedAudio);
+        }
+
         scheduleNextPrefetch(idx, list);
 
         // 私人漫游模式下，当队列剩余 <= 2 首时自动静默续播下一批推荐曲目
@@ -766,7 +879,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
         setError(msg);
       }
     },
-    [getOrCreateEngine, queryClient, scheduleNextPrefetch],
+    [getOrCreateEngine, queryClient, revokeActiveObjectUrl, scheduleNextPrefetch],
   );
 
   const computeNextIndex = useCallback(
@@ -1660,6 +1773,8 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       }
     }
     engineRef.current?.stopAndClear();
+    revokeActiveObjectUrl();
+    setLocalSourceKind(null);
     setQueue([]);
     setQueueIndex(-1);
     setResolved(null);
@@ -1673,7 +1788,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
     roamingModeRef.current = 'off';
     roamingSeedRef.current = null;
     writeStoredSession(null);
-  }, []);
+  }, [revokeActiveObjectUrl]);
 
   const value = useMemo<MusicPlayerContextValue>(
     () => ({
@@ -1697,6 +1812,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       deviceBindings,
       autoSwitchNotice,
       audioPath,
+      localSourceKind,
       outputDeviceInfo,
       soundPanelOpen,
       nativeEngineAvailable,
@@ -1766,6 +1882,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       getSpectrumBins,
       importAutoEqProfile,
       isFavorite,
+      localSourceKind,
       muted,
       nativeEngineAvailable,
       nowPlayingOpen,

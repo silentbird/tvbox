@@ -1,5 +1,23 @@
 import { accountFetch } from './accountSession';
-import { IMPORTABLE_FORMATS, type ReaderPrefsData, type ReadingBook, type ReadingLibrary } from '../../server/shared/reading';
+import { IMPORTABLE_FORMATS, type ReaderPrefsData, type ReadingBook, type ReadingHealth, type ReadingLibrary, type ReadingSource } from '../../server/shared/reading';
+
+export async function getReadingSources(): Promise<ReadingSource[]> {
+  return (await readingRequest('sources')).json();
+}
+
+export function comicScoreTier(score?: number): 'high' | 'mid' | 'low' | undefined {
+  if (typeof score !== 'number') return undefined;
+  return score >= 80 ? 'high' : score >= 60 ? 'mid' : 'low';
+}
+
+export function formatComicSourceScore(health?: ReadingHealth, includeDims = false): string {
+  if (!health || typeof health.score !== 'number') return '';
+  const parts: string[] = [];
+  if (health.clarity) parts.push(health.clarity.label);
+  parts.push(`${health.score}分`);
+  if (includeDims && health.clarity) parts.push(`${health.clarity.width}×${health.clarity.height}`);
+  return parts.join(' ');
+}
 
 export interface Chapter {
   key?: string;

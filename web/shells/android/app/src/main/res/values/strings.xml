@@ -9,6 +9,8 @@
     <string name="btn_retry">重新连接</string>
     <string name="btn_open_settings">服务器设置</string>
     <string name="btn_switch_fastest">自动择优切换</string>
+    <string name="btn_offline_mode">离线媒体库</string>
+    <string name="btn_offline_web">离线网页书库</string>
     <string name="loading_connecting">正在连接最快可用线路…</string>
     <string name="error_no_endpoint">尚未配置 CineBox 服务器地址</string>
     <string name="error_no_endpoint_desc">请先添加一个服务器地址（如 Cloudflare 域名、IPv6 DDNS 或 Tailscale / 局域网地址）。</string>

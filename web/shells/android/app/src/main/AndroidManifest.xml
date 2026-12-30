@@ -62,6 +62,12 @@
             android:theme="@style/Theme.CineBox"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".OfflineLibraryActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode"
+            android:exported="false"
+            android:theme="@style/Theme.CineBox" />
+
         <service
             android:name=".NativeMusicService"
             android:exported="false"

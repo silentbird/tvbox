@@ -85,6 +85,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val offlineLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == OfflineLibraryActivity.RESULT_OPEN_WEB_OFFLINE) {
+            loadCachedOfflineWeb()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -104,6 +112,9 @@ class MainActivity : AppCompatActivity() {
         }
         MusicEventBus.setListener { eventJson ->
             dispatchMusicEventToWebView(eventJson)
+        }
+        OfflineEventBus.setListener { eventJson ->
+            dispatchOfflineEventToWebView(eventJson)
         }
         registerLauncherShortcuts()
 
@@ -135,6 +146,7 @@ class MainActivity : AppCompatActivity() {
         }
         PlayerEventBus.setListener(null)
         MusicEventBus.setListener(null)
+        OfflineEventBus.setListener(null)
         startupJob?.cancel()
         floatingFallbackJob?.cancel()
         uiScope.cancel()
@@ -167,6 +179,8 @@ class MainActivity : AppCompatActivity() {
                 connectBestEndpoint()
             }
         }
+        binding.btnErrorOffline.setOnClickListener { openOfflineLibrary() }
+        binding.btnErrorOfflineWeb.setOnClickListener { loadCachedOfflineWeb() }
         binding.floatingSettingsBtn.setOnClickListener { openServerSettings() }
     }
 
@@ -522,11 +536,30 @@ class MainActivity : AppCompatActivity() {
         val normalized = ServerConfigStore.normalizeUrl(url)
         currentLoadedUrl = normalized
         resetWebReadyState()
+        binding.webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
         binding.errorOverlay.visibility = View.GONE
         binding.loadingOverlay.visibility = View.VISIBLE
         binding.loadingStatusText.text = "正在加载 $normalized …"
         if (isTvDevice) binding.btnLoadingSettings.requestFocus()
         binding.webView.loadUrl(normalized)
+    }
+
+    private fun openOfflineLibrary() {
+        val intent = Intent(this, OfflineLibraryActivity::class.java)
+        offlineLauncher.launch(intent)
+    }
+
+    private fun loadCachedOfflineWeb() {
+        val baseRaw = currentLoadedUrl ?: app.configStore.load().activeEndpoint()?.url ?: return
+        val normalized = ServerConfigStore.normalizeUrl(baseRaw).trimEnd('/')
+        val offlineUrl = "$normalized/offline"
+        currentLoadedUrl = offlineUrl
+        resetWebReadyState()
+        binding.webView.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+        binding.errorOverlay.visibility = View.GONE
+        binding.loadingOverlay.visibility = View.VISIBLE
+        binding.loadingStatusText.text = "正在从本机缓存打开离线中心…"
+        binding.webView.loadUrl(offlineUrl)
     }
 
     private fun showErrorOverlay(title: String, detail: String, showSwitchButton: Boolean = true) {
@@ -590,6 +623,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveOfflineCallbackInWebView(reqId: String, resultJson: String) {
+        val safeReqId = JSONObject.quote(reqId)
+        val js = "if (window.__cineboxAndroidOfflineResolve) { window.__cineboxAndroidOfflineResolve($safeReqId, $resultJson); }"
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                binding.webView.evaluateJavascript(js, null)
+            }
+        }
+    }
+
+    private fun dispatchOfflineEventToWebView(eventJson: JSONObject) {
+        val json = eventJson.toString()
+        val js = "if (window.__cineboxAndroidOfflineDispatch) { window.__cineboxAndroidOfflineDispatch($json); }"
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                binding.webView.evaluateJavascript(js, null)
+            }
+        }
+    }
+
     private fun buildBridgeBootstrapJs(): String {
         val tvFlag = if (isTvDevice) "true" else "false"
         val appVersion = BuildConfig.VERSION_NAME
@@ -597,11 +650,14 @@ class MainActivity : AppCompatActivity() {
             (function() {
               var native = window.$NATIVE_BRIDGE_NAME;
               if (!native) return;
-              if (window.__CINEBOX_ANDROID__ && window.__CINEBOX_ANDROID__.dlna && window.__CINEBOX_ANDROID__.music && window.__CINEBOX_ANDROID__.updater && typeof window.__CINEBOX_ANDROID__.updater.startDownload === 'function') return;
+              if (window.__CINEBOX_ANDROID__ && window.__CINEBOX_ANDROID__.dlna && window.__CINEBOX_ANDROID__.music && window.__CINEBOX_ANDROID__.offline && window.__CINEBOX_ANDROID__.updater && typeof window.__CINEBOX_ANDROID__.updater.startDownload === 'function') return;
               var pendingDlna = {};
               var dlnaSeq = 1;
+              var pendingOffline = {};
+              var offlineSeq = 1;
               var updaterListeners = new Set();
               var musicListeners = new Set();
+              var offlineListeners = new Set();
               window.__cineboxAndroidUpdaterDispatch = function(ev) {
                 if (!ev || typeof ev !== 'object') return;
                 updaterListeners.forEach(function(cb) {
@@ -614,12 +670,39 @@ class MainActivity : AppCompatActivity() {
                   try { cb(ev); } catch (_) {}
                 });
               };
+              window.__cineboxAndroidOfflineDispatch = function(ev) {
+                if (!ev || typeof ev !== 'object') return;
+                offlineListeners.forEach(function(cb) {
+                  try { cb(ev); } catch (_) {}
+                });
+              };
               window.__cineboxAndroidDlnaResolve = function(reqId, result) {
                 var cb = pendingDlna[reqId];
                 if (!cb) return;
                 delete pendingDlna[reqId];
                 cb.resolve(result);
               };
+              window.__cineboxAndroidOfflineResolve = function(reqId, result) {
+                var cb = pendingOffline[reqId];
+                if (!cb) return;
+                delete pendingOffline[reqId];
+                cb.resolve(result);
+              };
+              function callAndroidOffline(action, payload) {
+                if (typeof native.offlineAction !== 'function') {
+                  return Promise.reject(new Error('Android offline bridge unavailable'));
+                }
+                return new Promise(function(resolve) {
+                  var reqId = 'off_' + (offlineSeq++) + '_' + Date.now();
+                  pendingOffline[reqId] = { resolve: resolve };
+                  try {
+                    native.offlineAction(reqId, action, JSON.stringify(payload || {}));
+                  } catch (e) {
+                    delete pendingOffline[reqId];
+                    resolve(null);
+                  }
+                });
+              }
               function callAndroidDlna(action, payload) {
                 if (typeof native.dlnaAction !== 'function') {
                   return Promise.reject(new Error('Android DLNA bridge unavailable'));
@@ -797,6 +880,37 @@ class MainActivity : AppCompatActivity() {
                     if (typeof cb !== 'function') return function() {};
                     musicListeners.add(cb);
                     return function() { musicListeners.delete(cb); };
+                  }
+                },
+                offline: {
+                  download: function(req) {
+                    return callAndroidOffline('download', req || {});
+                  },
+                  cancel: function(id) {
+                    return callAndroidOffline('cancel', { id: String(id || '') });
+                  },
+                  remove: function(id) {
+                    return callAndroidOffline('remove', { id: String(id || '') });
+                  },
+                  get: function(id) {
+                    return callAndroidOffline('get', { id: String(id || '') });
+                  },
+                  list: function(kind) {
+                    return callAndroidOffline('list', { kind: kind ? String(kind) : '' });
+                  },
+                  clearKind: function(kind) {
+                    return callAndroidOffline('clearKind', { kind: String(kind || '') });
+                  },
+                  getUsage: function() {
+                    return callAndroidOffline('getUsage', {});
+                  },
+                  setCacheLimit: function(kind, maxBytes) {
+                    return callAndroidOffline('setCacheLimit', { kind: String(kind || ''), maxBytes: Number(maxBytes) || 0 });
+                  },
+                  onEvent: function(cb) {
+                    if (typeof cb !== 'function') return function() {};
+                    offlineListeners.add(cb);
+                    return function() { offlineListeners.delete(cb); };
                   }
                 }
               };
@@ -1069,6 +1183,62 @@ class MainActivity : AppCompatActivity() {
                     }.toString()
                 }
                 resolveDlnaCallbackInWebView(safeReqId, resultJson)
+            }
+        }
+
+        @JavascriptInterface
+        fun offlineAction(reqId: String?, action: String?, payloadJson: String?) {
+            val safeReqId = reqId ?: return
+            val safeAction = action ?: return
+            uiScope.launch(Dispatchers.IO) {
+                val obj = try {
+                    if (payloadJson.isNullOrBlank()) JSONObject() else JSONObject(payloadJson)
+                } catch (_: Exception) {
+                    JSONObject()
+                }
+                val manager = app.offlineMediaManager
+                val resultJson: String = try {
+                    when (safeAction) {
+                        "download" -> {
+                            val headers = linkedMapOf<String, String>()
+                            val hObj = obj.optJSONObject("headers")
+                            if (hObj != null) {
+                                val keys = hObj.keys()
+                                while (keys.hasNext()) {
+                                    val k = keys.next()
+                                    val v = hObj.optString(k, "")
+                                    if (k.isNotBlank() && v.isNotBlank()) headers[k] = v
+                                }
+                            }
+                            manager.downloadBlocking(
+                                rawId = obj.optString("id", ""),
+                                kind = obj.optString("kind", "music"),
+                                url = obj.optString("url", ""),
+                                headers = headers,
+                                fileName = obj.optString("fileName", "").takeIf { it.isNotEmpty() },
+                                mimeType = obj.optString("mimeType", "").takeIf { it.isNotEmpty() },
+                                metaJson = obj.optJSONObject("meta")?.toString(),
+                            ).toString()
+                        }
+                        "cancel" -> manager.cancel(obj.optString("id", "")).toString()
+                        "remove" -> manager.remove(obj.optString("id", "")).toString()
+                        "get" -> manager.get(obj.optString("id", ""))?.toString() ?: "null"
+                        "list" -> manager.list(obj.optString("kind", "").takeIf { it.isNotEmpty() }).toString()
+                        "clearKind" -> manager.clearKind(obj.optString("kind", "")).toString()
+                        "getUsage" -> manager.getUsage().toString()
+                        "setCacheLimit" -> manager.setCacheLimit(
+                            obj.optString("kind", ""),
+                            obj.optLong("maxBytes", 0L),
+                        ).toString()
+                        else -> "null"
+                    }
+                } catch (e: Exception) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("error", e.message ?: "离线存储操作异常")
+                    }.toString()
+                }
+                resolveOfflineCallbackInWebView(safeReqId, resultJson)
             }
         }
     }

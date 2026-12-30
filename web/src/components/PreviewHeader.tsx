@@ -19,13 +19,18 @@ const channels = [
   ['/live', '直播'], ['/music', '音乐'], ['/reading', '阅读'],
 ];
 
+const mobileVideoChannels = [
+  ['/', '发现'], ['/?view=douban', '豆瓣'], ['/?view=shorts', '短剧'],
+  ['/favorites', '片单'], ['/history', '历史'],
+];
+
 function QuickSearch() {
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const input = useRef<HTMLInputElement>(null);
   const reading = pathname.startsWith('/reading');
   const scoped = reading || pathname === '/music' || pathname === '/live';
-  const compact = pathname === '/';
+  const compact = pathname === '/' || pathname === '/favorites' || pathname === '/history';
   const params = new URLSearchParams(search);
   const readingTab = reading ? params.get('tab') : null;
   const hint = reading
@@ -231,6 +236,8 @@ export default function PreviewHeader() {
   const keyword = params.get('q');
   const current = pathname === '/' && (view === 'douban' || view === 'shorts') ? '/?view=' + view : pathname;
   const channel = channels.findIndex(([to]) => to === current || (to !== '/' && pathname.startsWith(to + '/')));
+  const isVideoHub = pathname === '/' || pathname === '/favorites' || pathname === '/history';
+  const mobileChannel = mobileVideoChannels.findIndex(([to]) => to === current);
   const client = useQueryClient();
   const siteName = useSiteName();
   const [open, setOpen] = useState(false);
@@ -266,10 +273,10 @@ export default function PreviewHeader() {
   }, [confirm]);
 
   return (
-    <header className="pv-header safe-top" data-discover={pathname === '/' || undefined}>
+    <header className="pv-header safe-top" data-discover={isVideoHub || undefined}>
       <div className="pv-width pv-bar">
         <Link className="pv-brand" to="/" tabIndex={getAndroidShell()?.isTv ? -1 : undefined} aria-label={siteName}><BrandLogo /><span>{siteName}</span></Link>
-        <nav aria-label="频道" className="pv-channels">
+        <nav aria-label="频道" className="pv-channels pv-channels-desktop">
           {channel >= 0 && <i aria-hidden="true" style={{ transform: `translateX(${channel * 100}%)` }} />}
           {channels.map(([to, label], i) => (
             <Link key={to} to={to}
@@ -279,6 +286,18 @@ export default function PreviewHeader() {
             >{label}</Link>
           ))}
         </nav>
+        {isVideoHub && (
+          <nav aria-label="影视子页签" className="pv-channels pv-channels-mobile">
+            {mobileChannel >= 0 && <i aria-hidden="true" style={{ transform: `translateX(${mobileChannel * 100}%)` }} />}
+            {mobileVideoChannels.map(([to, label], i) => (
+              <Link key={to} to={to}
+                aria-current={mobileChannel === i ? 'page' : undefined}
+                onTouchStart={() => prefetchNavTarget(to, client)}
+                onPointerDown={() => prefetchNavTarget(to, client)}
+              >{label}</Link>
+            ))}
+          </nav>
+        )}
         <QuickSearch />
         <div className="pv-tools">
           <Link to="/history" title="观看历史" aria-label="观看历史" aria-current={pathname === '/history' ? 'page' : undefined}

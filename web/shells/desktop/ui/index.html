@@ -53,6 +53,30 @@
           </form>
         </section>
 
+        <!-- Local offline media library (works completely offline) -->
+        <section class="card card-wide" id="offline-card">
+          <div class="card-header offline-header">
+            <div>
+              <h2>本机离线媒体库（断网可直接播放）</h2>
+              <p id="offline-summary" class="hint">正在读取本机离线文件…</p>
+            </div>
+            <div class="offline-header-actions">
+              <button id="btn-offline-refresh" class="btn btn-secondary btn-sm">刷新</button>
+              <button id="btn-offline-clear-cache" class="btn btn-ghost btn-sm">清空音乐缓存</button>
+            </div>
+          </div>
+
+          <div id="offline-player-bar" class="offline-player hidden">
+            <div class="offline-player-meta">
+              <span id="offline-now-title" class="offline-now-title">—</span>
+              <span id="offline-now-sub" class="offline-now-sub"></span>
+            </div>
+            <audio id="offline-audio" controls preload="auto"></audio>
+          </div>
+
+          <div id="offline-list" class="endpoint-list"></div>
+        </section>
+
         <!-- libmpv decoder & video quality presets -->
         <section class="card">
           <div class="card-header">

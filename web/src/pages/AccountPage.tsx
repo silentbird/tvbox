@@ -6,6 +6,7 @@ import { sessionChanged, type Account, type AccountListItem } from '../lib/accou
 import { isNativeShell } from '../lib/nativeShellBridge';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { DirectPlayExtensionSection } from '../components/DirectPlayExtensionSection';
+import { ClientCacheSection } from '../components/ClientCacheSection';
 
 type Action =
   | { kind: 'create' | 'password' | 'logout' }
@@ -166,6 +167,9 @@ export default function AccountPage({ user }: { user: Account }) {
           <DirectPlayExtensionSection />
         </div>
       )}
+      <div className="mt-8">
+        <ClientCacheSection />
+      </div>
       {admin && (
         <section className="mt-10">
           <div className="flex flex-wrap items-center justify-between gap-3">

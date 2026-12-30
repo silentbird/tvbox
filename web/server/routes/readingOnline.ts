@@ -1,5 +1,5 @@
 import { PassThrough } from 'node:stream';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance } from 'fastify';
 import { accountScope } from '../services/accounts.js';
@@ -66,18 +66,25 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
   // Opaque, short-lived references keep client-supplied URLs out of content and image requests.
   const searches = new Map<string, { owner: string; refs: Candidate[][]; expires: number }>();
   const images = new Map<string, { owner: string; pages: ComicImage[]; source: string; id: string; chapter: string; expires: number; access?: ChapterAccess }>();
-  function cache<T extends { expires: number }>(map: Map<string, T>, value: T) {
+  function cache<T extends { expires: number }>(map: Map<string, T>, value: T, limit = 128, fixedKey?: string) {
     for (const [key, item] of map) if (item.expires < Date.now()) map.delete(key);
-    if (map.size >= 128) map.delete(map.keys().next().value!);
+    if (fixedKey) {
+      map.delete(fixedKey);
+      if (map.size >= limit) map.delete(map.keys().next().value!);
+      map.set(fixedKey, value);
+      return fixedKey;
+    }
+    if (map.size >= limit) map.delete(map.keys().next().value!);
     const key = randomUUID();
     map.set(key, value);
     return key;
   }
 
-  // At most 8 MiB of chapter data and 16 MiB of opening images, excluding map overhead.
+  // At most 8 MiB of chapter data, 16 MiB of opening images, and ~128 MiB ceiling (typically <10 MiB) of cover thumbnails.
   const content = createReadingCache<string | ComicImage[]>(32, 256 * 1024, value =>
     typeof value === 'string' ? value.length * 2 : JSON.stringify(value).length * 2);
   const firstPages = createReadingCache<{ type: string; bytes: Buffer }>(16, 1024 * 1024, file => file.bytes.length);
+  const coverCache = createReadingCache<{ type: string; bytes: Buffer }>(256, 512 * 1024, file => file.bytes.length, 30 * 60_000);
   function contentKey(work: OnlineBook, index: number, source: Source, id: string, entry: string) {
     const chapter = work.toc.chapters[index];
     if (!chapter || !work.refs.some(ref => ref.source === source.id && ref.id === id)) return;
@@ -93,12 +100,21 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
 
   const health = createSourceHealth(db, sources, execute);
   function priority(a: Source, b: Source) {
-    return Number(health.degraded(a.id)) - Number(health.degraded(b.id));
+    const da = Number(health.degraded(a.id));
+    const db = Number(health.degraded(b.id));
+    if (da !== db) return da - db;
+    if (a.type === 'venera' && b.type === 'venera') {
+      const sa = health.info(a.id)?.score ?? -1;
+      const sb = health.info(b.id)?.score ?? -1;
+      if (sa !== sb) return sb - sa;
+    }
+    return 0;
   }
   const check = (manual: boolean) => health.schedule(manual).catch(err => app.log.warn({ err }, '书源检测失败'));
   const timer = setInterval(() => {
     content.prune();
     firstPages.prune();
+    coverCache.prune();
     void check(false);
   }, 60_000);
   timer.unref();
@@ -133,11 +149,19 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
         author: target.kind === 'comic' ? '' : item.author, artist: item.author, source: target.source }]);
       const token = cache(searches, { owner: owner(), refs, expires });
       const pages = items.map(item => ({ url: webUrl(item.cover), referer: target.pageUrl || target.url }));
-      const covers = cache(images, { owner: owner(), pages, source: source?.id || 'aggregate', id: '', chapter: '', expires });
+      const coverKey = 'c-' + createHash('sha256')
+        .update(JSON.stringify([owner(), target.kind, source?.id || 'aggregate', pages]))
+        .digest('hex')
+        .slice(0, 24);
+      const covers = cache(images, { owner: owner(), pages, source: source?.id || 'aggregate', id: '', chapter: '', expires: Date.now() + 2 * 3600_000 }, 512, coverKey);
+      const allowDirectCover = !!(source && health.info(source.id)?.coverDirectOk);
       const chart: ReadingChart = {
         label: target.label, url: target.pageUrl || target.url, stale, updated,
-        items: items.map((item, i) => ({ key: token + '.' + i, title: item.title, genre: item.genre,
-          author: item.author, cover: pages[i].url ? '/api/reading/images/' + covers + '/' + i : '' })),
+        items: items.map((item, i) => ({
+          key: token + '.' + i, title: item.title, genre: item.genre,
+          author: item.author, cover: pages[i].url ? '/api/reading/images/' + covers + '/' + i : '',
+          ...(allowDirectCover && pages[i].url.startsWith('https://') ? { directCover: pages[i].url } : {}),
+        })),
       };
       return chart;
     } catch { return reply.code(502).send({ error: '暂时无法读取' + target.label }); }
@@ -239,8 +263,8 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
         return out;
       };
       list = [
-        ...interleave(enabled.filter(s => !health.degraded(s.id))),
-        ...interleave(enabled.filter(s => health.degraded(s.id))),
+        ...interleave(enabled.filter(s => !health.degraded(s.id)).sort(priority)),
+        ...interleave(enabled.filter(s => health.degraded(s.id)).sort(priority)),
       ];
     } else {
       list = enabled.sort(priority);
@@ -424,7 +448,7 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     return reply.code(502).send({ error: '所有匹配源均无法取得目录，请稍后重试' });
   });
 
-  app.get<{ Params: { id: string; index: string }; Querystring: { prefer?: string; skip?: string; key?: string; download?: string; opening?: string } }>(
+  app.get<{ Params: { id: string; index: string }; Querystring: { prefer?: string; skip?: string; key?: string; download?: string; opening?: string; ext?: string } }>(
     '/api/reading/chapters/:id/:index', async (req, reply) => {
       const { id, index } = req.params;
       const work = online(id);
@@ -442,7 +466,10 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
       const list = sources().filter(s => s.enabled && !skipped.includes(s.id));
       const refs = [...work.refs].sort((a, b) =>
         (req.query.prefer ? 0 : Number(health.degraded(a.source)) - Number(health.degraded(b.source))) ||
-        Number(b.source === preferred) - Number(a.source === preferred));
+        Number(b.source === preferred) - Number(a.source === preferred) ||
+        (work.book.kind === 'comic'
+          ? (health.info(b.source)?.score ?? -1) - (health.info(a.source)?.score ?? -1)
+          : 0));
       for (const ref of refs) {
         const source = list.find(s => s.id === ref.source);
         if (!source) continue;
@@ -473,8 +500,22 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
           if (typeof data === 'string') {
             result.text = data;
           } else {
-            const token = cache(images, { owner: owner(), source: source.id, id: ref.id, chapter: entry.id, pages: data, access, expires: Date.now() + 3600000 });
+            const token = cache(images, { owner: owner(), source: source.id, id: ref.id, chapter: entry.id, pages: data, access, expires: Date.now() + 3600000 }, 512);
             result.pages = data.map((_, i) => '/api/reading/images/' + token + '/' + i);
+            const srcHealth = health.info(source.id);
+            if (srcHealth?.directOk) {
+              const directPages = data.map(p => !p.deferred && p.url.startsWith('https://') ? p.url : null);
+              if (directPages.some(Boolean)) {
+                result.directPages = directPages;
+                if (srcHealth.directCors) result.directCors = true;
+              }
+            }
+            if (req.query.ext === '1') {
+              const sourcePages = data.map(p => !p.deferred && p.url.startsWith('https://')
+                ? { url: p.url, ...(p.referer ? { referer: p.referer } : {}) }
+                : null);
+              if (sourcePages.some(Boolean)) result.sourcePages = sourcePages;
+            }
           }
           if (!req.query.download && !opening) db.prepare('UPDATE online SET preferred=? WHERE owner=? AND id=?').run(source.id, owner(), id);
           return result;
@@ -498,8 +539,14 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     const cover = refs.find(r => r.cover && allowed.has(r.source))?.cover;
     if (!cover) return reply.code(404).send();
     try {
-      const file = await sourceRequest(cover, {}, true);
-      return reply.type(file.type).header('X-Content-Type-Options', 'nosniff').send(file.bytes);
+      const file = await coverCache.get(cover, async () => {
+        const res = await fetchImage(cover, {}, true);
+        return { type: res.type, bytes: res.bytes };
+      });
+      return reply.type(file.type)
+        .header('Cache-Control', 'private, max-age=86400')
+        .header('X-Content-Type-Options', 'nosniff')
+        .send(file.bytes);
     } catch { return reply.code(502).send(); }
   });
 
@@ -512,18 +559,34 @@ export function registerOnline(app: FastifyInstance, db: DatabaseSync, execute =
     if (item.access && !source) return reply.code(404).send();
     try {
       const load = async () => {
+        const started = Date.now();
         const image = page.deferred && source
           ? await execute(source, 'image', { id: item.id, chapter: item.chapter, url: page.url })
           : page;
         const { type, bytes } = await fetchImage(webUrl(image.url), { headers: image.referer ? { referer: webUrl(image.referer) } : {} }, true);
+        if (source && (index >= 1 || item.pages.length === 1)) {
+          health.recordComicSample(source, bytes, type, Date.now() - started, item.pages.length);
+        }
         return { type, bytes };
       };
-      const result = item.access && index < 2
-        ? await firstPages.get(JSON.stringify([item.access.key, item.access.revision, index, page]), load)
-        : await load();
+      const result = item.access
+        ? (index < 2
+            ? await firstPages.get(JSON.stringify([item.access.key, item.access.revision, index, page]), load)
+            : await load())
+        : await coverCache.get(JSON.stringify([page.url, page.referer || '']), load);
       if (item.access && !activeSource(item.access, item.source, item.id, item.chapter)) return reply.code(404).send();
+      reply.header('Cache-Control', 'private, max-age=86400, immutable');
       return reply.type(result.type).header('X-Content-Type-Options', 'nosniff').send(result.bytes);
     } catch { return reply.code(502).send(); }
   });
-  return { online, updates };
+  function directCover(id: string): string | undefined {
+    const row = db.prepare('SELECT refs FROM online WHERE owner=? AND id=?').get(owner(), id);
+    if (!row) return undefined;
+    const refs: Candidate[] = JSON.parse(String(row.refs));
+    const allowed = new Set(sources().filter(s => s.enabled).map(s => s.id));
+    const hit = refs.find(r => r.cover && allowed.has(r.source));
+    if (!hit?.cover || !hit.cover.startsWith('https://')) return undefined;
+    return health.info(hit.source)?.coverDirectOk ? hit.cover : undefined;
+  }
+  return { online, updates, directCover };
 }

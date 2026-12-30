@@ -5,7 +5,7 @@ import { BookOpen, ChevronLeft, ChevronRight, Dices, Loader2, RefreshCw, X } fro
 import { readingGenres, type ReadingBook as Book, type ReadingChart as Chart, type ReadingLibrary as Library } from '../../../server/shared/reading';
 import { readingRequest } from '../../lib/readingApi';
 import { ShelfNav } from '../DiscoveryShelf';
-import { BookCover } from './BookCover';
+import { BookCover, isCoverLoaded, markCoverLoaded } from './BookCover';
 import { useBookContextMenu } from './BookContextMenu';
 import { BookLink } from './BookOpening';
 import { useOpenReadingBook } from './ReadingSources';
@@ -26,8 +26,10 @@ export function useReadingChartQuery(kind: Book['kind'], filter: string, enabled
     queryKey: ['reading-chart', kind, filter],
     queryFn: async ({ signal }) => (await readingRequest('chart?kind=' + kind + '&filter=' + encodeURIComponent(filter), { signal })).json(),
     enabled,
-    staleTime: 5 * 60_000,
-    refetchInterval: 10 * 60_000,
+    staleTime: 15 * 60_000,
+    gcTime: 30 * 60_000,
+    refetchInterval: 20 * 60_000,
+    refetchOnWindowFocus: false,
     retry: false,
   });
 }
@@ -393,15 +395,20 @@ export function ReadingGenreShelf({ novelItems, comicItems }: { novelItems: Char
         {cards.map(({ kind, label, covers }) => (
           <Link key={`${kind}-${label}`} to={`/reading?tab=${kind}&filter=${encodeURIComponent(label)}`}>
             <span aria-hidden="true">
-              {covers.map(item => (
-                <img
-                  key={item.key}
-                  loading="lazy"
-                  alt=""
-                  src={item.cover}
-                  onError={e => { e.currentTarget.hidden = true; }}
-                />
-              ))}
+              {covers.map(item => {
+                const loaded = isCoverLoaded(item.cover);
+                return (
+                  <img
+                    key={item.key}
+                    loading={loaded ? 'eager' : 'lazy'}
+                    decoding={loaded ? 'sync' : 'async'}
+                    alt=""
+                    src={item.cover}
+                    onLoad={() => markCoverLoaded(item.cover)}
+                    onError={e => { e.currentTarget.hidden = true; }}
+                  />
+                );
+              })}
             </span>
             <div className="rd-genre-label">
               <b>{label}</b>

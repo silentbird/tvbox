@@ -1,5 +1,5 @@
 // Per server instance. Only hold successful payloads, never a response or its access token.
-export function createReadingCache<T>(limit: number, maxBytes: number, sizeOf: (value: T) => number) {
+export function createReadingCache<T>(limit: number, maxBytes: number, sizeOf: (value: T) => number, ttlMs = 180_000) {
   const entries = new Map<string, { value: T; expires: number }>();
   const pending = new Map<string, Promise<T>>();
 
@@ -22,7 +22,7 @@ export function createReadingCache<T>(limit: number, maxBytes: number, sizeOf: (
       if (sizeOf(value) <= maxBytes) {
         prune();
         if (entries.size >= limit) entries.delete(entries.keys().next().value!);
-        entries.set(key, { value, expires: Date.now() + 180_000 });
+        entries.set(key, { value, expires: Date.now() + ttlMs });
       }
       return value;
     } finally {

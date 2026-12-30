@@ -67,6 +67,7 @@ export type MusicAudioPathKind =
   | 'bypass'
   | 'web_dsp_direct'
   | 'web_dsp_local_proxy'
+  | 'web_dsp_local_offline'
   | 'web_dsp_server_proxy'
   | 'native_engine';
 

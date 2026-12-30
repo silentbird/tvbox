@@ -62,7 +62,7 @@
 .cm-read small { font-size: 12px; color: inherit; padding-left: 6px; border-left: 1px solid #0003; }
 .cm-book-tools { margin-top: 23px; align-items: start; }
 .cm-book-tools :is(.rd-download, .rd-follow) { margin: 0; min-width: 0; }
-.cm-book-tools .rd-download:has(form), .cm-book-tools details[open] { width: 100%; }
+.cm-book-tools .rd-download:has(form, .cm-dl-progress), .cm-book-tools details[open] { width: 100%; }
 .cm-book-tools .rd-action { padding-inline: 11px; font-size: 13px; }
 .cm-book-tools .rd-actions { gap: 8px; }
 .cm-book-tools summary { cursor: pointer; list-style: none; }
@@ -77,7 +77,7 @@
 .cm-book-tools .rd-actions a, .cm-detail .cm-synopsis button { color: var(--pv-ink); }
 .cm-book-tools .rd-new, .cm-book-tools summary b { color: #ffe2aa; }
 .cm-book-tools .rd-action[aria-pressed=true] { background: #ffffff26; }
-.cm-book-tools :is(.rd-follow, .rd-download) p { margin-top: 8px; }
+.cm-book-tools .rd-follow p, .cm-book-tools .rd-download form p { margin-top: 8px; }
 .cm-detail .cm-synopsis { margin-top: 16px; }
 .cm-detail .cm-synopsis button { margin-left: 5px; font-weight: 600; }
 .cm-detail .cm-source-note { font-size: 12px; margin-top: 10px; }
@@ -142,7 +142,7 @@
 }
 @media (min-width: 760px) {
   .cm-detail { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(30px, 6vw, 84px); align-items: start; }
-  .cm-book-info:not(:has(form, details[open], .cm-synopsis [aria-expanded=true])) {
+  .cm-book-info:not(:has(form, .cm-dl-progress, details[open], .cm-synopsis [aria-expanded=true])) {
     position: sticky;
     top: calc(var(--pv-top) + 16px);
   }

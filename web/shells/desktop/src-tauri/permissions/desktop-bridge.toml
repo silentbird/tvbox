@@ -28,6 +28,14 @@ commands.allow = [
   "live_cookie_open",
   "live_cookie_read",
   "live_cookie_close",
+  "offline_download",
+  "offline_cancel",
+  "offline_remove",
+  "offline_get",
+  "offline_list",
+  "offline_clear_kind",
+  "offline_get_usage",
+  "offline_set_cache_limit",
 ]
 
 [[permission]]

@@ -50,6 +50,7 @@ export const DEFAULT_PREFS: ReaderPrefs = {
   rtl: false,
   speed: 32,
   tapZone: 'standard',
+  allowTextSelect: false,
   opencc: 'none',
   cleanupEnabled: true,
   cleanupRules: DEFAULT_CLEANUP_RULES,
@@ -264,6 +265,7 @@ export function normalizePrefs(raw: Partial<ReaderPrefs> | null | undefined): Re
     comicFlip: comicTurn === 'curl',
     outerAutoPanel: typeof raw.outerAutoPanel === 'boolean' ? raw.outerAutoPanel : DEFAULT_PREFS.outerAutoPanel,
     showFilmstrip: typeof raw.showFilmstrip === 'boolean' ? raw.showFilmstrip : DEFAULT_PREFS.showFilmstrip,
+    allowTextSelect: typeof raw.allowTextSelect === 'boolean' ? raw.allowTextSelect : DEFAULT_PREFS.allowTextSelect,
     cleanupRules: mergeCleanupRules(raw.cleanupRules),
   };
 }

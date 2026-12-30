@@ -9,7 +9,12 @@ import {
 import type {
   ComicTurnMode, OnlineChapter, ReaderPrefsData, ReadingBook, ReadingLibrary, ReadingProgress,
 } from '../../../server/shared/reading';
-import type { Chapter } from '../../lib/readingApi';
+import {
+  canUseNativeShellForComics,
+  resolveComicNativePageUrl,
+} from '../../lib/directPlayExtension';
+import { formatComicSourceScore, getReadingSources, type Chapter } from '../../lib/readingApi';
+import { clientCache, getCachePrefs } from '../../lib/clientCache';
 import { cacheKey, localChapter, readerId, type Download, type LocalChapter } from '../../lib/readingOffline';
 import {
   buildComicSpreads,
@@ -110,13 +115,17 @@ interface ComicPageReadyInfo {
 const DEFAULT_PANEL: PanelRect = { index: 0, x: 0, y: 0, w: 1, h: 1 };
 
 function ComicPage({
-  image, blob, url, offlineBookId, offlineKey, page, pageIndex, onFail, onReady, filterCss, paged, horizontal = false,
+  image, blob, url, directUrl, directCors = false, sourcePage, offlineBookId, offlineKey, autoCacheKey, page, pageIndex, onFail, onReady, filterCss, paged, horizontal = false,
 }: {
   blob?: Blob;
   image?: Chapter['image'];
   url?: string;
+  directUrl?: string;
+  directCors?: boolean;
+  sourcePage?: { url: string; referer?: string } | null;
   offlineBookId?: string;
   offlineKey?: string;
+  autoCacheKey?: string;
   page: number;
   pageIndex: number;
   onFail?: () => void;
@@ -125,6 +134,7 @@ function ComicPage({
   paged: boolean;
   horizontal?: boolean;
 }) {
+  const owner = readerId();
   const element = useRef<HTMLImageElement>(null);
   const blobRef = useRef<Blob | undefined>(undefined);
   const onReadyRef = useRef(onReady);
@@ -132,12 +142,84 @@ function ComicPage({
   const [near, setNear] = useState(false);
   const [src, setSrc] = useState('');
   const [failed, setFailed] = useState(false);
+  const [directFailed, setDirectFailed] = useState(false);
+  const [nativeProxyUrl, setNativeProxyUrl] = useState<string | undefined>(undefined);
+  const [nativeChecked, setNativeChecked] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    setDirectFailed(false);
+    setNativeProxyUrl(undefined);
+    setNativeChecked(false);
+  }, [directUrl, sourcePage?.url, sourcePage?.referer]);
   const hasOfflineArchive = Boolean(offlineBookId && offlineKey);
-  const hasLoader = Boolean(url || image || hasOfflineArchive);
+  const hasLoader = Boolean(url || directUrl || sourcePage?.url || image || hasOfflineArchive);
   const shouldLoad = paged || near;
-  const remote = useQuery({ ...pageQuery(readerId(), url || ''), enabled: !!url && shouldLoad });
-  const stored = remote.data || blob;
+  const needsNativeResolve = Boolean(
+    shouldLoad && !blob && !directFailed && !(directUrl && directCors) &&
+      canUseNativeShellForComics() && sourcePage?.url,
+  );
+  useEffect(() => {
+    if (!needsNativeResolve || !sourcePage) {
+      setNativeChecked(true);
+      return;
+    }
+    let active = true;
+    setNativeChecked(false);
+    void resolveComicNativePageUrl(sourcePage)
+      .then(proxy => {
+        if (!active) return;
+        setNativeProxyUrl(proxy);
+        setNativeChecked(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setNativeChecked(true);
+      });
+    return () => { active = false; };
+  }, [needsNativeResolve, sourcePage]);
+  const autoCacheActive = Boolean(
+    autoCacheKey && !blob && typeof indexedDB !== 'undefined' && getCachePrefs().readingAutoEnabled,
+  );
+  const [autoBlob, setAutoBlob] = useState<Blob | undefined>(undefined);
+  const [autoChecked, setAutoChecked] = useState(!autoCacheActive);
+  const effectiveDirectUrl = nativeProxyUrl || directUrl;
+  const effectiveDirectCors = Boolean(nativeProxyUrl || directCors);
+  const useImgDirect = Boolean(effectiveDirectUrl && !effectiveDirectCors && !directFailed && !blob && !autoBlob);
+  const fetchUrl = effectiveDirectUrl && effectiveDirectCors && !directFailed ? effectiveDirectUrl : url;
+  const isDirectFetch = Boolean(effectiveDirectUrl && effectiveDirectCors && !directFailed && fetchUrl === effectiveDirectUrl);
+  const nativeReady = !needsNativeResolve || nativeChecked;
+
+  useEffect(() => {
+    if (!autoCacheActive || !autoCacheKey || !shouldLoad) {
+      if (!autoCacheActive) setAutoChecked(true);
+      return;
+    }
+    let active = true;
+    setAutoChecked(false);
+    void clientCache.read<Blob>('reading-auto', autoCacheKey, { owner })
+      .then(hit => {
+        if (!active) return;
+        if (hit?.data instanceof Blob && hit.data.size > 0) setAutoBlob(hit.data);
+        setAutoChecked(true);
+      })
+      .catch(() => {
+        if (active) setAutoChecked(true);
+      });
+    return () => { active = false; };
+  }, [autoCacheActive, autoCacheKey, owner, shouldLoad]);
+
+  const remote = useQuery({
+    ...pageQuery(owner, fetchUrl || '', false, isDirectFetch),
+    enabled: nativeReady && !useImgDirect && !!fetchUrl && shouldLoad && (!autoCacheActive || (autoChecked && !autoBlob)),
+  });
+  const stored = blob || autoBlob || remote.data;
+
+  useEffect(() => {
+    if (!autoCacheActive || !autoCacheKey || !remote.data) return;
+    if (remote.data.size > 0 && remote.data.size <= 8 * 1024 * 1024) {
+      void clientCache.write('reading-auto', autoCacheKey, remote.data, { owner, skipL1: true });
+    }
+  }, [autoCacheActive, autoCacheKey, owner, remote.data]);
 
   useEffect(() => {
     if (!hasLoader || paged || near || !element.current) return;
@@ -173,7 +255,14 @@ function ComicPage({
     return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [image, offlineBookId, offlineKey, hasOfflineArchive, stored, shouldLoad, attempt]);
 
-  useEffect(() => { if (url && remote.error) onFail?.(); }, [url, remote.error]);
+  useEffect(() => {
+    if (!remote.error) return;
+    if (isDirectFetch) {
+      setDirectFailed(true);
+      return;
+    }
+    if (url) onFail?.();
+  }, [remote.error, isDirectFetch, url, onFail]);
 
   const notifyReady = useCallback((img: HTMLImageElement) => {
     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -187,14 +276,16 @@ function ComicPage({
     }
   }, [pageIndex, stored, src]);
 
+  const imgSrc = useImgDirect && (!autoCacheActive || autoChecked) && shouldLoad ? effectiveDirectUrl : src;
+
   useEffect(() => {
     const img = element.current;
-    if (src && img?.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+    if (imgSrc && img?.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
       notifyReady(img);
     }
-  }, [src, notifyReady]);
+  }, [imgSrc, notifyReady]);
 
-  if (failed || (url && remote.error)) return <button className="rd-retry" onClick={() => {
+  if (failed || (!isDirectFetch && url && remote.error)) return <button className="rd-retry" onClick={() => {
     if (url) void remote.refetch();
     setFailed(false); setAttempt(n => n + 1);
   }}>第 {page} 页加载失败，点击重试</button>;
@@ -204,11 +295,18 @@ function ComicPage({
       ref={element}
       draggable={false}
       loading={paged ? 'eager' : 'lazy'}
-      src={src || undefined}
+      referrerPolicy={useImgDirect ? 'no-referrer' : undefined}
+      src={imgSrc || undefined}
       alt={'第 ' + page + ' 页'}
       style={filterCss ? { filter: filterCss } : undefined}
       onLoad={e => notifyReady(e.currentTarget)}
-      onError={() => { setFailed(true); onFail?.(); }}
+      onError={() => {
+        if (useImgDirect) {
+          setDirectFailed(true);
+          return;
+        }
+        setFailed(true); onFail?.();
+      }}
     />
   );
 }
@@ -437,6 +535,22 @@ function ChapterView({
   const comic = book.kind === 'comic';
   const archive = book.format === 'cbz' || book.format === 'zip';
   const owner = readerId();
+  const comicSources = useQuery({
+    queryKey: ['reading-sources'],
+    queryFn: getReadingSources,
+    enabled: comic && book.format === 'online' && !!book.sources?.length,
+    staleTime: 60_000,
+  });
+  const scoreBySource = useMemo(
+    () => new Map((comicSources.data ?? []).map(s => [s.id, s.health])),
+    [comicSources.data],
+  );
+  const sortedSources = useMemo(
+    () => !book.sources ? [] : !comic ? book.sources : [...book.sources].sort(
+      (a, b) => (scoreBySource.get(b.id)?.score ?? -1) - (scoreBySource.get(a.id)?.score ?? -1),
+    ),
+    [book.sources, comic, scoreBySource],
+  );
   const [settings, setSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'layout' | 'visual' | 'tools'>('layout');
   const openTypography = useCallback(() => {
@@ -1462,6 +1576,9 @@ function ChapterView({
   function draw(i: number, horizontal = false) {
     const data = archive && i !== current ? (horizontal ? undefined : extra.data) : cached;
     const needsOfflineArchive = Boolean(archive && offline && horizontal && i !== current && available(i));
+    const pageAutoCacheKey = !offline && book.format === 'online'
+      ? `img:${book.id}:${cacheKey(chapter, current)}:${i}`
+      : undefined;
     return (
       <ComicPage
         key={(urls[i] || '') + i}
@@ -1471,9 +1588,13 @@ function ChapterView({
         horizontal={horizontal}
         blob={data?.pages?.[archive ? 0 : i]}
         url={urls[i]}
+        directUrl={online?.directPages?.[i] || undefined}
+        directCors={Boolean(online?.directCors)}
+        sourcePage={online?.sourcePages?.[i]}
         image={archive && !offline ? chapters[i]?.image : undefined}
         offlineBookId={needsOfflineArchive ? book.id : undefined}
         offlineKey={needsOfflineArchive ? cacheKey(chapters[i], i) : undefined}
+        autoCacheKey={pageAutoCacheKey}
         filterCss={comicFilterCss}
         onReady={handlePageReady}
         onFail={onFail}
@@ -1486,6 +1607,8 @@ function ChapterView({
     return Array.from({ length: count }, (_, i) => ({
       index: i,
       url: urls[i],
+      directUrl: online?.directPages?.[i] || undefined,
+      directCors: Boolean(online?.directCors),
       blob: !archive ? cached?.pages?.[i] : undefined,
       loadImage: archive && !offline
         ? chapters[i]?.image
@@ -1497,7 +1620,7 @@ function ChapterView({
             }
           : undefined,
     }));
-  }, [comic, count, urls, archive, cached, offline, chapters, available, owner, book.id]);
+  }, [comic, count, urls, online?.directPages, online?.directCors, archive, cached, offline, chapters, available, owner, book.id]);
 
   const handleFilmstripSelect = useCallback((targetIdx: number) => {
     if (targetIdx < 0 || targetIdx >= count || targetIdx === activeComicPage) return;
@@ -1706,10 +1829,14 @@ function ChapterView({
       toc.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'center' });
     }}><List size={19} />目录</button>
   </>;
+  const activeScoreBadge = comic && online ? formatComicSourceScore(scoreBySource.get(online.source)) : '';
   const sourceSelector = online && <div className="rd-current">
-    <span>{online.switched ? '已自动换源' : '当前来源'}</span>
+    <span>{online.switched ? '已自动换源' : '当前来源'}{activeScoreBadge ? ` · ${activeScoreBadge}` : ''}</span>
     <select aria-label="切换来源" value={online.source} onChange={e => choose?.(e.target.value)}>
-      {book.sources?.map(s => <option value={s.id} key={s.id}>{s.name}</option>)}
+      {sortedSources.map(s => {
+        const badge = comic ? formatComicSourceScore(scoreBySource.get(s.id), true) : '';
+        return <option value={s.id} key={s.id}>{badge ? `${s.name} · ${badge}` : s.name}</option>;
+      })}
     </select>
     {online.url && <a href={online.url} target="_blank" rel="noreferrer">原站 ↗</a>}
   </div>;
@@ -1735,6 +1862,7 @@ function ChapterView({
 
   return <section className="rd-reader" data-theme={readerTheme}
     data-comic-bg={comic ? prefs.comicBg : undefined}
+    data-text-select={(!comic && prefs.allowTextSelect) || undefined}
     onPointerDownCapture={dismissComicHint} onWheelCapture={dismissComicHint} onClickCapture={dismissComicHint}
     data-settings={(comic && settings) || undefined}
     data-posture={posture.kind}
@@ -1742,7 +1870,10 @@ function ChapterView({
     {comic && <ComicFilterDefs />}
     {!offline && !disconnected && (book.format === 'online' || episode) && (!comic || pageMediaRef.current.size > 0) &&
       <ReaderPreload book={book} chapter={chapters[activeChapter + 1]} index={activeChapter + 1}
-        pages={comic ? urls.slice(pageEnd + 1, pageEnd + 3) : undefined} />}
+        pages={comic ? urls.slice(pageEnd + 1, pageEnd + 3) : undefined}
+        directPages={comic ? online?.directPages?.slice(pageEnd + 1, pageEnd + 3) : undefined}
+        directCors={comic ? online?.directCors : undefined}
+        sourcePages={comic ? online?.sourcePages?.slice(pageEnd + 1, pageEnd + 3) : undefined} />}
     <header inert={toolsHidden} className={comic ? 'rd-comic-head' : 'rd-novel-head'}>
       <BookLink aria-label="返回作品" to={'/reading/book/' + book.id + (cached ? '?offline=1' : '')} replace><X size={21} /></BookLink>
       <div><b>{book.title}</b><span>{cached ? '离线 · ' : ''}{chapter.title}</span></div>

@@ -45,6 +45,7 @@ export const builtins: Source[] = [
     name: rule.bookSourceName, type: 'legado', enabled: rule.enabled ?? true, id: sourceId('legado', rule.bookSourceUrl), rule: JSON.stringify(rule),
   })),
   { name: '包子漫画.org', id: sourceId('venera', 'baozimh_org'), type: 'venera', rule: read('baozimh-org.js'), enabled: true },
+  { name: 'Komiic', id: sourceId('venera', 'komiic'), type: 'venera', rule: read('komiic.js'), enabled: true },
   { name: '快看漫画', id: sourceId('venera', 'kuaikanmanhua'), type: 'venera', rule: read('kuaikanmanhua.js') },
   ...Array.from(presets, ([id, p]) => ({ id, name: p.name, type: 'venera', rule: '', enabled: p.enabled })),
   { name: '漫小肆', id: sourceId('venera', 'mxs12'), type: 'venera', rule: read('mxs12.js'), enabled: false },
